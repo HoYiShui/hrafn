@@ -10,7 +10,7 @@ import { format_reclaim_condition, get_candle_reclaim_check } from "./candle-rec
 
 export const market_observation = z.looseObject({ kind: z.literal("market_observation"), checks: z.array(z.unknown()) });
 const candle_check = z.looseObject({ query: candle_query, sample: z.unknown(), trigger: z.unknown().optional(),
-  channel: z.unknown().optional(), disposition: z.unknown().optional(), projected_price: z.unknown().optional() });
+  channel: z.unknown().optional(), disposition: z.unknown().optional(), projected_price: z.unknown().optional(), streak: z.unknown().optional() });
 const combined_check = z.looseObject({ disposition: z.literal("triggered"), trigger: candle_close_all_trigger,
   query: candle_query.omit({ instrument: true }).extend({ kind: z.literal("candle_close_all") }), sample: combined_close_sample });
 
@@ -68,13 +68,16 @@ export function build_market_watch_display_for_model(event: unknown) {
       }) } };
     }
     const streak = get_close_streak_check(check);
-    if (streak) return { ...streak, streak: { ...streak.streak, first_close_time_utc: format_close_time_utc(streak.streak.first_close_time_ms) },
-      sample: { ...streak.sample, candles: streak.sample.candles.map(build_candle_display) } };
-    const closed = get_closed_candle_check(check);
+    const closed = streak ?? get_closed_candle_check(check);
     if (!closed) return check;
-    const { sample } = closed;
-    return { ...closed, sample: { ...sample, candles: sample.candles.map(build_candle_display),
-      ...(sample.previous_candles && { previous_candles: sample.previous_candles.map(build_candle_display) }) } };
+    const { sample: { previous_candles, ...sample }, ...fields } = closed;
+    const display = { ...sample, candles: sample.candles.map(build_candle_display) };
+    if (candle_close_streak_trigger.safeParse(closed.trigger).success) {
+      const { streak: _links, ...check_fields } = fields;
+      return { ...check_fields, sample: display, ...(streak && { streak: { count: streak.streak.count,
+        first_close_time_ms: streak.streak.first_close_time_ms, first_close_time_utc: format_close_time_utc(streak.streak.first_close_time_ms) } }) };
+    }
+    return { ...fields, sample: { ...display, ...(previous_candles && { previous_candles: previous_candles.map(build_candle_display) }) } };
   });
   return { ...parsed.data, checks };
 }

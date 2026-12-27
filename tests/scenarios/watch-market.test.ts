@@ -1024,6 +1024,8 @@ for (const live of [false, true]) test(`Consecutive close Watch through HTTP and
   }
   const price = live ? Decimal.max(...public_prices.values()).ceil().plus(1).toFixed(0) : "100";
   const strict_close = "100.0000000000000000001";
+  const close_price_at = (index: number) => [3, 15].includes(index) ? "100" : index === 11 ? "99"
+    : index === 8 || index === 13 ? "100.5" : index === 9 || index === 14 ? "101" : strict_close;
   const fixture = await create_http_watch_fixture_for_tests(t, { close_at_ms: start, public_candles: live,
     candles_at: ({ coin, interval, endTime }) => {
       const cutoff = endTime + 1;
@@ -1032,7 +1034,7 @@ for (const live of [false, true]) test(`Consecutive close Watch through HTTP and
         o: "100", h: "102", l: "98", c: close, v: "1" });
       const previous = bar(cutoff - duration, strict_close);
       const forming = bar(cutoff + duration, strict_close);
-      const current = bar(cutoff, [3, 15].includes(index) ? "100" : index === 11 ? "99" : strict_close);
+      const current = bar(cutoff, close_price_at(index));
       if (index === 1) return [previous, forming];
       if (index === 4) return [previous, current, { ...current, c: "99" }, forming];
       return [previous, current, forming];
@@ -1062,6 +1064,7 @@ for (const live of [false, true]) test(`Consecutive close Watch through HTTP and
   const wakes = () => db.prepare("SELECT count(*) n FROM inbox_events WHERE source=?").get(market_watch_source)?.n;
   const read_check = (row: ReturnType<typeof checks>[number] | undefined) => JSON.parse(String(row?.content_json));
   const cutoff_at = (index: number) => start + index * duration;
+  const expected_price_at = (index: number) => public_prices.get(cutoff_at(index)) ?? close_price_at(index);
   async function sample_close_for_tests(index: number, disposition: string, streak_count: number | null, ref = watch_ref) {
     const cutoff = cutoff_at(index);
     t.mock.timers.setTime(cutoff + 11_000);
@@ -1071,7 +1074,7 @@ for (const live of [false, true]) test(`Consecutive close Watch through HTTP and
     assert.equal(check.streak?.count ?? null, streak_count);
     return check;
   }
-  async function assert_streak_reply_for_tests(model_step: number, first_index: number, final_index: number) {
+  async function assert_streak_reply_for_tests(model_step: number, first_index: number, final_index: number, draw: boolean) {
     const review = await llm.next(model_step).catch((error: unknown) => {
       t.diagnostic(JSON.stringify({ events: db.prepare("SELECT source,seq,received_at,semantic_status FROM inbox_events").all(),
         jobs: db.prepare("SELECT kind,status,available_at FROM jobs").all(),
@@ -1094,21 +1097,27 @@ for (const live of [false, true]) test(`Consecutive close Watch through HTTP and
       assert.partialDeepStrictEqual(read_check(row), { trigger, streak: { count: index + 1, first_close_time_ms: first,
         first_record_ref: first_row?.id, previous_record_ref: index === 0 ? null : chain[index - 1]?.id },
       sample: { venue: "hyperliquid", network: "MAINNET", basis: "perpetual_trade_ohlcv", source_time_ms: end,
-        candles: [{ close_time_ms: end, close: public_prices.get(end) ?? strict_close }] } });
+        candles: [{ close_time_ms: end, close: expected_price_at(first_index + index) }] } });
     }
     assert.equal(rest.length, count - 1);
     assert.partialDeepStrictEqual(check.sample, { source_time_ms: cutoff, candles: [
-      { close: public_prices.get(cutoff) ?? strict_close, close_time_utc: new Date(cutoff).toISOString() },
+      { close: expected_price_at(final_index), close_time_utc: new Date(cutoff).toISOString() },
     ] });
     const model_view = JSON.parse(z.string().parse(review.body.messages[0]?.content));
+    const expected_closes = [{ check_ref: check.record_ref, closes: chain.map((row, index) => ({ record_ref: row.id, revision: 1,
+      close_time_utc: new Date(cutoff_at(first_index + index)).toISOString(), close: expected_price_at(first_index + index) })) }];
+    assert.deepEqual(model_view.context.watch_streak_closes, expected_closes);
+    assert.equal(JSON.parse(z.string().parse(db.prepare("SELECT payload_json FROM inbox_events WHERE id=?")
+      .get(input_ref)?.payload_json)).checks[0].sample.previous_candles, undefined);
     assert.equal(model_view.inputs.find((entry: { active: boolean }) => entry.active).event.checks[0].streak.first_close_time_utc,
       new Date(first).toISOString());
     let reply_step = review;
-    if (live) {
+    if (draw) {
       const { candles: [bar] } = sampled_candle.parse(check.sample);
       const drawing = build_watch_drawing_for_tests(bar.open_time_ms, bar.close, "连续收盘的末根已收盘样本");
       review.send([tool("streak-mark", "draw_chart", { context_ref: check.record_ref, drawings: [drawing] })]);
       reply_step = await llm.next(model_step + 1);
+      assert.deepEqual(JSON.parse(z.string().parse(reply_step.body.messages[0]?.content)).context.watch_streak_closes, expected_closes);
       assert.partialDeepStrictEqual(get_accepted_drawings_for_tests(reply_step, "streak-mark"), [
         { ...drawing, annotation: { ...drawing.annotation, price: new Decimal(bar.close).toFixed() },
           instrument: "BTC", interval, as_of_ms: cutoff },
@@ -1121,7 +1130,7 @@ for (const live of [false, true]) test(`Consecutive close Watch through HTTP and
     assert.equal(published?.input_ref, input_ref);
     assert.match(published?.text ?? "", /Core 已验连续收盘/);
     assert.ok(published?.text.includes(reanalysis));
-    if (live) assert.equal(published?.chart_drawings?.length, 1);
+    if (draw) assert.equal(published?.chart_drawings?.length, 1);
     const desktop = http_history.parse(await (await f.api(`${path}?limit=100&desktop=1`)).json());
     assert.partialDeepStrictEqual(desktop.follow_up.at(-1)?.event, { sources: [{ event_ref }], checks: [{ watch_ref,
       record_ref: check.record_ref, sample: { kind: "candle_close_streak", count, source_time_ms: cutoff } }] });
@@ -1143,7 +1152,7 @@ for (const live of [false, true]) test(`Consecutive close Watch through HTTP and
     await sample_close_for_tests(1, "counting", 2);
     assert.equal(wakes(), 0);
     await sample_close_for_tests(2, "triggered", 3);
-    await assert_streak_reply_for_tests(2, 0, 2);
+    await assert_streak_reply_for_tests(2, 0, 2, true);
   } else {
     for (const [index, disposition, progress] of [[1, "unknown", null], [2, "counting", 1], [3, "not_met", null],
       [4, "unknown", null], [5, "counting", 1], [7, "counting", 1], [8, "counting", 2]] as const) {
@@ -1153,7 +1162,7 @@ for (const live of [false, true]) test(`Consecutive close Watch through HTTP and
     }
     await restart_core_for_tests(cutoff_at(8) + 12_000, { wait_for_today: false });
     await sample_close_for_tests(9, "triggered", 3);
-    await assert_streak_reply_for_tests(2, 7, 9);
+    await assert_streak_reply_for_tests(2, 7, 9, true);
     await wait_for_for_tests(() => !db.prepare("SELECT 1 FROM agent_runs WHERE status='running'").get());
     await restart_core_for_tests(cutoff_at(9) + 12_000, { wait_for_today: false });
     await sample_close_for_tests(10, "already_triggered", 4);
@@ -1164,7 +1173,7 @@ for (const live of [false, true]) test(`Consecutive close Watch through HTTP and
       assert.equal(wakes(), 1);
     }
     await sample_close_for_tests(14, "triggered", 3);
-    await assert_streak_reply_for_tests(3, 12, 14);
+    await assert_streak_reply_for_tests(4, 12, 14, false);
     await sample_close_for_tests(15, "not_met", null);
     await sample_close_for_tests(16, "counting", 1);
     const control = (kind: string, extra = {}) => post_for_tests(path, { kind, args: { kind: "observation", watch_ref,
@@ -1202,9 +1211,73 @@ for (const live of [false, true]) test(`Consecutive close Watch through HTTP and
     assert.equal(wakes(), 2);
   }
   assert.equal(state()?.trigger_generation, live ? 1 : 2);
-  assert.equal(llm.requests.length, 4);
+  assert.equal(llm.requests.length, live ? 4 : 5);
   for (const table of ["orders", "order_attempts"]) assert.equal(db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+});
+
+test("Consecutive close Watch omits unreadable receipts from actual model requests", { timeout: 40_000 }, async t => {
+  const fixture = await create_http_watch_fixture_for_tests(t);
+  const { close, db, llm, post_for_tests, start_agent_for_tests } = fixture;
+  const duration = candle_interval_ms["15m"];
+  const trigger = { kind: "candle_close_streak", instrument: "BTC", interval: "15m", price: "100", direction: "up", count: 3 };
+  const watches: (Awaited<ReturnType<typeof create_chart_watch_session_for_tests>> & { watch_ref: string })[] = [];
+  for (const reason of ["missing", "different session", "superseded", "inactive"]) {
+    const session = await create_chart_watch_session_for_tests(fixture);
+    const watch_ref = await session.register_watch_for_tests(`Review the closes (${reason})`, trigger);
+    watches.push({ ...session, watch_ref });
+  }
+  const [missing, foreign, superseded, inactive] = watches;
+  assert.ok(missing && foreign && superseded && inactive);
+  const receipt_at = db.prepare(`SELECT id FROM context_records WHERE session_id=? AND source=? AND source_revision=?
+    AND scope_json->>'$.watch_ref'=?`);
+  const sample_at = async (slot: number) => {
+    t.mock.timers.setTime(slot + 11_000);
+    await wait_for_for_tests(() => watches.every(({ session_ref, watch_ref }) =>
+      receipt_at.get(session_ref, market_watch_source, String(slot), watch_ref)));
+  };
+  await sample_at(close);
+  const second = close + duration;
+  await sample_at(second);
+  const get_second_ref = ({ session_ref, watch_ref }: typeof missing) =>
+    z.uuid().parse(receipt_at.get(session_ref, market_watch_source, String(second), watch_ref)?.id);
+  const set_previous = db.prepare("UPDATE market_watch_state SET baseline_json=json_set(baseline_json,'$.last_record_ref',?) WHERE watch_id=?");
+  set_previous.run(randomUUID(), missing.watch_ref);
+  const foreign_ref = randomUUID();
+  assert.equal(db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,source_revision,revision,content_json,
+      schema_version,observed_at,created_at) SELECT ?,kind,?,scope_json,source,source_revision,revision,content_json,
+      schema_version,observed_at,created_at FROM context_records WHERE id=?`)
+    .run(foreign_ref, missing.session_ref, get_second_ref(foreign)).changes, 1);
+  set_previous.run(foreign_ref, foreign.watch_ref);
+  assert.equal(db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,source_revision,revision,content_json,
+      schema_version,observed_at,created_at,supersedes_id) SELECT ?,'correction',session_id,scope_json,source,source_revision,revision+1,
+      content_json,schema_version,observed_at,?,id FROM context_records WHERE id=?`)
+    .run(randomUUID(), second + 11_000, get_second_ref(superseded)).changes, 1);
+
+  const final = second + duration;
+  await sample_at(final);
+  const { revision } = z.object({ revision: z.int() }).parse(db.prepare("SELECT revision FROM watches WHERE id=?").get(inactive.watch_ref));
+  assert.equal((await post_for_tests(inactive.path, { kind: "pause_watch", args: { kind: "observation", watch_ref: inactive.watch_ref,
+    expected_revision: revision, reason: "Stop the observation" } })).state, "paused");
+  start_agent_for_tests();
+  const eligible = new Map([missing, foreign, superseded].map(session => [session.watch_ref, session]));
+  for (let index = 0; eligible.size; index++) {
+    const review = await llm.next(index);
+    const { input_ref, event } = get_watch_input_for_tests(review);
+    const check = event.checks[0]!;
+    const session = eligible.get(check.watch_ref);
+    assert.ok(session);
+    assert.equal(check.record_ref, receipt_at.get(session.session_ref, market_watch_source, String(final), check.watch_ref)?.id);
+    const input = JSON.parse(z.string().parse(review.body.messages[0]?.content));
+    assert.equal(input.context.watch_streak_closes, undefined);
+    assert.partialDeepStrictEqual(check.sample, { candles: [{ close: "101", close_time_utc: new Date(final).toISOString() }] });
+    assert.ok(!JSON.stringify(input).includes(foreign_ref));
+    review.send([{ type: "text", text: "末根收盘 101。前两根收盘价无法核验。" }], "end_turn");
+    await wait_for_for_tests(() => session.get_delivery_for_tests(input_ref)?.kind === "api_available");
+    eligible.delete(check.watch_ref);
+  }
+  assert.deepEqual(await inactive.get_follow_up_for_tests(), []);
+  assert.equal(llm.requests.length, 3);
 });
 
 test("Core retries a late 15m candle at the original cutoff and publishes a single Watch reply", { timeout: 20_000 }, async t => {

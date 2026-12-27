@@ -25,6 +25,7 @@ import { is_fact_attribution_input } from "../trading/fact-attribution.js";
 import { is_watch_chart_result_current, list_watch_chart_evidence } from "../watch/chart-evidence.js";
 import { list_input_watch_controls } from "../watch/lifecycle.js";
 import { build_market_watch_display_for_model } from "../watch/close-display.js";
+import { list_watch_streak_closes } from "../watch/streak-receipts.js";
 import { build_candle_display_for_model } from "./market-display.js";
 import { build_session_prompt, type SessionPromptMode } from "./prompt/session.js";
 import { list_research_tools } from "../contracts/tool-search.js";
@@ -67,6 +68,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const http_market_watch = market_observation && !!db.prepare(`SELECT 1 FROM trading_sessions
     WHERE id=? AND route_json->>'$.channel'='http'`).get(session_ref);
   const chart_evidence = http_market_watch ? list_watch_chart_evidence(db, watch_input) : [];
+  const watch_streak_closes = market_observation ? list_watch_streak_closes(db, session_ref, active) : [];
   const registrations = list_input_watch_registrations(db, session_ref, active);
   const registered_watches = new Set(registrations.map(receipt => receipt.watch_ref));
   const controls = active_input?.kind === "user_message" && active_input.channel === "http"
@@ -92,6 +94,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const context = { ...projection, history,
     ...(fibonacci_levels.length && { fibonacci_levels }),
     ...(research_tools.length && { research_tools }),
+    ...(watch_streak_closes.length && { watch_streak_closes }),
     ...(position_metrics.length && { position_metrics }),
     ...(verified_adjustments && { verified_adjustments }),
     ...(registrations.length && { watch_registrations: registrations.slice(0, 32) }),

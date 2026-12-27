@@ -7,15 +7,18 @@ export const close_streak_evidence = z.strictObject({ count: z.int().positive(),
   first_close_time_ms: instant, first_record_ref: z.uuid(), previous_record_ref: z.uuid().nullable() });
 const progress = close_streak_evidence.omit({ previous_record_ref: true }).extend({ last_record_ref: z.uuid() });
 
+export function is_close_streak_match(trigger: CandleCloseStreak, price: string) {
+  const close = new Decimal(price);
+  return trigger.direction === "up" ? close.gt(trigger.price) : close.lt(trigger.price);
+}
+
 export function evaluate_close_streak(trigger: CandleCloseStreak, sample: MarketWatchSample, baseline_json: string | null,
   record_ref: string) {
   if (sample.status !== "current" || sample.kind !== "candles") {
     return { disposition: "unknown", streak: null, next: null } as const;
   }
   const [bar] = sample.candles;
-  const close = new Decimal(bar.close);
-  const matches = trigger.direction === "up" ? close.gt(trigger.price) : close.lt(trigger.price);
-  if (!matches) return { disposition: "not_met", streak: null, next: null } as const;
+  if (!is_close_streak_match(trigger, bar.close)) return { disposition: "not_met", streak: null, next: null } as const;
   const previous = baseline_json === null ? null : progress.parse(JSON.parse(baseline_json));
   const count = (previous?.count ?? 0) + 1;
   const disposition = count > trigger.count ? "already_triggered" : count === trigger.count ? "triggered" : "counting";

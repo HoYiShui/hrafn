@@ -34,6 +34,7 @@ import { get_reported_watch_layer } from "./watch-layer.js";
 import { get_previous_watch_chart } from "./watch-charts.js";
 import { create_delivered_watch_close_reader, get_watch_request_contexts, type LegacyWatchBatch, type WatchReadReceipt } from "./watch-closes.js";
 import { build_watch_feedback_context, is_watch_feedback_context_current, type WatchFeedbackReader } from "./watch-feedback.js";
+import { list_watch_streak_closes } from "../watch/streak-receipts.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
   OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;
@@ -852,6 +853,8 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
     if (typeof snapshot === "object" && snapshot !== null && "previous_watch_chart" in snapshot
       && !isDeepStrictEqual(snapshot.previous_watch_chart, get_previous_watch_chart(db, session, active,
         ref => is_readable_session_reply_current(db, ref, reader)))) return false;
+    if (typeof snapshot === "object" && snapshot !== null && "watch_streak_closes" in snapshot
+      && !isDeepStrictEqual(snapshot.watch_streak_closes, list_watch_streak_closes(db, session, active))) return false;
     if (typeof snapshot === "object" && snapshot !== null && ("watch_feedback" in snapshot || "delivered_watch_closes" in snapshot)) {
       const feedback = watch_reader ?? create_watch_feedback_reader(db, session, reader, batch, validation, memory_successors);
       if ("watch_feedback" in snapshot && !is_watch_feedback_context_current(db, session, active, snapshot.watch_feedback, feedback)) return false;
