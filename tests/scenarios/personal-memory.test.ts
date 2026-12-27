@@ -191,6 +191,10 @@ test("Private trader memory follows the current revision, supporting and contrar
   const after_delete = await ask_for_tests("BTC 复查");
   assert.doesNotMatch(after_delete.request, /wait-for-close|always-breakout/);
   assert.ok(!after_delete.request.includes(String(corrected.answer)));
+  const empty = await ask_for_tests("只看有效记忆还有几条");
+  assert.deepEqual(get_saved_personal_memory(empty.request)?.memories, []);
+  assert.match(empty.request, /zero currently readable active saved notes/);
+  assert.doesNotMatch(empty.request, /personal_memory_edit|wait-for-close|always-breakout/);
   tg.updates.push(telegram_message_for_tests(301, "forum-only-signal"));
   await wait_for_for_tests(() => tg.calls.some(call => call.method === "sendMessage"), 8000);
   assert.doesNotMatch(requests.at(-1)!, /personal_memory|personal_memory_edit|BTC failed/);

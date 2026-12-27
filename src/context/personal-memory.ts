@@ -249,7 +249,8 @@ export function get_personal_memory(db: DatabaseSync, active: string, binding?: 
   if (ranking?.input_ref === active) apply_personal_ranking(db, binding, snapshot, ranking, terms);
   const window = get_entry_window(text, Date.now());
   if (window) snapshot.entry_review = get_entry_review(db, window, true);
-  if (snapshot.entry_review || snapshot.memories.length || snapshot.records.length) return snapshot;
+  // The authorized read succeeded even if no saved notes or matching originals exist.
+  return snapshot;
 }
 
 export function can_read_personal_memory(db: DatabaseSync, saved: PersonalMemory, binding?: PersonalBinding) {
