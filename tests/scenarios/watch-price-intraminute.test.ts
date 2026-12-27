@@ -12,6 +12,7 @@ import { parse_role_config } from "../../src/bootstrap/config.js";
 import { start_core } from "../../src/bootstrap/core.js";
 import { market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
 import { list_watch_chart_evidence } from "../../src/watch/chart-evidence.js";
+import { live_bid_unknown } from "../../src/watch/live-price-cross.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, start_agent_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { start_model_for_tests } from "./watch-model-fixture.js";
 
@@ -250,7 +251,10 @@ test("the same public quotes miss the legacy minute Watch and hit the live revis
   const revised = await session.register(cutoff_price, submitted, superseded);
   assert.partialDeepStrictEqual(core.watch(superseded), { status: "superseded", trigger_generation: 0 });
   const socket = await exchange.connection();
-  await wait_for_for_tests(() => String(core.watch(revised)?.detail).includes("条件未知"));
+  // The original line may already own this socket. Both registration and live status say
+  // “条件未知”, but only the latter proves the replacement joined the subscription.
+  t.diagnostic(`before quote replay: ${core.watch(revised)?.detail}`);
+  await wait_for_for_tests(() => core.watch(revised)?.detail === live_bid_unknown);
   await exchange.quote(socket, hit, "trades", -26_000);
   for (const value of in_minute.slice(0, hit_index)) await exchange.quote(socket, value);
   assert.equal(core.events().length, 0);
@@ -333,7 +337,7 @@ test("disconnect, pause and Core restart rebuild the quote baseline without cros
   now += 1;
   assert.equal((await session.control("pause_watch", watch)).state, "paused");
   assert.equal((await session.control("resume_watch", watch)).state, "resumed");
-  await wait_for_for_tests(() => String(core.watch(watch)?.detail).includes("条件未知"));
+  await wait_for_for_tests(() => core.watch(watch)?.detail === live_bid_unknown);
   await exchange.quote(second, hit, "bbo", 1_000);
   await wait_for_for_tests(() => core.watch(watch)?.capability_status === "available");
   assert.equal(core.events().length, 0);
