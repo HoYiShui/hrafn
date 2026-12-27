@@ -94,6 +94,10 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
   const config_objects = [...exchange_and_telegram_objects, ...provider_objects, ...provider_test_objects, ...skills];
   // The integrated base and the separate exchange, Telegram, and provider catalogs differ by these groups.
   const study_page = study_objects.filter(row => row.name === "market_studies_page");
+  // A current database can need just the pagination index. Keep existing method versions intact.
+  if (study_page.length === 1 && catalog === JSON.stringify(expected.filter(row => !study_page.includes(row)))) {
+    return { kind: "upgradeable", sql: build_additive_schema_sql(study_page).join(";\n") } as const;
+  }
   for (const group of [[], analyses, study_page, [...study_page, ...analyses],
     study_objects, provider_test_objects, [...provider_objects, ...provider_test_objects],
     [...telegram_objects, ...provider_objects, ...provider_test_objects], [...exchange_objects, ...provider_objects, ...provider_test_objects],
