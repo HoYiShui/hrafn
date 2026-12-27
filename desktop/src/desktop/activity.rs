@@ -144,7 +144,7 @@ pub(super) fn tool_activity(
                         |entry| {
                             entry.child(super::evidence::web_source_button(
                                 (index, event),
-                                Some(selected),
+                                super::evidence::SourceControl::Toggle(selected),
                                 format!("tool-source-{selected}"),
                                 "来源".into(),
                                 message.web_source_open == Some(selected),

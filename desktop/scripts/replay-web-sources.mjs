@@ -89,7 +89,7 @@ try {
   const pages = evidence.web_sources.filter(call => call.receipt.coverage);
   assert.equal(pages.length, 5);
   for (const page of pages) {
-    if (page !== fetch) await run(tab(page));
+    await run(tab(page), tab(page));
     assert.equal((await run(link(page))).copied, page.receipt.item.url);
   }
   await run(`button,${source}`, `no-button,source-copy-${last.tool_call_ref}-0`, `assert,scroll,${index},same`, 'shot,long-closed');

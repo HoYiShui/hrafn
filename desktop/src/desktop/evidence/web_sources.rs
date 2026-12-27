@@ -20,7 +20,7 @@ impl Desktop {
         let open = message.web_source_open;
         let toggle = web_source_button(
             (index, event),
-            open.or(Some(preferred.tool.tool_call_ref)),
+            SourceControl::Toggle(open.unwrap_or(preferred.tool.tool_call_ref)),
             format!("reply-sources-{event}"),
             format!(
                 "{} 来源 · {} 次调用",
@@ -95,7 +95,7 @@ impl Desktop {
                 let id = call.tool.tool_call_ref;
                 web_source_button(
                     (index, event),
-                    Some(id),
+                    SourceControl::Tab(id),
                     format!("source-tab-{id}"),
                     format!("{} {}", i + 1, name).into(),
                     Some(id) == open,
@@ -133,20 +133,32 @@ impl Desktop {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::desktop) enum SourceControl {
+    Toggle(Uuid),
+    Tab(Uuid),
+}
+
 pub(in crate::desktop) fn web_source_button(
     (index, event): (usize, Uuid),
-    selected: Option<Uuid>,
+    control: SourceControl,
     id: String,
     label: SharedString,
     open: bool,
     desktop: Entity<Desktop>,
     p: &'static Palette,
 ) -> impl IntoElement + use<> {
+    let selected = match control {
+        SourceControl::Toggle(id) | SourceControl::Tab(id) => Some(id),
+    };
     button(p, id, open)
         .h(px(25.))
         .text_size(px(12.))
         .text_color(rgb(p.accent))
-        .aria_expanded(open)
+        .map(|button| match control {
+            SourceControl::Tab(_) => button.aria_selected(open),
+            SourceControl::Toggle(_) => button.aria_expanded(open),
+        })
         .child(label)
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(move |_, _, cx| {
@@ -170,6 +182,9 @@ pub(in crate::desktop) fn web_source_button(
                 else {
                     return;
                 };
+                if message.web_source_open == selected && matches!(control, SourceControl::Tab(_)) {
+                    return;
+                }
                 message.select_web_source(selected.filter(|_| message.web_source_open != selected));
                 conversation.scroll.remeasure_items(row..row + 1);
                 app.invalidate_timeline(index, cx);
