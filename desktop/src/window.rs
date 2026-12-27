@@ -144,6 +144,7 @@ macro_rules! window_replay_fixture {
                     });
                     #[cfg(feature = "replay-gpu")]
                     {
+                        state["axes"] = c.replay_axes();
                         state["warmup"] = serde_json::json!(c.warmup.map(|warmup| warmup.label()));
                         state["warmup_loading"] = serde_json::json!(c.warmup_loading);
                     }
