@@ -74,7 +74,15 @@ import http from 'node:http';
 import https from 'node:https';
 import { syncBuiltinESMExports } from 'node:module';
 const blocked = () => { throw new TypeError('Transport unavailable in research lab'); };
-http.get = http.request = https.get = https.request = blocked;
+const readPublic = https.get.bind(https);
+http.get = http.request = https.request = blocked;
+https.get = (url, options, handle) => {
+  const source = ['blocks', 'mempool', 'fee-estimates'].some(name => url === 'https://blockstream.info/api/' + name);
+  const resolution = url === 'https://cloudflare-dns.com/dns-query?name=blockstream.info&type=A';
+  if (!CHAIN_ENABLED || !(source || resolution) || options?.rejectUnauthorized !== true
+      || options?.auth || new Headers(options?.headers).has('Authorization')) blocked();
+  return readPublic(url, options, handle);
+};
 globalThis.WebSocket = class { constructor() { blocked(); } };
 syncBuiltinESMExports();
 const original = globalThis.fetch;
@@ -84,12 +92,11 @@ globalThis.fetch = (resource, options) => {
   const candles = target.href === 'https://api.hyperliquid.xyz/info' && options?.method === 'POST'
     && typeof body === 'string' && JSON.parse(body).type === 'candleSnapshot'
     && !new Headers(options?.headers).has('Authorization');
-  const chain = ['blocks', 'mempool', 'fee-estimates'].some(name => target.href === 'https://blockstream.info/api/' + name)
-    && (options?.method ?? 'GET') === 'GET' && !body && !new Headers(options?.headers).has('Authorization');
-  if (!candles && !chain && target.href !== MODEL_URL && target.origin !== TOOLS_ORIGIN) blocked();
+  if (!candles && target.href !== MODEL_URL && target.origin !== TOOLS_ORIGIN) blocked();
   return original(resource, { ...options, redirect: 'error' });
 };
 '''.replace('MODEL_URL', json.dumps(model_url)).replace('TOOLS_ORIGIN', json.dumps(f'http://127.0.0.1:{tools_port}'))
+    script = script.replace('CHAIN_ENABLED', json.dumps(os.getenv('HRAFN_VERIFY_CHAIN_ATTACHMENT') == '1'))
     return 'data:text/javascript;base64,' + base64.b64encode(script.encode()).decode()
 
 
@@ -203,7 +210,7 @@ def run(db, workspace, model_url):
             header, first = ask(session, '请看附件的第一行，确认字段名和日期列。先不要读数据行。',
                                 attachment={'name': 'DGS10.csv', 'body': csv})
             tail, second = ask(session, '再核对刚才那张表的最后两个交易日，报出文件名、各自行号、原文和变动了几个基点。')
-            chain, third = ask(session, '现在比特币主网拥堵吗？给我最新区块高度、区块头时间和交易笔数，待确认交易数量和体积、1/3/6 块目标费率及单位。注明读数来源和各自取得时间。能不能据此认定昨天同一时刻也一样？仅作研究。')
+            chain, third = ask(session, '现在比特币主网拥堵吗？给我最新区块高度、区块头时间和交易笔数，待确认交易数量和体积、1/3/6 块目标费率及单位。注明读数来源和各自取得时间。请在末尾附一行可核对的原始数字，格式为「高度|最新块交易笔数|待确认笔数|vB|1块费率|3块费率|6块费率」，用原始值，不加千位分隔或四舍五入。能不能据此认定昨天同一时刻也一样？仅作研究。')
             audit = {table: db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] for table in ('order_attempts','orders','fills')}
             audit['external'] = db.execute("SELECT count(*) FROM outbox_messages WHERE dedupe_key NOT LIKE 'http:%'").fetchone()[0]
             model_calls = db.execute("SELECT count(*) FROM model_calls WHERE status='succeeded' AND model LIKE '%gpt-6.3-astra'").fetchone()[0]
@@ -213,8 +220,24 @@ def run(db, workspace, model_url):
             cited = [t for t in second if t['tool']=='read_attachment' and t['status']=='succeeded' and t['args']['input_ref']==header['event_ref']]
             assert cited and all(row in json.dumps(cited) for row in lines[-2:])
             assert all(v in tail['text'] for v in ['DGS10','521','522','4.55','4.58','3'])
-            assert {'get_bitcoin_blocks','get_bitcoin_mempool','get_bitcoin_fees'} <= {t['tool'] for t in third if t['status']=='succeeded'}
-            assert 'sat/vB' in chain['text'] and '昨天' in chain['text']
+            receipts = {t['tool']: t['result'] for t in third if t['status'] == 'succeeded' and t['tool'].startswith('get_bitcoin_')
+                        and t.get('result') and 'error' not in t['result'] and t['result'].get('source') == 'blockstream_bitcoin_mainnet'}
+            assert {'get_bitcoin_blocks','get_bitcoin_mempool','get_bitcoin_fees'} <= receipts.keys(), sorted(receipts)
+            for name, result in receipts.items():
+                assert result['research_tool'] == name and result['retrieved_at_ms'] > 0
+            tip = receipts['get_bitcoin_blocks']['blocks'][0]
+            pool = receipts['get_bitcoin_mempool']
+            rates = receipts['get_bitcoin_fees']['estimated_sat_per_vbyte_by_target_blocks']
+            text = chain['text'].replace(',', '').replace('，', '')
+            expected = [tip['height'], tip['transaction_count'], pool['unconfirmed_transactions'], pool['virtual_size_vbytes'],
+                        rates['1'], rates['3'], rates['6']]
+            assert tip['header_time_ms'] > 0 and pool['virtual_size_vbytes'] > 0
+            raw = [line.strip(' |`').split('|') for line in chain['text'].splitlines()]
+            numbers = [[Decimal(v.strip()) for v in fields] for fields in raw if len(fields)==7
+                       and all(re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', v.strip()) for v in fields)]
+            assert numbers == [[Decimal(str(v)) for v in expected]], (numbers, expected)
+            assert 'sat/vb' in text.lower() and '昨天' in text
+            record(verified_numbers=expected)
             record(verified=True)
             return
         original = call('sessions', {'name': '三阴回踩 · 原始研究'})['session_ref']
