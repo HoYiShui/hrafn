@@ -1371,7 +1371,16 @@ fn render_follow_up(
                     .collect::<Vec<_>>()
                     .join("、");
                 let evidence = sample_label(sample);
-                let time = sample.source_time_ms.map(format_ms).unwrap_or_default();
+                let time = sample
+                    .source_time_ms
+                    .map(|at| {
+                        if sample.kind.as_deref() == Some("best_bid") {
+                            format!("· 交易所 {}", format_quote_time(at))
+                        } else {
+                            format_ms(at)
+                        }
+                    })
+                    .unwrap_or_default();
                 metadata(
                     p,
                     format!("{evidence} · {disposition} {time}")
@@ -1431,6 +1440,20 @@ fn follow_up_times(item: &FollowUp) -> (Option<String>, String) {
             .filter_map(|check| check.sample.observed_at_ms)
             .max()
     };
+    // A live crossing has a minute bucket for indexing, not a planned fire time.
+    if event.kind == "market_observation"
+        && !event.checks.is_empty()
+        && event
+            .checks
+            .iter()
+            .all(|check| check.observation_mode.as_deref() == Some("live_bbo"))
+    {
+        let actual = match sample_time() {
+            Some(at) => format!("实时买一 · Core 收到 {}", format_quote_time(at)),
+            None => format!("实时买一 · 记录 {}", format_quote_time(item.received_at_ms)),
+        };
+        return (None, actual);
+    }
     let (label, actual) = if let Some(at) = event.observed_at_ms {
         ("观察", at)
     } else if let Some(at) = event.acquired_at_ms {
@@ -1540,6 +1563,12 @@ fn render_watch(p: &'static Palette, watch: &Watch, today_source: Option<&TodayS
         .when_some(watch.detail.clone(), |entry, detail| {
             entry.child(metadata(p, detail))
         })
+}
+
+fn format_quote_time(at: i64) -> String {
+    Timestamp::from_millisecond(at)
+        .map(|ts| ts.strftime("%Y-%m-%d %H:%M:%S%.3f UTC").to_string())
+        .unwrap_or_else(|_| format!("{at} ms (UTC)"))
 }
 
 fn format_ms(at: i64) -> String {
@@ -1745,6 +1774,40 @@ mod tests {
         panel.deactivate();
         assert!(panel.last.is_none());
         assert_eq!(panel.scroll.item_count(), 0);
+    }
+
+    #[test]
+    fn live_bid_has_precise_receive_time_and_no_scheduled_fire() {
+        let mut item: FollowUp = serde_json::from_value(json!({
+            "input_ref": Uuid::from_u128(2), "message_ref": Uuid::from_u128(3), "seq": 1,
+            "received_at_ms": 1798404853184_i64, "queued_at_ms": 1798404853200_i64,
+            "semantic_status": "processed", "delivery": "sent", "text": "已触发",
+            "event": {"kind":"market_observation", "slot_ms":1798404840000_i64,
+                "checks":[{"watch_ref":Uuid::from_u128(1), "observation_mode":"live_bbo",
+                    "sample":{"kind":"best_bid", "status":"current", "source_time_ms":1798404852770_i64,
+                              "observed_at_ms":1798404853183_i64}}]}
+        })).unwrap();
+        assert_eq!(
+            follow_up_times(&item),
+            (
+                None,
+                "实时买一 · Core 收到 2026-12-27 20:54:13.183 UTC".into()
+            )
+        );
+        assert_eq!(
+            super::format_quote_time(1798404852770),
+            "2026-12-27 20:54:12.770 UTC"
+        );
+        item.event.checks[0].sample.observed_at_ms = None;
+        assert_eq!(
+            follow_up_times(&item),
+            (None, "实时买一 · 记录 2026-12-27 20:54:13.184 UTC".into())
+        );
+        item.event.checks[0].observation_mode = None;
+        assert_eq!(
+            follow_up_times(&item).0.as_deref(),
+            Some("计划 2026-12-27 20:54:00 UTC")
+        );
     }
 
     #[test]

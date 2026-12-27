@@ -26,7 +26,7 @@ impl DrawingSource {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct DrawingKey {
+pub(super) struct DrawingKey {
     chart: ChartKey,
     id: Uuid,
     revision: u64,
@@ -171,6 +171,15 @@ impl Desktop {
         {
             s.agent_layer.selected = None;
             s.agent_layer.cancel_reveal();
+        }
+        if let Some(snapshot) = &s.history_chart
+            && let Some(key) = snapshot.watch_source
+            && s.get_agent_drawing(key).is_none_or(|draw| {
+                draw.snapshot.as_of_ms != snapshot.as_of_ms
+                    || draw.snapshot.annotation != snapshot.mark
+            })
+        {
+            s.history_chart = None;
         }
         if let Some(snapshot) = &s.history_chart
             && let Some(key) = snapshot.source_chart
@@ -756,6 +765,47 @@ impl Desktop {
                                                         },
                                                     )),
                                             )
+                                            .when(key.source == DrawingSource::Watch, |r| {
+                                                r.child(
+                                                    button(p, "watch-trigger-view", false)
+                                                        .h(px(26.))
+                                                        .child("触发时")
+                                                        .tooltip(Tooltip::text(
+                                                            "只看提醒时已收盘的 K 线",
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |app, _, window, cx| {
+                                                                if app.current != index
+                                                                    || app.sessions[index]
+                                                                        .agent_layer
+                                                                        .selected
+                                                                        != Some(key)
+                                                                {
+                                                                    return;
+                                                                }
+                                                                let Some(draw) = app.sessions
+                                                                    [index]
+                                                                    .get_chart_drawing(key, cx)
+                                                                else {
+                                                                    return;
+                                                                };
+                                                                let snapshot = Discussion::new(
+                                                                    key.chart,
+                                                                    draw.snapshot.as_of_ms,
+                                                                    vec![draw.snapshot.annotation],
+                                                                );
+                                                                app.open_sourced_snapshot(
+                                                                    index,
+                                                                    SnapshotOrigin::Watch(key),
+                                                                    snapshot,
+                                                                    0,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            })
                                             .when(can_adopt, |r| {
                                                 r.child(
                                                     button(p, "agent-adopt", true)

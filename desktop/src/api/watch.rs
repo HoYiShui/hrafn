@@ -115,6 +115,7 @@ pub(crate) struct WatchEvent {
 pub(crate) struct MarketCheck {
     pub watch_ref: Uuid,
     pub sample: MarketSample,
+    pub observation_mode: Option<String>,
     pub disposition: Option<String>,
     pub stage: Option<String>,
     pub record_ref: Option<Uuid>,

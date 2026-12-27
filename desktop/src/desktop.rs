@@ -61,7 +61,13 @@ use conversation::{Conversation, Message};
 pub(crate) use navigation::bind_navigation_keys;
 use workspace::{Layout, Pane, Workspace};
 
+enum SnapshotOrigin {
+    Message(usize),
+    Watch(agent_drawings::DrawingKey),
+}
+
 struct HistoryChart {
+    watch_source: Option<agent_drawings::DrawingKey>,
     source: Option<(Uuid, u64)>,
     source_chart: Option<ChartKey>,
     telegram: bool,
@@ -468,12 +474,35 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_sourced_snapshot(
+            index,
+            SnapshotOrigin::Message(row),
+            discussion,
+            annotation_index,
+            window,
+            cx,
+        );
+    }
+
+    fn open_sourced_snapshot(
+        &mut self,
+        index: usize,
+        origin: SnapshotOrigin,
+        discussion: Discussion,
+        annotation_index: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.current != index {
             return;
         }
         self.cancel_chart_interaction(cx);
         self.clear_pair_pointer(cx);
         let session = &mut self.sessions[index];
+        let (row, watch_source) = match origin {
+            SnapshotOrigin::Message(row) => (Some(row), None),
+            SnapshotOrigin::Watch(key) => (None, Some(key)),
+        };
         let mark = discussion.annotations[annotation_index];
         let original = session
             .conversation
@@ -498,16 +527,15 @@ impl Desktop {
             .map(|snapshot| snapshot.live_key)
             .unwrap_or_else(|| session.chart.as_ref().and_then(|c| c.read(cx).market_key()));
         session.history_chart = Some(HistoryChart {
+            watch_source,
             source: discussion
                 .adjustments
                 .iter()
                 .find(|a| a.annotation_index == annotation_index)
                 .map(|a| (a.drawing_ref, a.revision)),
             source_chart: None,
-            telegram: session
-                .conversation
-                .messages
-                .get(row)
+            telegram: row
+                .and_then(|i| session.conversation.messages.get(i))
                 .is_some_and(Message::is_telegram),
             live_key,
             request,
@@ -521,7 +549,8 @@ impl Desktop {
         let width = window.viewport_size().width;
         // Keep the reader's logical top row when reflowing long history. Only the
         // live tail needs compensation to keep the clicked attachment visible.
-        if self.workspace.is_wide(width)
+        if let Some(row) = row
+            && self.workspace.is_wide(width)
             && self.workspace.layout(width) == Layout::Single(Pane::Chat)
             && session.conversation.scroll.is_following_tail()
         {
