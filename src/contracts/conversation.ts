@@ -317,6 +317,8 @@ export function get_session_tool_args_json(name: string, input: unknown) {
   return JSON.stringify(definition.shape.args.parse(input));
 }
 
+export class OversizeSessionToolError extends Error {}
+
 export function parse_session_reply(response_json: string) {
   const { content, stop_reason, usage } = message.parse(parse_complete_message(response_json));
   const calls = content.filter(block => block.type === "tool_use");
@@ -330,7 +332,7 @@ export function parse_session_reply(response_json: string) {
   }
   const tools = calls.map(({ id, name, input }) => {
     const args_json = get_session_tool_args_json(name, input);
-    if (Buffer.byteLength(args_json) > 30000) throw new Error("Oversize Session tool");
+    if (Buffer.byteLength(args_json) > 30000) throw new OversizeSessionToolError("Oversize Session tool");
     return { tool_use_id: id, tool_name: name, args_json };
   });
   const finishes = tools.filter(t => t.tool_name === "record_input_processing");

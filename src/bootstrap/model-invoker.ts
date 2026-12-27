@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { api_principal } from "../adapters/http/protocol.js";
 import { reject_http, type ApiRequest } from "../adapters/http/server.js";
-import { send_messages } from "../adapters/llm/messages.js";
+import { send_messages, type ModelInvocationDiagnostic } from "../adapters/llm/messages.js";
 import type { TelegramAccess } from "../adapters/telegram/protocol.js";
 import { get_pending_model_call, has_model_stream_dispatch, record_model_stream_dispatch } from "../agent/loop.js";
 import { open_provider_registry } from "../config/providers.js";
@@ -24,11 +24,11 @@ const invocation = z.strictObject({ claim: run_claim, model_call_ref: z.uuid(), 
 const unavailable = { kind: "unavailable" } as const;
 
 function invoke_model(directory: string, selection: ModelSelection, request_json: string,
-  scope: "general" | "session" | "probe", signal: AbortSignal) {
+  scope: "general" | "session" | "probe", signal: AbortSignal, report_failure?: (diagnostic: ModelInvocationDiagnostic) => void) {
   const target = open_provider_registry(directory).get_invocation_target(selection);
   if (!target) return unavailable;
   switch (target.protocol) {
-    case "messages": return send_messages(target, selection, request_json, scope, signal);
+    case "messages": return send_messages(target, selection, request_json, scope, signal, undefined, report_failure);
   }
 }
 
@@ -85,6 +85,11 @@ export async function route_model_invocation(db: DatabaseSync, directory: string
       if (has_model_stream_dispatch(db, run_ref, call.step_ref)) {
         return { kind: "response_lost" } as const;
       }
+      // The claim and pending call have already been matched against Core's records.
+      function report_failure({ reason, outcome, upstream_status }: ModelInvocationDiagnostic) {
+        process.stderr.write(JSON.stringify({ kind: "model_invocation_error", model_call_ref, scope: scope.kind,
+          reason, outcome, upstream_status }) + "\n");
+      }
       const input_ref = access.input_ref;
       const owner = scope.kind === "session" ? http_session_input_owner : http_personal_input_owner;
       if ((scope.kind === "session" || previews) && api_enabled && db.prepare(`SELECT 1 ${owner}
@@ -103,11 +108,11 @@ export async function route_model_invocation(db: DatabaseSync, directory: string
         return () => generations.run(input_ref, async stop => {
           const preview = previews?.start(input_ref, { claim: { ...claim, scope }, model_call_ref });
           const signal = AbortSignal.any([http.signal, stop]);
-          try { return await send_messages(target, selection, call.request_json, scope.kind, signal, preview?.publish); }
+          try { return await send_messages(target, selection, call.request_json, scope.kind, signal, preview?.publish, report_failure); }
           finally { preview?.close(); }
         });
       }
-      try { return invoke_model(directory, binding.selection, call.request_json, scope.kind, http.signal); }
+      try { return invoke_model(directory, binding.selection, call.request_json, scope.kind, http.signal, report_failure); }
       catch { return unavailable; }
     });
     return { status: 200, body: await (typeof result === "function" ? result() : result) };

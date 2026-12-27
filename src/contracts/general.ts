@@ -9,7 +9,8 @@ import { parse_json_with_unique_keys } from "./strict-json.js";
 import type { GeneralInputRef, GeneralToolArgsByName, GeneralToolRequest, GeneralToolResultByName, HealthStatus,
   ClaimGeneration, ConversationScopeRef, MessageRef, ModelCallRef, RunRef, ToolCallRef, ToolOutcome } from "./protocols.js";
 
-const text = z.string().min(1).max(4096).refine(value => value.trim() !== "" && value.isWellFormed() && !value.includes("\0"));
+export const model_reply_text_limit = 4096;
+const text = z.string().min(1).max(model_reply_text_limit).refine(value => value.trim() !== "" && value.isWellFormed() && !value.includes("\0"));
 const reply = z.strictObject({ content: text });
 const reply_outcome = z.strictObject({ kind: z.literal("reply"), reply });
 const silent_outcome = z.strictObject({ kind: z.literal("no_reply"), reason: z.enum(["no_action_required", "already_addressed"]), explanation: text });

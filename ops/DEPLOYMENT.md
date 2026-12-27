@@ -59,6 +59,16 @@ node=/opt/hrafn/node/bin/node
 
 保留备份及校验值，记录快照时刻、确认记录覆盖范围和未恢复区间。将验证后的副本放到新的受限数据目录，核对所有权及文件权限，再将各角色指向同一目标库。从当前授权来源配置令牌和 Telegram 白名单。验证无权查询、提交和确认均被拒绝，并验证授权身份只取回原 scope 可见的数据。校验值证明副本内容一致。事务耐久性、权限和外部订单结果须另用各自的证据核对。不要单独复制正在使用的 SQLite 主文件。
 
+## 查询模型调用诊断
+
+已派发的模型调用返回失败结果时，Core 向 stderr 写一行 `model_invocation_error` JSON。在 systemd 主机上可按时间窗口从 Core 的 journal 查询。
+
+```sh
+journalctl -u hrafn-core.service --since '1 hour ago' --grep='"kind":"model_invocation_error"'
+```
+
+用 `model_call_ref` 对照 SQLite 的 `model_calls.id`。日志只含已核对的调用引用、`scope`、`reason`、原有 `outcome` 和已收到的 `upstream_status`。HTTP 200 后仍可能出现 `response_too_long`（既有回复或流长度限制）、`stream_interrupted`（读取中断或 SSE 缺少终止帧）、`invalid_protocol`（解析、校验或凭据回显检查失败）、`timeout` 或 `max_tokens`。`upstream_http_status` 表示收到非成功状态，`transport_error` 表示请求在取得状态前失败，`cancelled` 表示调用方中止。查询窗口取决于 journal 保留策略。
+
 ## 按依赖界定故障范围
 
 | 状态 | 能力与处置 |

@@ -28,7 +28,8 @@ type Snapshot = z.infer<typeof reply>;
 
 for (const stream of [true, false]) {
   test(`stopping a current HTTP input aborts the provider and preserves the next input (stream=${stream})`, { timeout: 30_000 }, async t => {
-    const { app, db, create, next, requests, restart } = await setup(t, stream, "src/bootstrap/role-process.ts");
+    const fixture = await setup(t, stream, "src/bootstrap/role-process.ts");
+    const { app, db, create, next, requests, restart } = fixture;
     const input = await create("Stop generation", "stop-current");
     const send_stop = (session = input.session_ref, event_ref = input.event_ref, request_id = "stop-current", authorized = true) =>
       app.api(`/v1/sessions/${session}/messages/stop`, { method: "POST", body: { request_id, event_ref }, authorized });
@@ -107,6 +108,10 @@ for (const stream of [true, false]) {
     const following = await wait_for_snapshot(async () => reply.parse(await (await app.api(next_path)).json()), row => row.state === "reply");
     assert.equal(following.text, "下一条正常完成。");
     assert.equal((await wait_for_snapshot(other.read, row => row.state === "reply")).text, "其他会话正常完成。");
+    const lines = () => fixture.core.stderr.split("\n").filter(line => line.startsWith('{"kind":"model_invocation_error",'));
+    await wait_for_for_tests(() => lines().length > 0);
+    assert.deepEqual(lines().map(line => JSON.parse(line)), [{ kind: "model_invocation_error", model_call_ref, scope: "session",
+      reason: "cancelled", outcome: "response_lost", ...(stream ? { upstream_status: 200 } : {}) }]);
     assert.equal(z.object({ state: z.string() }).parse(await (await send_stop(input.session_ref, next_event, next_id)).json()).state, "inactive");
     assert.equal(requests.length, stream ? 4 : 3);
     assert.equal(db.prepare(`SELECT count(*) n FROM model_calls m JOIN checkpoints c ON c.id=m.input_checkpoint_id
@@ -208,7 +213,7 @@ async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.
     await core.finished;
     core = await app.start(core_env, entry);
   }
-  return { app, db, key, create, next, requests, restart, agent, start_agent };
+  return { app, db, key, create, next, requests, restart, agent, start_agent, get core() { return core; } };
 }
 
 async function wait_for_snapshot(read: () => Promise<Snapshot>, accept: (snapshot: Snapshot) => boolean, interval = 20) {
@@ -224,6 +229,74 @@ async function wait_for_snapshot(read: () => Promise<Snapshot>, accept: (snapsho
 function begin(response: ServerResponse) {
   response.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
 }
+
+test("Core diagnoses streamed model failures without logging provider data", { timeout: 30_000 }, async t => {
+  const fixture = await setup(t, true, "src/bootstrap/role-process.ts", {}, 3000);
+  const private_text = "private-stream-reply";
+  const private_url = "https://untrusted.example/stream";
+  const untrusted_id = "untrusted-stream-id";
+  const start = message_start() + block_start(0, { type: "text", text: "" });
+  const partial = start + text_delta(0, private_text);
+  const finish = (text: string) => start + text_delta(0, text) + block_stop(0) + stop();
+  const valid = private_text.padEnd(4096, "答");
+  const invalid = event("message_start", { message: { id: untrusted_id, type: private_url, content: private_text } });
+  const oversize_tool = message_start() + block_start(0, { type: "tool_use", id: untrusted_id, name: "record_input_processing",
+    input: { kind: "done", basis: private_text, outcome: { kind: "reply", reply: { content: valid + "答" } } } })
+    + block_stop(0) + stop("tool_use");
+  const cases = [
+    { name: "boundary", body: finish(valid) },
+    { name: "text-length", body: finish(valid + "答"), reason: "response_too_long", outcome: "failed" },
+    { name: "tool-text-length", body: oversize_tool, reason: "response_too_long", outcome: "failed" },
+    { name: "stream-limit", body: partial + (":" + "x".repeat(4094) + "\n").repeat(2048),
+      reason: "response_too_long", outcome: "failed" },
+    { name: "eof", body: partial, reason: "stream_interrupted", outcome: "response_lost" },
+    { name: "encoding", body: Buffer.concat([Buffer.from(partial), Buffer.from([0xff])]),
+      reason: "invalid_protocol", outcome: "response_lost" },
+    { name: "protocol", body: invalid, reason: "invalid_protocol", outcome: "failed" },
+    { name: "max-tokens", body: partial + block_stop(0) + stop("max_tokens"), reason: "max_tokens", outcome: "max_tokens" },
+    { name: "socket", body: partial, hold: true, reason: "stream_interrupted", outcome: "response_lost" },
+    { name: "timeout", body: partial, hold: true, reason: "timeout", outcome: "response_lost" },
+  ];
+  const diagnostics = [];
+  const calls = fixture.db.prepare(`SELECT m.id AS model_call_ref, m.status, m.error_json FROM model_calls m
+    JOIN checkpoints c ON c.id=m.input_checkpoint_id WHERE c.state_json->>'$.active_input_ref'=?`);
+  for (const [index, sample] of cases.entries()) {
+    const input = await fixture.create("Model diagnostics", `private-input-${sample.name}`);
+    const response = await fixture.next(index);
+    begin(response);
+    if (sample.hold) {
+      response.write(sample.body);
+      await wait_for_snapshot(input.read, result => result.progress.preview?.text === private_text);
+      if (sample.name === "socket") response.destroy();
+    } else {
+      response.end(sample.body);
+    }
+    const state = sample.reason ? "failed" : "reply";
+    const result = await wait_for_snapshot(input.read, row => row.state === state);
+    const [call, ...extra] = calls.all(input.event_ref);
+    assert.ok(call);
+    assert.deepEqual(extra, []);
+    if (sample.reason) {
+      assert.equal(result.text, undefined);
+      assert.equal(result.progress.preview, undefined);
+      assert.equal(call.status, sample.outcome === "response_lost" ? "response_lost" : "failed");
+      assert.equal(call.error_json, JSON.stringify({ kind: sample.outcome }));
+      diagnostics.push({ kind: "model_invocation_error", model_call_ref: call.model_call_ref, scope: "session",
+        reason: sample.reason, outcome: sample.outcome, upstream_status: 200 });
+    } else {
+      assert.equal(result.text, valid);
+      assert.equal(call.status, "succeeded");
+      assert.equal(call.error_json, null);
+    }
+  }
+  const lines = () => fixture.core.stderr.split("\n").filter(line => line.startsWith('{"kind":"model_invocation_error",'));
+  await wait_for_for_tests(() => lines().length >= diagnostics.length);
+  assert.deepEqual(lines().map(line => JSON.parse(line)), diagnostics);
+  for (const value of [private_text, private_url, untrusted_id, "private-input-", fixture.key, model]) {
+    assert.ok(!(fixture.core.stderr + fixture.core.stdout).includes(value));
+  }
+  t.diagnostic("SSE 4096 accepted; 4097, 8 MiB limit, EOF, invalid UTF-8/event, max_tokens, socket loss and timeout classified at HTTP 200");
+});
 
 test("Session chart tools through SSE persist scoped revisions and project readable snapshots", { timeout: 40_000 }, async t => {
   const fixture = await setup(t);

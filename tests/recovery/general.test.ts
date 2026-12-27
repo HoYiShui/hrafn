@@ -634,9 +634,55 @@ test("a reasoned no_reply has no delivery and an invalid tool never registers", 
   });
 });
 
-for (const [mode, error_kind] of [
-  ["HTTP 400", "failed"], ["HTTP 429", "unavailable"], ["timeout", "response_lost"], ["disconnect", "response_lost"],
-  ["redirect", "response_lost"],
+test("Core diagnoses nonstreamed model failures without logging inputs or replies", async t => {
+  const provider_id = "untrusted-upstream-id";
+  const provider_url = "https://untrusted.example/diagnostic";
+  const content = (size: number) => `${private_marker}reply`.padEnd(size, "长");
+  const app = await create_general_for_tests(t, (index, res) => {
+    if (index <= 3) return [{ type: "text", text: content(4094 + index) }];
+    if (index === 4) return void res.end(`{"id":"${provider_id}","url":"${provider_url}","content":`);
+    res.end(JSON.stringify({ id: provider_id, type: "message", role: "assistant", usage, stop_reason: "end_turn",
+      content: [{ type: "text", text: app.env.TEST_MODEL_KEY }] }));
+  });
+  const core = await app.start("core");
+  await app.start("agent");
+  const query = app.sql().prepare(`SELECT m.id AS model_call_ref, m.status, m.error_json, r.status AS run_status
+    FROM model_calls m JOIN agent_steps s ON m.step_id=s.id JOIN agent_runs r ON r.id=s.run_id
+    JOIN inbox_events e ON e.run_id=r.id WHERE e.id=?`);
+  const diagnostics = [];
+  for (const sample of [
+    { length: 4095 }, { length: 4096 }, { reason: "response_too_long" }, { reason: "invalid_protocol" }, { reason: "invalid_protocol" },
+  ]) {
+    const id = `${private_marker}question-${app.requests.length}`;
+    const input = await app.send(id);
+    const succeeded = sample.length !== undefined;
+    await wait_for_for_tests(() => query.get(input)?.run_status === (succeeded ? "succeeded" : "failed"));
+    const call = query.get(input)!;
+    assert.equal(call.status, succeeded ? "succeeded" : "failed");
+    const result = await (await app.api(`/v1/results/${id}`)).json();
+    if (sample.length !== undefined) {
+      assert.equal(call.error_json, null);
+      assert.partialDeepStrictEqual(result, { state: "reply", text: content(sample.length) });
+    } else {
+      assert.partialDeepStrictEqual(result, { state: "failed", event_ref: input });
+      assert.equal(call.error_json, '{"kind":"failed"}');
+      diagnostics.push({ kind: "model_invocation_error", model_call_ref: call.model_call_ref, scope: "general",
+        reason: sample.reason, outcome: "failed", upstream_status: 200 });
+    }
+  }
+  const lines = () => core.stderr.split("\n").filter(line => line.startsWith('{"kind":"model_invocation_error",'));
+  await wait_for_for_tests(() => lines().length >= diagnostics.length);
+  assert.deepEqual(lines().map(line => JSON.parse(line)), diagnostics);
+  for (const value of [provider_id, provider_url, private_marker, app.env.TEST_MODEL_KEY, app.env.TEST_MODEL_URL, model]) {
+    assert.ok(!(core.stderr + core.stdout).includes(value));
+  }
+  t.diagnostic("JSON 4095/4096 accepted; 4097, malformed JSON and credential echo rejected with allowlisted HTTP 200 diagnostics");
+});
+
+for (const [mode, error_kind, reason, upstream_status] of [
+  ["HTTP 400", "failed", "upstream_http_status", 400], ["HTTP 429", "unavailable", "upstream_http_status", 429],
+  ["timeout", "response_lost", "timeout", undefined], ["disconnect", "response_lost", "transport_error", undefined],
+  ["redirect", "response_lost", "transport_error", undefined],
 ] as const) {
   test(`a downstream model ${mode} ends the Run and leaves retry to the user`, async t => {
     const app = await create_general_for_tests(t, (index, response) => {
@@ -656,6 +702,11 @@ for (const [mode, error_kind] of [
     await wait_for_for_tests(() => outcome.get(original)?.run === "failed");
     assert.deepEqual({ ...outcome.get(original) }, { semantic_status: "pending", run: "failed", step: "failed", job: "dead_letter",
       model: error_kind === "response_lost" ? "response_lost" : "failed", error_kind });
+    const model_call_ref = db.prepare("SELECT id FROM model_calls").get()?.id;
+    const lines = () => child.stderr.split("\n").filter(line => line.startsWith('{"kind":"model_invocation_error",'));
+    await wait_for_for_tests(() => lines().length > 0);
+    assert.deepEqual(lines().map(line => JSON.parse(line)), [{ kind: "model_invocation_error", model_call_ref, scope: "general",
+      reason, outcome: error_kind, ...(upstream_status === undefined ? {} : { upstream_status }) }]);
     assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 0);
     assert.equal(app.requests.length, 1);
     const result = await app.api("/v1/results/failure");

@@ -1,3 +1,4 @@
+import { TextDecoder } from "node:util";
 import { z } from "zod";
 import { parse_json_with_unique_keys } from "../../contracts/strict-json.js";
 
@@ -27,6 +28,13 @@ type Block = z.infer<typeof block_start>;
 type TextBlock = Extract<Block, { type: "text" }>;
 
 class IncompleteMessagesStream extends TypeError {}
+export class OversizeMessagesStreamError extends Error {}
+export class InvalidMessagesEncodingError extends TypeError {}
+
+function decode_event_bytes(decoder: TextDecoder, bytes?: Uint8Array) {
+  try { return bytes ? decoder.decode(bytes, { stream: true }) : decoder.decode(); }
+  catch { throw new InvalidMessagesEncodingError("Invalid Messages UTF-8"); }
+}
 
 async function* read_events(body: ReadableStream<Uint8Array>) {
   const reader = body.getReader();
@@ -39,12 +47,12 @@ async function* read_events(body: ReadableStream<Uint8Array>) {
     for (;;) {
       const chunk = await reader.read();
       if (chunk.done) {
-        decoder.decode();
+        decode_event_bytes(decoder);
         return;
       }
       bytes += chunk.value.byteLength;
-      if (bytes > max_stream_bytes) throw new Error("Oversize Messages stream");
-      pending += decoder.decode(chunk.value, { stream: true });
+      if (bytes > max_stream_bytes) throw new OversizeMessagesStreamError("Oversize Messages stream");
+      pending += decode_event_bytes(decoder, chunk.value);
       let end = pending.indexOf("\n");
       while (end >= 0) {
         const line = pending.slice(0, end).replace(/\r$/, "");

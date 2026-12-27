@@ -1,9 +1,9 @@
 import type { MessageCreateParamsNonStreaming } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
-import { general_assistant_content, parse_general_reply, TruncatedMessageError } from "../../contracts/general.js";
-import { parse_session_reply, session_assistant_content } from "../../contracts/conversation.js";
+import { general_assistant_content, model_reply_text_limit, parse_general_reply, TruncatedMessageError } from "../../contracts/general.js";
+import { OversizeSessionToolError, parse_session_reply, session_assistant_content } from "../../contracts/conversation.js";
 import { is_local_messages_client_id } from "./model-credentials.js";
-import { read_messages_stream } from "./messages-stream.js";
+import { InvalidMessagesEncodingError, OversizeMessagesStreamError, read_messages_stream } from "./messages-stream.js";
 import { parse_json_with_unique_keys } from "../../contracts/strict-json.js";
 import type { ModelSelection } from "../../contracts/model-config.js";
 
@@ -59,11 +59,31 @@ function get_safe_preview(parts: readonly string[], key: string | undefined) {
   return safe.isWellFormed() ? safe : "";
 }
 
+type FailureReason = "response_too_long" | "stream_interrupted" | "invalid_protocol" | "timeout" | "upstream_http_status"
+  | "max_tokens" | "transport_error" | "cancelled";
+type FailureOutcome = "failed" | "unavailable" | "response_lost" | "max_tokens";
+export type ModelInvocationDiagnostic = { reason: FailureReason; outcome: FailureOutcome; upstream_status: number | undefined };
+
+function is_model_response_too_long(error: unknown) {
+  return error instanceof OversizeMessagesStreamError || error instanceof OversizeSessionToolError ||
+    (error instanceof z.ZodError && error.issues.some(issue =>
+      issue.code === "too_big" && issue.origin === "string" && issue.maximum === model_reply_text_limit));
+}
+
 export async function send_messages(target: { base_url: string; api_key: string }, selection: ModelSelection,
-  request_json: string, scope: "general" | "session" | "probe", shutdown: AbortSignal, publish_preview?: (text: string) => void) {
-  const signal = AbortSignal.any([shutdown, AbortSignal.timeout(selection.timeout_ms)]);
+  request_json: string, scope: "general" | "session" | "probe", shutdown: AbortSignal, publish_preview?: (text: string) => void,
+  report_failure?: (diagnostic: ModelInvocationDiagnostic) => void) {
+  const timeout = AbortSignal.timeout(selection.timeout_ms);
+  const signal = AbortSignal.any([shutdown, timeout]);
   const { base_url, api_key } = target;
   let dispatched = false;
+  let reading_body = false;
+  let upstream_status: number | undefined;
+  function fail(outcome: FailureOutcome, reason: FailureReason) {
+    try { report_failure?.({ reason, outcome, upstream_status }); }
+    catch { /* Diagnostic reporting must not change the invocation result. */ }
+    return { kind: outcome };
+  }
   try {
     const body = (scope === "probe" ? probe_request : request).parse(JSON.parse(request_json));
     if (body.model !== selection.model || (body.max_tokens ?? null) !== selection.max_tokens) return { kind: "unavailable" as const };
@@ -75,19 +95,22 @@ export async function send_messages(target: { base_url: string; api_key: string 
       headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": api_key,
         ...(publish_preview && { accept: "text/event-stream, application/json" }) },
     });
+    upstream_status = response.status;
     if (!response.ok) {
       await response.body?.cancel();
-      return { kind: response.status === 429 || response.status >= 500 ? "unavailable" as const : "failed" as const };
+      return fail(response.status === 429 || response.status >= 500 ? "unavailable" : "failed", "upstream_http_status");
     }
     const media_type = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
     const check_echo = (json: string) => reject_credential_echo(json, base_url, api_key);
     const key = is_local_messages_client_id(base_url, api_key) ? undefined : api_key;
+    reading_body = true;
     const response_json = publish_preview && response.body && media_type === "text/event-stream"
       ? await read_messages_stream(response.body, check_echo, (parts, visible) => {
         const preview = get_safe_preview(parts, key);
         publish_preview(visible ? preview : "");
       })
       : await response.text();
+    reading_body = false;
     signal.throwIfAborted();
     check_echo(response_json);
     if (scope === "probe") {
@@ -97,8 +120,19 @@ export async function send_messages(target: { base_url: string; api_key: string 
     const { tools } = scope === "session" ? parse_session_reply(response_json) : parse_general_reply(response_json);
     return { kind: "reply" as const, reply: { response_json, tools } };
   } catch (error) {
-    if (error instanceof TruncatedMessageError) return { kind: "max_tokens" as const };
-    if (dispatched && (signal.aborted || error instanceof TypeError)) return { kind: "response_lost" as const };
-    return { kind: "failed" as const };
+    if (!dispatched) return { kind: "failed" as const };
+    if (error instanceof TruncatedMessageError) return fail("max_tokens", "max_tokens");
+    if (signal.aborted) return fail("response_lost", timeout.aborted && signal.reason === timeout.reason ? "timeout" : "cancelled");
+    // Keep the legacy outcome, even when its TypeError came from protocol decoding.
+    const outcome = error instanceof TypeError ? "response_lost" : "failed";
+    if (upstream_status !== undefined && (upstream_status < 200 || upstream_status >= 300)) {
+      return fail(outcome, "upstream_http_status");
+    }
+    if (is_model_response_too_long(error)) return fail(outcome, "response_too_long");
+    if (error instanceof TypeError && !(error instanceof InvalidMessagesEncodingError)) {
+      if (upstream_status === undefined) return fail(outcome, "transport_error");
+      if (reading_body) return fail(outcome, "stream_interrupted");
+    }
+    return fail(outcome, "invalid_protocol");
   }
 }
