@@ -254,5 +254,6 @@ impl Desktop {
         result
             .children(self.render_order_proposal_entry(index, message, desktop, p))
             .children(self.render_web_sources(index, message, desktop, p))
+            .children(self.render_research_skill_entry(index, message, desktop, p))
     }
 }

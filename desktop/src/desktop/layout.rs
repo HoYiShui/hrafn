@@ -1173,6 +1173,9 @@ impl Render for Desktop {
                 .child(loading_label("session-startup", "正在连接会话…", p))
                 .into_any_element();
         }
+        if let Some(view) = self.render_research_skill(cx) {
+            return view;
+        }
         if let Some(view) = self.render_order_proposal(cx) {
             return view;
         }

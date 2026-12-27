@@ -16,6 +16,7 @@ pub(crate) mod memory;
 pub(crate) mod order_proposals;
 pub(crate) mod overview;
 pub(crate) mod plans;
+pub(crate) mod research_skills;
 mod progress;
 pub(crate) mod studies;
 mod text_recovery;

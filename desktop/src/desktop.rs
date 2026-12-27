@@ -43,6 +43,7 @@ pub(crate) mod replay;
 progress_replay!({
     pub(crate) mod replay;
 });
+mod research_skills;
 mod result_poll;
 mod selection;
 mod state;
@@ -126,6 +127,7 @@ pub struct Desktop {
     workspace: Workspace,
     decision_review: Option<decision_review::Review>,
     plans: Option<plans::Panel>,
+    research_skill: Option<research_skills::Panel>,
     order_proposal: Option<order_proposals::Panel>,
     trade_replay: Option<trade_replay::TradeReplay>,
     fill_reads: chart_fills::FillReads,
@@ -175,6 +177,7 @@ impl Desktop {
             workspace: Workspace::default(),
             decision_review: None,
             plans: None,
+            research_skill: None,
             order_proposal: None,
             trade_replay: None,
             fill_reads: chart_fills::FillReads::default(),
@@ -395,6 +398,7 @@ impl Desktop {
         self.decision_review = None;
         self.plans = None;
         self.order_proposal = None;
+        self.research_skill = None;
         previous.studies = Default::default();
         if previous.remote.is_some() {
             previous.invalidate_history_sources();
