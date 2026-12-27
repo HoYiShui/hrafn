@@ -93,8 +93,11 @@ export function createToday(session_ref) {
     assert.equal((await inspect('wait,400')).active_scope, 'general');
     await click('today-edit');
     await click('today-updates');
+    await click('today-quiet-important');
+    await inspect('shot,today-quiet-importance');
     await click('today-save');
     assert.equal(posts[4].settings.updates, false);
+    assert.equal(posts[4].settings.quiet_important, true);
     assert.equal(posts[4].settings.system, undefined);
     const state = create_briefing_state();
     state.latest = 42;

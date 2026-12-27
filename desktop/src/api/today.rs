@@ -10,6 +10,8 @@ pub(crate) struct Settings {
     pub updates: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet_important: Option<bool>,
     pub morning: String,
     pub evening: String,
     pub weekly_day: u8,

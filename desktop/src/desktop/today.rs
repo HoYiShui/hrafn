@@ -23,6 +23,7 @@ struct Editor {
     enabled: bool,
     updates: Option<bool>,
     system: Option<bool>,
+    quiet_important: Option<bool>,
     fields: [Entity<TextInput>; 6],
 }
 
@@ -49,6 +50,7 @@ impl Editor {
             enabled: s.enabled,
             updates: s.updates,
             system: s.system,
+            quiet_important: s.quiet_important,
             fields,
         }
     }
@@ -62,6 +64,7 @@ impl Editor {
             enabled: self.enabled,
             updates: self.updates,
             system: self.system,
+            quiet_important: self.quiet_important,
             morning,
             evening,
             quiet_start,
@@ -710,21 +713,34 @@ impl Desktop {
             }
             fields = fields.child(pair);
         }
-        let mut preferences = row().gap(px(6.));
-        for (key, label, on) in [
-            ("updates", "进展提醒", editor.updates.unwrap_or(true)),
-            ("system", "系统通知", editor.system.unwrap_or(false)),
-        ] {
+        let mut preferences = row().gap(px(6.)).flex_wrap();
+        let toggles: [(_, _, _, fn(&mut Editor) -> &mut Option<bool>); 3] = [
+            (
+                "updates",
+                "进展提醒",
+                editor.updates.unwrap_or(true),
+                |e| &mut e.updates,
+            ),
+            (
+                "system",
+                "系统通知",
+                editor.system.unwrap_or(false),
+                |e| &mut e.system,
+            ),
+            (
+                "quiet-important",
+                "静默时显示重要变化",
+                editor.quiet_important.unwrap_or(false),
+                |e| &mut e.quiet_important,
+            ),
+        ];
+        for (key, label, on, field) in toggles {
             preferences = preferences.child(
                 button(p, format!("today-{key}"), on)
                     .child(format!("{label} · {}", if on { "开" } else { "关" }))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         if let Some(editor) = &mut app.sessions[index].today.editor {
-                            if key == "updates" {
-                                editor.updates = Some(!on);
-                            } else {
-                                editor.system = Some(!on);
-                            }
+                            *field(editor) = Some(!on);
                             cx.notify();
                         }
                     })),
@@ -861,6 +877,7 @@ mod tests {
             enabled: true,
             updates: None,
             system: None,
+            quiet_important: None,
             morning: "08:30".into(),
             evening: "20:30".into(),
             weekly_day: 7,
