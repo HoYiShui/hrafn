@@ -14,6 +14,7 @@ import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id
 import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
 import { build_topic_callback_for_tests } from "./topic-confirmation-fixture.js";
 import { silence, start_model_for_tests, tool } from "./watch-model-fixture.js";
+import { start_watch_control_replay_for_tests } from "./watch-control-replay.js";
 
 const hour = 3_600_000;
 const day = hour * 24;
@@ -260,6 +261,7 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
 
 async function create_http_watch_fixture_for_tests(t: TestContext, options: { account_ref?: string;
   start_before_ms?: number;
+  chart_history?: boolean;
   missing_at?: (close: number) => boolean;
   best_bid_at?: (now: number) => { time: number; price: string } } = {}) {
   const { account_ref, best_bid_at } = options;
@@ -292,8 +294,12 @@ async function create_http_watch_fixture_for_tests(t: TestContext, options: { ac
     }
     const { req } = candle_request.parse(query);
     if (options.missing_at?.(req.endTime + 1)) return Response.json([]);
-    return Response.json([{ s: req.coin, i: req.interval, t: req.endTime + 1 - candle_interval_ms[req.interval], T: req.endTime,
-      o: "100", h: "102", l: "99", c: "101", v: "2.3" }]);
+    const duration = candle_interval_ms[req.interval];
+    const count = options.chart_history ? Math.ceil((req.endTime + 1 - req.startTime) / duration) : 1;
+    return Response.json(Array.from({ length: count }, (_, i) => {
+      const end = req.endTime - (count - i - 1) * duration;
+      return { s: req.coin, i: req.interval, t: end + 1 - duration, T: end, o: "100", h: "102", l: "99", c: "101", v: "2.3" };
+    }));
   });
   const core_config = config.value;
   let core = start_core(core_config);
@@ -352,9 +358,9 @@ async function create_chart_watch_session_for_tests(fixture: Awaited<ReturnType<
   const proposal = await post_for_tests(path, { kind: "system_version", content: { trading_logic: "Synthetic logic",
     entry_exit_conditions: "Synthetic conditions", position_management: "Synthetic management" } });
   const { version_ref } = await post_for_tests(path, z.looseObject({}).parse(proposal.approve));
-  async function register_watch_for_tests(purpose: string, trigger: object) {
+  async function register_watch_for_tests(purpose: string, trigger: object, condition?: string) {
     const registered = await post_for_tests(path, { kind: "register_watch", args: { kind: "create", draft: {
-      kind: "observation", system_version_ref: version_ref, scope: { kind: "session", session_ref }, purpose, trigger,
+      kind: "observation", system_version_ref: version_ref, scope: { kind: "session", session_ref }, purpose, trigger, ...(condition && { condition }),
     } } });
     assert.equal(registered.state, "registered");
     const watch_ref = z.uuid().parse(registered.watch_ref);
@@ -739,6 +745,120 @@ test("HTTP chart retest with simulated market data links each stage to the submi
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 });
 
+const native_watch_evidence = process.env.HRAFN_NATIVE_WATCH_EVIDENCE;
+test("native Watch card controls one exact HTTP chart observation", { skip: !native_watch_evidence, timeout: 70_000 }, async t => {
+  const minute = 60_000;
+  let bid = "99";
+  const fixture = await create_http_watch_fixture_for_tests(t, { chart_history: true, start_before_ms: 3 * minute + 20_000,
+    best_bid_at: now => ({ time: now - 7000, price: bid }) });
+  const { f, db, close, create_for_tests, post_for_tests } = fixture;
+  const { session_ref, path, register_watch_for_tests } = await create_chart_watch_session_for_tests(fixture);
+  const other = await create_for_tests("Independent chart session");
+  const mark = { kind: "horizontal_line", start_ms: close - 2 * hour, price: "100" };
+  const source = await f.api("/v1/messages?scope=session:" + session_ref, { method: "POST", id: randomUUID(), body: {
+    text: "观察第二条线，收盘后再看回踩", discussion: { instrument: "BTC", instrument_type: "perpetual",
+      venue: "hyperliquid", network: "MAINNET", interval: "1h", as_of_ms: close - hour,
+      annotations: [{ ...mark, price: "97" }, mark] },
+  } });
+  assert.equal(source.status, 201);
+  const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await source.json());
+  const trigger = { kind: "chart_retest", instrument: "BTC", interval: "15m", direction: "up" };
+  const ref = await register_watch_for_tests("原图第二条线 · 观察回踩", { ...trigger, price: "100", line: { event_ref, annotation_index: 1 } });
+  const sibling = await register_watch_for_tests("独立观察线", { ...trigger, price: "110" });
+  const expiring = await register_watch_for_tests("即将到期的观察", { ...trigger, price: "111", expires_at_ms: close - minute });
+  const review = await register_watch_for_tests("计划复查", { kind: "review", due_at_ms: close + hour }, "核对公开行情");
+  async function read_watch(watch_ref: string) {
+    const { watches } = z.object({ watches: z.array(z.looseObject({ watch_ref: z.uuid(), revision: z.int() })) })
+      .parse(await (await f.api(path + "?desktop=1&limit=100")).json());
+    return watches.find(watch => watch.watch_ref === watch_ref)!;
+  }
+  const count_checks = () => db.prepare("SELECT count(*) n FROM context_records WHERE source=? AND scope_json->>'$.watch_ref'=?")
+    .get(market_watch_source, ref)?.n;
+  async function advance(offset: number, watch = ref) {
+    const slot = close + offset * minute;
+    t.mock.timers.setTime(slot + 11000);
+    await wait_for_for_tests(() => db.prepare("SELECT checked_slot_ms FROM market_watch_state WHERE watch_id=?").get(watch)?.checked_slot_ms === slot);
+  }
+  await advance(-3);
+  const original = await read_watch(ref);
+  assert.equal(original.control, "pause");
+  assert.equal((await read_watch(review)).control, undefined);
+  const checks = count_checks();
+  const r = await start_watch_control_replay_for_tests(t, f, [session_ref, other], native_watch_evidence!);
+  const pause = "watch-pause-" + ref;
+  const resume = "watch-resume-" + ref;
+  const painted = (id: string) => (s: { watch_controls: string[] }) => s.watch_controls.includes(id);
+  await r.until(s => s.index === 0 && s.ready, "connected to chart session");
+  await r.inspect("button,toggle-watch");
+  await r.until(painted("watch-observations"), "observations section loaded");
+  await r.inspect("button,watch-observations");
+  await r.until(painted(pause), "one native Pause control");
+  await r.inspect("shot,01-active");
+  const release_pause = r.hold_response();
+  await r.inspect("button," + pause, "no-button," + pause, "no-button," + resume, "shot,02-submitting");
+  await wait_for_for_tests(() => r.requests.length === 1);
+  assert.deepEqual(r.requests[0]?.body.args, { kind: "observation", watch_ref: ref, expected_revision: original.revision, reason: "用户从桌面暂停观察" });
+  release_pause();
+  await r.until(painted(resume), "paused card became resumable");
+  const paused = await read_watch(ref);
+  assert.partialDeepStrictEqual(paused, { control: "resume", stage: "paused", origin: original.origin, chart_line: original.chart_line });
+  await r.inspect("shot,03-user-paused", "button,watch-line-" + ref);
+  const history = await r.until(s => s.history && !!s.chart?.history_mark, "original plotted line");
+  assert.equal(history.dialogue_target, event_ref);
+  assert.deepEqual(history.chart?.history_mark, mark);
+  await r.inspect("shot,04-original-line", "button,restore");
+  bid = "101";
+  await advance(-1, sibling);
+  assert.equal(count_checks(), checks);
+  assert.partialDeepStrictEqual(await read_watch(expiring), { stage: "expired" });
+  assert.equal((await read_watch(expiring)).control, undefined);
+  await r.inspect("button,toggle-watch");
+  await r.until(painted("watch-observations"), "observations section loaded");
+  await r.inspect("button,watch-observations");
+  await r.until(painted(resume), "restored the chart follow-up card");
+  const release_resume = r.hold_response();
+  await r.inspect("button," + resume, "no-button," + resume);
+  await wait_for_for_tests(() => r.requests.length === 2);
+  assert.equal(r.requests[1]?.body.args.expected_revision, paused.revision);
+  await r.inspect("click,93,157");
+  await r.until(s => s.index === 1 && s.ready, "another session before receipt");
+  await r.inspect("button,toggle-watch");
+  release_resume();
+  const empty = await r.inspect("wait,350", "shot,05-other-session");
+  assert.equal(empty.watch_control_notice, null);
+  assert.ok(!painted(pause)(empty) && !painted(resume)(empty));
+  await r.inspect("click,93,118");
+  await r.until(s => s.index === 0 && s.ready, "back to original session");
+  await r.inspect("button,toggle-watch");
+  await r.until(painted("watch-observations"), "observations section loaded");
+  await r.inspect("button,watch-observations");
+  await r.until(painted(pause), "resumed card waits for a new baseline");
+  assert.partialDeepStrictEqual(await read_watch(ref), { stage: "unsampled", checked_slot_ms: null, chart_line: original.chart_line });
+  await r.inspect("shot,06-waiting-for-baseline");
+  await advance(0);
+  assert.equal((await read_watch(ref)).stage, "waiting");
+  await advance(2);
+  assert.equal((await read_watch(ref)).stage, "interrupted");
+  // The button was painted before the missed slot changed the watch revision.
+  await r.inspect("button," + pause);
+  await r.until(s => s.watch_control_notice?.[1] === true && painted(pause)(s), "stale request was refused and refreshed");
+  assert.partialDeepStrictEqual(r.requests[2]?.receipt, { state: "refused", reason: "invalid_watch" });
+  await r.inspect("shot,07-data-interruption-and-stale-version");
+  const release_before_revoke = r.hold_response();
+  await r.inspect("button," + pause);
+  await wait_for_for_tests(() => r.requests.length === 4);
+  r.revoke();
+  await r.inspect("button,refresh-watch");
+  await r.until(s => !s.ready && !painted(pause)(s) && !painted(resume)(s), "watch access removed");
+  release_before_revoke();
+  const revoked = await r.inspect("wait,350", "shot,08-revoked");
+  assert.equal(revoked.watch_control_notice, null);
+  assert.equal(new Set(r.requests.map(request => request.request_id)).size, 4);
+  for (const table of ["orders", "order_attempts"]) assert.equal(db.prepare("SELECT count(*) n FROM " + table).get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+  await r.finish();
+});
+
 test("Core restarts a paused source-backed Watch and replaces a stale batched wake exactly once", { timeout: 35_000 }, async t => {
   const minute = 60_000;
   let bid = "99";
@@ -784,7 +904,7 @@ test("Core restarts a paused source-backed Watch and replaces a stale batched wa
   async function send_pause() {
     const response = await f.api(path, { method: "POST", body: pause, id: key });
     assert.equal(response.status, 200);
-    return response.json();
+    return z.looseObject({ state: z.string() }).parse(await response.json());
   }
   const paused = await send_pause();
   assert.partialDeepStrictEqual(paused, { state: "paused", watch_ref: controlled, revision: Number(original?.revision) + 1 });

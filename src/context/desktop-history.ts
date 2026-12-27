@@ -5,7 +5,7 @@ import { get_watch_chart_line } from "../watch/submitted-line.js";
 import { source_version } from "../contracts/facts.js";
 import { market_watch_sample } from "../contracts/market-watch.js";
 import { history_episode } from "../contracts/session-history.js";
-import { applicable } from "../watch/lifecycle.js";
+import { applicable, sampled_observation } from "../watch/lifecycle.js";
 import { get_retest_check } from "./retest-check.js";
 import { read_episode_recap } from "./active-recap.js";
 import { get_readable_record } from "./conversation.js";
@@ -20,6 +20,9 @@ function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: stri
       w.intent_json->'$.trigger' trigger_json,w.status,w.registration_json->>'paused' paused,
       w.registration_json->>'reason' reason,w.registration_json->>'terminal_record_ref' terminal,
       w.episode_id episode_ref,${applicable} applicable,
+      (${sampled_observation} AND w.finished_at IS NULL AND EXISTS (
+        SELECT 1 FROM trading_sessions s WHERE s.id=w.session_id AND s.route_json='{"channel":"http"}'
+      )) controllable,
       CASE WHEN w.registration_json->>'$.paused' IS NOT 1
         AND (w.registration_json->>'$.resumed_at_ms' IS NULL OR s.checked_slot_ms>w.registration_json->>'$.resumed_at_ms')
         THEN s.checked_slot_ms END checked_slot_ms
@@ -44,21 +47,25 @@ function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: stri
     || (watch.status === "active" || watch.status === "pending" || watch.status === "interrupted")
       && trigger.expires_at_ms !== undefined && trigger.expires_at_ms <= Date.now());
   const check = trigger && watch.applicable === 1 && !expired ? get_retest_check(db, watch_ref) : undefined;
-  const stage = watch.applicable !== 1 ? undefined : expired ? "expired" : watch.status === "interrupted" && watch.paused === 1
+  const user_paused = watch.status === "interrupted" && watch.paused === 1;
+  const stage = watch.applicable !== 1 ? undefined : expired ? "expired" : user_paused
     ? "paused" : check?.stage ?? (trigger && (watch.status === "active" || watch.status === "pending") ? "unsampled" : undefined);
+  const control = watch.applicable === 1 && watch.controllable === 1 && !expired
+    ? watch.status === "active" && watch.paused !== 1 ? "pause" : user_paused ? "resume" : undefined
+    : undefined;
   return { ...(line_origin && { origin: { event_ref: line_origin.event_ref, seq: line_origin.seq } }), ...(chart_line && { chart_line }),
-    episode_ref: watch.episode_ref, ...check, ...(stage && { stage }),
+    episode_ref: watch.episode_ref, ...check, ...(stage && { stage }), ...(control && { control }),
     ...(stage === "expired" && { status: "completed", detail: "观察已到期" }),
-    ...(stage === "unsampled" && watch.status === "active" && { detail: "等待首次有效采样" }),
-    checked_slot_ms: trigger && !check ? null : watch.checked_slot_ms, applicable: watch.applicable === 1 };
+    ...(stage === "unsampled" && watch.status === "active" && { detail: "等待有效采样" }),
+    checked_slot_ms: trigger && !check ? null : watch.checked_slot_ms, applicable: watch.applicable === 1, user_paused };
 }
 
 export function project_desktop_watch(db: DatabaseSync, session_ref: string, row: Row) {
   if (typeof row.watch_ref !== "string") return null;
   const watch = get_watch_source(db, session_ref, row.watch_ref);
   if (!watch) return null;
-  const { applicable, ...references } = watch;
-  return { ...row, ...references, ...(!applicable && (row.status === "active" || row.status === "pending") && {
+  const { applicable, user_paused, ...references } = watch;
+  return { ...row, ...references, ...(!applicable && (user_paused || row.status === "active" || row.status === "pending") && {
     status: "interrupted", detail: "观察的系统版本或监测范围已失效。", due_at_ms: null,
   }) };
 }
