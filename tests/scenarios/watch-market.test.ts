@@ -787,7 +787,7 @@ test("Core restarts a paused source-backed Watch and replaces a stale batched wa
     return response.json();
   }
   const paused = await send_pause();
-  assert.equal(paused.state, "paused");
+  assert.partialDeepStrictEqual(paused, { state: "paused", watch_ref: controlled, revision: Number(original?.revision) + 1 });
   assert.deepEqual(await send_pause(), paused);
   assert.equal((await post_for_tests(path, pause)).state, "refused");
   await post_for_tests(path, { kind: "pause_watch", args: target(expired) });
