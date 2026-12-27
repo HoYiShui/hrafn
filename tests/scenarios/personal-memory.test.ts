@@ -6,7 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { z } from "zod";
 import { api_principal } from "../../src/adapters/http/protocol.js";
-import { personal_context_current } from "../../src/context/personal.js";
+import { get_saved_personal_memory, personal_context_current } from "../../src/context/personal.js";
+import { list_personal_candidates } from "../../src/context/personal-memory.js";
 import { personal_memory } from "../../src/contracts/personal-memory.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests } from "./telegram-fixture.js";
@@ -19,7 +20,8 @@ test("Private trader memory follows the current revision, supporting and contrar
   const app = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const env = { ...tools, ...tg.env_for_database(app.db) };
+  const socket = process.env.TEST_PERSONAL_EMBEDDING_SOCKET;
+  const env = { ...tools, ...tg.env_for_database(app.db), HRAFN_PERSONAL_EMBEDDING_SOCKET: socket };
   const bound = await app.start({ ...env, HRAFN_PERSONAL_TELEGRAM: "781:-111:42" });
   using db = new DatabaseSync(app.db, { timeout: 2000 });
   const model = "synthetic-memory";
@@ -103,6 +105,10 @@ test("Private trader memory follows the current revision, supporting and contrar
   assert.doesNotMatch(requests.at(-1)!, /personal_memory|BTC failed|private-answer-3/);
   const forum = (await search_for_tests("?q=forum-only")).records[0]!;
   assert.equal(forum.origin, "telegram");
+  const forum_url = `${path}/source?event_ref=${forum.event_ref}`;
+  assert.equal((await app.api(forum_url, { authorized: false })).status, 401);
+  assert.equal((await app.api(forum_url)).status, 200);
+  assert.equal((await app.api(`${forum_url}&event_ref=${forum.event_ref}`)).status, 400);
   const linked = { action: "create", kind: "preference", text: "paired-preference", source_refs: [forum.event_ref] };
   await edit_for_tests(linked);
   tg.updates.push(telegram_message_for_tests(302, "偏好"));
@@ -114,6 +120,10 @@ test("Private trader memory follows the current revision, supporting and contrar
   bound.child.kill("SIGTERM");
   await bound.finished;
   await app.start(env);
+  assert.equal((await app.api(forum_url)).status, 404);
+  const candidates = list_personal_candidates(db, paired.event_ref)!;
+  assert.ok(candidates.candidates.some(item => item.ref === source.event_ref));
+  assert.doesNotMatch(JSON.stringify(candidates), /BTC foreign|forum-only-signal|paired-preference|always-breakout|wait-for-close/);
   assert.deepEqual((await search_for_tests()).memories, []);
   assert.deepEqual((await search_for_tests("?q=forum-only")).records, []);
   await edit_for_tests(linked, 404);
@@ -137,6 +147,51 @@ test("Private trader memory follows the current revision, supporting and contrar
   assert.match(stats.request, /unlinked_commitment/);
   assert.match(stats.request, /我等15m收盘确认再入场/);
   assert.doesNotMatch((await ask_for_tests("今日天气")).request, /entry_review/);
+  const originals = ["开仓比计划早了十分钟", "本次按计划准时开仓，没有抢跑"];
+  const refs: string[] = [];
+  for (const [i, session_ref] of [source.session_ref, contrary.session_ref].entries()) {
+    const response = await app.api(`/v1/messages?scope=session:${session_ref}`, {
+      method: "POST", id: randomUUID(), body: { text: originals[i] } });
+    const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await response.json());
+    refs.push(event_ref);
+    await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event_ref)?.semantic_status === "processed", 8000);
+  }
+  const query = "我常提前入场吗？";
+  assert.ok(originals.every(text => ![...query].some(char => text.includes(char))));
+  const result = await ask_for_tests(query);
+  const snapshot = get_saved_personal_memory(result.request)!;
+  assert.equal(snapshot.retrieval, socket ? "literal_and_sentence_embedding" : "literal");
+  assert.deepEqual(snapshot.records.filter(row => refs.includes(row.event_ref)).map(row => row.text).sort(), socket ? [...originals].sort() : []);
+  assert.doesNotMatch(result.request, /BTC foreign|forum-only-signal|paired-preference|always-breakout|wait-for-close/);
+  if (socket) {
+    for (const [i, ref] of refs.entries()) {
+      const row = snapshot.records.find(item => item.event_ref === ref)!;
+      assert.equal(row.session_ref, [source.session_ref, contrary.session_ref][i]);
+      assert.equal(row.text, originals[i]);
+      assert.equal(row.partial, false);
+    }
+    assert.ok(personal_context_current(db, result.event_ref, result.request));
+    assert.ok(!personal_context_current(db, result.event_ref, result.request.replace(originals[0]!, "fabricated")));
+  }
+  const long_text = "原始交易记录".repeat(100) + "未截断的尾注";
+  const scope = db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(source.session_ref)!.id!;
+  const seq = Number(db.prepare("SELECT max(seq) n FROM inbox_events WHERE scope_id=?").get(scope)?.n);
+  const long_ref = randomUUID();
+  insert.run(long_ref, scope, randomUUID(), seq + 1, JSON.stringify({ text: long_text }), JSON.stringify(api_principal));
+  assert.equal((await search_for_tests("?q=原始交易记录")).records[0]?.partial, true);
+  const full = await app.api(`${path}/source?event_ref=${long_ref}`);
+  assert.deepEqual(z.object({ text: z.string(), partial: z.boolean() }).parse(await full.json()), { text: long_text, partial: false });
+  const timed = receipt.parse(await edit_for_tests({ ...create, text: "temporary-attribution", expires_at_ms: Date.now() + 30000 }));
+  const timed_input = await ask_for_tests("temporary-attribution");
+  assert.match(timed_input.request, /temporary-attribution/);
+  assert.ok(personal_context_current(db, timed_input.event_ref, timed_input.request));
+  const future = Date.now() + 60000;
+  const clock = t.mock.method(Date, "now", () => future);
+  assert.ok(!personal_context_current(db, timed_input.event_ref, timed_input.request));
+  clock.mock.restore();
+  await edit_for_tests({ ...replace, record_ref: timed.record_ref, text: "expired-attribution", expires_at_ms: 1 });
+  assert.deepEqual((await search_for_tests("?q=expired-attribution")).memories, []);
+  assert.doesNotMatch((await ask_for_tests("BTC 复查")).request, /expired-attribution/);
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
 });

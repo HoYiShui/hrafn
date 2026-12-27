@@ -1,4 +1,5 @@
-import { get_personal_memory } from "../context/personal-memory.js";
+import { personal_ranking } from "../context/personal-ranking.js";
+import { get_personal_memory, list_personal_candidates } from "../context/personal-memory.js";
 import { get_personal_watch_summary } from "../context/personal-watch.js";
 import { dialogue_parent, personal_binding } from "../contracts/personal.js";
 import { get_personal_study_summary, get_personal_turns, personal_context_current } from "../context/personal.js";
@@ -20,7 +21,7 @@ const channels = z.strictObject({ api_enabled: z.boolean(), personal: personal_b
   telegram: z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable() });
 const invocation = channels.extend({ request: general_request });
 const commit_request = invocation.extend({ market_result: public_market_result.optional(), market_enabled: z.boolean().optional() });
-const access_request = channels.extend({ work: general_access_request });
+const access_request = channels.extend({ work: general_access_request, ranking: personal_ranking.optional() });
 type Invocation = z.infer<typeof invocation>;
 type Target = TelegramTarget | { channel: "http"; input_ref: string };
 const principal = z.strictObject({ kind: z.literal("user"), id: z.string() });
@@ -53,7 +54,7 @@ function verify_general_work(db: DatabaseSync, host: z.infer<typeof general_work
   return { claim, now: verify_run_claim(db, claim) };
 }
 
-function get_general_access(db: DatabaseSync, args: z.infer<typeof access_request>) {
+function get_general_input(db: DatabaseSync, args: z.infer<typeof access_request>) {
   const { bound_inputs_only, ...work } = args.work;
   const { claim } = verify_general_work(db, work);
   const current = db.prepare(`SELECT json_extract(c.state_json,'$.active_input_ref') AS id,s.run_id,m.status,m.request_json
@@ -69,10 +70,15 @@ function get_general_access(db: DatabaseSync, args: z.infer<typeof access_reques
   const input_ref = general_access.shape.input_ref.parse(current?.id ?? null);
   const authorized = input_ref !== null && !!get_authorized_target(db, args, work, input_ref, current?.run_id === null ? null : work.run_ref)
     && (typeof current?.request_json !== "string" || personal_context_current(db, input_ref, current.request_json, args.personal));
+  return { authorized, input_ref, work, claim, current };
+}
+
+function get_general_access(db: DatabaseSync, args: z.infer<typeof access_request>) {
+  const { authorized, input_ref, work, claim, current } = get_general_input(db, args);
   const study_summary = authorized && input_ref
     ? get_personal_study_summary(db, input_ref, current?.request_json ?? current?.previous_request) : undefined;
   const memory = authorized && input_ref && study_summary !== null
-    ? get_personal_memory(db, input_ref, args.personal, current?.request_json ?? current?.previous_request) : undefined;
+    ? get_personal_memory(db, input_ref, args.personal, current?.request_json ?? current?.previous_request, args.ranking) : undefined;
   const allowed = authorized && study_summary !== null && memory !== null;
   const history = allowed && input_ref ? get_personal_turns(db, input_ref, args.personal, study_summary, memory ?? undefined) : undefined;
   const watch_summary = allowed && input_ref ? get_personal_watch_summary(db, input_ref) : undefined;
@@ -217,6 +223,11 @@ function commit_general_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
 }
 
 export const general_operations = {
+  list_personal_candidates: define_operation("read", access_request, (db, args) => {
+    const { authorized, input_ref, current } = get_general_input(db, args);
+    if (!authorized || !input_ref || current?.request_json || current?.previous_request) return null;
+    return list_personal_candidates(db, input_ref, args.personal);
+  }),
   get_general_access: define_operation("read", access_request, get_general_access),
   register_general_tool: define_operation("write", invocation, register_general_tool),
   commit_general_tool: define_operation("write", commit_request, commit_general_tool),

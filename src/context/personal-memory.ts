@@ -1,3 +1,4 @@
+import type { PersonalCandidates, PersonalRanking } from "./personal-ranking.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { DatabaseSync } from "node:sqlite";
@@ -56,7 +57,18 @@ function create_record_reader(db: DatabaseSync, binding?: PersonalBinding) {
     }
     return matches;
   }
-  return { list_sources, search_records };
+  function get_source(ref: string) {
+    const row = by_id.get({ ...params, ref });
+    if (!row || typeof row.text !== "string") return;
+    const text = row.origin === "http" ? restore_user_message(row.text).text : row.text;
+    if (text) return memory_record.parse({ ...row, text, partial: false });
+  }
+  function is_current_record(saved: PersonalMemory["records"][number]) {
+    const source = get_source(saved.event_ref);
+    return !!source && !!saved.text && source.text.includes(saved.text)
+      && isDeepStrictEqual(saved, { ...source, text: saved.text, partial: saved.text !== source.text });
+  }
+  return { list_sources, search_records, get_source, is_current_record };
 }
 
 const current_memory = `SELECT r.id record_ref,r.revision,r.content_json,r.created_at created_at_ms
@@ -67,11 +79,12 @@ const row_schema = z.object({ record_ref: z.uuid(), revision: z.int(), created_a
 function get_memory(row: unknown, reader: ReturnType<typeof create_record_reader>) {
   const { content_json, ...identity } = row_schema.parse(row);
   const edit = memory_edit.parse(JSON.parse(content_json));
-  if (edit.action === "delete") return;
+  if (edit.action === "delete" || (edit.expires_at_ms != null && edit.expires_at_ms <= Date.now())) return;
   const sources = reader.list_sources(edit.source_refs ?? []);
   const counterexamples = reader.list_sources(edit.counterexample_refs ?? []);
   if (!sources || !counterexamples) return;
-  return { ...identity, kind: edit.kind, text: edit.text, sources, counterexamples };
+  return { ...identity, kind: edit.kind, text: edit.text, sources, counterexamples,
+    ...(edit.expires_at_ms != null && { expires_at_ms: edit.expires_at_ms }) };
 }
 
 function list_memory(db: DatabaseSync, binding: PersonalBinding | undefined, terms: string[], limit: number, active?: string): PersonalMemory {
@@ -93,7 +106,67 @@ function list_memory(db: DatabaseSync, binding: PersonalBinding | undefined, ter
   return { memories: memories.slice(0, limit), records: records.slice(0, limit), more: memories.length > limit || records.length > limit };
 }
 
-export function get_personal_memory(db: DatabaseSync, active: string, binding?: PersonalBinding, previous?: unknown) {
+export function list_personal_candidates(db: DatabaseSync, input_ref: string, binding?: PersonalBinding): PersonalCandidates | null {
+  if (!is_personal_input(db, input_ref)) return null;
+  const query = String(db.prepare("SELECT payload_json->>'$.text' text FROM inbox_events WHERE id=?").get(input_ref)?.text);
+  const reader = create_record_reader(db, binding);
+  const records = reader.search_records([], 96, input_ref);
+  const candidates = records.slice(0, 96).map(({ event_ref, text }) => ({ ref: event_ref, text }));
+  const rows = db.prepare(`${current_memory} ORDER BY r.created_at DESC,r.rowid DESC LIMIT 33`).all();
+  for (const row of rows.slice(0, 32)) {
+    const item = get_memory(row, reader);
+    if (item) candidates.push({ ref: item.record_ref, text: item.text });
+  }
+  return { input_ref, query, candidates, more: records.length > 96 || rows.length > 32 };
+}
+
+function merge_matches<T>(literal: T[], ranked: T[], key: (value: T) => string) {
+  const unique = new Map<string, T>();
+  for (const item of [...literal.slice(0, 3), ...ranked, ...literal.slice(3)]) {
+    if (!unique.has(key(item))) unique.set(key(item), item);
+  }
+  return [...unique.values()];
+}
+
+// Reopen every candidate under the current grant. Scores never authorize a read.
+function apply_personal_ranking(db: DatabaseSync, binding: PersonalBinding | undefined, snapshot: PersonalMemory,
+  ranking: PersonalRanking, terms: string[]) {
+  const reader = create_record_reader(db, binding);
+  const current = db.prepare(`${current_memory} AND r.id=?`);
+  const records: PersonalMemory["records"] = [];
+  const memories: PersonalMemory["memories"] = [];
+  for (const ref of ranking.refs) {
+    const row = current.get(ref);
+    if (row) {
+      const item = get_memory(row, reader);
+      if (item) memories.push(item);
+    } else {
+      const record = reader.list_sources([ref])?.[0];
+      if (record) records.push(record);
+    }
+  }
+  const merged = merge_matches(snapshot.records, records, item => item.event_ref);
+  const selected = new Set(merged.slice(0, 6).map(item => item.event_ref));
+  const related = snapshot.memories.filter(item => [item, ...item.sources, ...item.counterexamples]
+    .some(value => terms.some(term => value.text.toLowerCase().includes(term))));
+  // A matching original can have a newer attribution whose wording is unrelated to the query.
+  const linked = db.prepare(`${current_memory} AND EXISTS (SELECT 1 FROM json_each(r.content_json, '$.source_refs')
+    WHERE value IN (SELECT value FROM json_each(:refs)) UNION ALL SELECT 1 FROM json_each(r.content_json, '$.counterexample_refs')
+    WHERE value IN (SELECT value FROM json_each(:refs))) ORDER BY r.created_at DESC,r.rowid DESC`);
+  const revisions: PersonalMemory["memories"] = [];
+  for (const row of linked.iterate({ refs: JSON.stringify([...selected]) })) {
+    const item = get_memory(row, reader);
+    if (item) revisions.push(item);
+    if (revisions.length > 6) break;
+  }
+  const notes = merge_matches(revisions, [...related, ...memories, ...snapshot.memories], item => item.record_ref);
+  snapshot.records = merged.slice(0, 6);
+  snapshot.memories = notes.slice(0, 6);
+  snapshot.more ||= ranking.more || merged.length > 6 || notes.length > 6;
+  snapshot.retrieval = "literal_and_sentence_embedding";
+}
+
+export function get_personal_memory(db: DatabaseSync, active: string, binding?: PersonalBinding, previous?: unknown, ranking?: PersonalRanking) {
   if (!is_personal_input(db, active)) return;
   // Earlier tool messages in this input may still quote the original snapshot.
   const saved = get_saved_personal_memory(previous);
@@ -101,6 +174,8 @@ export function get_personal_memory(db: DatabaseSync, active: string, binding?: 
   const text = String(db.prepare("SELECT payload_json->>'$.text' text FROM inbox_events WHERE id=?").get(active)?.text);
   const terms = text.toLowerCase().match(/[a-z][a-z0-9._-]+|[\p{Script=Han}]{2,}/gu) ?? [];
   const snapshot = list_memory(db, binding, [...new Set(terms)].slice(0, 8), 6, active);
+  snapshot.retrieval = "literal";
+  if (ranking?.input_ref === active) apply_personal_ranking(db, binding, snapshot, ranking, terms);
   const window = get_entry_window(text, Date.now());
   if (window) snapshot.entry_review = get_entry_review(db, window, true);
   if (snapshot.entry_review || snapshot.memories.length || snapshot.records.length) return snapshot;
@@ -113,11 +188,13 @@ export function can_read_personal_memory(db: DatabaseSync, saved: PersonalMemory
   return saved.memories.every(item => {
     const row = current.get(item.record_ref, item.revision);
     return !!row && isDeepStrictEqual(item, get_memory(row, reader));
-  }) && !!reader.list_sources(saved.records.map(record => record.event_ref));
+  }) && saved.records.every(reader.is_current_record);
 }
 
 const personal = personal_binding.optional();
 export const personal_memory_operations = {
+  get_personal_source: define_operation("read", z.strictObject({ personal, event_ref: z.uuid() }), (db, { personal, event_ref }) =>
+    create_record_reader(db, personal).get_source(event_ref) ?? null),
   list_personal_memory: define_operation("read", memory_query.extend({ personal }), (db, { personal, q, limit }) =>
     list_memory(db, personal, q ? [q.toLowerCase()] : [], limit)),
   record_personal_memory: define_operation("write", z.strictObject({ personal, edit: memory_edit }), (db, { personal, edit }) => {
@@ -132,6 +209,7 @@ export const personal_memory_operations = {
       if (!previous) return "unavailable" as const;
       revision = previous.revision + 1;
       if (edit.action === "replace") content = { ...edit,
+        expires_at_ms: edit.expires_at_ms === undefined ? previous.expires_at_ms : edit.expires_at_ms,
         source_refs: edit.source_refs ?? previous.sources.map(item => item.event_ref),
         counterexample_refs: edit.counterexample_refs ?? previous.counterexamples.map(item => item.event_ref) };
     }

@@ -128,6 +128,13 @@ export async function route_api_request(
     }
     return { status: 200, body: await db.execute("review_entries", query.data, signal) };
   }
+  if (pathname === "/v1/personal/memory/source" && method === "GET") {
+    const ref = z.uuid().safeParse(search_params.get("event_ref"));
+    if (!ref.success || search_params.size !== 1) reject_http(400, "INVALID_QUERY");
+    const body = await db.execute("get_personal_source", { event_ref: ref.data, personal }, signal);
+    if (!body) reject_http(404, "NOT_FOUND");
+    return { status: 200, body };
+  }
   if (pathname === "/v1/personal/memory" && method === "GET") {
     const params = Object.fromEntries(search_params);
     const query = memory_query.safeParse({ ...params, limit: params.limit === undefined ? undefined : Number(params.limit) });

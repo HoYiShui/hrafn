@@ -123,7 +123,8 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
             request => request.pathname === "/v1/model/invoke"
               ? route_model_invocation(model_db, config.HRAFN_CONFIG_DIR, request, instance, !!api_auth, generations, telegram.access, previews,
                 config.HRAFN_PERSONAL_TELEGRAM)
-              : route_tool_request(db, sessions, request, instance, !!api_auth, market, telegram.access, config.HRAFN_PERSONAL_TELEGRAM, studies.wake), shutdown.signal);
+              : route_tool_request(db, sessions, request, instance, !!api_auth, market, telegram.access, config.HRAFN_PERSONAL_TELEGRAM,
+                studies.wake, config.HRAFN_PERSONAL_EMBEDDING_SOCKET), shutdown.signal);
         }
         if (!shutdown.signal.aborted) {
           tasks.push(sessions.run_unbindings(shutdown.signal), sessions.run_watches(shutdown.signal),

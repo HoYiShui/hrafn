@@ -1,3 +1,4 @@
+import { rank_personal_candidates } from "../../context/personal-ranking.js";
 import { resolve_personal_binding } from "../../context/personal.js";
 import type { PublicMarketReader } from "../exchanges/hyperliquid/public-market.js";
 import { is_market_tool, market_tool } from "../../contracts/market.js";
@@ -9,7 +10,8 @@ import type { TelegramAccess } from "../telegram/protocol.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
 
 export async function route_tool_request(db: Database, sessions: SessionRuntime, http: ApiRequest, core_instance: string, api_enabled: boolean,
-  market: PublicMarketReader, telegram?: TelegramAccess, binding?: [string, string, string], wake_studies?: () => void): Promise<ApiResponse> {
+  market: PublicMarketReader, telegram?: TelegramAccess, binding?: [string, string, string], wake_studies?: () => void,
+  embedding_socket?: string): Promise<ApiResponse> {
   if (http.method !== "POST" || http.has_query) reject_http(404, "NOT_FOUND");
   const personal = resolve_personal_binding(binding, telegram);
   const channels = { api_enabled, telegram: telegram
@@ -24,7 +26,10 @@ export async function route_tool_request(db: Database, sessions: SessionRuntime,
     if (http.pathname === "/v1/general/access") {
       const work = general_access_request.safeParse(await http.read_json());
       if (!work.success) reject_http(400, "INVALID_WORK");
-      const body = await db.execute("get_general_access", { work: work.data, ...channels, personal }, http.signal);
+      const args = { work: work.data, ...channels, personal };
+      const batch = embedding_socket && api_enabled ? await db.execute("list_personal_candidates", args, http.signal) : null;
+      const ranking = batch && embedding_socket ? await rank_personal_candidates(batch, embedding_socket, http.signal) : undefined;
+      const body = await db.execute("get_general_access", { ...args, ranking }, http.signal);
       return { status: 200, body: { ...body, core_instance } };
     }
     if (http.pathname !== "/v1/tools") reject_http(404, "NOT_FOUND");

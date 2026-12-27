@@ -1,0 +1,30 @@
+# Personal 原话检索复验
+
+Core 在私有 HTTP `POST /v1/messages?scope=general` 首轮准备模型请求时，按当前用户和来源授权读取本人原话与个人记忆。Telegram 发问不会启动这条检索。交易会话的 `search_context` 仍限本会话，`GET /v1/personal/memory?q=...` 保留字面查询。
+
+## 在 Linux 或 macOS 上隔离复验
+
+使用本地已有的 BAAI/bge-m3 ONNX 导出，目录内需要 `tokenizer.json`、`model.onnx` 及其外部权重，输出名为 `sentence_embedding`。下列命令使用已有的 Python 3.12、uv 离线缓存和项目依赖。若依赖尚未准备好，先在独立环境安装 `onnxruntime==1.32.0`、`numpy`、`tokenizers==0.22.2`。脚本不下载权重。不要使用正式库或正式 Telegram 配置。
+
+在仓库目录的第一个终端把 `BGE_ONNX` 指向本机模型目录，再运行
+
+```sh
+export RECALL_DIR="$(mktemp -d)"
+printf '%s\n' "$RECALL_DIR/bge"
+uv run --offline --no-project --python 3.12 --with onnxruntime==1.32.0 --with tokenizers==0.22.2 python ops/personal_embeddings.py "$BGE_ONNX" "$RECALL_DIR/bge"
+```
+
+第二个终端将 `SOCKET` 设为上一步打印的绝对路径，等待套接字就绪。测试会新建临时库，使用模拟 Telegram 及模拟最终答复，实际执行 Core、Agent 和本地向量推理。
+
+```sh
+test -S "$SOCKET" && TEST_PERSONAL_EMBEDDING_SOCKET="$SOCKET" mise exec -- node --import tsx --test tests/scenarios/personal-memory.test.ts
+env -u TEST_PERSONAL_EMBEDDING_SOCKET mise exec -- node --import tsx --test tests/scenarios/personal-memory.test.ts
+```
+
+测试分别在两个 TradingSession 发送「开仓比计划早了十分钟」和「本次按计划准时开仓，没有抢跑」，然后在 Personal 问「我常提前入场吗？」。两条原话与问题没有共同字符。启用时检查模型请求的 `personal_memory.retrieval` 为 `literal_and_sentence_embedding`，两条原文的 `event_ref`、`session_ref` 和全文都要匹配。关闭时检查 `literal` 和这两条原话均未命中。测试结束后用 Ctrl-C 停止服务，再用 `rmdir "$RECALL_DIR"` 清理空目录。
+
+## 接入与边界
+
+- 开发实例只给 Core 进程配置 `HRAFN_PERSONAL_EMBEDDING_SOCKET`，指向同一用户、0700 目录中的私有套接字。Agent 和向量服务不需要此变量。服务只接收问题和授权文本，返回按输入顺序的余弦相似度，无持久化索引。Core 在排序后、模型调用和工具执行时核验来源。未配置、权限不符、超时或响应失效时使用原有字面检索。
+- 候选包括最近 96 条可读本人消息的开头 480 个 UTF-16 单元，以及最近 32 条当前记忆中仍可读的记忆。服务最多编码每项 512 个 token，按长度组批，1.8 秒后停止新批次，Core 最多等待 2.8 秒。分数低于 0.56 的候选不通过向量路径加入。阈值是检索启发值。`more` 标记超出范围、部分评分或结果截断。每类最多展示 6 项。检索样本不能充当成交统计分母。
+- 使用带认证的 `GET /v1/personal/memory/source?event_ref=<uuid>` 核验完整本人原话。已撤权和不存在的引用均返回 404。`POST /v1/personal/memory` 用 `replace`、`expected_revision` 和当前 `record_ref` 更正归因。省略来源、反例及 `expires_at_ms` 会继承原值，显式 `null` 可清除到期时间。修订和删除追加新记录，原始消息独立保留。自然语言纠正不会自动写入持久记忆。
