@@ -537,7 +537,8 @@ impl Desktop {
                                 .pr_0()
                                 .text_color(rgb(p.text))
                         } else {
-                            row().id(("session-open", index))
+                            window_button_probe!(row(), format!("session-open-{index}"))
+                                .id(("session-open", index))
                         })
                         .min_w_0()
                         .flex_1()
