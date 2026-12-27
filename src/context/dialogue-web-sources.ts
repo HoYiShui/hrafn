@@ -1,0 +1,113 @@
+import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { get_session_tool_args_json } from "../contracts/conversation.js";
+import { type DialogueWebCall, web_source_labels, web_source_result } from "../contracts/research.js";
+import { get_visible_web_fetch_result } from "../tool_runtime/public-research.js";
+import { get_reply_request } from "./conversation.js";
+
+const web_tool = z.enum(["web_search", "web_fetch", "read_web_fetch"]);
+const call_row = z.object({ tool_call_ref: z.uuid(), tool_name: web_tool, args_json: z.string(),
+  tool_use_id: z.string(), result_json: z.string(), started_at_ms: z.int(), finished_at_ms: z.int() });
+const messages = z.object({ messages: z.array(z.object({ role: z.string(), content: z.unknown() })) });
+const tool_use = z.object({ type: z.literal("tool_use"), name: web_tool, id: z.string(), input: z.unknown() });
+const tool_result = z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string(),
+  is_error: z.literal(false).optional() });
+
+type WebPage = { start: number; end: number; total: number; unit: "utf16_code_units" };
+type Ranges = [number, number][];
+
+function get_replayed_web_receipts(request_json: string) {
+  const request = messages.safeParse(JSON.parse(request_json));
+  const receipts = new Set<string>();
+  if (!request.success) return receipts;
+  for (const [index, message] of request.data.messages.entries()) {
+    const assistant = request.data.messages[index - 1];
+    if (message.role !== "user" || !Array.isArray(message.content)
+      || assistant?.role !== "assistant" || !Array.isArray(assistant.content)) continue;
+    const uses = new Map(assistant.content.flatMap(block => {
+      const call = tool_use.safeParse(block).data;
+      return call ? [[call.id, call] as const] : [];
+    }));
+    for (const block of message.content) {
+      const result = tool_result.safeParse(block).data;
+      const call = result && uses.get(result.tool_use_id);
+      if (!call) continue;
+      try {
+        receipts.add(JSON.stringify([call.id, call.name, get_session_tool_args_json(call.name, call.input), result.content]));
+      } catch {
+        // The historical request may contain a tool argument shape this version no longer reads.
+      }
+    }
+  }
+  return receipts;
+}
+
+function build_body_ranges(pages: WebPage[]): Ranges {
+  const ranges: Ranges = [];
+  for (const { start, end } of pages.sort((a, b) => a.start - b.start)) {
+    const last = ranges.at(-1);
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else ranges.push([start, end]);
+  }
+  return ranges;
+}
+
+export function create_dialogue_web_source_reader(db: DatabaseSync) {
+  const list_calls = db.prepare(`SELECT t.id tool_call_ref,t.tool_name,t.args_json,t.result_json,
+    binding.value->>'$.tool_use_id' tool_use_id,t.created_at started_at_ms,t.finished_at finished_at_ms
+    FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
+    JOIN tool_calls t ON t.input_id=e.id AND t.status='succeeded' AND t.canonical_call_id IS NULL
+      AND t.host_call_id=t.id AND t.claim_generation<=r.claim_generation
+    JOIN agent_steps s ON s.id=t.step_id AND s.run_id=r.id AND s.status='succeeded'
+    JOIN model_calls m ON m.id=t.model_call_id AND m.step_id=s.id AND m.status='succeeded'
+    JOIN json_each(s.tool_call_refs_json) binding ON binding.value->>'$.tool_call_ref'=t.id
+    WHERE e.id=? AND t.tool_name IN ('web_search','web_fetch','read_web_fetch')
+      AND NOT (r.error_json->>'$.kind' IS 'access_denied' AND r.error_json->>'$.model_call_ref' IS m.id)
+    ORDER BY s.step_index,binding.key`);
+  return (input_ref: string): DialogueWebCall[] => {
+    const reply = get_reply_request(db, input_ref);
+    if (!reply || reply.revoked) return [];
+    const replayed = get_replayed_web_receipts(reply.request_json);
+    if (!replayed.size) return [];
+    const calls: DialogueWebCall[] = [];
+    const snapshots = new Map<string, { page: WebPage; call: Extract<DialogueWebCall["receipt"], { characters_read: number }> }[]>();
+    for (const row of list_calls.all(input_ref)) {
+      const saved = call_row.safeParse(row).data;
+      if (!saved) continue;
+      const { tool_use_id, result_json, args_json, ...tool } = saved;
+      const { tool_name } = tool;
+      const visible = tool_name === "web_fetch" ? get_visible_web_fetch_result(result_json) : result_json;
+      if (!replayed.has(JSON.stringify([tool_use_id, tool_name, args_json, visible]))) continue;
+      const value = web_source_result.safeParse(JSON.parse(visible)).data;
+      if (!value || value.research_tool !== tool_name) continue;
+      const activity = { ...tool, status: "succeeded" as const, label: web_source_labels[tool_name] };
+      if ("error" in value) {
+        calls.push({ ...activity, receipt: value });
+      } else if ("items" in value) {
+        const { untrusted: _, ...receipt } = value;
+        calls.push({ ...activity, receipt });
+      } else {
+        const { text, untrusted: _, ...source } = value;
+        const { coverage, ...metadata } = { coverage: undefined, ...source };
+        const receipt: Extract<DialogueWebCall["receipt"], { characters_read: number }> = {
+          ...metadata, characters_read: text.length,
+        };
+        calls.push({ ...activity, receipt });
+        if (coverage) {
+          const { snapshot_ref, start, end, total, unit } = coverage;
+          const key = JSON.stringify([snapshot_ref, total, value.item.url, value.retrieved_at_ms, value.known_at_ms]);
+          const pages = snapshots.get(key) ?? [];
+          pages.push({ page: { start, end, total, unit }, call: receipt });
+          snapshots.set(key, pages);
+        }
+      }
+    }
+    for (const entries of snapshots.values()) {
+      const ranges = build_body_ranges(entries.map(entry => entry.page));
+      for (const { page, call } of entries) {
+        call.coverage = { ...page, ranges, complete: ranges.length === 1 && ranges[0]![0] === 0 && ranges[0]![1] === page.total };
+      }
+    }
+    return calls;
+  };
+}

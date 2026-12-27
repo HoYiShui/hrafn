@@ -88,4 +88,32 @@ export const web_fetch_page = z.discriminatedUnion("research_tool", [web_page.ex
   && coverage.end_of_body === (coverage.end === coverage.total) && truncated === !coverage.end_of_body
   && (coverage.next_page_ref === null) === coverage.end_of_body);
 const legacy_web_fetch = web_page.omit({ coverage: true }).extend({ research_tool: z.literal("web_fetch") });
-export const web_result = z.union([public_market_result, search_observation, source_failure, web_fetch_page, legacy_web_fetch]);
+export const web_source_result = z.union([search_observation, source_failure, web_fetch_page, legacy_web_fetch]);
+export const web_result = z.union([public_market_result, web_source_result]);
+
+export const web_source_labels = {
+  web_search: "检索公开公告与市场事件",
+  web_fetch: "核对公开来源原文",
+  read_web_fetch: "续读已取得的公开来源正文",
+} as const;
+
+type DialogueCoverage = Pick<z.infer<typeof body_coverage>, "start" | "end" | "total" | "unit"> & {
+  ranges: [number, number][];
+  complete: boolean;
+};
+type DialogueWebReceipt = Omit<z.infer<typeof search_observation>, "untrusted"> | z.infer<typeof source_failure> |
+  (Omit<z.infer<typeof web_page>, "text" | "coverage" | "untrusted"> & {
+    research_tool: "web_fetch" | "read_web_fetch";
+    characters_read: number;
+    coverage?: DialogueCoverage;
+  });
+
+export type DialogueWebCall = {
+  tool_call_ref: string;
+  tool_name: keyof typeof web_source_labels;
+  label: string;
+  status: "succeeded";
+  started_at_ms: number;
+  finished_at_ms: number;
+  receipt: DialogueWebReceipt;
+};

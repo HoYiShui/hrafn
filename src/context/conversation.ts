@@ -465,7 +465,7 @@ const reply_request = z.object({ session_id: z.uuid(), request_json: z.string(),
   memory_failure: memory_failure_state.optional(), memory_failure_absent: z.literal([0, 1]), revoked: z.literal([0, 1]),
   closed_clarifications: z.int().positive().nullable(), attribution: input_attribution_summary.nullable() });
 
-function get_reply_request(db: DatabaseSync, input_ref: string) {
+export function get_reply_request(db: DatabaseSync, input_ref: string) {
   const row = db.prepare(`SELECT c.session_id,m.request_json,m.id model_call_ref,
     (e.kind='watch' AND e.source='${market_watch_source}') market_watch,
     e.processing_json->>'$.memory_failure' memory_failure, json_type(e.processing_json,'$.memory_failure') IS NULL memory_failure_absent,

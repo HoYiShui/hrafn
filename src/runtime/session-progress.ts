@@ -6,6 +6,7 @@ import { get_pending_model_call } from "../agent/loop.js";
 import { http_personal_input_owner, personal_context_current } from "../context/personal.js";
 import type { GeneralRequest } from "../contracts/general.js";
 import type { SessionTool } from "../contracts/conversation.js";
+import { web_source_labels } from "../contracts/research.js";
 import { define_operation } from "../store/db-operation.js";
 import { get_effective_model_config } from "../store/model-config.js";
 import { can_access_analysis_input } from "../research/tasks.js";
@@ -17,9 +18,7 @@ const visible_tools = {
   compare_perpetuals: "比较公开永续合约行情",
   get_order_book: "查询公开盘口深度",
   get_bitcoin_blocks: "查询比特币区块统计",
-  web_search: "检索公开公告与市场事件",
-  web_fetch: "核对公开来源原文",
-  read_web_fetch: "续读已取得的公开来源正文",
+  ...web_source_labels,
   load_skill: "加载交易研究方法",
   tool_search: "查找研究方法与参数",
   get_health_status: "检查服务状态",

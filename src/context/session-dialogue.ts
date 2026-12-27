@@ -7,6 +7,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { restore_user_message } from "../adapters/http/protocol.js";
 import { client_principal as principal, create_dialogue_memory_reader } from "./dialogue-evidence.js";
+import { create_dialogue_web_source_reader } from "./dialogue-web-sources.js";
 import { session_listing, session_messages_request, session_navigation_listing, session_navigation_request,
   type SessionListing, type SessionMessage, type SessionMessagesPage } from "../contracts/session-dialogue.js";
 import { list_order_approval_choices } from "../trading/order-proposals.js";
@@ -125,6 +126,7 @@ export const session_dialogue_operations = {
     let bytes = Buffer.byteLength(JSON.stringify({ schema_version: 1, ...page }));
     const is_reply_current = create_session_reply_reader(db, session_ref, binding);
     const list_memories = create_dialogue_memory_reader(db, session_ref);
+    const list_web_sources = create_dialogue_web_source_reader(db);
     for (const [index, row] of rows.entries()) {
       if (index === limit) break;
       const { input_text, ...input } = message_row.parse(row);
@@ -147,7 +149,9 @@ export const session_dialogue_operations = {
       const reply_ref = result?.state === "reply" && row.reply_channel === "http" && row.status === "sent" && row.delivery === "api_available"
         && typeof row.replacement_text !== "string" && is_reply_current(input.event_ref)
         ? z.uuid().safeParse(row.message_ref).data : undefined;
-      if (memories.length || reply_ref) message.evidence = { ...(memories.length && { memories }), ...(reply_ref && { reply_ref }) };
+      const web_sources = reply_ref ? list_web_sources(input.event_ref) : [];
+      if (memories.length || reply_ref) message.evidence = { ...(reply_ref && { reply_ref }),
+        ...(memories.length && { memories }), ...(web_sources.length && { web_sources }) };
       const next_before = index + 1 < rows.length ? input.seq : null;
       const cursor_bytes = next_before === null ? 0 : String(next_before).length - "null".length;
       const message_bytes = Buffer.byteLength(JSON.stringify(message)) + Number(index > 0);

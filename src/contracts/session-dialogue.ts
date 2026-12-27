@@ -1,6 +1,7 @@
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import type { ClientResult } from "../runtime/client-scopes.js";
+import type { DialogueWebCall } from "./research.js";
 import { testnet_grants } from "./hl-testnet.js";
 import { candle_interval, market_instrument, public_market_identity } from "./market.js";
 
@@ -114,6 +115,7 @@ export type DialogueMemory = {
 export type DialogueEvidence = {
   reply_ref?: string;
   memories?: DialogueMemory[];
+  web_sources?: DialogueWebCall[];
 };
 
 export type SessionMessage = {

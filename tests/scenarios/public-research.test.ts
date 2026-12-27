@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { writeFile } from "node:fs/promises";
+import type { SessionMessagesPage } from "../../src/contracts/session-dialogue.js";
 import { test } from "node:test";
 import { z } from "zod";
 import { web_fetch_page, web_result } from "../../src/contracts/research.js";
@@ -332,7 +334,72 @@ test("Session Agent reads a slow five-page ECB WebFetch through EOF and rejects 
   assert.equal(core.stdout.split("\n").filter(line => line.includes('"kind":"research_fixture_read"')).length, 5);
   assert.doesNotMatch(core.stdout, /research_fixture_aborted/);
   t.diagnostic(`Controlled ECB source ranges ${pages.map(page => `[${page.coverage.start},${page.coverage.end})`).join(" ")} of ${body.length}, EOF=true; stored ${Buffer.byteLength(stored)} bytes`);
-  end.send([{ type: "text", text: "已读到模拟公告正文结尾。" }], "end_turn");
+  const answer = "已读到示例公告正文结尾。模型另称来源为 https://example.com/model-claim。";
+  end.send([{ type: "text", text: answer }], "end_turn");
+  await wait_for_for_tests(() => !!db.prepare(`SELECT 1 FROM outbox_messages WHERE status='sent'
+    AND content_json->>'$.text'=?`).get(answer));
+  const history_path = `/v1/sessions/${first_session}/messages?limit=10`;
+  async function get_history(): Promise<SessionMessagesPage> {
+    const response = await app.api(history_path);
+    assert.equal(response.status, 200);
+    return await response.json() as SessionMessagesPage;
+  }
+  const full = await get_history();
+  const original = full.messages[0]!;
+  assert.equal(original.text, goal);
+  assert.equal(original.result.state, "reply");
+  if (original.result.state === "reply") assert.equal(original.result.text, answer);
+  assert.ok(original.evidence?.reply_ref);
+  const web_sources = original.evidence.web_sources!;
+  assert.deepEqual(web_sources.map(call => call.tool_name), [
+    "web_search", "web_fetch", "read_web_fetch", "read_web_fetch", "web_fetch", "read_web_fetch", "read_web_fetch",
+  ]);
+  const search = web_sources[0]!.receipt;
+  assert.ok("items" in search);
+  assert.deepEqual(search.items, hits.items);
+  assert.equal(search.retrieved_at_ms, hits.retrieved_at_ms);
+  const fetched = web_sources.flatMap(({ receipt }) => "characters_read" in receipt ? [receipt] : []);
+  assert.equal(fetched.length, 5);
+  for (const [index, receipt] of fetched.entries()) {
+    const page = pages[index]!;
+    const { start, end, total, unit } = page.coverage;
+    assert.deepEqual(receipt.coverage, { start, end, total, unit, ranges: [[0, body.length]], complete: true });
+    assert.deepEqual(receipt.item, page.item);
+    assert.equal(receipt.retrieved_at_ms, page.retrieved_at_ms);
+    assert.equal(receipt.known_at_ms, known_at_ms);
+    assert.ok(receipt.observed_after_cutoff);
+  }
+  assert.doesNotMatch(JSON.stringify(original.evidence), /retained_tail|结尾独有证据|model-claim|next_page_ref/);
+  assert.equal((await app.api(history_path, { authorized: false })).status, 401);
+
+  // Reproduce the persisted access-denial marker on an isolated copy of this history in the fixture DB.
+  // The final page still exists, so EOF alone must not fill a revoked range.
+  using fixture_db = new DatabaseSync(app.db, { timeout: 1000 });
+  const run = db.prepare("SELECT run_id, processing_json->>'$.tool_call_ref' finish FROM inbox_events WHERE id=?").get(original.event_ref)!;
+  const source_batch = db.prepare("SELECT model_call_id FROM tool_calls WHERE id=?");
+  const mark_revoked = fixture_db.prepare("UPDATE agent_runs SET error_json=? WHERE id=?");
+  function revoke(call_ref: string) {
+    const model_call_ref = source_batch.get(call_ref)!.model_call_id;
+    mark_revoked.run(JSON.stringify({ kind: "access_denied", model_call_ref }), String(run.run_id));
+  }
+  revoke(web_sources[2]!.tool_call_ref);
+  const partial = await get_history();
+  const partial_calls = partial.messages[0]!.evidence!.web_sources!;
+  assert.ok(!partial_calls.some(call => call.tool_call_ref === web_sources[2]!.tool_call_ref));
+  const partial_body = partial_calls[1]!.receipt;
+  assert.ok("coverage" in partial_body);
+  assert.deepEqual(partial_body.coverage?.ranges, [[0, page2.coverage.start], [page2.coverage.end, body.length]]);
+  assert.equal(partial_body.coverage?.complete, false);
+  revoke(String(run.finish));
+  const revoked = await get_history();
+  assert.equal(revoked.messages[0]!.text, goal);
+  assert.equal(revoked.messages[0]!.evidence?.web_sources, undefined);
+  assert.doesNotMatch(JSON.stringify(revoked), /model-claim|ecb\.is261217/);
+  mark_revoked.run(null, String(run.run_id));
+  if (process.env.HRAFN_TEST_WEB_SOURCES_HISTORY) {
+    await writeFile(process.env.HRAFN_TEST_WEB_SOURCES_HISTORY, JSON.stringify({ full, partial, revoked }), { mode: 0o600 });
+  }
+  assert.equal(core.stdout.split("\n").filter(line => line.includes('"kind":"research_fixture_read"')).length, 5);
 
   const other_session = await create_session();
   for (const session_ref of [other_session, first_session]) {
