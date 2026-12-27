@@ -123,9 +123,8 @@ fn time_ticks(time: Linear, interval: i64) -> Vec<(f32, String, bool)> {
 #[derive(Clone, Copy)]
 struct Reading {
     x: f32,
-    y: f32,
     ms: i64,
-    value: f64,
+    price: Option<(f32, f64)>,
     bar: Option<Candle>,
 }
 
@@ -298,13 +297,36 @@ impl Chart {
     );
 
     pub(super) fn pointer_time(&self) -> Option<i64> {
-        let reading = self.local_reading(self.axes())?;
-        reading.bar.map(|bar| bar.time.as_millisecond())
+        self.local_reading(self.axes(), self.hover?)
+            .map(|reading| reading.ms)
     }
 
-    pub(crate) fn linked_candle_ms(&self) -> Option<i64> {
-        let (_, time) = self.linked_cursor?;
-        let open = time.div_euclid(self.interval_ms) * self.interval_ms;
+    pub(crate) fn get_locate_time_at(&self, position: Point<Pixels>) -> Option<i64> {
+        if self.tool.is_some() {
+            return None;
+        }
+        self.local_reading(self.axes(), self.local(position))
+            .map(|reading| reading.ms)
+    }
+
+    fn linked_time(&self) -> Option<i64> {
+        self.located_time_ms.or_else(|| {
+            if self.hover.is_some() {
+                return None;
+            }
+            self.linked_cursor.map(|(_, ms)| ms)
+        })
+    }
+
+    fn linked_slot(&self, time: i64) -> i64 {
+        time.div_euclid(self.interval_ms) * self.interval_ms
+    }
+
+    fn get_linked_candle(&self, time: i64) -> Option<Candle> {
+        let open = self.linked_slot(time);
+        if self.replaying && open + self.interval_ms > self.as_of_ms {
+            return None;
+        }
         self.visible_bars((open as f64, open as f64))
             .first()
             .or_else(|| {
@@ -312,33 +334,54 @@ impl Chart {
                     .as_ref()
                     .filter(|bar| bar.time.as_millisecond() == open)
             })
-            .map(|bar| bar.time.as_millisecond())
+            .copied()
+    }
+
+    pub(crate) fn linked_time_notice(&self) -> Option<&'static str> {
+        let time = self.linked_time()?;
+        if self.replaying && self.linked_slot(time) + self.interval_ms > self.as_of_ms {
+            Some("截止时该周期未收盘")
+        } else if time < self.visible_range_ms().0 || time > self.visible_range_ms().1 {
+            Some("对应时刻在视口外")
+        } else if self.get_linked_candle(time).is_none() {
+            Some("对应时段无 K 线")
+        } else {
+            None
+        }
     }
 
     fn reading(&self, a: Axes) -> Option<Reading> {
-        if self.hover.is_some() {
-            return self.local_reading(a);
-        }
-        let ms = self.linked_candle_ms()?;
+        let Some(ms) = self.linked_time() else {
+            return self.local_reading(a, self.hover?);
+        };
         let x = a.time.at(ms as f64);
         if !(0. ..=a.time.range.1).contains(&x) {
             return None;
         }
-        let bar = self
-            .visible_bars((ms as f64, ms as f64))
-            .first()
-            .or(self.forming.as_ref())?;
+        let bar = self.get_linked_candle(ms);
         Some(Reading {
             x,
-            y: a.price.at(bar.close),
             ms,
-            value: bar.close,
-            bar: Some(*bar),
+            price: bar.map(|bar| (a.price.at(bar.close), bar.close)),
+            bar,
         })
     }
 
-    fn local_reading(&self, a: Axes) -> Option<Reading> {
-        let (x, y) = self.hover?;
+    window_replay_fixture!(
+        inspect,
+        pub(crate) fn cursor_reading_for_tests(&self) -> serde_json::Value {
+            self.reading(self.axes())
+                .map_or(serde_json::Value::Null, |reading| {
+                    serde_json::json!({
+                        "time_ms": reading.ms,
+                        "candle_ms": reading.bar.map(|bar| bar.time.as_millisecond()),
+                        "price": reading.price.map(|(_, value)| value),
+                    })
+                })
+        }
+    );
+
+    fn local_reading(&self, a: Axes, (x, y): (f32, f32)) -> Option<Reading> {
         let in_pane = y > a.price.range.0 && y < self.time_axis_y();
         if !a.contains((x, y)) && !(in_pane && (0. ..=a.time.range.1).contains(&x)) {
             return None;
@@ -350,9 +393,8 @@ impl Chart {
         let ms = (time / self.interval_ms as f64).round() as i64 * self.interval_ms;
         let mut reading = Reading {
             x,
-            y,
-            ms: time as i64,
-            value: a.price.value(y),
+            ms: time.round() as i64,
+            price: Some((y, a.price.value(y))),
             bar: None,
         };
         let center = a.time.at(ms as f64);
@@ -369,8 +411,7 @@ impl Chart {
             reading.bar = Some(*b);
             let close_y = a.price.at(b.close);
             if in_pane || (self.settings.magnet && a.contains((center, close_y))) {
-                reading.y = close_y;
-                reading.value = b.close;
+                reading.price = Some((close_y, b.close));
             }
         }
         Some(reading)
@@ -502,8 +543,8 @@ impl Chart {
                 if let Some(r) = reading {
                     let ink = rgba(p.muted << 8 | 0xaa);
                     dash(true, r.x, 10., ink);
-                    if a.contains((r.x, r.y)) {
-                        dash(false, r.y, 10., ink);
+                    if let Some((y, _)) = r.price.filter(|(y, _)| a.contains((r.x, *y))) {
+                        dash(false, y, 10., ink);
                     }
                 }
             },
@@ -531,9 +572,8 @@ impl Chart {
         let last_y = a.price.at(last.close);
         let show_last = self.settings.last_price && (top..=bottom).contains(&last_y);
         let bounded_y = |y: f32| y.clamp(top + 10., bottom - 10.);
-        let cursor_y = reading
-            .filter(|r| a.contains((r.x, r.y)))
-            .map(|r| bounded_y(r.y));
+        let cursor_price = reading.and_then(|r| r.price.filter(|(y, _)| a.contains((r.x, *y))));
+        let cursor_y = cursor_price.map(|(y, _)| bounded_y(y));
         let last_tag_y = cursor_y
             .filter(|y| (*y - bounded_y(last_y)).abs() < 22.)
             .map_or_else(
@@ -636,14 +676,13 @@ impl Chart {
                 self.time_axis_y() + 16.,
                 "UTC".into(),
             ));
-        let bar = reading.map_or_else(
-            || {
-                self.forming
-                    .filter(|b| (left..=right).contains(&a.time.at(b.time.as_millisecond() as f64)))
-                    .or_else(|| self.visible_bars(a.time.domain).last().copied())
-            },
-            |r| r.bar,
-        );
+        let bar = if reading.is_some() || self.linked_time().is_some() {
+            reading.and_then(|r| r.bar)
+        } else {
+            self.forming
+                .filter(|b| (left..=right).contains(&a.time.at(b.time.as_millisecond() as f64)))
+                .or_else(|| self.visible_bars(a.time.domain).last().copied())
+        };
         let mut volume_axis = None;
         if self.indicators.active() || self.show_volume {
             let studies = IndicatorPlot::new(self, a, bar);
@@ -714,10 +753,10 @@ impl Chart {
             );
         }
         if let Some(r) = reading {
-            if let Some(y) = cursor_y {
+            if let Some((y, value)) = cursor_price {
                 root = root.child(cursor_tag(
                     p,
-                    price_label(p, right, y, price(self.instrument, r.value)),
+                    price_label(p, right, bounded_y(y), price(self.instrument, value)),
                 ));
             }
             root = root.child(cursor_tag(
@@ -1473,7 +1512,7 @@ mod tests {
         let reading = c.reading(a).unwrap();
         assert_eq!(reading.ms, ms);
         assert_eq!(reading.bar.unwrap().time, bar.time);
-        assert!(!a.contains((reading.x, reading.y)));
+        assert!(!a.contains((reading.x, reading.price.unwrap().0)));
     }
 
     #[test]
@@ -1487,17 +1526,19 @@ mod tests {
         let x = a.time.at(ms as f64);
         c.hover = Some((x + 3., 100.));
         let r = c.reading(a).unwrap();
-        assert_eq!((r.x, r.ms, r.value), (x, ms, bar.close));
-        assert_eq!(r.y, a.price.at(bar.close));
+        assert_eq!((r.x, r.ms), (x, ms));
+        assert_eq!(r.price, Some((a.price.at(bar.close), bar.close)));
         assert_eq!(r.bar.unwrap().time, bar.time);
         c.settings.magnet = false;
         let free = c.reading(a).unwrap();
-        assert_eq!((free.x, free.ms, free.value), (x, ms, a.price.value(100.)));
+        assert_eq!((free.x, free.ms), (x, ms));
+        assert_eq!(free.price, Some((100., a.price.value(100.))));
         c.settings.magnet = true;
         c.bars.remove(index);
         let gap = c.reading(a).unwrap();
         assert!(gap.bar.is_none());
-        assert_eq!((gap.x, gap.y), (x + 3., 100.));
+        assert_eq!(gap.x, x + 3.);
+        assert_eq!(gap.price.unwrap().0, 100.);
         c.hover = Some((a.time.range.1 + 2., 100.));
         assert!(c.reading(a).is_none());
     }

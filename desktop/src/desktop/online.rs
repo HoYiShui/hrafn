@@ -810,6 +810,13 @@ impl Desktop {
                         let mut chart = Chart::from_candle_history(key, history);
                         let stream = MarketStream::new(older_before_ms, chart.last_closed_ms());
                         session.restore_live_chart(&mut chart);
+                        if let Some(time) = session
+                            .chart
+                            .as_ref()
+                            .and_then(|active| active.read(cx).located_time_ms)
+                        {
+                            chart.locate_linked_time(time);
+                        }
                         let entity = Self::create_chart(chart, Some(index), cx);
                         session.market.charts.insert(
                             key,

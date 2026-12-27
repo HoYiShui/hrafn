@@ -3,6 +3,7 @@ use super::{
     *,
 };
 use crate::api::Interval;
+use ely_core::primitives::Tooltip;
 use gpui::prelude::FluentBuilder;
 
 const INTERVALS: [Interval; 4] = [Interval::M15, Interval::H1, Interval::H4, Interval::D1];
@@ -166,15 +167,18 @@ impl Desktop {
         self.load_market_chart(index, key, cx);
     }
 
-    fn chart_pair_entities(&self, cx: &App) -> Option<[Entity<Chart>; 2]> {
+    fn chart_pair_entities(&self, cx: &App) -> Option<(Entity<Chart>, Option<Entity<Chart>>)> {
         if let Some(replay) = &self.trade_replay {
-            return Some([replay.chart.clone(), replay.companion_entity()?.clone()]);
+            return replay
+                .has_companion()
+                .then(|| (replay.chart.clone(), replay.companion_entity().cloned()));
         }
         let session = &self.sessions[self.current];
         if !session.ready || session.history_chart.is_some() {
             return None;
         }
-        Some([session.chart.clone()?, session.companion_chart(cx)?.clone()])
+        session.pair_key(cx)?;
+        Some((session.chart.clone()?, session.companion_chart(cx).cloned()))
     }
 
     pub(super) fn sync_pair_pointer(
@@ -183,7 +187,7 @@ impl Desktop {
         time: Option<i64>,
         cx: &mut Context<Self>,
     ) {
-        let Some([first, second]) = self.chart_pair_entities(cx) else {
+        let Some((first, Some(second))) = self.chart_pair_entities(cx) else {
             return;
         };
         let target = if *source == first {
@@ -195,7 +199,9 @@ impl Desktop {
         };
         target.update(cx, |chart, cx| {
             let id = source.entity_id();
-            if time.is_none() && !chart.linked_cursor.is_some_and(|(source, _)| source == id) {
+            if chart.located_time_ms.is_some()
+                || (time.is_none() && !chart.linked_cursor.is_some_and(|(source, _)| source == id))
+            {
                 return;
             }
             let cursor = time.map(|time| (id, time));
@@ -207,15 +213,61 @@ impl Desktop {
     }
 
     pub(super) fn clear_pair_pointer(&self, cx: &mut Context<Self>) {
-        if let Some(charts) = self.chart_pair_entities(cx) {
-            for chart in charts {
+        if let Some((first, second)) = self.chart_pair_entities(cx) {
+            for chart in std::iter::once(first).chain(second) {
                 chart.update(cx, |chart, cx| {
-                    if chart.linked_cursor.take().is_some() {
+                    let hovered = chart.linked_cursor.take();
+                    let located = chart.located_time_ms.take();
+                    if hovered.is_some() || located.is_some() {
                         cx.notify();
                     }
                 });
             }
         }
+    }
+
+    pub(super) fn locate_chart_pair_if_present(&self, time_ms: i64, cx: &mut Context<Self>) {
+        if let Some((first, second)) = self.chart_pair_entities(cx) {
+            for entity in std::iter::once(first).chain(second) {
+                entity.update(cx, |chart, cx| {
+                    chart.locate_linked_time(time_ms);
+                    cx.notify();
+                });
+            }
+        }
+    }
+
+    pub(super) fn capture_pair_location(&self, entity: &Entity<Chart>, cx: &Context<Self>) -> Div {
+        let entity = entity.clone();
+        div().capture_any_mouse_down(cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+            if event.button == MouseButton::Left
+                && event.modifiers.shift
+                && let Some(time) = entity.read(cx).get_locate_time_at(event.position)
+            {
+                app.locate_chart_pair_if_present(time, cx);
+                cx.stop_propagation();
+            }
+        }))
+    }
+
+    pub(super) fn pair_location_control(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let (active, _) = self.chart_pair_entities(cx)?;
+        let p = Palette::get(cx);
+        Some(if active.read(cx).located_time_ms.is_some() {
+            button(p, "clear-pair-location", false)
+                .h(px(24.))
+                .px(px(5.))
+                .child("清除定位")
+                .on_click(cx.listener(|app, _, _, cx| app.clear_pair_pointer(cx)))
+                .into_any_element()
+        } else {
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(p.muted))
+                .whitespace_nowrap()
+                .child("⇧ 点选定位")
+                .into_any_element()
+        })
     }
 
     pub(super) fn chart_pair_button(&self, cx: &Context<Self>) -> Stateful<Div> {
@@ -224,6 +276,7 @@ impl Desktop {
             .h(px(28.))
             .px(px(6.))
             .child(if active { "单图" } else { "双图" })
+            .tooltip(Tooltip::text("双图按 UTC 联动，按住 Shift 点选可固定时刻"))
             .on_click(cx.listener(|app, _, _, cx| app.toggle_chart_pair(cx)))
     }
 
@@ -291,14 +344,11 @@ impl Desktop {
                 let gap = chart.bars.windows(2).any(|bars| {
                     bars[1].time.as_millisecond() - bars[0].time.as_millisecond() != interval.ms()
                 });
-                let status = if chart.linked_cursor.is_some() && chart.linked_candle_ms().is_none()
-                {
-                    Some("对应时段无 K 线")
-                } else if gap {
-                    Some("行情有缺口")
-                } else {
-                    older.or(live)
-                };
+                let status = chart
+                    .linked_time_notice()
+                    .or(older)
+                    .or(gap.then_some("行情有缺口"))
+                    .or(live);
                 head = head.child(div().flex_1()).children(status.map(|text| {
                     div()
                         .truncate()
@@ -321,11 +371,16 @@ impl Desktop {
             if let Some(entity) = entity {
                 panel = panel
                     .child(
-                        div().relative().flex_1().min_h_0().overflow_hidden().child(
-                            entity
-                                .clone()
-                                .cached(StyleRefinement::default().size_full()),
-                        ),
+                        self.capture_pair_location(entity, cx)
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(
+                                entity
+                                    .clone()
+                                    .cached(StyleRefinement::default().size_full()),
+                            ),
                     )
                     .children(has_warmup_notice.then(|| {
                         self.candle_warmup_notice(entity, cx)

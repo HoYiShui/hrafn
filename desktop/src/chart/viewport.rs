@@ -227,8 +227,28 @@ impl Chart {
         range
     }
 
+    pub(crate) fn locate_linked_time(&mut self, time_ms: i64) {
+        let time_ms = if self.replaying {
+            time_ms.min(self.as_of_ms)
+        } else {
+            time_ms
+        };
+        let time = time_ms as f64;
+        let (start, end) = self.axes().time.domain;
+        if !(start..=end).contains(&time) {
+            let half = (end - start) / 2.;
+            self.view.time = Some((time - half, time + half));
+        } else if self.replaying {
+            self.view.time = Some((start, end));
+        }
+        self.located_time_ms = Some(time_ms);
+        self.linked_cursor = None;
+    }
+
     pub(crate) fn follow_replay_cursor(&mut self, cursor_ms: i64) {
-        if let Some((start, end)) = self.view.time {
+        if self.located_time_ms.is_none()
+            && let Some((start, end)) = self.view.time
+        {
             let cursor = cursor_ms as f64;
             self.view.time = Some((cursor - (end - start), cursor));
         }

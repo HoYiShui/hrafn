@@ -415,7 +415,8 @@ impl Desktop {
         head = head
             .child(div().flex_1())
             .when(editable && s.chart.is_some(), |head| {
-                head.child(self.chart_pair_button(cx))
+                head.children(self.pair_location_control(cx))
+                    .child(self.chart_pair_button(cx))
             })
             .child(chart_menus::indicators(entity, c, compact, cx));
         if history {

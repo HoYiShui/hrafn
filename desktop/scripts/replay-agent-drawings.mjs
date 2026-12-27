@@ -161,6 +161,7 @@ async function replay(name, work) {
 const clean = state => state.chart?.user_marks === 0 && state.chart.attachments === 0;
 const adjust = process.argv.includes('--adjustments');
 const shapes = process.argv.includes('--shapes');
+const pairOnly = process.argv.includes('--pair');
 if (shapes) {
   drawings[0].annotation = {kind:'trend_line', start_ms:cutoff - 41*hour, end_ms:cutoff - 32*hour,
     start_price:'49500', end_price:'49869'};
@@ -343,6 +344,20 @@ try {
     dispatch('shot,01-agent-visible');
     await inspect();
     assert.notDeepEqual(await readFile(resolve(frames, '00-empty.png')), await readFile(resolve(frames, '01-agent-visible.png')));
+    if (pairOnly) {
+      dispatch('button,chart-pair');
+      await waitFor(s => s.pair?.companion.points.length > 0, 'load the second period');
+      dispatch(locatePosition);
+      const start = drawings[1].annotation.start_ms;
+      const pair = await waitFor(s => s.pair?.companion.located_ms === start, 'locate the Agent annotation in both periods');
+      assert.equal(pair.pair.active.located_ms,start);
+      assert.equal(pair.pair.companion.cursor.time_ms,start);
+      assert(clean(pair));
+      dispatch('shot,09-agent-pair');
+      await inspect();
+      assert((await readFile(resolve(frames, '09-agent-pair.png'))).length>10000);
+      return;
+    }
     if (shapes) {
       dispatch('down,1003,329', 'drag,1030,300', 'up,1030,300', 'shot,02-trend');
       const first = (await inspect()).chart.discussion;
@@ -416,7 +431,9 @@ try {
     assert.deepEqual(edited, {...drawings[1].annotation, take_profit:edited.take_profit});
   });
   archive = true;
-  if (shapes) {
+  if (pairOnly) {
+    assert.equal(posted.length, 1);
+  } else if (shapes) {
     assert.equal(posted.length, 2);
   } else if (adjust) {
     readingArchivedResults = true;
@@ -466,7 +483,8 @@ try {
   });
   assert.equal(unexpectedWrites, 0);
   assert.equal(unauthorized, 0);
-  console.log(shapes ? 'PASS native trend and rectangle drag, ordered adjustment references, send and history' : adjust
+  console.log(pairOnly ? 'PASS native Agent annotation locates both UTC charts'
+    : shapes ? 'PASS native trend and rectangle drag, ordered adjustment references, send and history' : adjust
     ? `PASS native drag, cancel, undo/redo, zoom, isolation, reopen, adoption, receipt, resend and history: ${JSON.stringify(posted.map(body => body.discussion ?? null))}`
     : 'PASS native Agent drawings, adoption and editing, reopen, interval and session isolation, and revoked access');
 } finally {

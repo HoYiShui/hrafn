@@ -272,6 +272,9 @@ impl Desktop {
                 cx.notify();
             });
         }
+        if let Some(mark) = reveal {
+            self.locate_chart_pair_if_present(mark.start_ms(), cx);
+        }
     }
 
     pub(super) fn select_agent_mark(

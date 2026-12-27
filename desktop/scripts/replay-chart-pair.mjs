@@ -232,17 +232,28 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
   assert.equal(active.instrument,companion.instrument);
   assert.equal(active.points[0][2],companion.points[0][2]);
   assert(active.points[0][1]<companion.points[0][1]);
-  const linked = active.points.find(([ms])=>companion.points.some(([other])=>other===slot(ms,4*hour)));
+  const linked = active.points.find(([ms])=>ms!==slot(ms,4*hour) &&
+    companion.points.some(([other])=>other===slot(ms,4*hour)));
   assert(linked);
   dispatch(at('move',linked));
-  await until(s=>s.pair?.companion.linked_candle_ms===slot(linked[0],4*hour),'crosshair on the containing 4h candle');
+  const linkedState = await until(s=>s.pair?.companion.cursor?.candle_ms===slot(linked[0],4*hour),'crosshair on the containing 4h candle');
+  assert.equal(linkedState.pair.companion.cursor.time_ms,linked[0]);
   dispatch('shot,02-linked');
   if (!core.publicMarket) {
     const gap = active.points.find(([ms])=>slot(ms,4*hour)===core.gap);
     assert(gap);
     dispatch(at('move',gap));
-    await until(s=>s.pair?.companion.pointer_ms===gap[0] && s.pair.companion.linked_candle_ms===null,'missing target bucket');
-    dispatch('shot,03-gap');
+    const missing = await until(s=>s.pair?.companion.cursor?.time_ms===gap[0],'missing target bucket');
+    assert.deepEqual(missing.pair.companion.cursor,{time_ms:gap[0],candle_ms:null,price:null});
+    assert.equal(missing.pair.companion.linked_notice,'对应时段无 K 线');
+    dispatch(at('shift-click',gap),'move,41,12','shot,03-gap');
+    const fixed = await until(s=>s.pair?.companion.located_ms===gap[0],'pin a UTC time across a gap');
+    assert.equal(fixed.pair.active.located_ms,gap[0]);
+    assert.equal(fixed.pair.active.cursor.candle_ms,gap[0]);
+    assert.deepEqual(fixed.pair.companion.cursor,missing.pair.companion.cursor);
+    assert.equal(fixed.pair.active.marks,0);
+    dispatch('button,clear-pair-location');
+    await until(s=>s.pair?.active.located_ms===null && s.pair.companion.located_ms===null,'clear the fixed time');
   }
   dispatch(at('click',companion.points[4]));
   const promoted = await until(s=>s.pair?.active.interval_ms===4*hour,'activate 4h by clicking its plot');
@@ -306,8 +317,9 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
   const pending = await until(s=>s.pair?.active.warmup_loading,'active hourly warmup retry');
   const cursor = pending.pair.active.points.find(([ms])=>ms===linked[0]);
   assert(cursor);
-  dispatch(at('move',cursor));
-  const beforeRecovery = await until(s=>s.pair?.companion.linked_candle_ms===slot(cursor[0],4*hour),'linked during retry');
+  dispatch(at('shift-click',cursor),'move,41,12');
+  const beforeRecovery = await until(s=>s.pair?.companion.located_ms===cursor[0],'fixed time during retry');
+  assert.equal(beforeRecovery.pair.companion.cursor.candle_ms,slot(cursor[0],4*hour));
   assert.equal(beforeRecovery.chart.ema_group[3],null);
   assert.deepEqual(core.requests.slice(offset).find(r=>r.interval==='1h'),failedWindow);
   dispatch('shot,04b-warmup-pending');
@@ -320,8 +332,9 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
   assert.deepEqual(recovered.chart.visible,beforeRecovery.chart.visible);
   assert.deepEqual(recovered.chart.annotations,local.chart.annotations);
   assert.deepEqual(recovered.chart.discussion,attachment);
-  assert.equal(recovered.pair.companion.linked_candle_ms,beforeRecovery.pair.companion.linked_candle_ms);
-  assert.equal(recovered.pair.companion.pointer_ms,cursor[0]);
+  assert.equal(recovered.pair.active.located_ms,cursor[0]);
+  assert.equal(recovered.pair.companion.located_ms,cursor[0]);
+  assert.deepEqual(recovered.pair.companion.cursor,beforeRecovery.pair.companion.cursor);
   assert.equal(recovered.pair.companion.ema104,beforeRecovery.pair.companion.ema104);
   console.log('Recovered the original hourly window', failedWindow, 'EMA104',recovered.chart.ema_group[3],
     'live',recovered.pair.active.live_label);
@@ -337,10 +350,35 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
     }
   }
   assert_cutoff_for_tests(replay.pair);
-  dispatch('button,replay-step','shot,05-replay');
-  replay = await inspect();
-  assert(replay.pair.active.as_of_ms>cutoff);
+  let unclosed;
+  for (let step=0; step<8; step++) {
+    unclosed = replay.pair.active.points.find(([ms])=>slot(ms,4*hour)!==core.gap &&
+      slot(ms,4*hour)+4*hour>replay.pair.active.as_of_ms);
+    if (unclosed) break;
+    const previous = replay.pair.active.as_of_ms;
+    dispatch('button,replay-step');
+    replay = await until(s=>s.pair?.active.as_of_ms>previous,'step to a partially elapsed 4h bucket');
+  }
+  assert(unclosed);
+  dispatch(at('shift-click',unclosed),'move,41,12','shot,05-replay');
+  replay = await until(s=>s.pair?.companion.located_ms===unclosed[0],'replay pins the same UTC in both plots');
+  assert.equal(replay.pair.active.cursor.candle_ms,unclosed[0]);
+  assert.deepEqual(replay.pair.companion.cursor,{time_ms:unclosed[0],candle_ms:null,price:null});
+  assert.equal(replay.pair.companion.linked_notice,'截止时该周期未收盘');
   assert_cutoff_for_tests(replay.pair);
+  const close = slot(unclosed[0],4*hour)+4*hour;
+  while (replay.pair.active.as_of_ms<close) {
+    const previous = replay.pair.active.as_of_ms;
+    dispatch('button,replay-step');
+    replay = await until(s=>s.pair?.active.as_of_ms>previous,'step towards the 4h close');
+    assert_cutoff_for_tests(replay.pair);
+    if (replay.pair.active.as_of_ms<close) assert.equal(replay.pair.companion.cursor.price,null);
+  }
+  assert(replay.pair.active.as_of_ms>cutoff);
+  assert.equal(replay.pair.companion.cursor.time_ms,unclosed[0]);
+  assert.equal(replay.pair.companion.cursor.candle_ms,slot(unclosed[0],4*hour));
+  assert.notEqual(replay.pair.companion.cursor.price,null);
+  dispatch('shot,05d-replay-closed');
   dispatch('button,replay-exit','button,discuss-drawings','commit,核对四小时图上的水平线','key,enter');
   const sent = await until(s=>s.messages===1 && s.chart?.discussion===null,'Core receipt clears only the 4h draft');
   assert.equal(sent.pair.active.marks,1);
@@ -411,7 +449,7 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
   await writeFile(resolve(root,'verification.json'),JSON.stringify({market:core.publicMarket?'public':'fixture',
     requests:core.requests, linked_ms:linked[0], coarse_open_ms:slot(linked[0],4*hour),
     gap_ms:core.gap, attachment, replay_cutoff:replay.pair.active.as_of_ms},null,2));
-  for (const frame of ['01-stacked','02-linked','05-replay','06-history','07-returned']) {
+  for (const frame of ['01-stacked','02-linked','05-replay','05d-replay-closed','06-history','07-returned']) {
     const bytes = await readFile(resolve(root,'frames',frame+'.png'));
     assert(bytes.length>10000,frame);
   }

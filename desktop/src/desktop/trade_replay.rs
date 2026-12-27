@@ -75,7 +75,12 @@ struct ReplayCompanion {
 }
 
 impl ReplayCompanion {
-    fn update_at_cutoff(&mut self, cutoff: i64, cx: &mut Context<Desktop>) {
+    fn update_at_cutoff(
+        &mut self,
+        cutoff: i64,
+        located_time_ms: Option<i64>,
+        cx: &mut Context<Desktop>,
+    ) {
         let Some(source) = &self.source else { return };
         let closed = source
             .partition_point(|bar| bar.time.as_millisecond() + self.key.interval.ms() <= cutoff);
@@ -95,6 +100,9 @@ impl ReplayCompanion {
             chart.reset();
             chart.can_edit_drawings = false;
             chart.replaying = true;
+            if let Some(time_ms) = located_time_ms {
+                chart.locate_linked_time(time_ms);
+            }
             self.entity = Some(Desktop::create_chart(chart, None, cx));
         }
     }
@@ -109,6 +117,10 @@ pub(super) struct TradeReplay {
 }
 
 impl TradeReplay {
+    pub(super) fn has_companion(&self) -> bool {
+        self.companion.is_some()
+    }
+
     pub(super) fn companion_entity(&self) -> Option<&Entity<Chart>> {
         self.companion.as_ref()?.entity.as_ref()
     }
@@ -174,7 +186,7 @@ impl Desktop {
                 companion.source = Some(live.bars.clone());
                 companion.preferences = Some(live.preferences());
             }
-            companion.update_at_cutoff(clock.cursor_ms, cx);
+            companion.update_at_cutoff(clock.cursor_ms, None, cx);
             companion
         });
         self.clear_pair_pointer(cx);
@@ -208,7 +220,11 @@ impl Desktop {
             let chart = chart.read(cx);
             companion.source = Some(chart.bars.clone());
             companion.preferences = Some(chart.preferences());
-            companion.update_at_cutoff(replay.clock.cursor_ms, cx);
+            companion.update_at_cutoff(
+                replay.clock.cursor_ms,
+                replay.chart.read(cx).located_time_ms,
+                cx,
+            );
         }
     }
 
@@ -224,7 +240,11 @@ impl Desktop {
                 cx.notify();
             });
             if let Some(companion) = &mut replay.companion {
-                companion.update_at_cutoff(replay.clock.cursor_ms, cx);
+                companion.update_at_cutoff(
+                    replay.clock.cursor_ms,
+                    replay.chart.read(cx).located_time_ms,
+                    cx,
+                );
             }
             self.refresh_chart_fills(cx);
         }
@@ -374,6 +394,7 @@ impl Desktop {
                                         .text_color(rgb(p.accent))
                                         .child(format!("{} UTC", clock.strftime("%Y-%m-%d %H:%M"))),
                                 )
+                                .children(self.pair_location_control(cx))
                                 .when(!can_step, |r| {
                                     r.child(
                                         div()
@@ -399,7 +420,7 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn render_replay_charts(&self, replay: &TradeReplay, width: Pixels, cx: &App) -> Div {
+    fn render_replay_charts(&self, replay: &TradeReplay, width: Pixels, cx: &Context<Self>) -> Div {
         let Some(companion) = &replay.companion else {
             return div()
                 .flex_1()
@@ -426,11 +447,21 @@ impl Desktop {
                         .flex_shrink_0()
                         .gap(px(8.))
                         .child(interval.label())
-                        .when(clock, |header| header.child("步进周期")),
+                        .when(clock, |header| header.child("步进周期"))
+                        .children(
+                            entity
+                                .and_then(|chart| chart.read(cx).linked_time_notice())
+                                .map(|notice| {
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(p.muted))
+                                        .child(notice)
+                                }),
+                        ),
                 );
             if let Some(entity) = entity {
                 panel = panel.child(
-                    div()
+                    self.capture_pair_location(entity, cx)
                         .flex_1()
                         .min_h_0()
                         .overflow_hidden()

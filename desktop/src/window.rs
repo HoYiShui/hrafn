@@ -218,7 +218,9 @@ macro_rules! window_replay_fixture {
                                 "forming": chart.forming_candle().is_some(),
                                 "marks": chart.drawings.marks.len(), "attached": chart.drawings.attached.len(),
                                 "pointer_ms": chart.linked_cursor.map(|(_, ms)| ms),
-                                "linked_candle_ms": chart.linked_candle_ms(),
+                                "located_ms": chart.located_time_ms,
+                                "cursor": chart.cursor_reading_for_tests(),
+                                "linked_notice": chart.linked_time_notice(),
                                 "warmup": chart.warmup.map(|warmup| warmup.label()),
                                 "warmup_loading": chart.warmup_loading,
                                 "ema104": chart.last_ema_group().and_then(|values| values[3]),
@@ -721,22 +723,31 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
         cx,
     );
     let click_count = if action == "double" { 2 } else { 1 };
-    if matches!(action, "down" | "click" | "double" | "right") {
+    let modifiers = Modifiers {
+        shift: action == "shift-click",
+        ..Default::default()
+    };
+    if matches!(
+        action,
+        "down" | "click" | "shift-click" | "double" | "right"
+    ) {
         window.dispatch_event(
             PlatformInput::MouseDown(MouseDownEvent {
                 button,
                 position,
                 click_count,
+                modifiers,
                 ..Default::default()
             }),
             cx,
         );
     }
-    if matches!(action, "up" | "click" | "double" | "right") {
+    if matches!(action, "up" | "click" | "shift-click" | "double" | "right") {
         let event = PlatformInput::MouseUp(MouseUpEvent {
             button,
             position,
             click_count,
+            modifiers,
             ..Default::default()
         });
         let dispatched_at = std::time::Instant::now();
