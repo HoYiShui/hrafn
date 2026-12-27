@@ -16,7 +16,10 @@ export const list_episodes_args = z.strictObject({ ...page, status: episode_stat
 export const get_episode_args = z.strictObject({ episode_ref: z.uuid() });
 export const list_watches_args = z.strictObject({ ...page, kind: watch_kind.optional(), status: watch_status.optional() });
 
+export const read_attachment_args = z.strictObject({ input_ref: z.uuid(), start_line: z.int().positive(),
+  limit: z.int().min(1).max(64).optional() });
 const history_query = z.discriminatedUnion("tool_name", [
+  z.strictObject({ tool_name: z.literal("read_attachment"), args: read_attachment_args }),
   z.strictObject({ tool_name: z.literal("search_context"), args: search_context_args }),
   z.strictObject({ tool_name: z.literal("list_episodes"), args: list_episodes_args }),
   z.strictObject({ tool_name: z.literal("get_episode"), args: get_episode_args }),

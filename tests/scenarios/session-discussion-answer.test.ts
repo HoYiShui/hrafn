@@ -28,7 +28,7 @@ async function start_discussion_fixture_for_tests(t: TestContext) {
   const f = await create_core_fixture_for_tests(t);
   const llm = await start_model_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  await f.start(tools);
+  const core = await f.start(tools);
   const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, ...llm.env, HRAFN_DB_PATH: f.db });
   t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
   async function create_session_for_tests(name: string) {
@@ -52,8 +52,79 @@ async function start_discussion_fixture_for_tests(t: TestContext) {
     request.send([{ type: "text", text: source_reply }], "end_turn");
     return original;
   }
-  return { f, llm, session, other, path, scope, post_for_tests, seed_for_tests };
+  return { f, core, tools, llm, session, other, path, scope, post_for_tests, seed_for_tests };
 }
+
+test("Core and Agent continue a private FRED attachment, cite lines and recheck access", { timeout: 40_000 }, async t => {
+  const { f, core, tools, llm, other, scope, path, post_for_tests } = await start_discussion_fixture_for_tests(t);
+  const body = await readFile(new URL("dgs10.csv", import.meta.url), "utf8");
+  const name = "DGS10.csv";
+  const message = { text: "核对十年美债收益率表的表头", attachment: { name, body } };
+  assert.equal((await post_for_tests("general-file", message, "?scope=general")).status, 400);
+  assert.equal((await post_for_tests("shared-file", { ...message, audience: "telegram" })).status, 400);
+  const sent = await post_for_tests("rates", message);
+  assert.equal(sent.status, 201);
+  const { event_ref: input_ref } = receipt.parse(await sent.json());
+  const first = await llm.next(0);
+  assert.doesNotMatch(JSON.stringify(first.body), /observation_date|2024-12-31,4.58/u);
+  assert.match(String(first.body.messages[0]?.content), /DGS10.csv/u);
+  assert.ok(!first.body.tools.some(tool => tool.name === "create_proposal"));
+  first.send([tool("discover", "tool_search", { query: "附件" })]);
+  const discovered = await llm.next(1);
+  assert.match(JSON.stringify(discovered.body.messages.at(-1)), /read_attachment/u);
+  const read = (start_line: number) => tool(`line-${start_line}`, "read_attachment", { input_ref, start_line, limit: 1 });
+  const page = (request: typeof first) => {
+    const [result] = z.array(z.object({ content: z.string() })).parse(request.body.messages.at(-1)?.content);
+    const value = JSON.parse(result!.content);
+    assert.ok(value.context_json, result!.content.slice(0, 180));
+    return JSON.parse(value.context_json);
+  };
+  discovered.send([read(1)]);
+  const header = await llm.next(2);
+  assert.deepEqual(page(header).lines, [{ line: 1, text: "observation_date,DGS10" }]);
+  header.send([{ type: "text", text: "DGS10.csv L1 记录日期和 DGS10。" }], "end_turn");
+  using db = new DatabaseSync(f.db, { readOnly: true, timeout: 1000 });
+  const processed = (ref: string) => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(ref)?.semantic_status === "processed";
+  await wait_for_for_tests(() => processed(input_ref));
+  const follow = receipt.parse(await (await post_for_tests("tail", { text: "再逐行引用最后两天，收益率上升了吗？" })).json());
+  const question = await llm.next(3);
+  const history = JSON.parse(String(question.body.messages[0]?.content)).context.history;
+  assert.partialDeepStrictEqual(history, [{ input_ref, attachment: { name, line_count: 522 } }]);
+  assert.doesNotMatch(JSON.stringify(question.body), /2024-12-31,4.58/u);
+  question.send([read(history[0].attachment.line_count - 1)]);
+  const previous = await llm.next(4);
+  const before = page(previous);
+  assert.deepEqual(before.lines, [{ line: 521, text: "2024-12-30,4.55" }]);
+  assert.doesNotMatch(JSON.stringify(previous.body), /2024-12-31,4.58/u);
+  previous.send([read(before.next_line)]);
+  const last = await llm.next(5);
+  const after = page(last);
+  assert.equal(after.next_line, null);
+  assert.deepEqual(after.lines, [{ line: 522, text: "2024-12-31,4.58" }]);
+  const text = `${after.attachment.name} L${before.lines[0].line}–L${after.lines[0].line}「${before.lines[0].text}」「${after.lines[0].text}」，上升 3 bp。`;
+  last.send([{ type: "text", text }], "end_turn");
+  await wait_for_for_tests(() => processed(follow.event_ref));
+  const result_path = `/v1/results/tail${scope}`;
+  assert.partialDeepStrictEqual(await (await f.api(result_path)).json(), { state: "reply", text });
+  const saved = await (await f.api(path)).text();
+  assert.ok(saved.includes(text) && !saved.includes("2023-01-03,3.79"));
+  assert.partialDeepStrictEqual(JSON.parse(saved).messages[0], { event_ref: input_ref, attachment: { name, line_count: 522 } });
+  const other_reply = receipt.parse(await (await post_for_tests("foreign", { text: "查另一会话附件" }, `?scope=session:${other}`)).json());
+  const foreign = await llm.next(6);
+  foreign.send([read(522)]);
+  const denied = await llm.next(7);
+  assert.doesNotMatch(JSON.stringify(denied.body), /DGS10.csv|2024-12-31,4.58/u);
+  assert.match(JSON.stringify(denied.body.messages.at(-1)), /is_error/u);
+  denied.send([{ type: "text", text: "无法读取。" }], "end_turn");
+  await wait_for_for_tests(() => processed(other_reply.event_ref));
+  core.child.kill("SIGTERM");
+  await core.finished;
+  await f.start({ ...tools, API_AUTH_TOKEN: randomUUID() });
+  assert.equal((await f.api(result_path)).status, 401);
+  assert.equal((await f.api(path)).status, 401);
+  assert.equal((await post_for_tests("again", { text: "续读" })).status, 401);
+  t.diagnostic(`${text} 跨会话拒绝，轮换令牌后结果、历史、追问均为 401。`);
+});
 
 test("Core and Agent answer only-discussion requests with and without original annotations", { timeout: 30_000 }, async t => {
   const { f, llm, scope, path, other, post_for_tests, seed_for_tests } = await start_discussion_fixture_for_tests(t);

@@ -587,6 +587,43 @@ test("Session market study reads reject Telegram, mixed ownership and model-supp
   }
 });
 
+test("Session attachment history checks the original source and drops cached lines on HTTP revocation", t => {
+  const app = setup_for_tests(t, undefined, true, "http");
+  const body = `第一行\r\n\r\n${"甲".repeat(2048)}\n${"乙".repeat(2048)}\n尾行保密\n`;
+  const payload = post_user_message.parse({ text: "只讨论这份研究", attachment: { name: "interest.csv", body } });
+  const source = run_transaction(app.db, "write", 1, undefined, () => database_operations.record_inbound_event.run(app.db, {
+    received_at: Date.now(), authorization: { scope_ref: app.scope_ref, source: "http", principal: api_principal },
+    event: { kind: "user_message", source_event_id: randomUUID(), payload_json: JSON.stringify(payload) },
+  }));
+  assert.equal(source.kind, "accepted");
+  const input_ref = source.event_ref;
+  const claim = app.claim();
+  const server = app.channels([]);
+  const read = (start_line: number) => history_tool("read_attachment", { input_ref, start_line });
+  const initial = app.reply(claim, [read(1)], server);
+  const page = history_result(app.commit(app.register(claim, initial, 0, server), server));
+  assert.equal(page.next_line, 4);
+  assert.deepEqual(page.lines[1], { line: 2, text: "" });
+  assert.equal(app.complete(claim, initial), "completed");
+  app.complete_single_tool(claim, app.reply(claim, [history_text("已读前三行")], server), server);
+  app.send(api_principal.id, "查找之前的文件", "http");
+  const find = app.reply(claim, [history_tool("search_context", { query: "interest.csv" })], server);
+  const matches = history_result(app.commit(app.register(claim, find, 0, server), server)).matches;
+  assert.partialDeepStrictEqual(matches, [{ input_ref, excerpt: "interest.csv" }]);
+  assert.equal(app.complete(claim, find), "completed");
+  const next = app.reply(claim, [read(page.next_line)], server);
+  const request = app.register(claim, next, 0, server);
+  const tail = history_result(app.commit(request, server));
+  assert.deepEqual(tail.lines.at(-1), { line: 5, text: "尾行保密" });
+  assert.equal(tail.next_line, null);
+  assert.match(JSON.stringify(app.access(claim, server).receipts), /尾行保密/u);
+  const disabled = { ...server, api_enabled: false };
+  assert.throws(() => app.commit(request, disabled), /Ineligible Session input/);
+  const denied = app.access(claim, disabled);
+  assert.equal(denied.allowed, false);
+  assert.doesNotMatch(JSON.stringify(denied), /尾行保密/u);
+});
+
 test("Session market study cannot commit after HTTP access is revoked", t => {
   const app = setup_for_tests(t, undefined, true, "http");
   app.send(api_principal.id, study_message_for_tests(), "http");

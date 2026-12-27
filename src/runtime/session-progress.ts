@@ -43,6 +43,7 @@ const visible_tools = {
   remove_drawing: "移除图表标注",
   build_session_context: "读取会话上下文",
   search_context: "搜索会话记录",
+  read_attachment: "读取附件原文",
   list_episodes: "列出交易阶段",
   get_episode: "读取交易阶段",
   list_watches: "列出观察",

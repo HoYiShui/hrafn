@@ -39,9 +39,16 @@ export function is_discussion_only_input(text: string) {
   return discussion_only_marker.safeParse(get_discussion_payload(text)).success;
 }
 
-const stored_discussion_message = z.union([discussion_message, discussion_only_message]);
+const attachment_info = z.strictObject({ name: z.string().trim().min(1).max(128).regex(/^[^/\\\p{Cc}]+$/u)
+  .refine(value => value.isWellFormed()), line_count: z.int().positive() });
+export function get_attachment_lines(body: string) {
+  return body.replace(/(?:\r\n|[\r\n])$/u, "").split(/\r\n|[\r\n]/u);
+}
+const attachment_body = z.string().max(max_body_bytes).refine(body => body.isWellFormed() && !body.includes("\0")
+  && !!body.trim() && get_attachment_lines(body).every(line => line.length <= 2048));
+const stored_discussion_message = z.union([discussion_message, discussion_only_message.extend({ attachment: attachment_info.exactOptional() })]);
 
-export function restore_user_message(text: string): { text: string | null; discussion: DiscussionAttachment | null; discussion_only?: true } {
+export function restore_user_message(text: string): { text: string | null; discussion: DiscussionAttachment | null; discussion_only?: true; attachment?: z.infer<typeof attachment_info> } {
   if (!is_discussion_input(text)) return { text, discussion: null };
   const payload = get_discussion_payload(text);
   const full = stored_discussion_message.safeParse(payload);
@@ -53,9 +60,13 @@ export function restore_user_message(text: string): { text: string | null; discu
 const discussion_input = z.strictObject({ text: z.string().refine(text => is_discussion_input(text)
   && Buffer.byteLength(text) <= max_body_bytes) });
 const chart_metadata = { chart_context: chart_context.optional(), watch_layer: watch_layer.optional() };
-const stored_discussion_input = discussion_input.extend(chart_metadata);
+const stored_discussion_input = discussion_input.extend({ ...chart_metadata, attachment_body: attachment_body.optional() });
 export const session_user_message = z.union([stored_user_message.extend(chart_metadata), stored_discussion_input]);
 export const post_user_message = z.union([
+  user_message.extend({ attachment: z.strictObject({ name: attachment_info.shape.name, body: attachment_body }) })
+    .transform(({ text, attachment: { name, body } }): z.input<typeof stored_discussion_input> => ({ attachment_body: body,
+      text: discussion_input_prefix + JSON.stringify({ text, discussion_only: true,
+        attachment: { name, line_count: get_attachment_lines(body).length } }) })).pipe(stored_discussion_input),
   user_message.extend({ audience: z.literal("telegram") }).refine(({ text }) => !is_discussion_input(text)),
   user_message.extend(chart_metadata).refine(({ text }) => !is_discussion_input(text)),
   z.union([discussion_message.extend(chart_metadata), discussion_only_message.extend(chart_metadata)])

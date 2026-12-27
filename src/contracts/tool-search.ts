@@ -27,6 +27,7 @@ const keywords = {
   read_market_studies: "historical study results progress 历史研究 研究结果 进度 样本",
   read_study_analysis: "Desktop Python statistics run report provenance receipts samples 统计 跑完 样本数 依据 分析结果 执行收据",
   search_context: "evidence discussion hypothesis 历史讨论 证据 观点",
+  read_attachment: "document file lines 附件 研报 资料 原文 行号 续读",
   list_episodes: "episodes history 交易阶段 复盘",
   get_episode: "episode evidence 交易阶段 复盘 证据",
   read_recap: "recap review 复盘",

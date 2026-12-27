@@ -157,6 +157,7 @@ export type SessionMessage = {
   text: string | null;
   discussion: DiscussionAttachment | null;
   discussion_only?: true;
+  attachment?: { name: string; line_count: number };
   evidence?: DialogueEvidence;
   result: ClientResult | { state: "received" } | { state: "unavailable" };
 };

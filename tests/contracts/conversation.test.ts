@@ -52,7 +52,7 @@ test("Session tool batches preserve signatures, reject truncated prefixes and ex
   assert.deepEqual(session_tools.map(t => t.name).sort(), ["build_session_context", "cancel_watch", "compare_perpetuals", "create_proposal",
     "draw_chart", "get_account_facts", "get_bitcoin_blocks", "get_bitcoin_fees", "get_bitcoin_mempool", "get_candles", "get_chart_context", "get_episode", "get_mark_candles", "get_market_snapshot",
     "get_order_book", "get_proposal_view", "get_session_options", "get_spot_candles", "get_spot_order_book", "list_episodes", "list_watches", "load_skill",
-    "pause_watch", "present_session_proposal", "read_market_studies", "read_recap", "read_study_analysis", "read_web_fetch",
+    "pause_watch", "present_session_proposal", "read_attachment", "read_market_studies", "read_recap", "read_study_analysis", "read_web_fetch",
     "record_clarification_resolution", "record_evidence", "record_fact_attribution",
     "record_input_processing", "record_memory", "record_order_confirmation", "register_watch", "remove_drawing",
     "replace_proposal_items", "resume_watch", "search_context", "start_market_study", "update_drawing", "web_fetch", "web_search"]);

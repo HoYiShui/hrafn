@@ -222,6 +222,7 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
       return value ? { context_json: JSON.stringify(value) } : null;
     }
     case "search_context":
+    case "read_attachment":
     case "list_episodes":
     case "get_episode":
     case "list_watches": {

@@ -148,6 +148,26 @@
 
 桌面端在交易会话消息请求中附带 `Hrafn-Order-Cards: 1` 时，列表还包含当前操作员通过 HTTP 直接创建且已经送达的订单展示。此类行的 `text` 和 `discussion` 均为 `null`。原回复的 `result.order_view_ref` 用于打开同一会话的原始展示。它不代表批准。未带此请求头的接口沿用文字历史。
 
+### 私有交易会话的研究附件
+
+通过 `POST /v1/messages?scope=session:<session_ref>` 显式提交一份文本。请求使用现有的认证和请求 ID，整份 JSON 限 32 KiB。`name` 是文件名，`body` 是用户同意保存的全文。Core 不打开本地路径或下载链接。每行最多 2048 个 UTF-16 单元，超限拒收。Desktop 的旧摘录仍只发送确认过的文字，无法从旧摘录恢复未发送的部分。
+
+```json
+{"text":"最后两天十年美债收益率怎么变？请引用原行。","attachment":{"name":"rates.csv","body":"observation_date,DGS10\n2024-12-30,4.55\n2024-12-31,4.58\n"}}
+```
+
+该条输入只用于讨论，不能指定论坛受众。正文随原消息保存在本地。首轮和会话消息列表包含 `attachment.name` 与 `attachment.line_count`。Agent 可用 `tool_search` 查「附件」，用 `search_context` 按旧文件名找原问题的 `input_ref`，再调用 `read_attachment`。以原问题的 `event_ref` 作为工具参数 `input_ref`，从 `start_line: 1` 开始，`limit` 默认 32，最大 64。单次最多返回 4096 个 UTF-16 单元的完整行。CRLF、LF、CR 均算换行，空行占行号，末尾换行不增加空行。按 `next_line` 续读，到 `null` 为止。引用时保留文件名、行号和原文，接收时间不能证明数据当时已发布。
+
+#### 隔离复现
+
+[样本](../../../tests/scenarios/dgs10.csv)来自 [FRED DGS10](https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10&cosd=2023-01-01&coed=2024-12-31)，含表头 522 行。以下两项测试使用临时数据库、本机回环端口和脚本化 Messages 模型，无需外部模型、交易所或投递渠道。
+
+```sh
+mise exec -- node --import tsx --test --test-concurrency=1 --test-name-pattern='FRED attachment|Session attachment history' tests/scenarios/session-discussion-answer.test.ts tests/recovery/session-access.test.ts
+```
+
+独立 Core 与 Agent 进程先读 L1，追问时按 L521 的 `next_line` 取 L522。结果与历史均回查到 `DGS10.csv L521–L522「2024-12-30,4.55」「2024-12-31,4.58」，上升 3 bp。` 另一会话用相同引用读取失败。轮换隔离 Core 令牌后，旧令牌查历史、查结果、发追问均返回 401。恢复测试另验证已读回执在关闭 HTTP 访问后不能重用。令牌轮换不会删除本地历史。
+
 ### 图表讨论附件
 
 `POST /v1/messages?scope=session:<session_ref>` 的 `discussion` 与消息历史返回相同结构。Hyperliquid MAINNET 的 BTC、ETH 和 SOL 永续都支持 `15m`、`1h`、`4h`、`1d`。`annotations` 按附加顺序保存 1 至 8 个图形，共用同一标的、周期和 `as_of_ms`。时间用 UTC 正整数毫秒。价格用正十进制字符串，保留整数兼容性。不能使用科学计数法或多余的前导零。去掉末尾的小数零后，非整数价格最多 5 位有效数字，BTC、ETH、SOL 分别最多 1、2、4 位小数。比如 SOL 允许 `"9.1234"` 和 `"61.354"`，不允许 `"61.3542"`。

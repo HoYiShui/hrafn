@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { api_principal, is_discussion_only_input, restore_user_message } from "../adapters/http/protocol.js";
+import { api_principal, get_attachment_lines, is_discussion_only_input, restore_user_message } from "../adapters/http/protocol.js";
 import { candle_reclaim_trigger, channel_close_trigger, cross_interval_close_trigger } from "../contracts/watch.js";
 import { list_cross_interval_close_checks } from "./cross-interval-check.js";
 import { watch_registration_receipt } from "../contracts/conversation.js";
@@ -155,7 +155,7 @@ function list_history_turns(db: DatabaseSync, scope: QueryScope, cutoff: number,
 
 function get_history_turn(scope: QueryScope, row: unknown, is_reply_current: HistoryReader["is_reply_current"]) {
   const { text, reply, message_ref, delivered_at_ms, ...origin } = history_turn.parse(row);
-  const original = scope.source === "http" && text !== null ? restore_user_message(text) : { text, discussion: null, discussion_only: undefined };
+  const original = scope.source === "http" && text !== null ? restore_user_message(text) : { text, discussion: null, discussion_only: undefined, attachment: undefined };
   const delivered = reply !== null && message_ref !== null && delivered_at_ms !== null && is_reply_current(origin.input_ref);
   return { ...origin, ...original, reply: delivered ? reply : null,
     reply_source: delivered ? { message_ref, delivered_at_ms } : null, reply_unavailable: message_ref !== null && !delivered };
@@ -313,9 +313,11 @@ function rank_search_context(db: DatabaseSync, scope: QueryScope, args: SearchAr
     const { input_ref, seq, received_at_ms, text, reply, reply_source } = turn;
     unavailable ||= turn.reply_unavailable;
     if (exclude_inputs?.has(input_ref)) continue;
-    const input_rank = text === null || turn.discussion_only === true ? undefined : rank_history_text(text, phrases);
-    if (text !== null && input_rank) {
-      add({ kind: "discussion", input_ref, seq, received_at_ms }, text, received_at_ms, `input:${input_ref}:${text}`, [], input_rank);
+    // Find older files by name without indexing the body or replaying discussion-only instructions.
+    const searchable = turn.discussion_only ? turn.attachment?.name ?? null : text;
+    const input_rank = searchable === null ? undefined : rank_history_text(searchable, phrases);
+    if (searchable !== null && input_rank) {
+      add({ kind: "discussion", input_ref, seq, received_at_ms }, searchable, received_at_ms, `input:${input_ref}:${searchable}`, [], input_rank);
     }
     const reply_rank = reply === null ? undefined : rank_history_text(reply, phrases);
     // An answer can use entirely different words from the question. Preserve its own
@@ -580,16 +582,44 @@ export function get_history_recall(db: DatabaseSync, session: string, active: st
   if (matches.length || result.truncated || result.coverage.unavailable) return { ...result, matches };
 }
 
+function read_attachment(db: DatabaseSync, scope: QueryScope,
+  { input_ref, start_line, limit = 32 }: Extract<SessionHistoryQuery, { tool_name: "read_attachment" }>["args"]) {
+  if (scope.source !== "http") return;
+  const row = db.prepare(`SELECT e.seq,e.received_at,e.payload_json->>'$.text' text,e.payload_json->>'$.attachment_body' body
+    FROM inbox_events a JOIN inbox_events e ON e.scope_id=a.scope_id
+    WHERE a.id=? AND e.id=? AND (e.id=a.id OR (${same_discussion} AND e.processing_json->>'$.kind'='session'
+      AND e.received_at<=a.received_at))`).get(scope.input_ref, input_ref);
+  if (typeof row?.text !== "string" || typeof row.body !== "string") return;
+  const attachment = restore_user_message(row.text).attachment;
+  const source = get_attachment_lines(row.body);
+  if (!attachment || attachment.line_count !== source.length || start_line > source.length) return;
+  const lines = [];
+  let size = 0;
+  for (const text of source.slice(start_line - 1, start_line - 1 + limit)) {
+    size += text.length;
+    if (size > 4096) break;
+    lines.push({ line: start_line + lines.length, text });
+  }
+  const next = start_line + lines.length;
+  return { attachment: { ...attachment, input_ref, seq: row.seq, received_at_ms: row.received_at },
+    lines, next_line: next <= source.length ? next : null };
+}
+
 export function get_session_history_result(db: DatabaseSync, session: string, active: string, query: SessionHistoryQuery,
   reader: HistoryReader, batch?: WatchCancellationBatch, prior_page?: { input_ref: string; snapshot: string; by: string | null },
   watch_page_version = 3) {
-  const scope = query.tool_name === "search_context" ? get_search_scope(db, session, active) : get_query_scope(db, session, active);
+  const scope = query.tool_name === "search_context" || query.tool_name === "read_attachment"
+    ? get_search_scope(db, session, active) : get_query_scope(db, session, active);
   if (!scope) return;
   if (query.tool_name === "search_context") return get_search_result(db, scope, query.args, reader);
   const grants = get_episode_history_grants(db, session);
   const metadata = { history_query: { tool_name: query.tool_name, args: query.args },
     input_ref: active, access_digest: get_history_access_digest(db, scope, grants) };
   switch (query.tool_name) {
+    case "read_attachment": {
+      const page = read_attachment(db, scope, query.args);
+      return page && { ...metadata, ...page };
+    }
     case "list_episodes": return { ...metadata, ...list_episodes(db, session, grants, query.args) };
     case "get_episode": return { ...metadata, ...get_episode(db, scope, grants, query.args.episode_ref, reader.read_record) };
     case "list_watches": return { ...metadata, ...list_watches(db, session, scope.received_at_ms, query.args, batch, prior_page, watch_page_version) };

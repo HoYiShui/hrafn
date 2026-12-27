@@ -393,7 +393,7 @@ const scoped_record_snapshot = z.discriminatedUnion("kind", [protected_record_sn
 const model_record_snapshot = protected_record_snapshot.extend({ successor_ref: z.uuid().nullable().optional() });
 const context_snapshot = z.object({ records: z.array(z.unknown()).optional(), orders: z.unknown().optional(), fills: z.unknown().optional(),
   fact_snapshot_digests: z.unknown().optional(),
-  history: z.array(z.object({ input_ref: z.uuid(), reply: z.string().nullable(), discussion: z.unknown().optional(),
+  history: z.array(z.object({ input_ref: z.uuid(), reply: z.string().nullable(), discussion: z.unknown().optional(), attachment: z.unknown().optional(),
     chart_drawings: z.unknown().optional(), text: z.string().nullable().optional(), discussion_only: z.literal(true).optional() })).optional(),
   history_projection: z.literal(1).optional(), history_recall: z.unknown().optional(),
   clarifications: z.array(z.object({ clarification_ref: z.uuid(), clarification_json: z.string() })).optional() });
@@ -938,7 +938,8 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
     const recent = context.history_projection === 1 && history.length
       ? new Map(get_recent_history(db, session, active, () => true, history.map(turn => turn.input_ref)).turns.map(turn => [turn.input_ref, turn]))
       : undefined;
-    for (const { input_ref, reply, discussion, chart_drawings, text, discussion_only } of history) {
+    for (const { input_ref, reply, discussion, chart_drawings, text, discussion_only, attachment } of history) {
+      if (!isDeepStrictEqual(attachment, recent?.get(input_ref)?.attachment)) return false;
       if (recent) {
         const current = recent.get(input_ref);
         if (!current || discussion_only !== current.discussion_only || (text !== current.text && !(discussion_only && text === null))
@@ -1156,10 +1157,10 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     .all(active, scope).map(({ current_targets, ...row }) => is_readable_session_reply_current(db, z.uuid().parse(row.clarification_ref), reader)
       ? row : { ...row, clarification_json: current_targets });
   const recent = get_recent_history(db, session, active, ref => is_readable_session_reply_current(db, ref, reader, { require_request: true }));
-  const history = recent.turns.map(({ input_ref, seq, received_at_ms, text, reply, discussion, discussion_only }) => {
+  const history = recent.turns.map(({ input_ref, seq, received_at_ms, text, reply, discussion, discussion_only, attachment }) => {
     const drawings = reply !== null ? get_original_chart_reply_drawings(db, reader, input_ref) : undefined;
     return { input_ref, seq, received_at_ms, text: discussion_only ? null : text, reply, ...(discussion && { discussion }),
-      ...(discussion_only && { discussion_only }), ...(drawings?.length && { chart_drawings: drawings }) };
+      ...(discussion_only && { discussion_only }), ...(attachment && { attachment }), ...(drawings?.length && { chart_drawings: drawings }) };
   });
   // Binding-scoped history stays available through the explicit read tool, where a revoked citation has its own receipt.
   const recall_reader = create_history_reader(db, session, create_session_context_reader(db, session, { memory_statuses: new Map(), recall_only: true }));

@@ -33,6 +33,7 @@ const when_to_use = {
   read_market_studies: "Follow up on a previous study. Match the selected range and instrument, then use completed samples only.",
   read_study_analysis: "Find the saved Desktop Python run, then read its exact result pages and candle provenance.",
   search_context: "Trace a past claim by literal phrase and verify its source revision before comparing it with new evidence.",
+  read_attachment: "Use the attachment input_ref and start_line to verify a quote. Continue at next_line.",
   list_episodes: "Locate an earlier TradingEpisode and its pinned SystemVersion before reviewing the decision.",
   get_episode: "Inspect the evidence for one identified TradingEpisode under its original rules.",
   read_recap: "Review ended TradingEpisodes. Omit episode_refs for the latest ended one.",
