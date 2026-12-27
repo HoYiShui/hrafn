@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { step_operations } from "../agent/loop.js";
 import { analysis_operations } from "../research/analysis-store.js";
-import { study_operations } from "../research/tasks.js";
+import { study_access_operations, study_operations } from "../research/tasks.js";
+import { can_delegate_study } from "../context/personal.js";
 import { personal_memory_operations } from "../context/personal-memory.js";
 import { session_dialogue_operations } from "../context/session-dialogue.js";
 import { list_chart_fills } from "../context/chart-fills.js";
@@ -44,6 +45,7 @@ export const database_operations = {
   ...session_dialogue_operations,
   ...personal_memory_operations,
   ...study_operations,
+  ...study_access_operations(can_delegate_study),
   ...analysis_operations,
   list_chart_fills,
   list_session_plans,
