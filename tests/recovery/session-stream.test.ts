@@ -1101,13 +1101,38 @@ test("Study analysis binds Session replies, survives Core interruption and fence
     assert.deepEqual(await (await history(final.run_ref)).json(), result);
     assert.equal((await post({ ...updated, run_ref: revoke_ref, expected_run_ref: updated.run_ref })).status, 200);
   }
-  const revoked = await next(cursor++);
+  const superseded = await next(cursor++);
   assert.partialDeepStrictEqual(await (await read()).json(), { analysis: { run_ref: revoke_ref, result: null } });
+  const lookup_id = randomUUID();
+  const lookup = await app.api(`/v1/messages?scope=${session.scope}`, { method: "POST", id: lookup_id, body: { text: "选区研究结果？" } });
+  assert.equal(lookup.status, 201);
+  const { event_ref: lookup_ref } = z.object({ event_ref: z.uuid() }).parse(await lookup.json());
+  const lookup_model = await next(cursor++);
+  const lookup_request = JSON.parse(requests[cursor - 1]!.request);
+  assert.match(lookup_request.system, /original_request quotes the user's aim/);
+  assert.match(lookup_request.tools.find((tool: { name: string }) => tool.name === "read_market_studies").description,
+    /Core supplies the options, status and findings/);
+  begin(lookup_model);
+  lookup_model.end(message_start() + block_start(0, { type: "tool_use", id: "lookup", name: "read_market_studies", input: {} })
+    + block_delta(0, { type: "input_json_delta", partial_json: JSON.stringify({ task_ref }) }) + block_stop(0) + stop("tool_use"));
+  const stale_answer = await next(cursor++);
+  const stale_request = requests[cursor - 1]!.request;
+  const [lookup_result] = JSON.parse(stale_request).messages.at(-1).content;
+  assert.equal(lookup_result.tool_use_id, "lookup");
+  assert.partialDeepStrictEqual(JSON.parse(lookup_result.content), { studies: [{ task_ref, revision: 2, status: "completed",
+    original_request: "研究这段走势", summary: fixture.study.summary }] });
+  assert.ok(is_model_session_context_current(db, session_ref, lookup_ref, stale_request));
   const revised = await app.api(path.replace(/\/analysis$/, ""), { method: "POST",
     body: { action: "update", expected_revision: 2, lookback_days: 22 } });
   assert.equal(revised.status, 200);
   assert.partialDeepStrictEqual(await revised.json(), { study: { revision: 3 } });
-  answer(revoked, "```python\n" + code + "```");
+  assert.ok(!is_model_session_context_current(db, session_ref, lookup_ref, stale_request));
+  answer(stale_answer, "过期的研究结果");
+  answer(superseded, "```python\n" + code + "```");
+  const lookup_url = `/v1/results/${lookup_id}?scope=${session.scope}&progress=1`;
+  const withheld = await wait_for_snapshot(async () => reply.parse(await (await app.api(lookup_url)).json()), s => s.state !== "pending");
+  assert.equal(withheld.state, "failed");
+  assert.notEqual(withheld.text, "过期的研究结果");
   await wait_for_for_tests(() => status() === "cancelled");
   assert.partialDeepStrictEqual(await (await history(revoke_ref)).json(), { analysis: { status: "cancelled", code: null, result: null } });
   assert.deepEqual(await (await history(final.run_ref)).json(), result);
