@@ -49,6 +49,8 @@ const server = createServer(async (req, res) => {
       signal: AbortSignal.timeout(3000),
     });
     const page = await response.json();
+    // Exercise the existing approved-order view against a legacy Core response.
+    delete page.order_item_reviews;
     if (response.ok && scope === 'account-withdrawn') {
       // Keep the session readable while withholding the review's execution evidence.
       page.order_reviews = [];

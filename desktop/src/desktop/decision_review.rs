@@ -4,13 +4,14 @@ use super::{
 };
 use crate::api::{
     CandlePage, DialogueSource,
-    decision_review::{Entry, OrderRefs, Query, Snapshot},
+    decision_review::{Entry, ItemRefs, OrderRefs, Query, Snapshot},
 };
 use ely_core::primitives::FocusScope;
 use gpui::prelude::FluentBuilder;
 use jiff::Timestamp;
 use std::time::{Duration, Instant};
 
+mod items;
 mod orders;
 
 const REVIEW_ACCESS_INTERVAL: Duration = Duration::from_secs(2);
@@ -104,7 +105,24 @@ pub(super) struct Review {
 enum Pane {
     #[default]
     Timeline,
-    Orders(Option<OrderRefs>),
+    Orders(OrderPane),
+}
+
+#[derive(Clone, Copy)]
+enum OrderPane {
+    Groups(Option<(Uuid, Uuid)>),
+    Item(ItemRefs),
+    Legacy(Option<OrderRefs>),
+}
+
+impl OrderPane {
+    fn back(self) -> Option<Self> {
+        match self {
+            Self::Groups(_) => None,
+            Self::Item(refs) => Some(Self::Groups(Some(refs.group_key()))),
+            Self::Legacy(_) => Some(Self::Groups(None)),
+        }
+    }
 }
 
 enum State {
@@ -339,6 +357,13 @@ impl Desktop {
         cx.notify();
     }
 
+    fn select_order_pane(&mut self, pane: OrderPane, cx: &mut Context<Self>) {
+        if let Some(review) = self.decision_review.as_mut() {
+            review.pane = Pane::Orders(pane);
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_decision_review(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let review = self.decision_review.as_mut()?;
         if !review.current(&self.sessions[self.current]) {
@@ -348,6 +373,12 @@ impl Desktop {
         let p = Palette::get(cx);
         let query = review.query;
         let masked = review.masked;
+        let back_to_orders = match (&review.state, review.pane) {
+            (State::Timeline(page), Pane::Orders(pane)) if page.order_item_reviews.is_some() => {
+                pane.back()
+            }
+            _ => None,
+        };
         let header = row()
             .flex_shrink_0()
             .min_h(px(56.))
@@ -370,6 +401,15 @@ impl Desktop {
                     )),
             )
             .child(div().flex_1())
+            .when_some(back_to_orders, |bar, pane| {
+                bar.child(
+                    button(p, "review-item-back", false)
+                        .child("返回订单对照")
+                        .on_click(
+                            cx.listener(move |app, _, _, cx| app.select_order_pane(pane, cx)),
+                        ),
+                )
+            })
             .when(
                 masked || matches!(review.state, State::Timeline(_) | State::Failed),
                 |bar| {
@@ -412,15 +452,25 @@ impl Desktop {
             body = body.child(
                 row().px(px(24.)).py(px(8.)).child(
                     button(p, "review-back", false)
-                        .child("返回时间线")
+                        .child(if matches!(review.pane, Pane::Orders(OrderPane::Item(_))) {
+                            "返回订单详情"
+                        } else {
+                            "返回时间线"
+                        })
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.load_review(query, masked, Target::Timeline, cx)
                         })),
                 ),
             );
         }
+        let content_kind = match review.pane {
+            Pane::Timeline => "timeline".to_owned(),
+            Pane::Orders(OrderPane::Groups(_)) => "orders".to_owned(),
+            Pane::Orders(OrderPane::Item(refs)) => refs.item_ref.to_string(),
+            Pane::Orders(OrderPane::Legacy(_)) => "legacy".to_owned(),
+        };
         let content = div()
-            .id(format!("review-content-{}", review.request))
+            .id(format!("review-content-{}-{content_kind}", review.request))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -498,54 +548,47 @@ impl Desktop {
                             }))
                     }));
                 let ordering = matches!(review.pane, Pane::Orders(_));
-                let content =
-                    content
-                        .child(filters)
-                        .when(page.order_reviews.is_some() || ordering, |d| {
-                            d.child(
-                                row().gap(px(8.)).flex_wrap().pb(px(12.)).children(
-                                    [
-                                        (
-                                            "review-pane-timeline",
-                                            "时间线",
-                                            Pane::Timeline,
-                                            !ordering,
-                                        ),
-                                        (
-                                            "review-pane-orders",
-                                            "订单对照",
-                                            Pane::Orders(None),
-                                            ordering,
-                                        ),
-                                    ]
-                                    .map(
-                                        |(id, label, pane, selected)| {
-                                            button(p, id, selected).child(label).on_click(
-                                                cx.listener(move |app, _, _, cx| {
-                                                    if selected {
-                                                        return;
-                                                    }
-                                                    if let Some(review) =
-                                                        app.decision_review.as_mut()
-                                                    {
-                                                        review.pane = pane;
-                                                    }
-                                                    app.load_review(
-                                                        query,
-                                                        masked,
-                                                        Target::Timeline,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                        },
+                let content = content.child(filters).when(
+                    page.order_item_reviews.is_some() || page.order_reviews.is_some() || ordering,
+                    |d| {
+                        d.child(
+                            row().gap(px(8.)).flex_wrap().pb(px(12.)).children(
+                                [
+                                    ("review-pane-timeline", "时间线", Pane::Timeline, !ordering),
+                                    (
+                                        "review-pane-orders",
+                                        "订单对照",
+                                        Pane::Orders(OrderPane::Groups(None)),
+                                        ordering,
                                     ),
+                                ]
+                                .map(
+                                    |(id, label, pane, selected)| {
+                                        button(p, id, selected).child(label).on_click(cx.listener(
+                                            move |app, _, _, cx| {
+                                                if selected {
+                                                    return;
+                                                }
+                                                if let Some(review) = app.decision_review.as_mut() {
+                                                    review.pane = pane;
+                                                }
+                                                app.load_review(
+                                                    query,
+                                                    masked,
+                                                    Target::Timeline,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                    },
                                 ),
-                            )
-                        });
+                            ),
+                        )
+                    },
+                );
                 body.child(match review.pane {
-                    Pane::Orders(selected) => {
-                        content.child(orders::render_orders(page, query, selected, cx))
+                    Pane::Orders(pane) => {
+                        content.child(items::render_orders(page, query, masked, pane, cx))
                     }
                     Pane::Timeline => content
                         .when(page.timeline.is_empty(), |d| {
@@ -564,9 +607,13 @@ impl Desktop {
         Some(
             div()
                 .size_full()
-                .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
-                        app.close_review(window, cx);
+                        if let Some(pane) = back_to_orders {
+                            app.select_order_pane(pane, cx);
+                        } else {
+                            app.close_review(window, cx);
+                        }
                         cx.stop_propagation();
                     }
                 }))

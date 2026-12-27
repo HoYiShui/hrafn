@@ -2,6 +2,9 @@ use super::{Client, StatusCode, Uuid, read_json};
 use serde::Deserialize;
 use std::collections::HashMap;
 
+mod items;
+pub(crate) use items::{ItemRefs, OrderItemReview};
+
 #[derive(Clone, Copy)]
 pub(crate) struct Query {
     pub cutoff: i64,
@@ -15,6 +18,7 @@ pub(crate) struct Snapshot {
     pub episodes: Vec<Episode>,
     pub timeline: Vec<Entry>,
     pub order_reviews: Option<Vec<OrderReview>>,
+    pub order_item_reviews: Option<Vec<OrderItemReview>>,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -58,6 +62,7 @@ pub(crate) struct OrderPlan {
     pub position_effect: String,
     pub account_impact: String,
     pub decision_plan: Option<DecisionPlan>,
+    pub system_version_ref: Option<Uuid>,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -79,6 +84,8 @@ pub(crate) struct ApprovalEvidence {
 
 #[derive(Deserialize, PartialEq, Eq)]
 pub(crate) struct PositionBasis {
+    pub record_ref: Option<Uuid>,
+    pub revision: Option<u64>,
     pub observed_at_ms: i64,
     pub known_at_ms: i64,
     pub positions: Vec<Position>,
@@ -92,8 +99,8 @@ pub(crate) struct Position {
 
 #[derive(Deserialize, PartialEq, Eq)]
 pub(crate) struct Execution {
-    refs: ExecutionRefs,
-    episode_ref: Option<Uuid>,
+    pub refs: ExecutionRefs,
+    pub episode_ref: Option<Uuid>,
     pub at_ms: i64,
     pub known_at_ms: i64,
     pub price: String,
@@ -103,8 +110,11 @@ pub(crate) struct Execution {
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
-struct ExecutionRefs {
-    fill_ref: Uuid,
+pub(crate) struct ExecutionRefs {
+    pub fill_ref: Uuid,
+    pub attempt_ref: Option<Uuid>,
+    pub order_ref: Option<Uuid>,
+    pub attribution_record_ref: Option<Uuid>,
     #[serde(flatten)]
     order: OrderRefs,
 }
@@ -156,6 +166,7 @@ pub(crate) struct References {
     pub event_ref: Option<Uuid>,
     pub item_ref: Option<Uuid>,
     pub view_ref: Option<Uuid>,
+    pub source_event_ref: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -192,16 +203,23 @@ impl Snapshot {
                 .iter()
                 .flatten()
                 .all(|order| order.matches(session, query))
+            && self
+                .order_item_reviews
+                .iter()
+                .flatten()
+                .all(|item| item.matches(query))
     }
 
     fn normalize_orders(&mut self) -> bool {
-        let Some(orders) = self.order_reviews.as_mut() else {
-            return true;
-        };
-        orders
-            .iter_mut()
-            .all(|order| retain_distinct(&mut order.executions, |fill| fill.refs.fill_ref))
-            && retain_distinct(orders, |order| order.refs)
+        self.order_reviews.as_mut().is_none_or(|orders| {
+            orders
+                .iter_mut()
+                .all(|order| retain_distinct(&mut order.executions, |fill| fill.refs.fill_ref))
+                && retain_distinct(orders, |order| order.refs)
+        }) && self.order_item_reviews.as_mut().is_none_or(|items| {
+            items.iter_mut().all(OrderItemReview::normalize)
+                && retain_distinct(items, |item| item.refs.item_key())
+        })
     }
 }
 
