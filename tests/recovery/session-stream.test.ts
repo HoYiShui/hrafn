@@ -1334,7 +1334,8 @@ test("Personal controls live public studies across two Sessions, Core restart an
   assert.ok(notice);
   assert.equal((await post({ action: "update", expected_revision: 4, lookback_days: 14 })).status, 200);
   const revoked = await get_gate(6);
-  await restart();
+  if (desktop) await desktop.during_restart(() => restart());
+  else await restart();
   const resumed = await get_gate(7);
   assert.deepEqual(resumed.request, revoked.request);
   const historic = notices.parse(await read(today)).notices.find(n => n.id === notice.id);

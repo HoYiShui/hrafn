@@ -29,6 +29,11 @@ export async function start_study_desktop_replay(t: TestContext, output: string,
   const query = new URLSearchParams(binding);
   const receipts: Receipt[] = [];
   const errors: unknown[] = [];
+  let restarting = false;
+  async function during_restart(restart: () => Promise<unknown>) {
+    restarting = true;
+    try { await restart(); } finally { restarting = false; }
+  }
   let hold_next = false;
   let release_read: (() => void) | undefined;
   const proxy = createServer(async (req, res) => {
@@ -59,7 +64,11 @@ export async function start_study_desktop_replay(t: TestContext, output: string,
       }
       res.writeHead(response.status, { "Content-Type": "application/json" }).end(data);
     } catch (error) {
-      errors.push(error);
+      const cause = error instanceof TypeError && error.cause;
+      const code = cause && typeof cause === "object" && "code" in cause ? cause.code : undefined;
+      if (restarting && req.method === "GET" && (code === "ECONNREFUSED" || code === "ECONNRESET" || code === "UND_ERR_SOCKET")) {
+        receipts.push({ method: "GET", path: req.url!, status: 502 });
+      } else errors.push(error);
       res.writeHead(502).end();
     }
   });
@@ -126,5 +135,5 @@ export async function start_study_desktop_replay(t: TestContext, output: string,
     await writeFile(join(root, "frames.json"), JSON.stringify(frames, null, 2));
   }
   const writes = () => receipts.filter(request => request.method === "POST");
-  return { inspect, until, hold_read, finish, writes };
+  return { inspect, until, hold_read, finish, writes, during_restart };
 }
