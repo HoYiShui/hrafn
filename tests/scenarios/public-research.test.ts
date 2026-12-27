@@ -181,7 +181,7 @@ test("Session Agent verifies live BEA publication, revision and paged evidence",
     const web_search = tools!.content.matches.find((match: { name: string }) => match.name === "web_search");
     assert.ok(web_search?.input_schema.properties.source.enum.includes("bea"));
     const [method] = methods!.content.matches.find((match: { name: string }) => match.name === "load_skill").skills;
-    assert.equal(method.version, 4);
+    assert.equal(method.version, 5);
     const known_at_ms = Date.UTC(2026, 10, 26, 15);
     discovered.send([tool("method", "load_skill", { skill: method.skill, version: method.version }),
       tool("search-pce", "web_search", { source: "bea", query: "pce october 2026", known_at_ms }),
@@ -429,9 +429,9 @@ async function read_coinbase_for_tests(t: import("node:test").TestContext, fixtu
   const [method_tool] = methods!.content.matches;
   assert.equal(method_tool.name, "load_skill");
   assert.equal(method_tool.skills[0].skill, "event_analysis");
-  assert.equal(method_tool.skills[0].version, 4);
+  assert.equal(method_tool.skills[0].version, 5);
   const known_at_ms = Date.UTC(2020, 0, 1);
-  discovered.send([tool("method", "load_skill", { skill: "event_analysis", version: 4 }),
+  discovered.send([tool("method", "load_skill", { skill: "event_analysis", version: 5 }),
     tool("search", "web_search", { source: "coinbase", known_at_ms, ...(fixture_body && { query: "funding" }) })]);
   await wait_for_for_tests(() => llm.requests.length > 2, 12_000);
   const found = await llm.next(2);

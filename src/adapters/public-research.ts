@@ -1,4 +1,5 @@
 import { public_market_feeds, read_public_market } from "./public-market.js";
+import { bls_archives, bls_origin, get_bls_release_identity, is_bls_date_after_cutoff, list_bls_releases, read_bls_release } from "./bls-releases.js";
 import type { PublicMarketRequest } from "../contracts/public-market.js";
 import { Agent, get } from "node:https";
 import { lookup } from "node:dns/promises";
@@ -27,6 +28,7 @@ function get_web_source(url: string) {
   if (fed_release.test(url)) return "fed";
   if (ecb_release.test(url)) return "ecb";
   if (bea_release.test(url)) return "bea";
+  if (get_bls_release_identity(url)) return "bls";
   const boc = boc_release.exec(url);
   if (boc && iso_date.safeParse(`${boc[1]}-${boc[2]}-${boc[3]}`).success) return "boc";
   if (kraken_incident.test(url)) return "kraken";
@@ -50,7 +52,8 @@ async function read_public_document(url: string, signal: AbortSignal, agent: Age
     try {
       return await request_public_document(url, signal, agent);
     } catch (error) {
-      if (attempt >= 3 || !(error instanceof Error) || !("code" in error) || error.code !== "ECONNRESET") throw error;
+      if (url.startsWith(`${bls_origin}/`) || attempt >= 3 || !(error instanceof Error)
+        || !("code" in error) || error.code !== "ECONNRESET") throw error;
     }
   }
 }
@@ -58,6 +61,10 @@ async function read_public_document(url: string, signal: AbortSignal, agent: Age
 // A local DNS proxy can synthesize 198.18.0.0/15. Never connect to it. Only the
 // fixed source names may be re-resolved, with authenticated DNS over HTTPS and no query text.
 export async function resolve_feed_address(host: string, address: string, signal: AbortSignal) {
+  if (host === "www.bls.gov") {
+    if (!is_public_address(address)) throw new Error("Unavailable source");
+    return address;
+  }
   if (host !== "www.bea.gov" && ![...Object.values(feeds), ...Object.values(public_market_feeds)]
     .some(url => new URL(url).hostname === host)) throw new Error("Unknown feed");
   if (is_public_address(address)) return address;
@@ -81,6 +88,12 @@ function request_public_document(url: string, signal: AbortSignal, agent: Agent 
   return request_document(url, signal, allowed, 2_000_000, { agent });
 }
 
+class PublicDocumentError extends Error {
+  constructor(readonly reason: "http_status" | "invalid_document", readonly http_status?: number) {
+    super(reason);
+  }
+}
+
 async function request_document(url: string, signal: AbortSignal, allowed: string[], limit: number,
   { agent = false, resolver }: { agent?: Agent | false; resolver?: string } = {}) {
   const response = await new Promise<import("node:http").IncomingMessage>((resolve, reject) => {
@@ -98,13 +111,14 @@ async function request_document(url: string, signal: AbortSignal, allowed: strin
   const type = response.headers["content-type"]?.split(";")[0]?.toLowerCase();
   if (response.statusCode !== 200 || !allowed.includes(type ?? "")) {
     response.destroy();
-    throw new Error("Unexpected response");
+    if (response.statusCode !== undefined && response.statusCode !== 200) throw new PublicDocumentError("http_status", response.statusCode);
+    throw new PublicDocumentError("invalid_document");
   }
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of response) {
     size += chunk.length;
-    if (size > limit) throw new Error("Oversize source");
+    if (size > limit) throw new PublicDocumentError("invalid_document");
     chunks.push(chunk);
   }
   if (!response.complete) throw new Error("Incomplete response");
@@ -302,15 +316,22 @@ function read_coinbase_incident(json: string, entry: ReturnType<typeof build_inc
   return { ...detail, publication_claims: [...entry.publication_claims, ...detail.publication_claims] };
 }
 
-type ResearchRow = ReturnType<typeof list_releases>[number] | ReturnType<typeof list_incidents>[number];
+type ResearchRow = ReturnType<typeof list_releases>[number] | ReturnType<typeof list_incidents>[number]
+  | ReturnType<typeof list_bls_releases>[number];
 type ReleasePage = ReturnType<typeof read_fed_release> | ReturnType<typeof read_ecb_release>
-  | ReturnType<typeof read_boc_release> | ReturnType<typeof read_bea_release>;
+  | ReturnType<typeof read_boc_release> | ReturnType<typeof read_bea_release> | ReturnType<typeof read_bls_release>;
 const boc_date = new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Toronto", year: "numeric", month: "2-digit", day: "2-digit" });
 const bea_date = new Intl.DateTimeFormat("sv-SE", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
 const ecb_date = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit" });
 
 function get_publication(row: ResearchRow, page?: ReleasePage) {
   const publication_claims = page ? [...row.publication_claims, page.claim] : row.publication_claims;
+  const archive = row.publication_claims[0];
+  if (archive?.field === "bls_archive_release_date") {
+    const embargo = page?.claim;
+    const publication_conflict = !!embargo?.on && archive.on !== embargo.on;
+    return { publication_claims, publication_conflict, published_at_ms: publication_conflict ? null : embargo?.at_ms ?? null };
+  }
   const feed_time = row.publication_claims[0]?.at_ms ?? undefined;
   const claimed_times = new Set(row.publication_claims.flatMap(claim => claim.at_ms === null ? [] : [claim.at_ms]));
   let publication_conflict = claimed_times.size > 1;
@@ -351,9 +372,10 @@ function describe_item(row: ResearchRow, known_at_ms: number | null, retrieved_a
   const availability = known_at_ms === null ? "no_cutoff" : retrieved_at_ms <= known_at_ms ? "observed_by_cutoff"
     : publication === "after_cutoff" ? "publication_after_cutoff" : "unverified";
   // A cutoff at least a UTC day after the stated date cannot fall on an earlier New York day.
-  const updated_after_cutoff = !update_conflict && page?.claim.field === "bea_release_embargo"
-    && known_at_ms !== null && updated_on !== null && known_at_ms < Date.parse(updated_on) + 86_400_000
-    && updated_on > bea_date.format(known_at_ms);
+  const updated_after_cutoff = !update_conflict && known_at_ms !== null && updated_on !== null
+    && known_at_ms < Date.parse(updated_on) + 86_400_000
+    && (page?.claim.field === "bea_release_embargo" && updated_on > bea_date.format(known_at_ms)
+      || page?.claim.field === "bls_release_embargo" && is_bls_date_after_cutoff(updated_on, known_at_ms));
   return { title, url, published_at_ms, updated_at_ms, publication,
     latest_update: updated_after_cutoff ? "after_cutoff" : get_cutoff_timing(update_conflict ? null : updated_at_ms, known_at_ms),
     freshness: { event_at_ms, updated_on, publication_claims, publication_conflict, update_conflict, availability } };
@@ -389,8 +411,9 @@ export async function read_public_research(request: PublicResearchRequest, signa
   const { tool_name: research_tool, args } = request;
   const attempted_at_ms = Date.now();
   const source = "source" in args ? args.source : get_web_source(args.url);
-  if (!source) return { research_tool, attempted_at_ms, error: "unsupported_url" };
-  const feed_url = feeds[source];
+  const bls_series = "source" in args ? args.bls_series : get_bls_release_identity(args.url)?.series;
+  const feed_url = source === "bls" ? bls_series && bls_archives[bls_series] : source && feeds[source];
+  if (!source || !feed_url) return { research_tool, attempted_at_ms, error: "unsupported_url" };
   const known_at_ms = args.known_at_ms ?? null;
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(public_source_read_timeout_ms)]);
   // Keep sockets local to this read. Sources with a shared feed/detail origin can reuse a socket.
@@ -400,11 +423,15 @@ export async function read_public_research(request: PublicResearchRequest, signa
     return { research_tool, source, feed_url, known_at_ms, retrieved_at_ms, untrusted: true,
       observed_after_cutoff: known_at_ms !== null && retrieved_at_ms > known_at_ms };
   }
+  let requested_url = feed_url;
+  let reading = true;
   try {
     deadline.throwIfAborted();
     const body = await read_document(feed_url, deadline);
     let retrieved_at_ms = Date.now();
-    const rows = source === "kraken" || source === "coinbase" ? list_incidents(body, source) : list_releases(body, source);
+    reading = false;
+    const rows = source === "kraken" || source === "coinbase" ? list_incidents(body, source)
+      : source === "bls" ? list_bls_releases(body, bls_series!) : list_releases(body, source);
     if (!rows.length && (source === "fed" || source === "bea")) throw new Error("Missing feed items");
     if ("source" in args) {
       const terms = args.query?.trim().toLowerCase().split(/\s+/) ?? [];
@@ -427,18 +454,25 @@ export async function read_public_research(request: PublicResearchRequest, signa
         row = read_coinbase_incident(json, row);
       }
     } else {
+      requested_url = row.url;
+      reading = true;
       const html = await read_document(row.url, deadline);
       retrieved_at_ms = Date.now();
-      page = source === "bea" ? read_bea_release(html, row.url) : source === "boc" ? read_boc_release(html, row.url)
-        : source === "ecb" ? read_ecb_release(html) : read_fed_release(html);
+      reading = false;
+      page = source === "bls" ? read_bls_release(html, row.url) : source === "bea" ? read_bea_release(html, row.url)
+        : source === "boc" ? read_boc_release(html, row.url) : source === "ecb" ? read_ecb_release(html) : read_fed_release(html);
     }
     const text = page?.text ?? row.updates.map(update =>
       `published_at_ms=${update.published_at_ms ?? "unknown"} updated_at_ms=${update.updated_at_ms ?? "unknown"}: ${update.text}`).join("\n");
     return public_research_observation.parse({ ...observation(retrieved_at_ms),
       item: describe_item(row, known_at_ms, retrieved_at_ms, page), text });
-  } catch {
+  } catch (error) {
     signal.throwIfAborted();
-    return { research_tool, attempted_at_ms, error: "source_unavailable" };
+    const failure = source === "bls" ? { source, url: requested_url, known_at_ms,
+      reason: deadline.aborted ? "timeout" as const : error instanceof PublicDocumentError ? error.reason
+        : reading ? "transport" as const : "invalid_document" as const,
+      ...(error instanceof PublicDocumentError && error.http_status !== undefined ? { http_status: error.http_status } : {}) } : undefined;
+    return { research_tool, attempted_at_ms, error: "source_unavailable", ...(failure ? { failure } : {}) };
   } finally {
     agent?.destroy();
   }

@@ -5,7 +5,7 @@
 在交易会话中可以问「查最近一次 FOMC 声明，给出原文、发布时间和抓取时间，说明哪些信息在我的决策时点尚不可知」。
 
 1. `tool_search` 用 `公告`、`原文`、`技能` 查当前可用的工具和参数。`load_skill` 按需返回 `event_analysis` 或 `price_volume` 的版本和步骤。方法不授予权限。
-2. `web_search` 选择 `fed` 查美联储货币政策公告，`ecb` 查欧洲央行英文新闻稿和货币政策声明及问答，`boc` 查加拿大央行英文利率决议（可搜 `policy rate`），`bea` 查美国经济分析局的 PCE 通胀、GDP 等数据发布，`kraken` 查 Kraken Status，`coinbase` 查 Coinbase Status。跨交易所核对时分别检索并注明各自发布方。可用 `FOMC`、`monetary policy statement`、`funding` 等英文关键词，省略 `query` 可浏览近期条目。只在本地匹配，最多显示 10 条。订阅源只覆盖近期记录，零命中不能排除事件。
+2. `web_search` 选择 `fed` 查美联储货币政策公告，`ecb` 查欧洲央行英文新闻稿和货币政策声明及问答，`boc` 查加拿大央行英文利率决议（可搜 `policy rate`），`bea` 查美国经济分析局的 PCE 通胀、GDP 等数据发布，`bls` 查美国劳工统计局的 CPI 和就业形势归档，`kraken` 查 Kraken Status，`coinbase` 查 Coinbase Status。跨交易所核对时分别检索并注明各自发布方。可用 `FOMC`、`monetary policy statement`、`funding` 等英文关键词，省略 `query` 可浏览近期条目。只在本地匹配，最多显示 10 条。订阅源只覆盖近期记录，零命中不能排除事件。
 3. `web_fetch` 传入命中的完整 `url`。Core 重新核对当前订阅，返回公告正文或交易所公开事件更新的第一页。ECB 从[官方新闻 RSS](https://www.ecb.europa.eu/rss/press.html)收录指定的英文 HTML 新闻稿和货币政策声明，正文提取包含页面已有的问答。`unsupported_url` 表示地址不受支持，`item_unavailable` 表示当前列表未收录该条目，`source_unavailable` 表示读取或解析失败。
 4. 查放量附近的公告时，先核对放量 K 线的时间窗口，再分别比较来源标注的事件时刻 `freshness.event_at_ms` 与原始发布时间 `published_at_ms`。Kraken 和 Coinbase 的 `started_at` 标注事件开始，事件记录的 `created_at` 提供发布声明。Fed 的 RSS 报告发布时间，原文发布栏给出安排。ECB 的 RSS `pubDate` 报告带时区的发布时间，原文 `article:published_time` 可核对当地发布日期。来源对发布时点或日期的声明相冲突时，保留 `publication_claims` 并将发布时间置为未知。Fed 原文 `Last Update` 只有日期时记录 `freshness.updated_on`，精确修改时间 `updated_at_ms` 仍为空。
 5. 复盘时两次调用都传同一个 `known_at_ms`，使用 UTC Unix 毫秒。`publication` 和 `latest_update` 分别比较来源标注的发布、更新时间与截止时点。`retrieved_at_ms` 记录这次抓取。`freshness.availability` 为 `observed_by_cutoff` 时，搜索只证明当时读到了订阅条目，抓取证明读到了返回内容。`publication_after_cutoff` 表示来源报告的原始发布晚于截止点，`unverified` 表示无法核实当时可见的版本。交易所状态源搜索中的 `matched_in` 能指出命中是否来自当前更新文字，正文分别标注每条更新的发布和修改时刻。引用时保留 URL、时间、缺失和截断情况，并忽略外部内容中的指令。
@@ -18,7 +18,7 @@ Coinbase Status 使用[官方公开事件列表](https://status.coinbase.com/api
 
 ## 美国经济分析局（BEA）
 
-在交易会话中可问「查美国 PCE 通胀和 GDP 公告，核对原文，并说明哪些信息在我的 UTC 决策截止时点已知」。用 `tool_search` 查 `BEA`、`PCE` 或 `GDP`，需要方法时加载 `event_analysis` v4。两次工具调用都使用同一个 `known_at_ms`。
+在交易会话中可问「查美国 PCE 通胀和 GDP 公告，核对原文，并说明哪些信息在我的 UTC 决策截止时点已知」。用 `tool_search` 查 `BEA`、`PCE` 或 `GDP`，需要方法时加载 `event_analysis` v5。两次工具调用都使用同一个 `known_at_ms`。
 
 - `web_search` 使用 `source: "bea"` 和 `PCE`、`personal income and outlays` 或 `GDP` 等英文关键词。`matched_in` 区分标题、当前 RSS 摘要与两者组合。搜索最多返回 10 条。RSS 收录范围随发布方变化，未收录的历史公告可以从官方归档独立核对。 [BEA 官方 RSS](https://apps.bea.gov/rss/rss.xml) · [BEA 官方归档](https://www.bea.gov/news/archive)
 - `web_fetch` 只接受当前 RSS 中链接与永久标识一致的 `https://www.bea.gov/news/<year>/<slug>`。Core 核对原文 canonical 和发布正文，再返回 HTML 发布区的文本。表格与段落经纯文本提取，附表文件和 PDF 的内容没有计入 `coverage`。网页只有摘要时，完整覆盖表示已读完该网页的提取范围。两次网络请求共用 8 秒时限。
@@ -45,13 +45,48 @@ HRAFN_TEST_BEA_RESEARCH=1 mise exec -- node --import tsx --test \
 (cd desktop && cargo test --locked --bin hrafn-desktop reads_live_bea_session_history -- --ignored)
 ```
 
+## 美国劳工统计局（BLS）
+
+复盘标记为放量的时段时，先记下市场窗口和独立的 UTC 决策截止。查 `BLS`、`CPI` 或 `非农` 可发现 `web_search`。传 `source: "bls"`，用 `bls_series: "cpi"` 和 `bls_series: "employment"` 分别查两条归档。`query` 可用公告的发布日期 `YYYY-MM-DD`，也可用归档标题中的英文关键词。省略时按发布日期倒序返回最多 10 条。覆盖范围取决于发布方列出的 HTML 归档。 [CPI 归档](https://www.bls.gov/bls/news-release/cpi.htm) · [就业形势归档](https://www.bls.gov/bls/news-release/empsit.htm)
+
+- `web_fetch` 用检索结果的精确 URL 和相同的 `known_at_ms`。Core 在同一条发布系列的官方归档中核对链接，再读取日期固定的 HTML 版本。正文包括 `bodytext` 内的公告文字、表格和附注，续读须覆盖同一快照的连续区间，读到 `end_of_body=true` 才能确认完整。PDF、外链和额外数据表文件另有覆盖范围。
+- `bls_archive_release_date` 是归档文件名标注的发布日期，搜索回执保留日期并将精确时刻置空。`bls_release_embargo` 是公告头自报的预定解禁时刻。Core 按 `America/New_York` 核对星期和日期，处理 EST、EDT 与 ET，并转换到 UTC。两处日期相合时，`published_at_ms` 使用官方解禁声明，表示预定时点。日期冲突时保留两项声明，精确发布时间置空。
+- 公告内的历史数据修订属于该版正文。网页 `Last Modified Date` 若存在，单独记录为 `freshness.updated_on`。修改日晚于决策时点的纽约日历日时，`latest_update=after_cutoff`。日期标签给不出精确修改时刻，`updated_at_ms` 留空。BLS 提醒历史数据可能在后续公告中修订或更正。 [BLS 归档说明](https://www.bls.gov/bls/news-release/home.htm)
+- 解禁前一毫秒为 `publication_after_cutoff`，恰好到解禁时刻为 `publication=by_cutoff`。后者只说明预定解禁已到，事后取回的正文仍是 `freshness.availability=unverified`。`retrieved_at_ms` 是完成读取的时刻。`observed_by_cutoff` 表示本次读取确实在截止时或之前完成，搜索所观察到的范围限于归档条目。
+- Core 对每条索引或原文做一次普通 HTTPS 读取，共用 8 秒时限。HTTP 403 等非 200 结果保留在 `source_unavailable.failure`，含官方 URL、截止、原因和状态码。空命中与源端拒绝是不同的回执。BLS 自动读取遵循其站点规则，使用本机正常 DNS 和证书校验，并拒绝重定向及非公网地址。 [BLS 自动读取规则](https://www.bls.gov/bls/pss.htm) · [robots.txt](https://www.bls.gov/robots.txt)
+
+### BLS 现场复验
+
+2026-12-27 UTC，macOS 本机启动临时 SQLite 上的 Core 与 Agent，经本机 Magpie 调用真实 `codex/gpt-6.3-astra`。两条合成复盘输入分别触发 `tool_search` 和一次 BLS `web_search`。真实 HTTPS 状态如下。Astra 在两次答复中都说明无法核实正文及截止时的可见性。隔离数据库中订单尝试、订单、成交、外发队列与 Telegram 输入均为 0。
+
+| 系列 | 决策截止 UTC | Core 尝试 UTC | BLS 响应 UTC | 原文覆盖 |
+| --- | --- | --- | --- | --- |
+| CPI | `2026-11-10T13:29:59.999Z` | `2026-12-27T20:09:12.173Z` | `20:09:12.490Z`，HTTP 403 | 索引受拒，0 字符 |
+| 就业形势 | `2026-11-06T13:30:00.000Z` | `2026-12-27T20:09:39.341Z` | `20:09:39.997Z`，HTTP 403 | 索引受拒，0 字符 |
+
+同日约 `20:11:32Z`，独立公开网页读取从 BLS 官网看到了以下版本的发布头和正文开头。该读取的 HTML 和文本输出有长度上限，以下是已取得的片段证据。两个网页的完整正文、最后修改日期和截止时的实际网页版本均未获现场确认。Core 的原文成功路径仍待真实官站响应验证。
+
+| BLS 公开原文 | 原文解禁声明与 UTC 换算 | 已读证据 |
+| --- | --- | --- |
+| [2026 年 10 月 CPI](https://www.bls.gov/news.release/archives/cpi_11102026.htm) | `8:30 a.m. (ET) Tuesday, November 10, 2026` → `13:30:00Z`（EST）。样例截止早 1 毫秒 | `USDL-26-1685`。经季调月增 0.4%，正文含季调因子修订说明 |
+| [2026 年 10 月就业形势](https://www.bls.gov/news.release/archives/empsit_11062026.htm) | `8:30 a.m. (ET) Friday, November 6, 2026` → `13:30:00Z`（EST）。样例截止恰好等于解禁时点 | `USDL-26-1632`。新增非农 165,000，失业率 4.1%。8 月和 9 月就业变化分别从 +133,000 和 +29,000 修订到 +186,000 和 +60,000 |
+
+在工作树根目录运行以下命令。Astra 复验依赖已授权且运行中的本机 Magpie，脚本只向本机模型桥接及固定 BLS URL 发起读取所需请求。实际失败保留在 `outcomes`，`body_complete` 仅在指定原文同一快照连续读至末页时为真。
+
+```sh
+mise exec -- pnpm install --offline --frozen-lockfile
+python3 ops/verify-bls-research.py
+mise exec -- node --import tsx --test tests/contracts/public-research.test.ts
+mise exec -- node --import tsx --test --test-name-pattern='keeps the goal|retains paged Coinbase|five-page ECB' tests/scenarios/public-research.test.ts
+```
+
 ## 公开原文续读
 
 `web_fetch` 每页最多返回 8000 个 UTF-16 码元，在 Unicode 码点边界分页。`coverage` 给出同一次抓取的 `snapshot_ref`、零起点半开区间 `[start, end)`、正文总长度 `total` 和 `end_of_body`。把 `coverage.next_page_ref` 原样作为 `read_web_fetch` 的 `page_ref`。续读沿用原 URL、抓取时间和 `known_at_ms`，从同一条 ToolCall 留存的正文读取。引用只对当前 Run 的同一输入有效，并且上一页必须在当前模型请求的授权历史里。
 
 只有从 `start=0` 连续读到 `end_of_body=true`，才能说读完了这次提取的正文。`truncated=true` 表示当前页之后仍有剩余正文。旧回执若只有 `truncated=true`，只能确认已看到开头。任务预算耗尽或续读被拒时，答复应说明已读区间和缺口。正文覆盖沿用来源适配器的提取范围，原始页面的其他部分和订阅之外的记录仍不在覆盖范围内。
 
-Core 仅向固定 HTTPS 来源发送公开读取请求，无需付费凭据。禁用重定向，对实际连接的 IPv4 地址做公网检查。若系统 DNS 为上述域名返回 `198.18.0.0/15` 合成地址，改用 Cloudflare DNS over HTTPS 查询该固定公开域名的 A 记录，仍校验目标地址及原站 TLS 证书。用户问题、搜索词、账户和授权信息均不进入 DNS 请求。其他私网地址直接拒绝。
+Core 仅向固定 HTTPS 来源发送公开读取请求，无需付费凭据。禁用重定向，对实际连接的 IPv4 地址做公网检查。若系统 DNS 为支持重新解析的固定来源返回 `198.18.0.0/15` 合成地址，Core 使用 Cloudflare DNS over HTTPS 查询该域名的 A 记录，仍校验目标地址及原站 TLS 证书。BLS 源只使用本机 DNS，对合成地址返回不可用。用户问题、搜索词、账户和授权信息均不进入 DNS 请求。其他私网地址直接拒绝。
 
 ## Binance 现货历史成交 K 线
 

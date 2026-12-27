@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { read_public_research, is_public_address, resolve_feed_address } from "../../src/adapters/public-research.js";
 import { build_session_model_tools, build_tool_search_display } from "../../src/agent/prompt/session-tools.js";
 import { get_session_tool_args_json } from "../../src/contracts/conversation.js";
-import { web_result } from "../../src/contracts/research.js";
+import { web_result, web_search_args } from "../../src/contracts/research.js";
+import { build_first_web_fetch_page } from "../../src/tool_runtime/public-research.js";
 import { search_research_tools } from "../../src/contracts/tool-search.js";
 import { load_research_skill } from "../../src/tool_runtime/research-skills.js";
 
@@ -507,4 +508,116 @@ test("BoC restricts discovery and fetch to matching current rate releases", asyn
   const broken = await read_public_research({ tool_name: "web_search", args: { source: "boc" } }, signal,
     async () => boc_xml.replace("</rdf:RDF>", ""));
   assert.ok("error" in broken && broken.error === "source_unavailable");
+});
+
+const bls_origin = "https://www.bls.gov";
+
+function build_bls_fixture(code: "cpi" | "empsit", title: string, release_date: string, header_date: string) {
+  const [year, month, day] = release_date.split("-");
+  const path = `/news.release/archives/${code}_${month}${day}${year}.htm`;
+  const feed = `${bls_origin}/bls/news-release/${code}.htm`;
+  const url = `${bls_origin}${path}`;
+  const index = `<html><head><title>${title} Archived News Releases : U.S. Bureau of Labor Statistics</title></head>
+    <body><a href="https://example.org${path}">External copy</a><a href="${path}">${header_date}</a>
+    <a href="${path.replace(".htm", ".pdf")}">PDF</a></body></html>`;
+  const article = `<html><head><title>${title} News Release - Archived edition</title></head><body>
+    <div id="bodytext" class="verdana md"><h1>${title} News Release</h1><p>Correction notice for this edition.</p><div class="normalnews"><figure><pre>
+    Transmission of material in this news release is embargoed until                 USDL-26-0123
+    8:30 a.m. (ET) ${header_date}
+    ${title.toUpperCase()} - OFFICIAL EDITION
+    </pre></figure><p>A previously reported number was revised.</p><p>${"Public release text. ".repeat(430)}</p>
+    <table><tr><td>Period</td><td>Prior</td><td>Revised</td></tr><tr><td>Sample</td><td>10</td><td>12</td></tr></table>
+    <p>Final methodology note &amp; end of release.</p></div></div>
+    <div>Last Modified Date: November 9, 2026</div><footer>Site navigation</footer></body></html>`;
+  return { feed, url, index, article };
+}
+
+test("BLS archive discovery and original text preserve publication, revision and retrieval separately", async t => {
+  const model_tools = JSON.stringify({ tools: build_session_model_tools("discussion", false) });
+  for (const query of ["BLS", "CPI", "非农", "美国劳工统计局"]) {
+    assert.deepEqual(search_research_tools(model_tools, { query }), { matches: ["web_search"] });
+  }
+  assert.equal(web_search_args.safeParse({ source: "bls" }).success, false);
+  assert.equal(web_search_args.safeParse({ source: "bea", bls_series: "cpi" }).success, false);
+  assert.equal(web_search_args.safeParse({ source: "bls", bls_series: "employment" }).success, true);
+  assert.match(load_research_skill("event_analysis").instructions, /Eastern embargo converted to UTC/);
+  const retrieved_at_ms = Date.UTC(2026, 11, 1);
+  t.mock.method(Date, "now", () => retrieved_at_ms);
+
+  for (const { series, release_day, fixture, published_at_ms } of [
+    { series: "cpi", release_day: "2026-08-12", published_at_ms: Date.UTC(2026, 7, 12, 12, 30),
+      fixture: build_bls_fixture("cpi", "Consumer Price Index", "2026-08-12", "Wednesday, August 12, 2026") },
+    { series: "employment", release_day: "2026-11-06", published_at_ms: Date.UTC(2026, 10, 6, 13, 30),
+      fixture: build_bls_fixture("empsit", "Employment Situation", "2026-11-06", "Friday, November 6, 2026") },
+  ] as const) {
+    const { feed, url, index, article } = fixture;
+    const requested: string[] = [];
+    const read = async (target: string) => {
+      requested.push(target);
+      assert.ok(target === url || target === feed);
+      return target === feed ? index : article;
+    };
+    const search = await read_public_research({ tool_name: "web_search",
+      args: { source: "bls", bls_series: series, query: release_day, known_at_ms: published_at_ms } }, signal, read);
+    assert.ok("items" in search && search.source === "bls");
+    assert.deepEqual(requested, [feed]);
+    assert.equal(search.items.length, 1);
+    assert.equal(search.items[0]?.url, url);
+    assert.equal(search.items[0]?.publication, "unknown");
+    const fetch = (cutoff: number) => read_public_research({ tool_name: "web_fetch", args: { url, known_at_ms: cutoff } }, signal, read);
+    const at = await fetch(published_at_ms);
+    assert.ok("text" in at && "item" in at && at.source === "bls");
+    assert.deepEqual(requested, [feed, feed, url]);
+    assert.equal(at.retrieved_at_ms, retrieved_at_ms);
+    assert.equal(at.item.published_at_ms, published_at_ms);
+    assert.equal(at.item.publication, "by_cutoff");
+    assert.equal(at.item.latest_update, "after_cutoff");
+    assert.equal(at.item.updated_at_ms, null);
+    assert.equal(at.item.freshness?.updated_on, "2026-11-09");
+    assert.equal(at.item.freshness?.availability, "unverified");
+    assert.deepEqual(at.item.freshness?.publication_claims, [
+      { field: "bls_archive_release_date", at_ms: null, on: release_day },
+      { field: "bls_release_embargo", at_ms: published_at_ms, on: release_day },
+    ]);
+    const prior = await fetch(published_at_ms - 1);
+    assert.ok("item" in prior && prior.item.freshness?.availability === "publication_after_cutoff");
+    const observed = await fetch(retrieved_at_ms);
+    assert.ok("item" in observed && observed.item.freshness?.availability === "observed_by_cutoff");
+    const same_local_day = await fetch(Date.UTC(2026, 10, 9, 5));
+    assert.ok("item" in same_local_day && same_local_day.item.latest_update === "unknown");
+    const previous_local_day = await fetch(Date.UTC(2026, 10, 9, 5) - 1);
+    assert.ok("item" in previous_local_day && previous_local_day.item.latest_update === "after_cutoff");
+    const { page, retained_tail } = build_first_web_fetch_page(at, "ac7bd612-679c-46d9-b749-c942950aba2d");
+    assert.equal(page.coverage.end, 8000);
+    assert.equal(page.text + retained_tail, at.text);
+    assert.match(at.text, /Correction notice for this edition/);
+    assert.match(at.text, /was revised/);
+    assert.match(retained_tail, /Sample\s*\|\s*10\s*\|\s*12/);
+    assert.ok(retained_tail.endsWith("Final methodology note & end of release."));
+    assert.doesNotMatch(at.text, /Site navigation|Last Modified Date/);
+  }
+});
+
+test("BLS rejects unlisted URLs and keeps release conflicts and document failures visible", async () => {
+  const { feed, url, index, article } = build_bls_fixture("empsit", "Employment Situation", "2026-11-06", "Friday, November 6, 2026");
+  const fetched: string[] = [];
+  const fetch = (target: string, detail: string) => read_public_research({ tool_name: "web_fetch", args: { url: target, known_at_ms } }, signal,
+    async request => { fetched.push(request); return request === feed ? index : detail; });
+  const unsupported = await fetch(url + "?format=html", article);
+  assert.ok("error" in unsupported && unsupported.error === "unsupported_url");
+  const missing = await fetch(url.replace("1106", "1107"), article);
+  assert.ok("error" in missing && missing.error === "item_unavailable");
+  assert.deepEqual(fetched, [feed]);
+  const conflict = await fetch(url, article.replace("Friday, November 6", "Thursday, November 5"));
+  assert.ok("item" in conflict && conflict.item.freshness?.publication_conflict);
+  assert.equal(conflict.item.published_at_ms, null);
+  const wrong_offset = await fetch(url, article.replace("(ET)", "(EDT)"));
+  assert.ok("item" in wrong_offset && wrong_offset.item.published_at_ms === null);
+  for (const invalid of [article.replace("</html>", ""), article.replace('id="bodytext"', 'id="other"')]) {
+    const failure = await fetch(url, invalid);
+    assert.ok("error" in failure && "failure" in failure && failure.error === "source_unavailable");
+    assert.deepEqual(failure.failure, { source: "bls", url, known_at_ms, reason: "invalid_document" });
+    assert.ok(web_result.safeParse(failure).success);
+  }
+  await assert.rejects(resolve_feed_address("www.bls.gov", "198.18.0.42", signal), /Unavailable source/);
 });
