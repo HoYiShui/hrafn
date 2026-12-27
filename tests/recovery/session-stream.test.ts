@@ -1287,7 +1287,8 @@ test("Personal controls live public studies across two Sessions, Core restart an
     let chart_ready = false;
     for (let attempt = 0; attempt < 4 && !chart_ready; attempt++) {
       const response = await app.api(chart_page);
-      chart_ready = response.ok && (await response.json()).status === "current";
+      chart_ready = response.ok && z.object({ status: z.literal("current"), instrument: z.literal("BTC"),
+        interval: z.literal("4h"), as_of_ms: z.literal(as_of_ms) }).safeParse(await response.json()).success;
     }
     assert.ok(chart_ready, "Core could not read the chart snapshot from Hyperliquid");
     const chart = await desktop.until(frame => frame.active_scope === a.scope && frame.history && !!frame.chart?.history_mark,
