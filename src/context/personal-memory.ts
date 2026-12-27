@@ -1,4 +1,4 @@
-import { recall_ranking, type PersonalCandidates, type PersonalRanking, type RecallCandidates } from "./personal-ranking.js";
+import { recall_candidate_limit, recall_ranking, type PersonalCandidates, type PersonalRanking, type RecallCandidates } from "./personal-ranking.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { DatabaseSync } from "node:sqlite";
@@ -15,11 +15,15 @@ import { get_dialogue_access } from "./dialogue-access.js";
 import { get_personal_access, get_saved_personal_memory, is_personal_input } from "./personal.js";
 
 type MemoryRecord = PersonalMemory["records"][number];
+const excerpt_length = 480;
+
+function quote_record(source: MemoryRecord, text: string): MemoryRecord {
+  return { ...source, text, partial: text !== source.text };
+}
 
 function build_excerpt(source: MemoryRecord, index: number): MemoryRecord {
   const start = Math.max(0, index - 80);
-  const text = source.text.slice(start, start + 480).toWellFormed();
-  return { ...source, text, partial: text !== source.text };
+  return quote_record(source, source.text.slice(start, start + excerpt_length).toWellFormed());
 }
 
 // Search only the author's own words. A Session grant alone never grants its other participants' inputs.
@@ -58,13 +62,13 @@ function create_record_reader(db: DatabaseSync, binding?: PersonalBinding) {
     }
     return sources;
   }
-  function search_records(terms: string[], limit: number, active?: string) {
+  function search_records(terms: string[], limit: number, active?: string, full_text = false) {
     const matches = [];
     const query = db.prepare(`${records} AND (:active IS NULL OR e.id<>:active)
       AND (:terms='[]' OR EXISTS (SELECT 1 FROM json_each(:terms) WHERE instr(lower(e.payload_json->>'$.text'),value)>0))
       ORDER BY e.received_at DESC,e.id DESC`);
     for (const row of query.iterate({ ...params, active: active ?? null, terms: JSON.stringify(terms) })) {
-      const record = get_record(row, terms);
+      const record = full_text ? get_original(row) : get_record(row, terms);
       if (record) matches.push(record);
       if (matches.length > limit) break;
     }
@@ -171,10 +175,36 @@ export function is_session_personal_memory_current(db: DatabaseSync, session_ref
     && can_read_personal_memory(db, saved);
 }
 
+function* recall_passages(text: string): Generator<string, void> {
+  if (text.length <= excerpt_length) {
+    yield text;
+    return;
+  }
+  // Give the conclusion its own embedding, even when the batch has no space for other passages.
+  let tail = text.length - excerpt_length;
+  if (/^[\uDC00-\uDFFF]/.test(text[tail]!)) tail++;
+  const ending = text.slice(tail).trimEnd().replace(/[。！？!?；;」』”’）】]+$/u, "");
+  const boundary = ending.search(/[。！？!?；;\n][^。！？!?；;\n]+$/u);
+  if (boundary >= 0) tail += boundary + 1;
+  const conclusion = text.slice(tail);
+  const seen = new Set([conclusion]);
+  yield conclusion;
+  for (let start = 0; start < tail;) {
+    let end = Math.min(start + excerpt_length, tail);
+    if (/^[\uDC00-\uDFFF]/.test(text[end]!)) end--;
+    const passage = text.slice(start, end);
+    start = end;
+    if (seen.has(passage)) continue;
+    seen.add(passage);
+    yield passage;
+  }
+}
+
 function list_recall_candidates(db: DatabaseSync, query: string, binding?: PersonalBinding, active?: string): RecallCandidates {
   const reader = create_record_reader(db, binding);
-  const records = reader.search_records([], 96, active);
-  const candidates = records.slice(0, 96).map(({ event_ref, text }) => ({ ref: event_ref, text }));
+  const records = reader.search_records([], 96, active, true);
+  let passages = records.slice(0, 96).map(({ event_ref: ref, text }) => ({ ref, parts: recall_passages(text) }));
+  const candidates: RecallCandidates["candidates"] = passages.map(({ ref, parts }) => ({ ref, text: parts.next().value! }));
   let memories = 0;
   for (const row of db.prepare(`${current_memory} ORDER BY r.created_at DESC,r.rowid DESC`).iterate()) {
     const item = get_memory(row, reader);
@@ -182,7 +212,20 @@ function list_recall_candidates(db: DatabaseSync, query: string, binding?: Perso
     if (++memories > 32) break;
     candidates.push({ ref: item.record_ref, text: item.text });
   }
-  return { query, candidates, more: records.length > 96 || memories > 32 };
+  const more = records.length > 96 || memories > 32;
+  // Share the remaining slots across originals. Multiple passages from one event still yield one result.
+  while (passages.length) {
+    const next = [];
+    for (const passage of passages) {
+      const part = passage.parts.next();
+      if (part.done) continue;
+      if (candidates.length === recall_candidate_limit) return { query, candidates, more: true };
+      candidates.push({ ref: passage.ref, text: part.value });
+      next.push(passage);
+    }
+    passages = next;
+  }
+  return { query, candidates, more };
 }
 
 export function list_personal_candidates(db: DatabaseSync, input_ref: string, binding?: PersonalBinding): PersonalCandidates | null {
@@ -196,11 +239,22 @@ export function list_personal_candidates(db: DatabaseSync, input_ref: string, bi
 function get_current_ranking(db: DatabaseSync, query: string, binding: PersonalBinding | undefined,
   scored?: PersonalRanking["scored"], active?: string) {
   const batch = scored && list_recall_candidates(db, query, binding, active);
-  const current = new Map(batch?.candidates.map(item => [item.ref, item.text]));
-  const valid = scored?.filter(item => current.get(item.ref) === item.text) ?? [];
-  const scoring = !valid.length ? "unavailable" : valid.length < current.size ? "partial" : "complete";
-  const refs = valid.filter(item => item.match).map(item => item.ref);
-  return { refs, scoring, candidate_limit: batch?.more ?? false } as const;
+  const current = new Map<string, Set<string>>();
+  for (const { ref, text } of batch?.candidates ?? []) {
+    const passages = current.get(ref) ?? new Set<string>();
+    passages.add(text);
+    current.set(ref, passages);
+  }
+  const matches = new Map<string, string>();
+  let valid = 0;
+  // Scores are sorted highest first. Only the best matching passage per source is displayed.
+  for (const { ref, text, match } of scored ?? []) {
+    if (!current.get(ref)?.delete(text)) continue;
+    valid++;
+    if (match && !matches.has(ref)) matches.set(ref, text);
+  }
+  const scoring = !valid ? "unavailable" : valid < (batch?.candidates.length ?? 0) ? "partial" : "complete";
+  return { matches, scoring, candidate_limit: batch?.more ?? false } as const;
 }
 
 function apply_recall_coverage(page: PersonalMemory | PersonalRecall, ranking: ReturnType<typeof get_current_ranking>) {
@@ -218,24 +272,29 @@ function merge_matches<T>(literal: T[], ranked: T[], key: (value: T) => string) 
   return [...unique.values()];
 }
 
+function merge_recall_records(literal: MemoryRecord[], ranked: Map<string, MemoryRecord>) {
+  return merge_matches(literal, [...ranked.values()], item => item.event_ref)
+    .map(item => ranked.get(item.event_ref) ?? item);
+}
+
 // Reopen every candidate under the current grant. Scores never authorize a read.
 function apply_personal_ranking(db: DatabaseSync, binding: PersonalBinding | undefined, snapshot: PersonalMemory,
-  refs: string[], terms: string[]) {
+  matches: Map<string, string>, terms: string[]) {
   const reader = create_record_reader(db, binding);
   const current = db.prepare(`${current_memory} AND r.id=?`);
-  const records: PersonalMemory["records"] = [];
+  const records = new Map<string, MemoryRecord>();
   const memories: PersonalMemory["memories"] = [];
-  for (const ref of refs) {
+  for (const [ref, text] of matches) {
     const row = current.get(ref);
     if (row) {
       const item = get_memory(row, reader);
       if (item) memories.push(item);
     } else {
-      const record = reader.list_sources([ref])?.[0];
-      if (record) records.push(record);
+      const original = reader.get_source(ref);
+      if (original) records.set(ref, quote_record(original, text));
     }
   }
-  const merged = merge_matches(snapshot.records, records, item => item.event_ref);
+  const merged = merge_recall_records(snapshot.records, records);
   const selected = new Set(merged.slice(0, 6).map(item => item.event_ref));
   const related = snapshot.memories.filter(item => matches_memory(item, terms));
   // A matching original can have a newer attribution whose wording is unrelated to the query.
@@ -278,7 +337,7 @@ export function get_personal_memory(db: DatabaseSync, active: string, binding?: 
   const terms = build_personal_memory_terms(text);
   const snapshot = list_memory(db, binding, terms, 6, active);
   const current = get_current_ranking(db, text, binding, ranking?.input_ref === active ? ranking.scored : undefined, active);
-  if (current.scoring !== "unavailable") apply_personal_ranking(db, binding, snapshot, current.refs, terms);
+  if (current.scoring !== "unavailable") apply_personal_ranking(db, binding, snapshot, current.matches, terms);
   apply_recall_coverage(snapshot, current);
   const window = get_entry_window(text, Date.now());
   if (window) snapshot.entry_review = get_entry_review(db, window, true);
@@ -319,27 +378,25 @@ function search_personal_recall(db: DatabaseSync, { q, limit, personal, scored }
   const query = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu");
   const reader = create_record_reader(db, personal);
   const ranking = get_current_ranking(db, q, personal, scored);
-  const ranked = new Set(ranking.refs);
   const literal = reader.search_full_text(query, limit);
   const literal_refs = new Set(literal.map(item => item.event_ref));
-  const semantic: MemoryRecord[] = [];
-  for (const ref of ranked) {
+  const semantic = new Map<string, MemoryRecord>();
+  for (const [ref, text] of ranking.matches) {
     const original = reader.get_source(ref);
     if (!original) continue;
-    const match = query.exec(original.text);
-    if (match) literal_refs.add(ref);
-    semantic.push(build_excerpt(original, match?.index ?? 0));
+    const literal_match = query.exec(original.text);
+    if (literal_match) literal_refs.add(ref);
+    semantic.set(ref, literal_match ? build_excerpt(original, literal_match.index) : quote_record(original, text));
   }
-  const semantic_refs = new Set(semantic.map(item => item.event_ref));
-  const records = merge_matches(literal, semantic, item => item.event_ref).map(item => {
+  const records = merge_recall_records(literal, semantic).map(item => {
     const matches: PersonalRecall["records"][number]["matches"] = [];
     if (literal_refs.has(item.event_ref)) matches.push("literal");
-    if (semantic_refs.has(item.event_ref)) matches.push("semantic");
+    if (semantic.has(item.event_ref)) matches.push("semantic");
     return { ...link_source(item), matches };
   });
 
   function matches_source({ event_ref }: MemoryRecord) {
-    if (semantic_refs.has(event_ref)) return true;
+    if (semantic.has(event_ref)) return true;
     const original = reader.get_source(event_ref);
     return !!original && query.test(original.text);
   }
@@ -349,7 +406,7 @@ function search_personal_recall(db: DatabaseSync, { q, limit, personal, scored }
     if (!item) continue;
     const matches: PersonalRecall["memories"][number]["matches"] = [];
     if (query.test(item.text)) matches.push("literal");
-    if (ranked.has(item.record_ref)) matches.push("semantic");
+    if (ranking.matches.has(item.record_ref)) matches.push("semantic");
     if (item.sources.some(matches_source) || (item.correction && matches_source(item.correction))) matches.push("source");
     if (item.counterexamples.some(matches_source)) matches.push("counterexample");
     if (!matches.length) continue;

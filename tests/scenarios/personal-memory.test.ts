@@ -12,7 +12,7 @@ import { get_active_envelope } from "../../src/contracts/personal.js";
 import { list_personal_candidates } from "../../src/context/personal-memory.js";
 import { personal_memory, personal_recall, personal_recall_path } from "../../src/contracts/personal-memory.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
-import { start_recall_ranker_for_tests } from "./recall-fixture.js";
+import { entry_exception, entry_query, entry_recap, start_recall_ranker_for_tests } from "./recall-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests } from "./telegram-fixture.js";
 
 const path = "/v1/personal/memory";
@@ -25,8 +25,7 @@ test("Private trader memory follows the current revision, supporting and contrar
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
   const socket = process.env.TEST_PERSONAL_EMBEDDING_SOCKET;
   const partial_query = "查找遵守约定的特例";
-  const exception = "本次按计划准时开仓，没有抢跑";
-  const ranker = socket ?? await start_recall_ranker_for_tests(t, (q, text) => q === partial_query && text === exception ? 0.56 : null);
+  const ranker = socket ?? await start_recall_ranker_for_tests(t, (q, text) => q === partial_query && text === entry_exception ? 0.56 : null);
   const env = { ...tools, ...tg.env_for_database(app.db), HRAFN_PERSONAL_EMBEDDING_SOCKET: ranker };
   const bound = await app.start({ ...env, HRAFN_PERSONAL_TELEGRAM: "781:-111:42" });
   using db = new DatabaseSync(app.db, { timeout: 2000 });
@@ -267,7 +266,8 @@ test("Private trader memory follows the current revision, supporting and contrar
   assert.match(stats.request, /unlinked_commitment/);
   assert.match(stats.request, /我等15m收盘确认再入场/);
   assert.doesNotMatch((await ask_for_tests("今日天气")).request, /entry_review/);
-  const originals = ["开仓比计划早了十分钟", exception];
+  const excerpts = ["开仓比计划早了十分钟", entry_exception];
+  const originals = [excerpts[0]!, entry_recap];
   const refs: string[] = [];
   for (const [i, session_ref] of [source.session_ref, contrary.session_ref].entries()) {
     const response = await app.api(`/v1/messages?scope=session:${session_ref}`, {
@@ -276,9 +276,9 @@ test("Private trader memory follows the current revision, supporting and contrar
     refs.push(event_ref);
     await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event_ref)?.semantic_status === "processed", 8000);
   }
-  const query = "我常提前入场吗？";
-  assert.ok(originals.every(text => ![...query].some(char => text.includes(char))));
-  const recall = await recall_for_tests(query);
+  assert.ok(originals.every(text => ![...entry_query].some(char => text.includes(char))));
+  assert.ok(entry_recap.indexOf(entry_exception) > 960);
+  const recall = await recall_for_tests(entry_query);
   assert.equal(recall.retrieval, socket ? "literal_and_sentence_embedding" : "literal");
   assert.deepEqual(recall.records.filter(item => refs.includes(item.event_ref)).map(item => item.event_ref).sort(),
     socket ? [...refs].sort() : []);
@@ -287,11 +287,13 @@ test("Private trader memory follows the current revision, supporting and contrar
       const hit = recall.records.find(item => item.event_ref === ref)!;
       assert.deepEqual(hit.matches, ["semantic"]);
       assert.equal(hit.session_ref, [source.session_ref, contrary.session_ref][i]);
+      assert.equal(hit.text, excerpts[i]);
+      assert.equal(hit.partial, i === 1);
       assert.deepEqual(await (await app.api(hit.source_path)).json(), { schema_version: 1, event_ref: ref,
         session_ref: hit.session_ref, origin: "http", text: originals[i], received_at_ms: hit.received_at_ms, partial: false });
     }
   }
-  const result = await ask_for_tests(query);
+  const result = await ask_for_tests(entry_query);
   const snapshot = get_saved_personal_memory(result.request)!;
   assert.equal(snapshot.retrieval, socket ? "literal_and_sentence_embedding" : "literal");
   if (!socket) {
@@ -303,16 +305,16 @@ test("Private trader memory follows the current revision, supporting and contrar
     assert.match(result.request, /No semantic scores were available/);
     assert.equal(partial.coverage?.scoring, "partial");
     assert.equal(partial.more, true);
-    assert.deepEqual(partial.records.filter(row => refs.includes(row.event_ref)).map(row => row.text), [exception]);
+    assert.deepEqual(partial.records.filter(row => refs.includes(row.event_ref)).map(row => [row.text, row.partial]), [[entry_exception, true]]);
   }
-  assert.deepEqual(snapshot.records.filter(row => refs.includes(row.event_ref)).map(row => row.text).sort(), socket ? [...originals].sort() : []);
+  assert.deepEqual(snapshot.records.filter(row => refs.includes(row.event_ref)).map(row => row.text).sort(), socket ? [...excerpts].sort() : []);
   assert.doesNotMatch(result.request, /BTC foreign|forum-only-signal|paired-preference|always-breakout|wait-for-close/);
   if (socket) {
     for (const [i, ref] of refs.entries()) {
       const row = snapshot.records.find(item => item.event_ref === ref)!;
       assert.equal(row.session_ref, [source.session_ref, contrary.session_ref][i]);
-      assert.equal(row.text, originals[i]);
-      assert.equal(row.partial, false);
+      assert.equal(row.text, excerpts[i]);
+      assert.equal(row.partial, i === 1);
     }
     assert.ok(personal_context_current(db, result.event_ref, result.request));
     assert.ok(!personal_context_current(db, result.event_ref, result.request.replace(originals[0]!, "fabricated")));

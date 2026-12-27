@@ -3,7 +3,9 @@ import { createConnection } from "node:net";
 import { dirname } from "node:path";
 import { z } from "zod";
 
-export const recall_ranking = z.array(z.strictObject({ ref: z.uuid(), text: z.string().max(1000), match: z.boolean() })).max(128);
+// The local socket protocol accepts a query and up to 128 texts per request.
+export const recall_candidate_limit = 128;
+export const recall_ranking = z.array(z.strictObject({ ref: z.uuid(), text: z.string().max(1000), match: z.boolean() })).max(recall_candidate_limit);
 export const personal_ranking = z.strictObject({ input_ref: z.uuid(), scored: recall_ranking });
 export type PersonalRanking = z.infer<typeof personal_ranking>;
 export type RecallCandidates = {

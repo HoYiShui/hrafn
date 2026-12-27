@@ -11,6 +11,7 @@ import { api_principal, discussion_input_prefix } from "../../src/adapters/http/
 import { personal_recall, personal_recall_path, personal_source_path } from "../../src/contracts/personal-memory.js";
 import { telegram_config_path, telegram_config_preview, telegram_config_receipt } from "../../src/contracts/telegram-config.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { entry_exception, entry_recap } from "./recall-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, topic_id, user_id } from "./telegram-fixture.js";
 
 const recall_page = personal_recall.extend({ schema_version: z.literal(1) });
@@ -57,7 +58,7 @@ test("HTTP recall reopens ranked evidence after in-flight corrections and revoca
   const insert = db.prepare(`INSERT INTO inbox_events(id,scope_id,source,source_event_id,kind,seq,payload_json,principal_json,
     schema_version,received_at,semantic_status,processing_json,processed_at) VALUES (?,?,?,?,'user_message',?,?,?,1,1,'processed',?,1)`);
   const own = { ref: randomUUID(), text: "recall-anchor own plan" };
-  const paired = { ref: randomUUID(), text: "paired plan" };
+  const paired = { ref: randomUUID(), text: entry_recap };
   const telegram_principal = (id: number) => JSON.stringify({ kind: "user", id: String(id) });
   insert.run(own.ref, scope, "http", randomUUID(), last_seq + 1, JSON.stringify({ text: own.text }),
     JSON.stringify(api_principal), '{"kind":"session"}');
@@ -90,7 +91,15 @@ test("HTTP recall reopens ranked evidence after in-flight corrections and revoca
   const partial = app.api(url);
   await wait_for_for_tests(() => requests.length === 1);
   const request = requests[0]!;
-  request.client.end(JSON.stringify(request.texts.slice(1).map(text => text === paired.text ? 0.56 : null)));
+  const head = entry_recap.slice(0, 480);
+  assert.ok(request.texts.includes(head));
+  assert.ok(request.texts.includes(entry_exception));
+  request.client.end(JSON.stringify(request.texts.slice(1).map(text => {
+    if (text === entry_exception) return 0.8;
+    if (text === head) return 0.7;
+    // Every source gets a score, but some passages of the long source do not.
+    return entry_recap.includes(text) ? null : 0.1;
+  })));
   const partial_response = await partial;
   assert.equal(partial_response.status, 200);
   const partial_page = recall_page.parse(await partial_response.json());
@@ -101,12 +110,24 @@ test("HTTP recall reopens ranked evidence after in-flight corrections and revoca
   assert.deepEqual(recall_page.parse(legacy), legacy);
   assert.deepEqual(partial_page.records.map(item => [item.event_ref, item.matches]),
     [[own.ref, ["literal"]], [paired.ref, ["semantic"]]]);
+  const counterexample = partial_page.records[1]!;
+  assert.equal(counterexample.text, entry_exception);
+  assert.equal(counterexample.partial, true);
+  assert.deepEqual(await (await app.api(counterexample.source_path)).json(), {
+    schema_version: 1, origin: "telegram", event_ref: paired.ref, session_ref,
+    received_at_ms: counterexample.received_at_ms, text: entry_recap, partial: false,
+  });
 
   const inflight = app.api(url);
   await wait_for_for_tests(() => requests.length === 2);
   const pending = requests[1];
   assert.ok(pending);
-  assert.deepEqual(new Set(pending.texts), new Set([query, own.text, paired.text, "stale judgment", "removed judgment", "paired contradiction"]));
+  assert.deepEqual(pending.texts, request.texts);
+  assert.equal(pending.texts[0], query);
+  for (const text of [own.text, "stale judgment", "removed judgment", "paired contradiction"]) assert.ok(pending.texts.includes(text));
+  const paired_passages = pending.texts.slice(1).filter(text => entry_recap.includes(text));
+  assert.ok(paired_passages.length >= 4);
+  assert.ok(paired_passages.every(text => text.length <= 480 && text.isWellFormed()));
 
   const revised = await edit_for_tests({ action: "replace", record_ref: old.record_ref, expected_revision: old.revision,
     kind: "judgment", text: "current judgment" });
@@ -134,7 +155,7 @@ test("HTTP recall reopens ranked evidence after in-flight corrections and revoca
   assert.deepEqual(page.memories.map(item => [item.record_ref, item.revision, item.text, item.matches]),
     [[revised.record_ref, 2, "current judgment", ["source"]]]);
   assert.doesNotMatch(JSON.stringify(page), new RegExp([paired.ref, old.record_ref, removed.record_ref, revoked.record_ref,
-    "paired plan", "paired contradiction", "stale judgment", "removed judgment", "withdrawn text", "other participant"].join("|")));
+    entry_exception, "paired contradiction", "stale judgment", "removed judgment", "withdrawn text", "other participant"].join("|")));
   for (const ref of [paired.ref, withdrawn, stopped, placeholder]) {
     assert.equal((await app.api(`${personal_source_path}?event_ref=${ref}`)).status, 404);
   }
@@ -159,17 +180,29 @@ test("HTTP recall reopens ranked evidence after in-flight corrections and revoca
     return recall_page.parse(await (await result).json());
   }
   assert.deepEqual(await search_for_tests(() => null), fallback);
+  const disconnected = app.api(url);
+  const last_request = requests.length;
+  await wait_for_for_tests(() => requests.length > last_request);
+  requests[last_request]!.client.destroy();
+  assert.deepEqual(recall_page.parse(await (await disconnected).json()), fallback);
   const complete = await search_for_tests(() => 0.55);
   assert.equal(complete.more, false);
   assert.deepEqual(complete.coverage, { scoring: "complete", candidate_limit: false, more_matches: false });
   assert.deepEqual(complete.records, fallback.records);
   for (let i = 0; i < 96; i++) {
+    const text = i >= 70 ? `${i}\n${entry_recap}` : i ? `extra ${i}` : query;
     insert.run(randomUUID(), scope, "http", randomUUID(), last_seq + 7 + i,
-      JSON.stringify({ text: i ? `extra ${i}` : query }), JSON.stringify(api_principal), '{"kind":"session"}');
+      JSON.stringify({ text }), JSON.stringify(api_principal), '{"kind":"session"}');
     if (!i) {
       const paged = await search_for_tests(() => 0, "&limit=1");
       assert.equal(paged.more, true);
       assert.deepEqual(paged.coverage, { scoring: "complete", candidate_limit: false, more_matches: true });
+    }
+    if (i === 90) {
+      const limited = await search_for_tests(() => 0);
+      assert.equal(requests.at(-1)?.texts.length, 129);
+      assert.equal(limited.more, true);
+      assert.deepEqual(limited.coverage, { scoring: "complete", candidate_limit: true, more_matches: false });
     }
   }
   const capped = await search_for_tests(() => 0);
