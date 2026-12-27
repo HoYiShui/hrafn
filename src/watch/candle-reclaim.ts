@@ -22,7 +22,8 @@ export function format_reclaim_condition(trigger: CandleReclaim) {
   const { instrument, interval, price, direction, cooldown_ms } = trigger;
   const rule = direction === "up" ? `开盘 ≥ ${price}，最低 < ${price}，收盘 ≥ ${price}`
     : `开盘 ≤ ${price}，最高 > ${price}，收盘 ≤ ${price}`;
-  return `Hyperliquid 主网永续 ${instrument} ${interval} 同根${direction === "up" ? "跌破收回" : "冲高跌回"} · ${rule} · 冷却 ${cooldown_ms} ms`;
+  const cooldown = cooldown_ms % 60_000 === 0 ? `${cooldown_ms / 60_000} 分钟` : `${cooldown_ms / 1000} 秒`;
+  return `Hyperliquid 主网永续 ${instrument} ${interval} 同根${direction === "up" ? "跌破收回" : "冲高跌回"} · ${rule} · 冷却 ${cooldown}`;
 }
 
 const reclaim_check = z.looseObject({ trigger: candle_reclaim_trigger, query: candle_query, sample: market_watch_sample,
