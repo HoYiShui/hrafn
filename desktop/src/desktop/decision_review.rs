@@ -10,8 +10,82 @@ use ely_core::primitives::FocusScope;
 use gpui::prelude::FluentBuilder;
 use jiff::Timestamp;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReviewLink {
+    session: Uuid,
+    episode: Uuid,
+    cutoff: i64,
+}
+
+impl ReviewLink {
+    pub(super) fn parse(url: &str) -> Option<Self> {
+        fn id(raw: &str) -> Option<Uuid> {
+            let parsed = Uuid::parse_str(raw).ok()?;
+            (raw.len() == 36 && !parsed.is_nil()).then_some(parsed)
+        }
+        // Some Markdown replies place a zero-width non-joiner before the local path.
+        let path = url.strip_prefix('\u{200c}').unwrap_or(url);
+        let (session, params) = path.strip_prefix("/v1/sessions/")?.split_once("/review?")?;
+        let (mut episode, mut cutoff) = (None, None);
+        for param in params.split('&') {
+            match param.split_once('=')? {
+                ("episode_ref", value) if episode.is_none() => episode = Some(id(value)?),
+                ("as_of_ms", value)
+                    if cutoff.is_none() && value.as_bytes().iter().all(u8::is_ascii_digit) =>
+                {
+                    let at = value.parse::<i64>().ok()?;
+                    Timestamp::from_millisecond(at).ok()?;
+                    cutoff = Some(at);
+                }
+                _ => return None,
+            }
+        }
+        Some(Self {
+            session: id(session)?,
+            episode: episode?,
+            cutoff: cutoff?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod review_link_tests {
+    use super::{ReviewLink, Uuid};
+
+    #[test]
+    fn only_local_episode_snapshots_are_review_links() {
+        let session = Uuid::new_v4();
+        let episode = Uuid::new_v4();
+        let base = format!("/v1/sessions/{session}/review");
+        let url = format!("{base}?as_of_ms=120&episode_ref={episode}");
+        let parsed = Some(ReviewLink {
+            session,
+            episode,
+            cutoff: 120,
+        });
+        assert_eq!(ReviewLink::parse(&url), parsed);
+        assert_eq!(ReviewLink::parse(&format!("\u{200c}{url}")), parsed);
+        assert_eq!(
+            ReviewLink::parse(&format!("{base}?episode_ref={episode}&as_of_ms=120")),
+            parsed
+        );
+        for invalid in [
+            format!("{url}&as_of_ms=140"),
+            format!("{url}#"),
+            format!("https://example.org{url}"),
+            format!("{base}?as_of_ms=140"),
+            format!("{url}&extra=1"),
+            url.replace("120&", "-120&"),
+            url.replace(&session.to_string(), &Uuid::nil().to_string()),
+        ] {
+            assert_eq!(ReviewLink::parse(&invalid), None);
+        }
+    }
+}
+
 pub(super) struct Review {
     session: Uuid,
+    return_to: Option<usize>,
     access: u64,
     request: Uuid,
     query: Query,
@@ -53,6 +127,55 @@ impl Review {
 }
 
 impl Desktop {
+    pub(super) fn open_review_link(
+        &mut self,
+        link: ReviewLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let personal = self.current;
+        if self.personal != Some(personal) {
+            return;
+        }
+        let Some((client, _)) = &self.sessions[personal].remote else {
+            return;
+        };
+        let Some(index) = self
+            .sessions
+            .iter()
+            .position(|s| {
+                s.remote.as_ref().is_some_and(|(other, id)| {
+                    !other.personal && client.port == other.port && *id == link.session
+                })
+            })
+            .filter(|&index| {
+                !self.is_session_archived(index) && self.overview_sessions.contains(&link.session)
+            })
+        else {
+            self.source.notice = Some("原复盘已归档或暂时无法访问");
+            cx.notify();
+            return;
+        };
+        self.select_session(index, window, cx);
+        if self.current != index {
+            return;
+        }
+        self.cancel_chart_interaction(cx);
+        window.focus(&self.focus, cx);
+        self.load_review(
+            Query {
+                cutoff: link.cutoff,
+                episode: Some(link.episode),
+            },
+            false,
+            Target::Timeline,
+            cx,
+        );
+        if let Some(review) = self.decision_review.as_mut() {
+            review.return_to = Some(personal);
+        }
+    }
+
     pub(super) fn open_decision_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_chart_interaction(cx);
         window.focus(&self.focus, cx);
@@ -78,6 +201,11 @@ impl Desktop {
         let request = Uuid::new_v4();
         // Drop every old row, including derived comparisons and source details, before I/O.
         self.decision_review = Some(Review {
+            return_to: self
+                .decision_review
+                .as_ref()
+                .filter(|r| r.session == id)
+                .and_then(|r| r.return_to),
             session: id,
             access: session.result_poll.access_generation,
             request,
@@ -146,7 +274,13 @@ impl Desktop {
     }
 
     fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.decision_review = None;
+        if let Some(index) = self.decision_review.take().and_then(|r| r.return_to)
+            && self.personal == Some(index)
+            && !self.is_session_archived(index)
+        {
+            self.select_session(index, window, cx);
+            self.workspace.return_to_chat(window.viewport_size().width);
+        }
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -201,7 +335,11 @@ impl Desktop {
             )
             .child(
                 button(p, "review-exit", false)
-                    .child("退出复盘")
+                    .child(if review.return_to.is_some() {
+                        "返回个人助手"
+                    } else {
+                        "退出复盘"
+                    })
                     .on_click(cx.listener(|app, _, window, cx| app.close_review(window, cx))),
             );
         let mut body = div()

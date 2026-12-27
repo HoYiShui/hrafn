@@ -411,6 +411,30 @@ impl RenderOnce for MarkdownText {
                             state.update(cx, |selection, _| selection.pressed = None);
                             match url.and_then(destination) {
                                 Some(Destination::Web(url)) => cx.open_url(url),
+                                Some(Destination::Review(link)) => {
+                                    if let Some((desktop, message)) = &self.personal {
+                                        let _ = desktop.update(cx, |app, cx| {
+                                            if self.reply
+                                                && app.sessions[app.current]
+                                                    .conversation
+                                                    .messages
+                                                    .iter()
+                                                    .any(|m| {
+                                                        m.id() == *message
+                                                            && m.reply_document().is_some_and(
+                                                                |doc| {
+                                                                    std::rc::Rc::ptr_eq(
+                                                                        &doc, &links,
+                                                                    )
+                                                                },
+                                                            )
+                                                    })
+                                            {
+                                                app.open_review_link(link, window, cx);
+                                            }
+                                        });
+                                    }
+                                }
                                 Some(Destination::Source(event)) => {
                                     if let Some((desktop, message)) = &self.personal {
                                         let _ = desktop.update(cx, |app, cx| {
@@ -475,15 +499,20 @@ fn link_at(document: &Document, index: usize) -> Option<&str> {
 enum Destination<'a> {
     Web(&'a str),
     Source(uuid::Uuid),
+    Review(super::decision_review::ReviewLink),
 }
 
 fn destination(url: &str) -> Option<Destination<'_>> {
+    if let Some(link) = super::decision_review::ReviewLink::parse(url) {
+        return Some(Destination::Review(link));
+    }
     if url.starts_with("https://") || url.starts_with("http://") {
         // Never hand a host-qualified copy of the private lookup to the OS.
         if url
             .split(['?', '#'])
             .next()?
             .ends_with("/v1/personal/memory/source")
+            || (url.contains("/v1/sessions/") && url.split(['?', '#']).next()?.ends_with("/review"))
         {
             return None;
         }
