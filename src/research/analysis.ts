@@ -9,7 +9,8 @@ import { ignore_shutdown_cancellation, retry_database_while_busy, type Database 
 import type { analysis_operations } from "./analysis-store.js";
 
 type Backend = "omarchy" | "local-linux";
-type Work = NonNullable<ReturnType<typeof analysis_operations.next_study_analysis.run>>;
+type Work = Extract<ReturnType<typeof analysis_operations.next_study_analysis.run>, { current: unknown }>;
+
 const bridge = fileURLToPath(new URL("../../ops/study_core.py", import.meta.url));
 const worker = new URL("../../ops/study_python_worker.py", import.meta.url);
 const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -70,7 +71,8 @@ export class AnalysisRunner {
           if (work === undefined) {
             await this.ready.promise;
             this.ready = Promise.withResolvers<void>();
-          } else if (work) await this.run_analysis(work, signal);
+          } else if (work.current) await this.run_analysis(work, signal);
+          else if (work.cancelled?.event_ref) this.generations.abort(work.cancelled.event_ref);
         }
       }, signal);
     } finally {
@@ -111,7 +113,10 @@ export class AnalysisRunner {
         error = "等待原会话生成代码超过 5 分钟。请稍后重跑。";
         throw new Error();
       }
-      if (!reply) throw new Error();
+      if (reply === "failed") error = "原会话未能生成分析代码。请重试此研究分析。";
+      if (reply === "stopped") error = "原会话已停止生成分析代码。请重试此研究分析。";
+      if (reply === "no_reply") error = "原会话未返回分析代码。请重试此研究分析。";
+      if (!reply || typeof reply === "string") throw new Error();
       const { text } = reply;
       error = "未能提取分析代码。请调整问题，要求只返回一个完整的 Python 代码块。";
       const { code } = z.strictObject({ code: z.string().min(1) })
@@ -121,7 +126,7 @@ export class AnalysisRunner {
         if (!await advance({ status: "running", code, text })) throw new Error();
       } else if (current.code !== code) throw new Error();
       const check = await read();
-      if (!check || check === "pending" || check.text !== text || !evidence_sha256) throw new Error();
+      if (!check || typeof check === "string" || check.text !== text || !evidence_sha256) throw new Error();
       error = "未取得隔离执行报告。请检查研究证据和 Linux 环境，确认代码在 10 秒内只输出一个 JSON 对象。";
       const worker_sha256 = sha256(readFileSync(worker));
       const envelope = z.strictObject({ body: z.string(), sha256: z.hash("sha256") })
@@ -143,7 +148,7 @@ export class AnalysisRunner {
       const result_json = JSON.stringify({ ...report, sha256: envelope.sha256 });
       if (!await advance({ status: "completed", text, result_json })) throw new Error();
     } catch {
-      if (!signal.aborted) await advance({ status: "failed", error });
+      if (!signal.aborted && await advance({ status: "failed", error }) && event_ref) this.generations.abort(event_ref);
     } finally {
       this.active = undefined;
     }

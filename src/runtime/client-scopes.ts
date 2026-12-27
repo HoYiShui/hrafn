@@ -18,6 +18,8 @@ import { define_operation } from "../store/db-operation.js";
 import { scope_selector } from "../adapters/http/protocol.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { inbound_record_request, ingress_operations } from "./ingress.js";
+import { can_read_personal_study_reply } from "../context/personal.js";
+import { can_access_analysis_input } from "../research/tasks.js";
 
 const scope_row = z.object({ id: z.string(), kind: z.enum(["general", "session"]) });
 const reply_delivery = z.object({ status: outbox_status, attempts: z.int().nonnegative(), finished_at: z.int().nonnegative().nullable() });
@@ -65,7 +67,8 @@ export function project_client_result(db: DatabaseSync, row: Record<string, SQLO
   if (row.status) {
     const delivery = reply_delivery.parse(row);
     const recap = get_recap_command_receipt(db, args.event_ref);
-    const original = recap === undefined && typeof row.replacement_text !== "string" && is_reply_current(args.event_ref);
+    const original = recap === undefined && typeof row.replacement_text !== "string" && is_reply_current(args.event_ref)
+      && (row.kind !== "general" || can_read_personal_study_reply(db, args.event_ref));
     // A replacement in a successful delivery receipt is the body that was sent.
     const text = recap !== undefined ? recap?.result.text ?? recap_receipt_unavailable
       : typeof row.replacement_text === "string" ? (row.replacement_readable === 1 ? row.replacement_text : unavailable_reply)
@@ -200,10 +203,11 @@ export const client_scope_operations = {
     return delivery ? { ...receipt, delivery: reply_delivery.parse(delivery) } : receipt;
   }),
   get_client_result: define_operation("read", client_result_request, (db, args) => {
-    const row = db.prepare(`SELECT ${client_result_columns}
+    const row = db.prepare(`SELECT c.session_id, ${client_result_columns}
       FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND ${client_result_input}
       ${client_result_joins} WHERE e.id=? AND e.scope_id=?`).get(args.event_ref, args.scope_ref);
-    return row ? project_client_result(db, row, args) : null;
+    if (!row || (typeof row.session_id === "string" && !can_access_analysis_input(db, args.event_ref, row.session_id))) return null;
+    return project_client_result(db, row, args);
   }),
   get_telegram_topic_scope: define_operation("read", telegram_target, (db, target) => {
     const rows = list_topic_routes(db, target);

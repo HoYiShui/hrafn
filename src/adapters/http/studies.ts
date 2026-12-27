@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { analysis_change, personal_source } from "../../research/analysis-store.js";
+import { analysis_change } from "../../research/analysis-store.js";
+import { personal_study_source } from "../../contracts/study.js";
 import type { AnalysisRunner } from "../../research/analysis.js";
 import { study_change } from "../../research/tasks.js";
 import type { StudyRunner } from "../../research/runner.js";
@@ -21,10 +22,10 @@ export async function route_studies(db: Database, request: ApiRequest, runner: S
   }
   const task_ref = z.uuid().safeParse(match?.[2]).data;
   if (!task_ref) reject_http(404, "NOT_FOUND");
+  const personal = personal_study_source.safeParse({ personal_ref: search_params.get("personal_ref"), source_ref: search_params.get("source_ref") }).data;
   if (match?.[3]) {
     if (method === "GET") {
       const revision = integer.safeParse(search_params.get("revision")).data;
-      const personal = personal_source.safeParse({ personal_ref: search_params.get("personal_ref"), source_ref: search_params.get("source_ref") }).data;
       const run_ref = z.uuid().safeParse(search_params.get("run_ref")).data;
       if (!revision || search_params.size !== (personal ? 3 : 1) + Number(!!run_ref)) reject_http(400, "INVALID_QUERY");
       const body = await db.execute("read_study_analysis", { session_ref, task_ref, revision, personal, run_ref }, signal);
@@ -44,8 +45,8 @@ export async function route_studies(db: Database, request: ApiRequest, runner: S
   }
   if (method === "GET") {
     const revision = integer.safeParse(search_params.get("revision")).data;
-    if (search_params.size !== Number(revision !== undefined)) reject_http(400, "INVALID_QUERY");
-    const result = await db.execute("read_market_study", { session_ref, task_ref, include_artifact: true, ...(revision && { revision }) }, signal);
+    if (search_params.size !== Number(revision !== undefined) + (personal ? 2 : 0)) reject_http(400, "INVALID_QUERY");
+    const result = await db.execute("read_market_study", { session_ref, task_ref, include_artifact: true, revision, personal }, signal);
     if (!result) reject_http(404, "NOT_FOUND");
     const { study, selection, artifact_json } = result;
     return { status: 200, body: { study: { ...study, highlights: result.highlights }, selection, artifact: artifact_json ? JSON.parse(artifact_json) : null } };
@@ -53,7 +54,8 @@ export async function route_studies(db: Database, request: ApiRequest, runner: S
   if (method !== "POST" || request.has_query) reject_http(404, "NOT_FOUND");
   const change = study_change.safeParse(await request.read_json()).data;
   if (!change) reject_http(400, "INVALID_STUDY_CHANGE");
-  const study = await db.execute("change_market_study", { session_ref, task_ref, change }, signal);
+  // Finish the wake after a committed change even if the caller disconnected.
+  const study = await db.execute("change_market_study", { session_ref, task_ref, change });
   if (!study) reject_http(404, "NOT_FOUND");
   if (study === "conflict") reject_http(409, "STUDY_CHANGED");
   if (study.status === "cancelled" || study.revision !== change.expected_revision) runner.wake(task_ref, change.expected_revision);

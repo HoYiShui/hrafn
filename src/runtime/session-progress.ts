@@ -9,6 +9,7 @@ import type { GeneralRequest } from "../contracts/general.js";
 import type { SessionTool } from "../contracts/conversation.js";
 import { define_operation } from "../store/db-operation.js";
 import { get_effective_model_config } from "../store/model-config.js";
+import { can_access_analysis_input } from "../research/tasks.js";
 import { is_session_model_input_authorized, session_telegram_access } from "../tool_runtime/conversation.js";
 import { client_scope_operations } from "./client-scopes.js";
 import { session_preview_binding } from "./session-preview.js";
@@ -101,10 +102,10 @@ function is_session_preview_authorized(db: DatabaseSync, args: z.infer<typeof pr
 export const session_progress_operations = {
   get_session_progress: define_operation("read", progress_request, (db, args) => {
     const { event_ref, scope_ref } = args;
-    const input = db.prepare(`SELECT e.run_id, e.semantic_status, e.processing_json->>'$.kind' AS disposition
+    const input = db.prepare(`SELECT c.session_id, e.run_id, e.semantic_status, e.processing_json->>'$.kind' AS disposition
       ${args.general ? http_personal_input_owner : http_session_input_owner} AND e.id=? AND e.scope_id=?`)
       .get(JSON.stringify(api_principal), event_ref, scope_ref);
-    if (!input) return null;
+    if (!input || (typeof input.session_id === "string" && !can_access_analysis_input(db, event_ref, input.session_id))) return null;
     const received = input.run_id === null && input.semantic_status === "pending";
     const result = received ? { state: "pending" as const } : get_client_result.run(db, args);
     if (!result) return null;

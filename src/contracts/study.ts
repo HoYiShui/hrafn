@@ -11,6 +11,9 @@ export const market_study_receipt = z.strictObject({ task_ref: z.uuid(), status:
   selection: z.strictObject({ ...annotation.options[2].shape, kind: z.literal("rectangle"), annotation_index: z.int().nonnegative(),
     instrument: market_instrument, interval: candle_interval, as_of_ms: z.int().positive() }),
 });
+export const personal_study_source = z.strictObject({ personal_ref: z.uuid(), source_ref: z.union([z.uuid(), z.literal("today")]) });
+export const study_source = z.strictObject({ session_ref: z.uuid(), task_ref: z.uuid(), revision: z.int().positive(), run_ref: z.uuid().optional() });
+export type StudySource = z.infer<typeof study_source>;
 export const study_limit = 3;
 export const market_studies_result = z.strictObject({ studies: z.array(z.strictObject({
   ...market_study_args.omit({ annotation_index: true }).shape, task_ref: z.uuid(), revision: z.int().positive(),

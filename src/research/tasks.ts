@@ -2,7 +2,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { api_principal } from "../adapters/http/protocol.js";
 import { candles_result } from "../contracts/market.js";
-import { market_study_args, market_study_receipt, study_limit, type PersonalStudySummary } from "../contracts/study.js";
+import { market_study_args, market_study_receipt, personal_study_source, study_limit, type PersonalStudySummary } from "../contracts/study.js";
+import { can_delegate_study } from "../context/personal.js";
 import { http_session_input_owner } from "../runtime/session-stop.js";
 import { define_operation } from "../store/db-operation.js";
 
@@ -48,11 +49,14 @@ function read_highlights(study: StudyTask["study"], json: unknown) {
   return parsed.success && has_expected_instruments(parsed.data, study.instruments) ? parsed.data : [];
 }
 const revision = z.int().positive();
+const change_base = z.strictObject({ expected_revision: revision, personal: personal_study_source.optional() });
+const study_options = market_study_args.omit({ annotation_index: true });
 export const study_change = z.discriminatedUnion("action", [
-  z.strictObject({ action: z.literal("cancel"), expected_revision: revision }),
-  z.strictObject({ action: z.literal("retry"), expected_revision: revision }),
-  z.strictObject({ action: z.literal("extend"), expected_revision: revision,
-    instruments: market_study_args.shape.instruments, include_volume: z.boolean() }),
+  change_base.extend({ action: z.literal("cancel") }),
+  change_base.extend({ action: z.literal("retry") }),
+  change_base.extend({ action: z.literal("extend"), instruments: study_options.shape.instruments, include_volume: z.boolean() }),
+  change_base.extend({ action: z.literal("update"), ...study_options.partial().shape }).refine(change =>
+    change.instruments !== undefined || change.include_volume !== undefined || change.lookback_days !== undefined),
 ]);
 
 // An attachment and its evidence belong to the original HTTP owner. A shared Topic,
@@ -116,6 +120,13 @@ export function can_read_studies(db: DatabaseSync, { studies }: PersonalStudySum
   return studies.every(({ task_ref, revision, session_ref }) => query.get(task_ref, revision, session_ref, principal));
 }
 
+export function can_access_analysis_input(db: DatabaseSync, event_ref: string, session_ref: string, generating = false) {
+  return !db.prepare(`SELECT 1 FROM study_analyses a WHERE a.event_ref=? AND (
+    (?=1 AND a.status<>'generating') OR NOT EXISTS (SELECT 1 FROM market_studies q
+      WHERE q.task_ref=a.task_ref AND q.revision=a.revision AND q.session_id=? AND ${owned}))`)
+    .get(event_ref, Number(generating), session_ref, principal);
+}
+
 function get_current(db: DatabaseSync, session_ref: string, task_ref: string) {
   const row = db.prepare(`SELECT ${columns} FROM market_studies q WHERE ${owned} AND q.session_id=?
     AND q.task_ref=? ORDER BY q.revision DESC LIMIT 1`).get(principal, session_ref, task_ref);
@@ -127,7 +138,9 @@ export const study_operations = {
     const rows = list_current_studies(db, input.session_ref, 51, input.before);
     return { studies: rows.slice(0, 50).map(row => ({ ...row.study, highlights: row.highlights })), ...(rows[50] && rows[49] && { next_before: rows[49].position }) };
   }),
-  read_market_study: define_operation("read", session.extend({ task_ref: z.uuid(), revision: revision.optional(), include_artifact: z.boolean().optional() }), (db, input) => {
+  read_market_study: define_operation("read", session.extend({ task_ref: z.uuid(), revision: revision.optional(),
+    include_artifact: z.boolean().optional(), personal: personal_study_source.optional() }), (db, input) => {
+    if (input.personal && !can_delegate_study(db, { session_ref: input.session_ref, task_ref: input.task_ref }, input.personal)) return;
     const row = db.prepare(`SELECT ${columns}, q.highlights_json${input.include_artifact ? ", q.artifact_json" : ""} FROM market_studies q WHERE ${owned} AND q.session_id=?
       AND q.task_ref=? AND (? IS NULL OR q.revision=?) ORDER BY q.revision DESC LIMIT 1`)
       .get(principal, input.session_ref, input.task_ref, input.revision ?? null, input.revision ?? null);
@@ -138,20 +151,29 @@ export const study_operations = {
   change_market_study: define_operation("write", session.extend({ task_ref: z.uuid(), change: study_change }), (db, input) => {
     const { task_ref, session_ref, change } = input;
     const current = get_current(db, session_ref, task_ref);
-    if (!current) return;
+    if (!current || (change.personal && !can_delegate_study(db, { session_ref, task_ref }, change.personal))) return;
     const { study, annotation_index, tool_call_id } = current;
     if (study.revision !== change.expected_revision) return "conflict" as const;
     const active = study.status === "queued" || study.status === "running";
     const now = Math.max(Date.now(), study.updated_at_ms);
     if (change.action === "retry" && study.status !== "failed" && study.status !== "cancelled") return "conflict" as const;
     if (change.action === "cancel" && !active) return study.status === "cancelled" ? study : "conflict" as const;
-    const instruments = [...new Set([...study.instruments, ...(change.action === "extend" ? change.instruments : [])])];
-    const include_volume = study.include_volume || (change.action === "extend" && change.include_volume);
-    if (change.action === "extend" && instruments.length === study.instruments.length && include_volume === study.include_volume) return study;
+    let { instruments, include_volume, lookback_days } = study;
+    if (change.action === "update") {
+      instruments = change.instruments ?? instruments;
+      include_volume = change.include_volume ?? include_volume;
+      lookback_days = change.lookback_days ?? lookback_days;
+    } else if (change.action === "extend") {
+      instruments = [...new Set([...instruments, ...change.instruments])];
+      include_volume ||= change.include_volume;
+    }
+    if ((change.action === "update" || change.action === "extend") && instruments.length === study.instruments.length
+      && instruments.every((value, i) => value === study.instruments[i]) && include_volume === study.include_volume
+      && lookback_days === study.lookback_days) return study;
     if (active) db.prepare(`UPDATE market_studies SET status='cancelled',updated_at=?,summary=? WHERE task_ref=? AND revision=?`)
-      .run(now, change.action === "cancel" ? "研究已取消" : "已按追加要求重新取样", task_ref, study.revision);
+      .run(now, change.action === "cancel" ? "研究已取消" : "研究要求已修改，旧版停止取样", task_ref, study.revision);
     if (change.action !== "cancel") {
-      const options = { annotation_index, instruments, include_volume, lookback_days: study.lookback_days };
+      const options = { annotation_index, instruments, include_volume, lookback_days };
       db.prepare(`INSERT INTO market_studies(task_ref,revision,session_id,tool_call_id,options_json,status,created_at,updated_at)
         VALUES (?,?,?,?,?,'queued',?,?)`).run(task_ref, study.revision + 1, session_ref, tool_call_id, JSON.stringify(options), study.created_at_ms, now);
       if (change.action === "retry") db.prepare(`UPDATE market_studies SET (pages_json,completed_pages,total_pages)=(

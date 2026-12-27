@@ -8,7 +8,7 @@ import { list_chart_fills } from "../context/chart-fills.js";
 import { list_session_plans } from "../context/session-plans.js";
 import { review_entries } from "../context/entry-review.js";
 import { get_decision_review } from "../context/decision-review.js";
-import { get_today } from "../context/today.js";
+import { get_today, get_today_with_study_sources } from "../context/today.js";
 import { health_operations } from "../delivery/health.js";
 import { outbox_operations } from "../delivery/outbox-store.js";
 import { client_scope_operations } from "../runtime/client-scopes.js";
@@ -51,6 +51,7 @@ export const database_operations = {
   ...session_progress_operations,
   ...session_stop_operations,
   get_today,
+  get_today_with_study_sources,
   ...health_operations,
   ...outbox_operations,
 } satisfies DbOperations;

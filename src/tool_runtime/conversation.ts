@@ -18,6 +18,7 @@ import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, is_
 import { is_market_tool, market_tool, parse_market_result, public_market_result } from "../contracts/market.js";
 import { search_research_tools } from "../contracts/tool-search.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
+import { can_access_analysis_input } from "../research/tasks.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
 import { get_session_active, is_session_batch_revoked, list_session_candidates } from "../runtime/session-queue.js";
 import { define_operation } from "../store/db-operation.js";
@@ -83,7 +84,8 @@ function get_origin(db: DatabaseSync, { api_enabled, telegram }: SessionChannels
   };
   if (watch ? owner_source === "http" : source === "http") {
     if (!api_enabled || (watch ? owner_id !== api_principal.id || JSON.parse(route_json).channel !== "http"
-      : user.data?.id !== api_principal.id || !session_user_message.safeParse(payload).success)) return null;
+      : user.data?.id !== api_principal.id || !session_user_message.safeParse(payload).success
+        || !can_access_analysis_input(db, input_ref, scope.session_ref, true))) return null;
     return { ...input_origin, input: { ...common, channel: "http" }, target: { channel: "http" } };
   }
   const id = watch ? owner_id : user.data?.id;

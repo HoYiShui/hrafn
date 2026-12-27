@@ -123,6 +123,7 @@ export function has_approval_barrier(db: DatabaseSync, claim: RunClaim, call: Mo
       AND active.kind IN ('user_message','user_callback') AND active.semantic_status='pending'
       AND active.principal_json IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM inbox_events e WHERE e.scope_id=active.scope_id AND e.kind='user_message'
+        AND NOT EXISTS (SELECT 1 FROM study_analyses a WHERE a.event_ref=e.id)
         AND ${unresolved_session_text} AND (e.seq<active.seq OR NOT EXISTS (
           SELECT 1 FROM json_each(c.state_json,'$.visible_input_refs') v WHERE v.value=e.id)))`)
     .get(call, claim.run_ref);

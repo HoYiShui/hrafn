@@ -4,7 +4,9 @@ import { effective_ordinary_reminders } from "../delivery/ordinary-reminders.js"
 import { current_follow_up } from "../watch/lifecycle.js";
 import { project_desktop_follow_up } from "./desktop-history.js";
 import { analysis_operations } from "../research/analysis-store.js";
-import { list_personal_studies } from "../research/tasks.js";
+import { list_personal_studies, study_operations } from "../research/tasks.js";
+import { study_source } from "../contracts/study.js";
+import { z } from "zod";
 import { define_operation } from "../store/db-operation.js";
 import { get_episode_history_grants } from "./episode-history.js";
 import { execution_notification_query } from "./execution-notifications.js";
@@ -13,10 +15,18 @@ import { list_session_navigation, session_dialogue_operations, type SessionAppro
 
 export type TodayItem = {
   incomplete?: boolean; important?: boolean; muted?: boolean; reminder_topic?: string; message_ref?: string;
-  kind: string; title: string; detail: string; session_ref: string; task_ref?: string; revision?: number;
+  kind: string; title: string; detail: string; session_ref: string; task_ref?: string; revision?: number; run_ref?: string;
   view_ref?: string; deadline_at_ms?: number; observed_at_ms?: number; source_time_us?: string; research_todo?: string;
   watch_ref?: string; stage?: string; record_ref?: string; touch_ref?: string; close_ref?: string; interruption_ref?: string;
 };
+
+export const get_today_with_study_sources = define_operation("read", z.strictObject({ mode: session_navigation_request,
+  sources: z.array(study_source).max(6400) }), (db, { mode, sources }) => ({
+  ...get_today.run(db, mode),
+  readable_studies: sources.filter(({ session_ref, task_ref, revision, run_ref }) => run_ref
+    ? !!analysis_operations.read_study_analysis.run(db, { session_ref, task_ref, revision, run_ref })
+    : !!study_operations.read_market_study.run(db, { session_ref, task_ref, revision })),
+}));
 
 // One private HTTP snapshot. Never load a Telegram binding here, refresh an
 // exchange account, or use the resulting list as approval authority.
@@ -156,7 +166,7 @@ export const get_today = define_operation("read", session_navigation_request, (d
     const job = analysis_operations.read_study_analysis.run(db, { task_ref, revision, session_ref })?.analysis;
     if (!job) continue;
     const phase = { queued: "排队中", generating: "生成代码中", running: "计算中", completed: "已完成", cancelled: "已取消", failed: "失败" };
-    add({ kind: "study", session_ref, task_ref, revision, reminder_topic: "analysis", incomplete: job.status === "failed", title: `自定义分析 · ${phase[job.status]}`,
+    add({ kind: "study", session_ref, task_ref, revision, run_ref: job.run_ref, reminder_topic: "analysis", incomplete: job.status === "failed", title: `自定义分析 · ${phase[job.status]}`,
       detail: job.question.slice(0, 160).toWellFormed() },
     job.status === "completed" || job.status === "failed" ? `analysis:${job.run_ref}:${job.status}` : undefined);
   }

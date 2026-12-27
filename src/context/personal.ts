@@ -1,7 +1,7 @@
 import { personal_memory, type PersonalMemory } from "../contracts/personal-memory.js";
 import { can_read_personal_memory } from "./personal-memory.js";
 import { get_dialogue_metadata, get_shared_questions } from "./paired-dialogue.js";
-import { personal_study_summary, type PersonalStudySummary } from "../contracts/study.js";
+import { personal_study_source, personal_study_summary, type PersonalStudySummary, type StudySource } from "../contracts/study.js";
 import { can_read_studies, list_personal_studies } from "../research/tasks.js";
 import { get_personal_watch_summary } from "./personal-watch.js";
 import { personal_watch_summary } from "../contracts/personal-watch.js";
@@ -157,6 +157,26 @@ function get_answer_request(db: DatabaseSync, event_ref: string) {
 function get_answer_studies(db: DatabaseSync, event_ref: string) {
   const request = get_answer_request(db, event_ref);
   if (request) return get_saved_studies(request);
+}
+
+export function can_read_personal_study_reply(db: DatabaseSync, event_ref: string) {
+  const saved = get_answer_studies(db, event_ref);
+  return !saved || can_read_studies(db, saved);
+}
+
+export function can_delegate_study(db: DatabaseSync, key: Omit<StudySource, "revision"> & { revision?: number },
+  { personal_ref, source_ref }: z.infer<typeof personal_study_source>) {
+  const matches = (s: StudySource) => s.session_ref === key.session_ref && s.task_ref === key.task_ref
+    && (key.revision === undefined || s.revision === key.revision);
+  if (source_ref === "today") {
+    return !!db.prepare("SELECT 1 FROM conversation_scopes WHERE kind='general' AND id=?").get(personal_ref)
+      && list_personal_studies(db).studies.some(matches);
+  }
+  const row = db.prepare(`SELECT e.seq ${http_personal_input_owner} AND e.scope_id=? AND e.id=?`)
+    .get(principal, personal_ref, source_ref);
+  if (!row) return false;
+  const page = get_personal_messages.run(db, { limit: 1, before: Number(row.seq) + 1 });
+  return !!page && page !== "item_too_large" && page.messages.some(message => message.event_ref === source_ref && message.study_links?.some(matches));
 }
 
 // A quoted identifier only selects among that answer's sources. It cannot grant access.

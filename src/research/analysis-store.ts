@@ -6,16 +6,17 @@ import { ingress_operations } from "../runtime/ingress.js";
 import { session_progress_operations } from "../runtime/session-progress.js";
 import { session_stop_operations } from "../runtime/session-stop.js";
 import { define_operation } from "../store/db-operation.js";
-import { get_personal_messages } from "../context/personal.js";
-import { list_personal_studies, study_operations } from "./tasks.js";
+import { can_delegate_study } from "../context/personal.js";
+import { is_session_reply_current } from "../context/conversation.js";
+import { personal_study_source, study_source } from "../contracts/study.js";
+import { study_operations } from "./tasks.js";
 
-const target = z.strictObject({ session_ref: z.uuid(), task_ref: z.uuid(), revision: z.int().positive() });
-const run = target.extend({ run_ref: z.uuid() });
+const target = study_source.omit({ run_ref: true });
+const run = study_source.extend({ run_ref: z.uuid() });
 const question = z.string().max(4096).refine(s => !!s.trim() && s.isWellFormed() && !s.includes("\0"));
-export const personal_source = z.strictObject({ personal_ref: z.uuid(), source_ref: z.union([z.uuid(), z.literal("today")]) });
 export const analysis_change = z.strictObject({ revision: target.shape.revision, run_ref: z.uuid(),
   expected_run_ref: z.uuid().nullable().optional(),
-  personal: personal_source.extend({ expected_run_ref: z.uuid().nullable() }).optional(),
+  personal: personal_study_source.extend({ expected_run_ref: z.uuid().nullable() }).optional(),
   action: z.enum(["start", "cancel"]), question: question.optional() }).refine(c => c.action !== "start" || !!c.question);
 const row = z.object({ ...run.shape, question, status: z.enum(["queued", "generating", "running", "completed", "failed", "cancelled"]),
   reply_sha256: z.string().nullable(), code: z.string().nullable(), result_json: z.string().nullable(), error: z.string().nullable(),
@@ -36,7 +37,7 @@ function get_public_analysis(db: DatabaseSync, current: Analysis | null) {
   if (!current) return null;
   if (current.code) {
     const reply = get_reply(db, current);
-    if (!reply || reply === "pending") return null;
+    if (!reply || typeof reply === "string") return null;
   }
   const { run_ref, revision, question, status, code, result_json, error } = current;
   // Page by immutable run identity. Never load an unbounded set of reports into one response.
@@ -51,19 +52,23 @@ function get_study(db: DatabaseSync, { session_ref, task_ref, revision }: Target
   return study_operations.read_market_study.run(db, { session_ref, task_ref, revision, include_artifact });
 }
 
-function cancel_analysis(db: DatabaseSync, current: Analysis) {
+function retire_analysis_input(db: DatabaseSync, current: Analysis) {
   const { session_ref, request_id, event_ref, run_ref } = current;
+  if (!event_ref || current.status !== "generating") return;
+  const stopped = session_stop_operations.stop_session_input_if_current.run(db, { session_ref, request_id, event_ref });
+  // Stop fences a live claim. Retire any remaining pending input, including one
+  // whose model Run already failed or whose original Session was archived.
+  if (stopped !== "stopped") db.prepare(`UPDATE inbox_events SET semantic_status='processed',
+    processed_at=max(received_at,?),processing_json=? WHERE id=? AND source_event_id=? AND source='http'
+    AND semantic_status='pending' AND processing_json IS NULL`)
+    .run(Date.now(), JSON.stringify({ kind: "withdrawn_text", run_ref, outcome: { kind: "no_reply",
+      reason: "no_action_required", explanation: "Study analysis ended" } }), event_ref, request_id);
+}
+
+function cancel_analysis(db: DatabaseSync, current: Analysis) {
+  const { run_ref, event_ref } = current;
   if (!db.prepare(`UPDATE study_analyses AS a SET status='cancelled' WHERE run_ref=? AND ${pending}`).run(run_ref).changes) return;
-  if (event_ref && current.status === "generating") {
-    const stopped = session_stop_operations.stop_session_input_if_current.run(db, { session_ref, request_id, event_ref });
-    // The normal Stop command targets an active model call. Retire our own unclaimed
-    // input too, before a later Session run can spend model quota on cancelled work.
-    if (stopped === "inactive") db.prepare(`UPDATE inbox_events SET semantic_status='processed',
-      processed_at=max(received_at,?),processing_json=? WHERE id=? AND source_event_id=? AND source='http'
-      AND run_id IS NULL AND semantic_status='pending' AND processing_json IS NULL`)
-      .run(Date.now(), JSON.stringify({ kind: "withdrawn_text", run_ref, outcome: { kind: "no_reply",
-        reason: "no_action_required", explanation: "Study analysis cancelled before admission" } }), event_ref, request_id);
-  }
+  retire_analysis_input(db, current);
   return { run_ref, event_ref };
 }
 
@@ -74,28 +79,14 @@ function get_reply(db: DatabaseSync, current: Analysis) {
   if (!event_ref || !scope) return null;
   const result = session_progress_operations.get_session_progress.run(db, { scope_ref: scope.scope_id, event_ref })?.result;
   if (!result || result.state === "pending") return result ? "pending" as const : null;
-  if (result.state !== "reply" || result.progress.stage !== "completed") return null;
+  if (result.state === "failed" || result.state === "stopped" || result.state === "no_reply") return result.state;
+  if (result.state !== "reply" || result.progress.stage !== "completed" || !is_session_reply_current(db, event_ref)) return null;
   if (current.reply_sha256 && current.reply_sha256 !== reply_hash(result.text)) return null;
   return { event_ref, state: result.state, text: result.text };
 }
 
-// Recheck the projected Personal source in the same transaction as the change.
-function can_delegate_study(db: DatabaseSync, key: Target, source: z.infer<typeof personal_source>) {
-  const { personal_ref, source_ref } = source;
-  const matches = (s: Target) => s.session_ref === key.session_ref && s.task_ref === key.task_ref && s.revision === key.revision;
-  if (source_ref === "today") {
-    return !!db.prepare("SELECT 1 FROM conversation_scopes WHERE kind='general' AND id=?").get(personal_ref)
-      && list_personal_studies(db).studies.some(matches);
-  }
-  const row = db.prepare("SELECT seq FROM inbox_events WHERE scope_id=? AND id=?").get(personal_ref, source_ref);
-  if (!row) return false;
-  const page = get_personal_messages.run(db, { limit: 1, before: Number(row.seq) + 1 });
-  return !!page && page !== "item_too_large" && page.session_ref === personal_ref
-    && page.messages.some(m => m.event_ref === source_ref && m.study_links?.some(matches));
-}
-
 export const analysis_operations = {
-  read_study_analysis: define_operation("read", target.extend({ personal: personal_source.optional(), run_ref: z.uuid().optional() }), (db, key) => {
+  read_study_analysis: define_operation("read", target.extend({ personal: personal_study_source.optional(), run_ref: z.uuid().optional() }), (db, key) => {
     const source = get_study(db, key);
     if (!source || (key.personal && !can_delegate_study(db, key, key.personal))) return;
     const selected = key.run_ref ? db.prepare(`${select} WHERE a.task_ref=? AND a.revision=? AND a.run_ref=?`)
@@ -140,10 +131,7 @@ export const analysis_operations = {
     if (!value) return;
     const current = row.parse(value);
     const source = get_study(db, current, true);
-    if (!source?.artifact_json) {
-      cancel_analysis(db, current);
-      return null;
-    }
+    if (!source?.artifact_json) return { cancelled: cancel_analysis(db, current) };
     const { study, selection, highlights, artifact_json } = source;
     return { current, response: { schema_version: 1, study: { ...study, highlights }, selection, artifact: JSON.parse(artifact_json) } };
   }),
@@ -177,11 +165,13 @@ export const analysis_operations = {
     const current = get_latest(db, key);
     if (current?.run_ref !== run_ref || !get_study(db, key)) return false;
     if (update.status === "failed") {
-      return !!db.prepare(`UPDATE study_analyses AS a SET status='failed',error=? WHERE run_ref=? AND ${pending}`)
+      const failed = !!db.prepare(`UPDATE study_analyses AS a SET status='failed',error=? WHERE run_ref=? AND ${pending}`)
         .run(update.error, run_ref).changes;
+      if (failed) retire_analysis_input(db, current);
+      return failed;
     }
     const reply = get_reply(db, current);
-    if (!reply || reply === "pending" || reply.text !== update.text) return false;
+    if (!reply || typeof reply === "string" || reply.text !== update.text) return false;
     if (update.status === "running") {
       return !!db.prepare(`UPDATE study_analyses SET status='running',code=?,reply_sha256=? WHERE run_ref=? AND status='generating'`)
         .run(update.code, reply_hash(reply.text), run_ref).changes;

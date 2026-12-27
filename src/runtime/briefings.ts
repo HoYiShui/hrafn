@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
 import type { TodayItem } from "../context/today.js";
+import { study_source, type StudySource } from "../contracts/study.js";
 import { z } from "zod";
 
 const time = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/);
 const seq = z.int().nonnegative();
 const feedback = z.enum(["useful", "irrelevant"]);
-const keys = z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(100);
+const source_key = z.hash("sha256");
+const keys = z.array(source_key).max(100);
+const study_selector = z.strictObject({ key: source_key, source: study_source });
 export const settings = z.strictObject({ enabled: z.boolean(), morning: time, evening: time,
   updates: z.boolean().optional(), system: z.boolean().optional(), quiet_important: z.boolean().optional(),
   weekly_day: z.int().min(1).max(7), quiet_start: time, quiet_end: time, utc_offset: z.int().min(-720).max(840) });
@@ -21,7 +24,8 @@ export const briefing_state = z.strictObject({ revision: seq, settings, checked_
   pending: keys.optional(),
   reduced: z.record(z.string().regex(/^[a-f0-9]{64}$/), seq).optional(),
   notices: z.array(z.strictObject({ id: seq, kind, created_at_ms: seq, sources: keys.optional(),
-    important: z.boolean().optional(), partial: z.boolean().optional(), feedback: feedback.optional() })).max(64) });
+    studies: z.array(study_selector).max(100).optional(), important: z.boolean().optional(), partial: z.boolean().optional(),
+    feedback: feedback.optional() })).max(64) });
 type State = z.infer<typeof briefing_state>;
 export function create_briefing_state(): State {
   return { revision: 0, settings: { enabled: false, morning: "08:30", evening: "20:30", weekly_day: 7,
@@ -33,8 +37,8 @@ const minute = 60000;
 const day = 1440 * minute;
 const minutes = (text: string) => Number(text.slice(0, 2)) * 60 + Number(text.slice(3));
 
-// Only schedule metadata and opaque deduplication keys survive a restart.
-// Source text is always reconstructed under current permissions on a private GET.
+// Keep only schedule metadata, deduplication keys and immutable study references.
+// Source text is reconstructed under current permissions on a private GET.
 type View = { items: TodayItem[]; more: boolean };
 function get_source_key(item: TodayItem, event: string | null | undefined) {
   return createHash("sha256").update(JSON.stringify([event, item.kind, item.session_ref, item.task_ref,
@@ -99,6 +103,16 @@ export function record_briefing_check(state: State, now: number, events: (string
     if (until <= now) delete state.reduced![key];
   }
   const rows = view?.items.map((item, i) => ({ item, event: events[i], key: get_source_key(item, events[i]) }));
+  const study_sources = rows?.flatMap(({ item, key, event }) => {
+    const { session_ref, task_ref, revision, run_ref } = item;
+    return event && item.kind === "study" && task_ref && revision
+      ? [{ key, source: { session_ref, task_ref, revision, ...(run_ref && { run_ref }) } }] : [];
+  }) ?? [];
+  const add_notice = (kind: z.infer<typeof briefing_state>["notices"][number]["kind"], sources?: string[], important?: boolean) => {
+    const studies = study_sources.filter(({ key }) => sources?.includes(key));
+    state.notices.push({ id: ++state.latest, kind, created_at_ms: now, sources,
+      ...(studies.length && { studies }), ...(important ? { important } : { partial: view?.more }) });
+  };
   const important = new Map<string, string>();
   const ordinary = new Map<string, string>();
   for (const { item, event, key } of rows ?? []) {
@@ -125,11 +139,9 @@ export function record_briefing_check(state: State, now: number, events: (string
       sources = sources?.filter(key => !important_sources.has(key));
       if (sources?.length === 0) continue;
     }
-    state.notices.push({ id: ++state.latest, kind: entry, created_at_ms: now, sources, partial: view?.more });
+    add_notice(entry, sources);
   }
-  for (const key of important_sources) {
-    state.notices.push({ id: ++state.latest, kind: "update", important: true, created_at_ms: now, sources: [key] });
-  }
+  for (const key of important_sources) add_notice("update", [key], true);
   state.notices = state.notices.slice(-64);
 }
 
@@ -148,17 +160,33 @@ const questions = new Map([
   ["observation", "要核对原观察和触发依据吗？"],
 ]);
 
-export function get_briefing_inbox(state: State, view?: View, events: (string | null)[] = []) {
+function get_study_source_url({ session_ref, task_ref, revision, run_ref }: StudySource) {
+  const path = `/v1/sessions/${session_ref}/studies/${task_ref}`;
+  return run_ref ? `${path}/analysis?revision=${revision}&run_ref=${run_ref}` : `${path}?revision=${revision}`;
+}
+
+export function list_briefing_studies(state: State) {
+  return [...new Map(state.notices.flatMap(notice => (notice.studies ?? []).map(({ source }) =>
+    [get_study_source_url(source), source] as const))).values()];
+}
+
+export function get_briefing_inbox(state: State, view?: View, events: (string | null)[] = [], readable_studies: StudySource[] = []) {
   const { revision, settings, checked_at_ms, through, notices } = state;
   const rows = view?.items.map((item, index) => ({ item, index, key: get_source_key(item, events[index]) })) ?? [];
+  const readable_urls = new Set(readable_studies.map(get_study_source_url));
   return { revision, settings, checked_at_ms, through,
-    notices: notices.map(({ sources, partial, ...notice }) => {
+    notices: notices.map(({ sources, studies, partial, ...notice }) => {
       const order = priorities[notice.kind];
       const matched = rows.filter(row => sources?.includes(row.key));
       const focus = notice.kind === "update" ? matched.find(row => row.key === sources?.[0]) ?? matched[0]
         : order.flatMap(kind => matched.filter(row => row.item.kind === kind))[0] ?? matched[0];
-      const base = { ...notice, title: notice.important ? "重要变化 · 请核对" : titles[notice.kind] };
-      if (!focus) return { ...base, summary: sources?.length === 0
+      const study_urls = (studies ?? []).flatMap(({ key, source }) => {
+        const url = get_study_source_url(source);
+        return sources?.includes(key) && (readable_urls.has(url) || matched.some(row => row.key === key)) ? [url] : [];
+      });
+      const base = { ...notice, title: notice.important ? "重要变化 · 请核对" : titles[notice.kind],
+        ...(study_urls.length && { study_urls }) };
+      if (!focus) return { ...base, summary: study_urls.length ? "历史通知 · 可回查当时的研究版本。" : sources?.length === 0
         ? "检查时没有可核对的来源，无法判断是否有变化。要查看当前来源吗？"
         : "历史通知 · 原始来源无法复核，请查看下方当前来源。" };
       const count = (kind: string) => matched.filter(row => row.item.kind === kind).length;

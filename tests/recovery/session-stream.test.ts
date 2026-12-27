@@ -954,6 +954,26 @@ test("Study analysis binds Session replies, survives Core interruption and fence
     assert.partialDeepStrictEqual(await (await post({ ...cancel, run_ref: slow.run_ref })).json(),
       { analysis: { status: "cancelled", result: null } });
   }
+  const truncated = { ...start, run_ref: randomUUID(), question: "研究生成失败的归属" };
+  assert.equal((await post(truncated)).status, 200);
+  const truncated_model = await next(cursor++);
+  begin(truncated_model);
+  truncated_model.end(start_text() + text_delta(0, "partial code") + block_stop(0) + stop("max_tokens"));
+  await wait_for_for_tests(() => status() === "failed");
+  assert.partialDeepStrictEqual(await (await history(truncated.run_ref)).json(), { analysis: { status: "failed", code: null, result: null,
+    error: "原会话未能生成分析代码。请重试此研究分析。" } });
+  assert.partialDeepStrictEqual(db.prepare(`SELECT e.semantic_status,e.processing_json->>'kind' disposition
+    FROM study_analyses a JOIN inbox_events e ON e.id=a.event_ref WHERE a.run_ref=?`).get(truncated.run_ref),
+    { semantic_status: "processed", disposition: "withdrawn_text" });
+  const normal = randomUUID();
+  assert.equal((await app.api(`/v1/messages?scope=${session.scope}`, { method: "POST", id: normal, body: { text: "解释成交量" } })).status, 201);
+  const normal_model = await next(cursor++);
+  assert.ok(!requests[cursor - 1]!.request.includes(truncated.question));
+  answer(normal_model, "成交量是所选周期内的成交数量。");
+  await wait_for_snapshot(async () => reply.parse(await (await app.api(`/v1/results/${normal}?scope=${session.scope}&progress=1`)).json()),
+    s => s.state === "reply");
+  t.diagnostic("Truncated generation failed only its analysis, retired the internal input and left foreground dialogue usable");
+
   const replacement = { ...start, run_ref: randomUUID() };
   assert.partialDeepStrictEqual(await (await post(replacement)).json(), { analysis: { code: null, result: null, status: "queued" } });
   const replaced = await next(cursor++);
@@ -1092,6 +1112,189 @@ test("Personal HTTP studies follow progress and stop disclosing results after Se
   assert.doesNotMatch(revoked.raw, /相似样本 17|研究快照仍在运行/);
   answer(revoked.response, "当前可读范围内没有研究");
   await wait_for_snapshot(revoked.read, s => s.state === "reply");
+});
+
+test("Personal controls live public studies across two Sessions, Core restart and revocation", {
+  skip: process.env.HRAFN_TEST_LIVE_STUDY !== "1", timeout: 180000,
+}, async t => {
+  // Gate only the timing of BTC requests. Candles still come from the production HTTPS URL,
+  // through the production adapter, parser and study runner. The model transport is scripted.
+  const gates: { request: { startTime: number; endTime: number }; response: ServerResponse; key: string }[] = [];
+  const released = new Set<string>();
+  const gate = createServer((req, response) => {
+    const url = new URL(req.url!, "http://127.0.0.1");
+    const key = url.search;
+    // A genuine transient exchange/network failure may retry the same open window.
+    if (released.has(key)) { response.writeHead(204).end(); return; }
+    gates.push({ request: { startTime: Number(url.searchParams.get("start")), endTime: Number(url.searchParams.get("end")) }, response, key });
+  });
+  gate.listen(0, "127.0.0.1");
+  await once(gate, "listening");
+  t.after(async () => {
+    gate.closeAllConnections();
+    await new Promise<void>(resolve => gate.close(() => resolve()));
+  });
+  const address = gate.address();
+  assert.ok(address && typeof address !== "string");
+  const preload = `const timeout = AbortSignal.timeout;
+  AbortSignal.timeout = ms => timeout(ms === 2000 && new Error().stack.includes('query_public_info') ? 90000 : ms);
+  const send = globalThis.fetch; globalThis.fetch = async (url, init) => {
+    if (url === 'https://api.hyperliquid.xyz/info' && typeof init?.body === 'string') {
+      const { type, req } = JSON.parse(init.body);
+      if (type === 'candleSnapshot' && req.coin === 'BTC' && req.interval === '4h') {
+        const gate = await send('http://127.0.0.1:${address.port}/?start=' + req.startTime + '&end=' + req.endTime, { signal: init.signal });
+        if (!gate.ok) throw Error('Study request gate failed');
+      }
+    }
+    return send(url, init);
+  };`;
+  const { app, create, next, db, restart } = await setup(t, true, "src/bootstrap/role-process.ts", {
+    HRAFN_MARKET: "hyperliquid", NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}`,
+  }, 20000);
+  const step = 4 * 60 * 60 * 1000;
+  const as_of_ms = Math.floor(Date.now() / step) * step - step;
+  const end_ms = as_of_ms - step;
+  const start_ms = end_ms - step;
+  function answer(response: ServerResponse, text: string) {
+    begin(response);
+    response.end(start_text() + text_delta(0, text) + block_stop(0) + stop());
+  }
+  async function start(index: number, instrument: string, lookback_days: number) {
+    const session = await create(`Study ${instrument}`, randomUUID(), { text: `研究 ${instrument} 选区`, discussion: {
+      venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", instrument, interval: "4h", as_of_ms,
+      annotations: [{ kind: "rectangle", start_ms, end_ms, start_price: "100", end_price: "101" }],
+    } });
+    const res = await next(index);
+    begin(res);
+    res.end(message_start() + block_start(0, { type: "tool_use", id: "study", name: "start_market_study", input: {} })
+      + block_delta(0, { type: "input_json_delta", partial_json: JSON.stringify({ annotation_index: 0, instruments: [instrument],
+        lookback_days, include_volume: false }) }) + block_stop(0) + stop("tool_use"));
+    answer(await next(index + 1), "已受理研究");
+    await wait_for_snapshot(session.read, s => s.state === "reply");
+    return { path: `/v1/sessions/${session.session_ref}/studies/${session.event_ref}`, ...session };
+  }
+  const a = await start(0, "BTC", 35);
+  async function get_gate(index: number) {
+    await wait_for_for_tests(() => gates.length > index, 12000);
+    return gates[index]!;
+  }
+  function open_gate(entry: (typeof gates)[number]) {
+    released.add(entry.key);
+    entry.response.writeHead(204).end();
+  }
+  open_gate(await get_gate(0));
+  const before_crash = await get_gate(1);
+  const latest = db.prepare("SELECT revision,status,completed_pages,artifact_json FROM market_studies WHERE task_ref=? ORDER BY revision DESC LIMIT 1");
+  assert.partialDeepStrictEqual(latest.get(a.event_ref), { revision: 1, status: "running", completed_pages: 1 });
+  released.clear();
+  await restart();
+  const after_crash = await get_gate(2);
+  assert.deepEqual(after_crash.request, before_crash.request);
+  assert.notEqual(after_crash.request.endTime, gates[0]!.request.endTime);
+  t.diagnostic(`Core restart resumed BTC at the second genuine Hyperliquid page (cutoff ${after_crash.request.endTime})`);
+  // Release BTC before acquiring the Personal citation. The replacement is held
+  // on its own shorter window, where both the abort and the publication fence are observable.
+  open_gate(after_crash);
+  const held = await get_gate(3);
+  const b = await start(2, "ETH", 14);
+  const id = randomUUID();
+  const input = await app.api("/v1/messages?scope=general", { method: "POST", id, body: { text: "把 BTC 正在运行的研究交给我调整" } });
+  assert.equal(input.status, 201);
+  const { event_ref: source_ref } = z.object({ event_ref: z.uuid() }).parse(await input.json());
+  const private_summary = `BTC 研究来源 ${a.event_ref}`;
+  answer(await next(4), private_summary);
+  const result_url = `/v1/results/${id}?scope=general`;
+  const personal_reply = async () => reply.parse(await (await app.api(result_url + "&progress=1")).json());
+  await wait_for_snapshot(personal_reply, s => s.state === "reply");
+  const personal_messages = "/v1/personal/messages?limit=10";
+  const { session_ref: personal_ref } = z.object({ session_ref: z.uuid() }).parse(await (await app.api(personal_messages)).json());
+  const personal = { personal_ref, source_ref };
+  const query = new URLSearchParams(personal);
+  const post = (body: object, path = a.path) => app.api(path, { method: "POST", body: { ...body, personal } });
+  const read = async (path: string) => {
+    const response = await app.api(path);
+    assert.equal(response.status, 200, path);
+    return response.json();
+  };
+  assert.partialDeepStrictEqual(await read(`${a.path}?${query}`), { study: { revision: 1, status: "running" }, artifact: null });
+  assert.equal((await app.api(`${b.path}?${query}`)).status, 404);
+  assert.equal((await post({ action: "cancel", expected_revision: 1 }, b.path)).status, 404);
+  assert.equal((await app.api(a.path, { method: "POST", authorized: false, body: { action: "cancel", expected_revision: 1, personal } })).status, 401);
+  assert.equal((await post({ action: "cancel", expected_revision: 1 }, a.path.replace(a.session_ref, b.session_ref))).status, 404);
+  const edit = { action: "update", expected_revision: 1, include_volume: true, lookback_days: 10 };
+  const edits = await Promise.all([post(edit), post(edit)]);
+  assert.deepEqual(edits.map(r => r.status).sort(), [200, 409]);
+  const successful = edits.find(r => r.ok)!;
+  assert.partialDeepStrictEqual(await successful.json(), { study: { revision: 2, lookback_days: 10, include_volume: true,
+    instruments: ["BTC"], start_ms, end_ms } });
+  await wait_for_for_tests(() => held.response.destroyed);
+  const next_window = await get_gate(4);
+  assert.equal(next_window.request.startTime, as_of_ms - 60 * step);
+  assert.partialDeepStrictEqual(await (await post({ action: "cancel", expected_revision: 2 })).json(), { study: { status: "cancelled" } });
+  await wait_for_for_tests(() => next_window.response.destroyed);
+  assert.equal((await post({ action: "cancel", expected_revision: 1 })).status, 409);
+  assert.equal((await post({ action: "retry", expected_revision: 2 })).status, 200);
+  open_gate(await get_gate(5));
+  await wait_for_for_tests(() => latest.get(a.event_ref)?.status === "completed" && latest.get(b.event_ref)?.status === "completed", 25000);
+  for (const revision of [1, 2]) assert.partialDeepStrictEqual(await read(`${a.path}?revision=${revision}&${query}`),
+    { study: { revision, status: "cancelled" }, artifact: null });
+  const btc = await read(`${a.path}?${query}`);
+  const eth = await read(b.path);
+  assert.partialDeepStrictEqual(btc, { study: { revision: 3, completed_pages: 2, status: "completed" }, selection: { start_ms, end_ms, as_of_ms },
+    artifact: { task_ref: a.event_ref, revision: 3, results: [{ data: { pages: [{ venue: "hyperliquid", status: "current", instrument: "BTC" }] } }] } });
+  assert.partialDeepStrictEqual(eth, { study: { revision: 1, status: "completed" }, artifact: { task_ref: b.event_ref,
+    results: [{ data: { pages: [{ venue: "hyperliquid", status: "current", instrument: "ETH" }] } }] } });
+  t.diagnostic("HTTP CAS produced 200/409, cancelled revisions 1 and 2 stayed artifact-free, and BTC v3 / ETH v1 published live candle evidence");
+
+  const today = "/v1/personal/today";
+  const notices = z.object({ notices: z.array(z.object({ id: z.int(), study_urls: z.array(z.string()).optional() })) });
+  const study_summary = z.object({ study: z.object({ summary: z.string() }) });
+  const settings = { enabled: true, morning: "00:00", evening: "00:00", weekly_day: 7, quiet_start: "00:00", quiet_end: "00:00", utc_offset: 0 };
+  async function check_today(revision: number) {
+    const response = await app.api(today, { method: "POST", body: { action: "configure", revision, settings } });
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  await check_today(0);
+  // The requested 7-day lookback cannot hold both the reference and a 7-day outcome.
+  assert.equal((await post({ action: "update", expected_revision: 3, lookback_days: 7 })).status, 200);
+  await wait_for_for_tests(() => latest.get(a.event_ref)?.status === "failed");
+  const failure = await read(a.path);
+  assert.partialDeepStrictEqual(failure, { study: { revision: 4, status: "failed" }, artifact: null });
+  assert.match(study_summary.parse(failure).study.summary, /回看期需容纳/);
+  assert.deepEqual(await read(b.path), eth);
+  const failed_url = `${a.path}?revision=4`;
+  const notified = notices.parse(await check_today(1));
+  const notice = notified.notices.find(n => n.study_urls?.includes(failed_url));
+  assert.ok(notice);
+  assert.equal((await post({ action: "update", expected_revision: 4, lookback_days: 14 })).status, 200);
+  const revoked = await get_gate(6);
+  await restart();
+  const resumed = await get_gate(7);
+  assert.deepEqual(resumed.request, revoked.request);
+  const historic = notices.parse(await read(today)).notices.find(n => n.id === notice.id);
+  assert.ok(historic?.study_urls?.[0]);
+  assert.deepEqual(historic.study_urls, [failed_url]);
+  assert.deepEqual(await read(historic.study_urls[0]), failure);
+  // Core exposes no archive command. Mutate the isolated persisted grant while
+  // the real Core and worker are alive, then check every disclosure over HTTP.
+  db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), a.session_ref);
+  open_gate(resumed);
+  await wait_for_for_tests(() => latest.get(a.event_ref)?.status === "cancelled");
+  assert.equal(latest.get(a.event_ref)?.artifact_json, null);
+  for (const path of [a.path, failed_url, `${a.path}?${query}`]) assert.equal((await app.api(path)).status, 404);
+  assert.equal((await post({ action: "retry", expected_revision: 5 })).status, 404);
+  assert.ok(!(await (await app.api(personal_messages)).text()).includes(a.event_ref));
+  assert.ok(!(await (await app.api(result_url)).text()).includes(private_summary));
+  assert.ok(!(await personal_reply()).text?.includes(private_summary));
+  const current = await read(today);
+  assert.ok(!JSON.stringify(current).includes(a.event_ref));
+  const revoked_notice = notices.parse(current).notices.find(n => n.id === notice.id);
+  assert.ok(revoked_notice);
+  assert.equal(revoked_notice.study_urls, undefined);
+  assert.deepEqual(await read(b.path), eth);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  t.diagnostic("Failure notice still resolved BTC v4 after replacement and restart. Revocation hid its link and Personal text, fenced BTC v5, and preserved ETH v1.");
 });
 
 test("Personal limits readable watches and revokes live text when the source Session is archived", { timeout: 35000 }, async t => {

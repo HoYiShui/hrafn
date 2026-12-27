@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
-import { briefing_change, briefing_state, create_briefing_state, get_briefing_inbox, record_briefing_check, record_briefing_feedback } from "../../runtime/briefings.js";
+import { briefing_change, briefing_state, create_briefing_state, get_briefing_inbox, list_briefing_studies,
+  record_briefing_check, record_briefing_feedback } from "../../runtime/briefings.js";
 import type { Database } from "../../store/db.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
 
@@ -52,9 +53,11 @@ export function create_today(path: string, db: Database, mode: SessionRuntime["o
     if (request.method !== "GET" && request.method !== "POST") reject_http(404, "NOT_FOUND");
     const change = request.method === "POST" ? briefing_change.safeParse(await request.read_json()) : undefined;
     if (change && !change.success) reject_http(400, "INVALID_BRIEFING_CHANGE");
-    const { updates, ...view } = await db.execute("get_today", mode, request.signal);
-    request.signal.throwIfAborted();
     if (!state) reject_http(503, "BRIEFING_UNAVAILABLE");
+    const { updates, readable_studies, ...view } = await db.execute("get_today_with_study_sources", {
+      mode, sources: list_briefing_studies(state),
+    }, request.signal);
+    request.signal.throwIfAborted();
     if (change) {
       const next = structuredClone(state);
       const input = change.data;
@@ -83,7 +86,7 @@ export function create_today(path: string, db: Database, mode: SessionRuntime["o
       }
       commit(next);
     }
-    const inbox = get_briefing_inbox(state, view, updates);
+    const inbox = get_briefing_inbox(state, view, updates, readable_studies);
     return { status: 200, body: { ...inbox, ...view, now_ms: Date.now(),
       more: view.more || (state.notices[0]?.id ?? 0) > state.through + 1 } };
   }
