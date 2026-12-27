@@ -49,6 +49,22 @@ export function get_delivered_topic_proposal(db: DatabaseSync, origin: {
     : { kind: "replacement" as const, message_ref: original.message_ref };
 }
 
+const telegram_decision_origin = z.object({ message_id: z.int().positive(), event_ref: z.uuid().nullable() });
+
+export function get_telegram_decision_origin(db: DatabaseSync, input_ref: string) {
+  // Telegram button handlers record a decision only after matching the delivered card.
+  const row = db.prepare(`SELECT callback.payload_json->>'$.operation.message_id' message_id, original.id event_ref
+    FROM inbox_events callback JOIN proposal_decisions d ON d.input_id=callback.id
+      AND d.id=callback.processing_json->>'$.result.decision_ref' AND d.view_id=callback.payload_json->>'$.operation.view_ref'
+    JOIN proposal_views v ON v.id=d.view_id AND v.session_id=d.session_id
+    LEFT JOIN inbox_events original ON original.id=v.calculation_basis_json->>'$.input_ref'
+      AND original.scope_id=callback.scope_id AND original.source=callback.source
+      AND original.principal_json=callback.principal_json AND original.payload_json->'target'=callback.payload_json->'target'
+    WHERE callback.id=? AND callback.kind='user_callback' AND callback.source LIKE 'telegram:%'
+      AND callback.payload_json->>'$.operation.kind'='button'`).get(input_ref);
+  return telegram_decision_origin.safeParse(row).data;
+}
+
 export function read_proposal_view(db: DatabaseSync, session_ref: string, view_ref: string) {
   const view = get_proposal_view(db, session_ref, view_ref);
   if (!view || !db.prepare(`SELECT 1 FROM trading_sessions s JOIN trading_systems t ON t.id=s.system_id

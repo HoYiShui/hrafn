@@ -16,7 +16,7 @@ import { get_failed_text_notice, get_pending_text_notice, get_stopped_text_recov
 import { failed_session_input, unresolved_stopped_text } from "./session-queue.js";
 import { define_operation } from "../store/db-operation.js";
 import { scope_selector } from "../adapters/http/protocol.js";
-import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
+import { get_delivered_topic_proposal, get_telegram_decision_origin } from "../trading/proposal-views.js";
 import { inbound_record_request, ingress_operations } from "./ingress.js";
 import { can_read_personal_reply } from "../context/personal.js";
 import { personal_binding } from "../contracts/personal.js";
@@ -58,7 +58,8 @@ export const client_result_joins = `LEFT JOIN agent_runs r ON r.id=e.run_id
 
 type ReplyDelivery = Omit<z.infer<typeof reply_delivery>, "status"> & { status: z.infer<typeof outbox_status> | "available" };
 export type ClientResult =
-  | { state: "reply"; text: string; delivery: ReplyDelivery; chart_drawings?: ChartDrawing[]; notice?: never }
+  | { state: "reply"; text: string; delivery: ReplyDelivery; chart_drawings?: ChartDrawing[];
+    reply_to?: { event_ref: string; part: "reply" }; notice?: never }
   | { state: "failed"; notice?: string; text?: never }
   | ({ state: "stopped"; text?: never } & Partial<ReturnType<typeof get_stopped_text_recovery>>)
   | { state: "no_reply" | "pending"; text?: never; notice?: never };
@@ -79,7 +80,9 @@ export function project_client_result(db: DatabaseSync, row: Record<string, SQLO
         ?? get_legacy_memory_clarification_reply(db, z.uuid().parse(row.message_ref), args.event_ref) ?? unavailable_reply;
     const drawings = row.kind === "session" && original && has_original_chart_reply(db, args.event_ref)
       ? list_input_chart_drawings(db, args.event_ref) : [];
+    const origin = row.disposition === "session_command" ? get_telegram_decision_origin(db, args.event_ref) : undefined;
     return { state: "reply" as const, text, ...(drawings.length && { chart_drawings: drawings }),
+      ...(origin?.event_ref && { reply_to: { event_ref: origin.event_ref, part: "reply" as const } }),
       delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
   }
   if (row.disposition === "generation_stopped") {

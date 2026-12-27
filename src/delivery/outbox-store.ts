@@ -17,7 +17,7 @@ import { get_telegram_permission } from "../store/telegram-config.js";
 import { market_watch_reply } from "../contracts/watch.js";
 import { applicable, build_watch_list, current_follow_up, current_market_watch } from "../watch/lifecycle.js";
 import { is_testnet_notice_current, testnet_notice_prefix } from "../trading/hl-testnet-notices.js";
-import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
+import { get_delivered_topic_proposal, get_telegram_decision_origin } from "../trading/proposal-views.js";
 import { effective_ordinary_reminders, muted_reminder_receipt, ordinary_reminder_message } from "./ordinary-reminders.js";
 
 export const outbox_operation = z.enum(["send", "pin", "edit", "unpin"]);
@@ -31,7 +31,7 @@ const outbox_candidate = z.object({ id, mode: z.enum(["deliver", "verify_pin"]) 
 const claim_row = outbox_candidate.extend({ claim_generation: revision, attempts: revision, operation: outbox_operation,
   scope_id: id, view_id: z.string().nullable(), target_snapshot_json: z.string(), content_json: z.string(),
   remote_message_id: z.string().nullable() });
-export type OutboxClaim = z.infer<typeof claim_row> & { replacement_text?: string };
+export type OutboxClaim = z.infer<typeof claim_row> & { replacement_text?: string; reply_to_message_id?: number };
 const health_row = z.object({ scope_id: id, revision, desired_enabled: z.literal([0, 1]),
   target_snapshot_json: z.string(), managed_send_id: id.nullable() });
 export type HealthSettingRow = z.infer<typeof health_row>;
@@ -454,7 +454,9 @@ export const outbox_operations = {
       && get_legacy_memory_clarification_reply(db, claim.id, key.slice(telegram_reply.length), { require_current: false });
     const input_ref = /^(?:telegram|http):reply:(.+)$/u.exec(key)?.[1];
     const reply = text || (input_ref && get_legacy_memory_order_reply(db, claim.id, input_ref, order_mode));
-    return reply ? { ...claim, content_json: JSON.stringify({ text: reply }), replacement_text: reply } : claim;
+    const decision = input_ref && key.startsWith(telegram_reply) ? get_telegram_decision_origin(db, input_ref) : undefined;
+    return { ...claim, ...(reply && { content_json: JSON.stringify({ text: reply }), replacement_text: reply }),
+      ...(decision && { reply_to_message_id: decision.message_id }) };
   }),
   is_outbox_claim_current: define_operation("read", claim_authorization, (db, claim) => {
     const message = db.prepare(`SELECT m.dedupe_key,c.kind scope_kind,m.target_snapshot_json->>'$.chat_id' chat_id,

@@ -8,7 +8,7 @@ General 使用唯一 General scope。论坛内没有 `is_topic_message: true` �
 {"channel":"telegram","chat_id":"-111","topic":{"kind":"topic","topic_id":"25"}}
 ```
 
-General 和普通 Topic 都用自然语言对话。斜杠文本没有专用命令语义。查询服务健康可用 CLI `hrafn health` 或认证 HTTP `GET /v1/health`。Session 操作在原 Topic 说明需求，修改参数后等新版卡片，核对后点「确认」「拒绝」或「暂缓」。[用户操作与失败恢复](../../../docs/SESSION_CONVERSATION.md)
+General 和普通 Topic 都用自然语言对话。斜杠文本没有专用命令语义。查询服务健康可用 CLI `hrafn health` 或认证 HTTP `GET /v1/health`。Session 操作在原 Topic 说明需求，修改参数后等新版卡片，核对后点「确认」「拒绝」或「暂缓」。已记录的提案决定回复到实际点击的确认卡。卡片已删除时，结果仍可发到原 Topic。[用户操作与失败恢复](../../../docs/SESSION_CONVERSATION.md)
 
 遇到 `SQLITE_BUSY` 时，core 退避并重试写入，后续更新等待当前输入提交。重投按 bot ID 和 update ID 去重。下一次轮询传入更大的 offset 也会确认跳过的更新。已经消费且未写入 Inbox 的消息无法靠重启、升级或改路由找回，请在原话题再发一遍正文。
 

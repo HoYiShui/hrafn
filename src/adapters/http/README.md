@@ -185,6 +185,8 @@
 
 [CLI](../../cli/README.md) 使用同一 API。`GET /v1/results/<id>` 按原回执身份查回 General 或 Session 输入的 `event_ref` 和 `state`。Session 普通文本已收件但尚未纳入 Run 时也返回 `404`。用 `?scope=session:<session_ref>` 先查收件，再查 `pending`、`failed`、`no_reply` 或 `reply`。Telegram 查询另带 `telegram_user_id`。见[结果与恢复](../../../docs/SESSION_CONVERSATION.md#看结果决定下一步)。
 
+Telegram 提案按钮已记录决定时，结果可带 `reply_to`，其中 `event_ref` 指向原请求，`part: "reply"` 指向其确认卡。Core 仅在原请求和按钮属于同一 Session、Telegram 来源、目标和用户时返回这个引用。结果顶层的 `event_ref` 仍指向这次按钮操作。
+
 ### 桌面输入进度
 
 桌面用原 `Idempotency-Key` 请求 `GET /v1/results/<id>?scope=session:<session_ref>&progress=1`。和普通结果查询使用同一个 Bearer 令牌、请求身份和 scope。`progress=1` 适用于明确指定 `scope` 的本地 HTTP Session 或 General 输入。个人助手使用 `GET /v1/results/<id>?scope=general&progress=1`，不接受 Telegram 身份查询。General 可以显示服务检查和公开行情工具的状态，不返回工具参数、结果或停止按钮。每次读取未完成的预览都会复查授权与个人上下文。旧客户端省略该参数，保留原响应，包括入 Run 前的 `404`。加参数后，已收件的普通文本在入 Run 前返回 `200`。

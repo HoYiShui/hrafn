@@ -107,6 +107,105 @@ test("the first two messages in a Topic reach Agent once across a restart", asyn
   assert.equal(db.prepare("SELECT count(*) n FROM proposal_decisions").get()?.n, 1);
 });
 
+test("Topic approval feedback identifies the original request and exact card after switching sessions", { timeout: 30_000 }, async t => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const app = await create_core_fixture_for_tests(t);
+  const model = await start_model_for_tests(t);
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const env = { ...tools, ...tg.env_for_database(app.db), HRAFN_PERSONAL_TELEGRAM: `781:${chat_id}:${user_id}` };
+  const core = await app.start(env);
+  app.launch({ ...tools, ...model.env }, undefined, "agent");
+
+  const answer = (id: number, session: string, user = user_id) =>
+    app.api(`/v1/results/${chat_id}:${id}?scope=session:${session}&telegram_user_id=${user}`);
+  const receipt = z.object({ event_ref: z.uuid(), text: z.string(), reply_to: z.object({
+    event_ref: z.uuid(), part: z.literal("reply"),
+  }).optional() });
+  async function read_result(id: number, session: string) {
+    const response = await answer(id, session);
+    assert.equal(response.status, 200);
+    return receipt.parse(await response.json());
+  }
+  async function send_card(id: number, index: number, judgment: string, thread = topic_id) {
+    tg.updates.push(telegram_message_for_tests(id, judgment, { thread }));
+    const request = await model.next(index);
+    request.send([tool(`arrangement-${id}`, "present_session_proposal", { independent: true,
+      draft: { kind: "arrangement", arrangement: { judgment, capital: "不投入资金", risk: "仅记录讨论" } } })]);
+    const find_card = () => [...tg.messages].find(([, args]) => String(args.text).includes(judgment));
+    await wait_for_for_tests(() => !!find_card());
+    const [remote, args] = find_card()!;
+    assert.equal(args.message_thread_id, thread);
+    const approve = markup.parse(args.reply_markup).inline_keyboard.flat().find(item => item.text === "确认");
+    assert.ok(approve);
+    return { remote, data: approve.callback_data };
+  }
+  function click_card(id: number, card: { remote: number; data: string }, thread = topic_id) {
+    const update = telegram_callback_for_tests(id, user_id);
+    const callback = update.callback_query;
+    callback.data = card.data;
+    callback.message.message_id = card.remote;
+    callback.message.message_thread_id = thread;
+    tg.updates.push(update);
+  }
+  const first = await send_card(101, 0, "记录甲方案");
+  const second = await send_card(102, 1, "记录乙方案");
+  const other = await send_card(103, 2, "记录相邻话题方案", topic_id + 1);
+  const list = await app.api("/v1/sessions?navigation=1");
+  assert.equal(list.status, 200);
+  const { sessions } = z.object({ sessions: z.array(z.object({ session_ref: z.uuid() })) }).parse(await list.json());
+  assert.equal(sessions.length, 2);
+  async function read_messages(session: string) {
+    const response = await app.api(`/v1/sessions/${session}/messages?limit=10`);
+    assert.equal(response.status, 200);
+    return z.object({ messages: z.array(z.object({ event_ref: z.uuid(), text: z.string() })) }).parse(await response.json()).messages;
+  }
+  const pages = await Promise.all(sessions.map(async ({ session_ref }) => ({ session_ref, messages: await read_messages(session_ref) })));
+  const topic_page = pages.find(page => page.messages[0]?.text === "记录甲方案");
+  const other_page = pages.find(page => page.messages[0]?.text === "记录相邻话题方案");
+  assert.ok(topic_page && other_page);
+  const { session_ref: topic, messages: original } = topic_page;
+  const { session_ref: sibling, messages: sibling_page } = other_page;
+  assert.deepEqual(original.map(event => event.text), ["记录甲方案", "记录乙方案"]);
+  assert.deepEqual(sibling_page.map(event => event.text), ["记录相邻话题方案"]);
+
+  click_card(104, { ...first, remote: other.remote });
+  click_card(105, second);
+  click_card(106, first);
+  await wait_for_for_tests(() => tg.messages.size === 6);
+  const feedback = [...tg.messages.values()].slice(3);
+  const [invalid, second_result, first_result] = await Promise.all([read_result(104, topic), read_result(105, topic), read_result(106, topic)]);
+  assert.match(invalid.text, /原确认卡/u);
+  assert.equal(invalid.reply_to, undefined);
+  assert.equal(second_result.text, "已记录本次安排，未授权交易。");
+  assert.equal(first_result.text, second_result.text);
+  assert.ok(feedback.every(args => args.message_thread_id === topic_id));
+  const refusals = feedback.filter(args => args.text === invalid.text);
+  assert.deepEqual(refusals.map(args => args.reply_parameters), [undefined]);
+  const approvals = feedback.filter(args => args.text === second_result.text);
+  assert.deepEqual(new Set(approvals.map(args => args.reply_parameters)), new Set([
+    { message_id: second.remote, allow_sending_without_reply: true },
+    { message_id: first.remote, allow_sending_without_reply: true },
+  ]));
+  assert.deepEqual(second_result.reply_to, { event_ref: original[1]!.event_ref, part: "reply" });
+  assert.deepEqual(first_result.reply_to, { event_ref: original[0]!.event_ref, part: "reply" });
+  assert.equal((await read_result(102, topic)).event_ref, second_result.reply_to?.event_ref);
+  assert.equal((await answer(105, sibling)).status, 404);
+  assert.equal((await answer(105, topic, 43)).status, 404);
+  assert.deepEqual(await read_messages(sibling), sibling_page);
+
+  assert.ok(core.child.kill("SIGTERM"));
+  assert.equal((await core.finished).status, 0);
+  const prior_sends = tg.calls.filter(call => call.method === "sendMessage").length;
+  const prior_polls = tg.calls.length;
+  await app.start(env);
+  await wait_for_for_tests(() => tg.calls.slice(prior_polls).some(call => call.method === "getUpdates" && call.args.offset === 107));
+  assert.deepEqual(await read_result(105, topic), second_result);
+  assert.deepEqual(await read_result(106, topic), first_result);
+  assert.deepEqual(await read_messages(topic), original);
+  assert.equal(tg.calls.filter(call => call.method === "sendMessage").length, prior_sends);
+  assert.equal(tg.messages.size, 6);
+});
+
 function topic_for_tests(tg: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>>, db: DatabaseSync) {
   const path = z.string().parse(db.location());
   function seed(name: string, thread = topic_id, update = 1) {
