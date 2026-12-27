@@ -30,6 +30,28 @@ async function start_market_session_for_tests(t: TestContext, core_env: NodeJS.P
   } };
 }
 
+test("Session returns a five-second spot book within its public read budget exactly once", async t => {
+  const { app, llm, post } = await start_market_session_for_tests(t, {
+    NODE_OPTIONS: "--import=./tests/scenarios/public-research-transport.mjs", HRAFN_TEST_RESEARCH_SOURCE: "binance_spot",
+    HRAFN_TEST_RESEARCH_DELAY_MS: "5000",
+  });
+  const ref = await post("查 Binance BTCUSDT 现货五档盘口，只读一次。");
+  const first = await llm.next(0);
+  const started = Date.now();
+  first.send([tool("slow", spot_tool, { symbol: "BTCUSDT", known_at_ms })]);
+  const turn = await llm.next(1);
+  const replies = results.parse(turn.body.messages.at(-1)?.content);
+  assert.deepEqual(replies.map(reply => reply.tool_use_id), ["slow"]);
+  assert.partialDeepStrictEqual(public_market_result.parse(replies[0]?.content), {
+    source: "binance_spot", last_update_id: 41, spread_quote: "0.01",
+  });
+  assert.ok(Date.now() - started >= 5000);
+  using db = new DatabaseSync(app.db, { readOnly: true });
+  const rows = db.prepare("SELECT status FROM tool_calls WHERE input_id=? AND tool_name=?").all(ref, spot_tool);
+  assert.deepEqual(rows.map(row => row.status), ["succeeded"]);
+  turn.send([{ type: "text", text: "已读取一次现货盘口。" }], "end_turn");
+});
+
 test("Session retains spot successes and failures as research receipts and recalls the user's attributed judgment", async t => {
   const { app, llm, post, session_ref } = await start_market_session_for_tests(t, {
     NODE_OPTIONS: "--import=./tests/scenarios/public-research-transport.mjs", HRAFN_TEST_RESEARCH_SOURCE: "binance_spot",

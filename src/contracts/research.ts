@@ -2,10 +2,10 @@ import { public_market_catalog, public_market_result } from "./public-market.js"
 import { z } from "zod";
 
 // The ToolRuntime and Agent budgets also account for this public-source deadline.
-export const public_web_read_timeout_ms = 8000;
+export const public_source_read_timeout_ms = 8000;
 
-export function is_public_web_source_tool(name: string): name is "web_search" | "web_fetch" {
-  return name === "web_search" || name === "web_fetch";
+export function is_public_source_tool(name: string) {
+  return name === "web_search" || name === "web_fetch" || Object.hasOwn(public_market_catalog, name);
 }
 
 const source = z.enum(["fed", "kraken", "ecb", "boc", "coinbase"]);

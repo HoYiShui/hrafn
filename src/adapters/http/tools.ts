@@ -5,7 +5,7 @@ import { is_market_tool, market_tool } from "../../contracts/market.js";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
 import { session_access_request, session_request } from "../../contracts/conversation.js";
 import { general_access_request, general_request, tool_receipt } from "../../contracts/general.js";
-import { is_public_web_source_tool, public_web_read_timeout_ms } from "../../contracts/research.js";
+import { is_public_source_tool, public_source_read_timeout_ms } from "../../contracts/research.js";
 import { DatabaseError, type Database } from "../../store/db.js";
 import type { TelegramAccess } from "../telegram/protocol.js";
 import { reject_http, type ApiResponse, type HttpRouteRequest } from "./server.js";
@@ -37,7 +37,7 @@ export async function route_tool_request(db: Database, sessions: SessionRuntime,
     const raw = await http.read_json();
     const session = session_request.safeParse(raw);
     if (session.success) {
-      if (is_public_web_source_tool(session.data.tool_name)) http.extend_response_deadline_by(public_web_read_timeout_ms);
+      if (is_public_source_tool(session.data.tool_name)) http.extend_response_deadline_by(public_source_read_timeout_ms);
       try {
         const body = await sessions.invoke_tool({ request: session.data, ...channels, personal, core_instance }, http.signal);
         return { status: 200, body };

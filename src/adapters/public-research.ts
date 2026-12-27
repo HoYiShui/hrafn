@@ -5,7 +5,7 @@ import { lookup } from "node:dns/promises";
 import { isIPv4 } from "node:net";
 import { z } from "zod";
 import { type publication_claim, type web_fetch_args, type web_search_args, public_research_observation,
-  public_web_read_timeout_ms } from "../contracts/research.js";
+  public_source_read_timeout_ms } from "../contracts/research.js";
 
 const feeds = {
   fed: "https://www.federalreserve.gov/feeds/press_monetary.xml",
@@ -312,7 +312,7 @@ export async function read_public_research(request: WebRequest | PublicMarketReq
   if (!source) return { research_tool, attempted_at_ms, error: "unsupported_url" };
   const feed_url = feeds[source];
   const known_at_ms = args.known_at_ms ?? null;
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(public_web_read_timeout_ms)]);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(public_source_read_timeout_ms)]);
   function observation(retrieved_at_ms: number) {
     return { research_tool, source, feed_url, known_at_ms, retrieved_at_ms, untrusted: true,
       observed_after_cutoff: known_at_ms !== null && retrieved_at_ms > known_at_ms };

@@ -54,7 +54,9 @@ https.get = (url, options, callback) => {
     try {
       options.signal.throwIfAborted();
       if (body === null) throw new Error("Unexpected fixture request");
-      if (target === release && delay_ms) await setTimeout(delay_ms, undefined, { signal: options.signal });
+      if (delay_ms && (target === release || (binance && target === `${binance_depth}?symbol=BTCUSDT&limit=5`))) {
+        await setTimeout(delay_ms, undefined, { signal: options.signal });
+      }
     } catch (error) {
       if (options.signal.aborted) console.log(JSON.stringify({ kind: "research_fixture_aborted", url: target }));
       request.emit("error", error);

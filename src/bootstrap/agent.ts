@@ -8,7 +8,7 @@ import { session_access_response, session_receipt, session_request } from "../co
 import { general_access_response, general_request, tool_receipt } from "../contracts/general.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import type { RunModelBinding } from "../contracts/model-config.js";
-import { is_public_web_source_tool, public_web_read_timeout_ms } from "../contracts/research.js";
+import { is_public_source_tool, public_source_read_timeout_ms } from "../contracts/research.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { ignore_shutdown_cancellation, open_database, retry_database_while_busy, type Database } from "../store/db.js";
 import type { RoleConfig } from "./config.js";
@@ -16,7 +16,7 @@ import { is_core_instance_live, resolve_core_database } from "./core-lock.js";
 
 type AgentConfig = Extract<RoleConfig, { kind: "agent" }>;
 const tool_timeout_ms = 4000;
-const public_web_tool_timeout_ms = tool_timeout_ms + public_web_read_timeout_ms;
+const public_source_tool_timeout_ms = tool_timeout_ms + public_source_read_timeout_ms;
 const busy_timeout_ms = 1000;
 
 class CoreAccessUnavailable extends Error {}
@@ -80,7 +80,7 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
       async resume_tools(claim, batch) {
         for (const call of batch.tools) {
           if (call.status === "succeeded" || call.status === "failed") continue;
-          const timeout_ms = scope.kind === "session" && is_public_web_source_tool(call.tool_name) ? public_web_tool_timeout_ms : tool_timeout_ms;
+          const timeout_ms = scope.kind === "session" && is_public_source_tool(call.tool_name) ? public_source_tool_timeout_ms : tool_timeout_ms;
           if (!can_dispatch() || Date.now() + timeout_ms + busy_timeout_ms >= claim.lease_expires_at_ms) return "renew";
           const host = { scope, run_ref, claim_generation, model_call_ref: batch.model_call_ref,
             input_ref: batch.input.active_input_ref, tool_call_ref: call.tool_call_ref };
@@ -130,7 +130,7 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
       timeout_ms: selection?.timeout_ms ?? 30000 };
     const authorize_step = create_stepper(db, config, path, signal, model);
     // A fast model can still select a tool that needs the full public-source deadline.
-    const lease_ms = Math.max(model.timeout_ms, claim.scope.kind === "session" ? public_web_read_timeout_ms : 0)
+    const lease_ms = Math.max(model.timeout_ms, claim.scope.kind === "session" ? public_source_read_timeout_ms : 0)
       + access_lease_ms + busy_timeout_ms;
     let delay = 500;
     let retried_access = false;

@@ -1,4 +1,5 @@
 import { Decimal } from "decimal.js";
+import { public_source_read_timeout_ms } from "../contracts/research.js";
 import { z } from "zod";
 import { order_book_levels, public_market_result, ticker, type PublicMarketRequest } from "../contracts/public-market.js";
 
@@ -42,7 +43,7 @@ export async function read_public_market(request: PublicMarketRequest, signal: A
   read: (url: string, signal: AbortSignal) => Promise<string>): Promise<z.infer<typeof public_market_result>> {
   const { tool_name: research_tool, args } = request;
   const attempted_at_ms = Date.now();
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(public_source_read_timeout_ms)]);
   const known_at_ms = args.known_at_ms ?? null;
   let url = research_tool === "get_bitcoin_blocks" ? public_market_feeds.blocks
     : research_tool === "get_spot_order_book" ? public_market_feeds.binance_spot_tickers : public_market_feeds.tickers;
