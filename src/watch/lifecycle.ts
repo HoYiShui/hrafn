@@ -54,7 +54,8 @@ export const watch_list_stage = `CASE
   WHEN (w.status='completed' AND w.registration_json->>'$.reason'='expired') OR (${is_watch_expired_at(":now")}) THEN 'expired'
   WHEN w.status='interrupted' AND w.registration_json->>'$.paused'=1 THEN 'paused' END`;
 
-const market_watch_checked_slot = `coalesce(sampling.checked_slot_ms,w.registration_json->>'$.market_checked_slot_ms')`;
+const market_watch_checked_slot = `coalesce(w.registration_json->>'$.market_bid_checked_at_ms',
+  sampling.checked_slot_ms,w.registration_json->>'$.market_checked_slot_ms')`;
 
 export function build_watch_sampling_status_sql(status: string) {
   const resumed_at = "w.registration_json->>'$.resumed_at_ms'";
@@ -196,7 +197,7 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
     const pause = command.kind === "pause_watch";
     const text = pause ? "已暂停观察" : "已恢复观察，等待新采样";
     const changed = db.prepare(`UPDATE watches AS w SET revision=revision+1,status=?,capability_status='degraded',
-      registration_json=json_set(json_remove(registration_json,'$.market_bid_baseline'),'$.paused',?,'$.detail',?,'$.reason',?,'$.control_input_ref',?,
+      registration_json=json_set(json_remove(registration_json,'$.market_bid_baseline','$.market_bid_checked_at_ms'),'$.paused',?,'$.detail',?,'$.reason',?,'$.control_input_ref',?,
         '$.control_revision',revision+1,'$.market_registered_at_ms',?,'$.resumed_at_ms',?)
       WHERE id=? AND session_id=? AND revision=? AND status=? AND finished_at IS NULL AND ${sampled_observation}
         AND (registration_json->>'$.last_close_ms' IS NULL OR registration_json->>'$.last_close_ms'>?)

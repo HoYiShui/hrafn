@@ -38,8 +38,9 @@ const current_book = z.object({ status: z.literal("current"), observed_at_ms: in
   best_bid: z.object({ price: positive_price }) });
 const book_snapshot = identity.extend({ kind: z.literal("market_snapshot"), basis: z.literal("perpetual_asset_context_and_l2"),
   status: z.literal("observed"), book: current_book });
-const bid_sample = identity.extend({ kind: z.literal("best_bid"), status: z.literal("current"),
+export const bid_sample = identity.extend({ kind: z.literal("best_bid"), status: z.literal("current"),
   source_time_ms: instant, price: positive_price });
+export type BestBidSample = z.infer<typeof bid_sample>;
 export const market_watch_sample = z.union([closed_candle, bid_sample, unknown_market_sample]);
 export type MarketWatchSample = z.infer<typeof market_watch_sample>;
 const close_leg = z.strictObject({ query: candle_query, sample: z.union([closed_candle, unknown_market_sample]) });

@@ -41,7 +41,9 @@ import { release_model_claims_from_stopped_cores } from "./model-recovery.js";
 import { start_mainnet_account_streams } from "./mainnet-account-stream.js";
 
 export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, sources: FactSources = create_fact_sources(config),
-  build_recap?: RecapBuilder, read_signer_permissions?: TestnetSignerPermissionsReader): Promise<void> {
+  build_recap?: RecapBuilder, read_signer_permissions?: TestnetSignerPermissionsReader,
+  // The minute mode is used by historical test replays. Core startup always uses the live default.
+  watch_bid_mode: "live" | "minute" = "live"): Promise<void> {
   if (!config.HRAFN_DB_PATH) throw new Error("HRAFN_DB_PATH required");
   return run_role(config.HRAFN_DB_PATH, async (path, shutdown) => {
     const { HRAFN_SIM_SEND_PORT: port, HRAFN_SIM_SEND_TOKEN: send_token, HRAFN_SIM_FILL_QUANTITIES: fills } = config;
@@ -60,7 +62,8 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       .create_testnet_sender_from_config(config.HRAFN_CONFIG_DIR, signing_grant.signer_address, mainnet ? grants : undefined) : undefined;
     const testnet = grants.length ? { grants, notify_telegram: notify, ...(get_send && { get_send }),
       ...(read_signer_permissions && { read_signer_permissions }) } : undefined;
-    await using sessions = await start_session_runtime(path, sources, simulation, market, testnet);
+    await using sessions = await start_session_runtime(path, sources, simulation, market, testnet,
+      market.enabled && watch_bid_mode === "live" ? live_market : undefined);
     const db = await open_database(path, { busy_timeout_ms: 1000, max_attempts: 1 });
     try {
       if (shutdown.signal.aborted) return;
@@ -132,6 +135,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
           tasks.push(sessions.run_unbindings(shutdown.signal), sessions.run_watches(shutdown.signal),
             sessions.sample_books(shutdown.signal), sessions.sample_market_watches(shutdown.signal), sessions.run_episodes(shutdown.signal),
             sessions.run_recaps(shutdown.signal, build_recap));
+          if (market.enabled && watch_bid_mode === "live") tasks.push(sessions.run_live_price_watches(shutdown.signal));
           if (simulation) tasks.push(sessions.run_submissions(shutdown.signal));
           if (testnet) tasks.push(sessions.run_testnet(shutdown.signal));
           if (api_auth) tasks.push(studies.run(shutdown.signal), analyses.run(shutdown.signal));

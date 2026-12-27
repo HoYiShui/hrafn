@@ -20,11 +20,13 @@ function enqueue_market_watch_event(db: DatabaseSync, scope_ref: string, key: st
   ensure_live_session_driver(db, scope_ref, input_ref, now);
 }
 
-export function enqueue_market_watch_input(db: DatabaseSync, session_ref: string, slot_ms: number, checks: readonly object[], now: number) {
+export function enqueue_market_watch_input(db: DatabaseSync, session_ref: string, slot_ms: number, checks: readonly object[], now: number,
+  live_record_ref?: string) {
   const scope = z.object({ scope_ref: z.uuid(), route_json: z.string() }).parse(db.prepare(`SELECT c.id scope_ref,s.route_json
     FROM trading_sessions s JOIN conversation_scopes c ON c.session_id=s.id WHERE s.id=? AND s.status='active'`).get(session_ref));
   const payload = { kind: "market_observation", slot_ms, target: JSON.parse(scope.route_json), checks };
-  enqueue_market_watch_event(db, scope.scope_ref, `${session_ref}:${slot_ms}`, JSON.stringify(payload), now);
+  const key = live_record_ref ? `${session_ref}:bbo:${live_record_ref}` : `${session_ref}:${slot_ms}`;
+  enqueue_market_watch_event(db, scope.scope_ref, key, JSON.stringify(payload), now);
 }
 
 export function enqueue_market_watch_recheck(db: DatabaseSync, event: { id: string; scope_id: string; payload_json: string }, now: number) {

@@ -9,7 +9,7 @@ import { get_closed_candle_check } from "../watch/close-display.js";
 const bid_check = z.object({ record_ref: z.uuid(), watch_ref: z.uuid(), trigger: price_cross_trigger,
   slot_ms: instant, checked_at_ms: instant, sample: market_watch_sample, disposition: z.string(),
   skipped_slots: z.int().nonnegative(), previous: z.object({ price: positive_price, source_time_ms: instant }).nullable(),
-  cooldown_until_ms: instant.nullable() });
+  cooldown_until_ms: instant.nullable(), observation_mode: z.literal("live_bbo").optional() });
 
 // Only use sibling Watches still present in the authorized input. A cancellation recheck can remove one
 // without invalidating a surviving close. Match the original checks, not generated replies or chart marks.
@@ -39,7 +39,7 @@ export function list_close_crossings(db: DatabaseSync, session: string, payload:
       AND r.content_json->>'$.query.as_of_ms'=r.content_json->>'slot_ms' AND r.source_revision=CAST(r.content_json->>'slot_ms' AS TEXT)
       AND r.observed_at=r.content_json->>'$.sample.observed_at_ms'
       AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
-    ORDER BY r.created_at DESC`).iterate({ session, payload, version: z.uuid().parse(close.pinned_version_id), instrument,
+    ORDER BY r.created_at DESC, r.rowid DESC`).iterate({ session, payload, version: z.uuid().parse(close.pinned_version_id), instrument,
     start: bar.open_time_ms, end: instant.parse(close.created_at) });
   const subsequent = new Map<string, Set<number>>();
   const matched = new Set<string>();
@@ -48,16 +48,19 @@ export function list_close_crossings(db: DatabaseSync, session: string, payload:
     const parsed = bid_check.safeParse({ ...JSON.parse(String(row.content_json)), record_ref: row.id });
     if (!parsed.success) continue;
     const { watch_ref, record_ref, trigger, slot_ms, checked_at_ms, previous, sample, disposition, skipped_slots, cooldown_until_ms } = parsed.data;
+    const live = parsed.data.observation_mode === "live_bbo";
     if (matched.has(watch_ref) || trigger.instrument !== instrument || sample.status !== "current" || sample.kind !== "best_bid"
       || sample.instrument !== instrument || slot_ms % minute || slot_ms < bar.open_time_ms || slot_ms >= bar.close_time_ms
       || sample.source_time_ms < slot_ms
       || sample.source_time_ms >= slot_ms + minute || sample.source_time_ms > sample.observed_at_ms || sample.observed_at_ms > checked_at_ms
-      || checked_at_ms - sample.source_time_ms > book_stale_after_ms) continue;
+      || (live ? sample.observed_at_ms : checked_at_ms) - sample.source_time_ms > book_stale_after_ms) continue;
     const slots = subsequent.get(watch_ref) ?? new Set<number>();
     subsequent.set(watch_ref, slots);
     slots.add(slot_ms);
-    if (disposition !== "triggered" || skipped_slots || !previous || previous.source_time_ms < slot_ms - minute
-      || previous.source_time_ms >= slot_ms || (cooldown_until_ms !== null && sample.source_time_ms < cooldown_until_ms)) continue;
+    if (disposition !== "triggered" || skipped_slots || !previous || (live
+      ? previous.source_time_ms > sample.source_time_ms || sample.observed_at_ms - previous.source_time_ms > book_stale_after_ms
+      : previous.source_time_ms < slot_ms - minute || previous.source_time_ms >= slot_ms)
+      || (cooldown_until_ms !== null && sample.source_time_ms < cooldown_until_ms)) continue;
     const direction = trigger.direction === "up" ? 1 : -1;
     if (new Decimal(previous.price).cmp(trigger.price) * direction >= 0 || new Decimal(sample.price).cmp(trigger.price) * direction < 0) continue;
     const side = new Decimal(bar.close).cmp(trigger.price);
@@ -66,7 +69,8 @@ export function list_close_crossings(db: DatabaseSync, session: string, payload:
       trade_close: bar.close, close_time_ms: bar.close_time_ms, close_side: side === 0 ? "at" : side > 0 ? "above" : "below",
       result: side === 0 ? "at_threshold" : side * direction > 0 ? "crossed_side_at_close" : "false_breakout_candidate",
       missing_bid_slots_after_trigger: (bar.close_time_ms - slot_ms) / minute - slots.size,
-      evidence_limit: "Minute best bids are quotes, not trades. Compare endpoints only. Intrabar path and touches are unknown." });
+      evidence_limit: live ? "The crossing comes from two consecutive public best bids. Quotes cannot establish trades or the price path between updates."
+        : "Minute best bids are quotes, not trades. Compare endpoints only. Intrabar path and touches are unknown." });
     matched.add(watch_ref);
   }
   return results;

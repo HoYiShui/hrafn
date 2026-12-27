@@ -4,6 +4,8 @@ import { run_testnet_execution, type TestnetExecution } from "./testnet-executio
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { create_hyperliquid_market, type PublicMarketReader } from "../adapters/exchanges/hyperliquid/public-market.js";
+import type { HyperliquidLiveMarket, PublishBestBid } from "../adapters/exchanges/hyperliquid/public-live.js";
+import { LivePriceCrosses } from "../watch/live-price-cross.js";
 import { is_market_tool, market_tool } from "../contracts/market.js";
 import { market_facts } from "../contracts/facts.js";
 import type { CoreWatchCommands, ItemRef } from "../contracts/protocols.js";
@@ -36,7 +38,8 @@ export type RecapBuilder = (claim: Parameters<typeof build_recap_result>[0], sig
 type Simulation = { sender: ReturnType<typeof create_simulator_sender>; fault: Submission["fault"]; fill_quantities?: [string, string] };
 
 export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }, simulation?: Simulation,
-  public_market: PublicMarketReader = create_hyperliquid_market(false), testnet_execution?: TestnetExecution) {
+  public_market: PublicMarketReader = create_hyperliquid_market(false), testnet_execution?: TestnetExecution,
+  live_market?: HyperliquidLiveMarket) {
   const grants = testnet_execution?.get_send
     ? testnet_execution.grants.filter(grant => grant.network === "MAINNET" || !grant.connection_ref || testnet_execution.read_signer_permissions) : [];
   const order_mode = { simulate: !!simulation, testnet: grants.length ? grants : undefined };
@@ -208,6 +211,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
     get_candles: public_market.get_watch_candles,
     get_market_snapshot: (args, signal) => public_market.read_market({ tool_name: "get_market_snapshot", args }, signal),
   } : undefined;
+  const live_crosses = live_market && new LivePriceCrosses();
   async function sample_books(signal: AbortSignal) {
     while (!signal.aborted) {
       await retry_database_while_busy(async () => {
@@ -269,17 +273,52 @@ export async function start_session_runtime(database: string, sources: FactSourc
       return ignore_shutdown_cancellation(async () => {
         while (!signal.aborted) {
           const slot = get_market_watch_slot(Date.now());
-          const tickets = await retry_database_while_busy(() => db.execute("list_due_market_watches", { slot }, signal), signal);
+          const tickets = await retry_database_while_busy(() => db.execute("list_due_market_watches", {
+            slot, live_price_cross: !!live_crosses,
+          }, signal), signal);
           if (tickets.length) {
             const readings = await sample_with_late_closes(market_watch, tickets, slot, signal);
             if (signal.aborted) return;
             await retry_database_while_busy(() => db.execute("record_market_watch_samples", {
-              slot, tickets, readings, checked_at_ms: Date.now(),
+              slot, tickets, readings, checked_at_ms: Date.now(), live_bids: live_crosses?.list_best_bids(),
             }), signal);
           }
           await setTimeout(1000, undefined, { signal });
         }
       }, signal);
+    },
+    async run_live_price_watches(shutdown: AbortSignal) {
+      if (!live_market || !live_crosses) return;
+      const failed = new AbortController();
+      const signal = AbortSignal.any([shutdown, failed.signal]);
+      let writes = Promise.resolve();
+      const publish: PublishBestBid = (instrument, bid) => {
+        if (signal.aborted) return;
+        const crossings = live_crosses.record_best_bid(instrument, bid);
+        if (!crossings.length) return;
+        writes = writes.then(async () => {
+          if (signal.aborted) return;
+          await retry_database_while_busy(() => db.execute("record_live_price_crosses", {
+            crossings, checked_at_ms: Date.now(),
+          }), signal);
+        }).catch(error => failed.abort(error));
+      };
+      try {
+        await ignore_shutdown_cancellation(async () => {
+          while (!signal.aborted) {
+            const watches = await retry_database_while_busy(() => db.execute("list_live_price_watches", undefined, signal), signal);
+            live_market.update_best_bid_subscriptions(live_crosses.update_watches(watches), publish);
+            const checked_at_ms = Date.now();
+            const health = live_crosses.list_changed_health(checked_at_ms);
+            if (health.length) await retry_database_while_busy(() => db.execute("record_live_price_health", { health, checked_at_ms }), signal);
+            await setTimeout(250, undefined, { signal });
+          }
+        }, signal);
+      } finally {
+        live_market.update_best_bid_subscriptions(new Set(), publish);
+        await writes;
+      }
+      if (!shutdown.aborted) failed.signal.throwIfAborted();
     },
     run_episodes(signal: AbortSignal) {
       return ignore_shutdown_cancellation(async () => {

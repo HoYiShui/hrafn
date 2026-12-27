@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { chart_catalog, chart_drawing_result } from "../contracts/chart.js";
 import { book_stale_after_ms, candle_interval_ms } from "../contracts/market.js";
-import { market_watch_query, market_watch_sample, market_watch_slot_ms, parse_watch_candle } from "../contracts/market-watch.js";
+import { bid_sample, market_watch_query, market_watch_sample, market_watch_slot_ms, parse_watch_candle } from "../contracts/market-watch.js";
+import { is_contiguous_bid, is_price_crossing } from "./live-price-cross.js";
 import { is_annotation_price_valid } from "../contracts/session-dialogue.js";
 import type { SessionInput } from "../contracts/session.js";
 import { candle_close_streak_trigger, chart_retest_trigger, instant, market_watch_source, market_watch_trigger } from "../contracts/watch.js";
@@ -29,6 +30,7 @@ function get_watch_chart_evidence(row: z.infer<typeof evidence_row>) {
   const { record_ref, ...original_check } = raw as typeof parsed.data;
   const { trigger, query, sample } = parsed.data;
   const { slot_ms, checked_at_ms } = row;
+  const live = parsed.data.observation_mode === "live_bbo";
   if (!isDeepStrictEqual(JSON.parse(row.receipt_json), { ...original_check, slot_ms, checked_at_ms })
     || !isDeepStrictEqual(trigger, JSON.parse(row.trigger_json)) || trigger.instrument !== query.instrument
     || (trigger.kind === "chart_retest" ? query.kind !== "price_cross" || parsed.data.stage !== "retested"
@@ -36,7 +38,8 @@ function get_watch_chart_evidence(row: z.infer<typeof evidence_row>) {
       : trigger.kind === "candle_close_streak" ? !get_close_streak_check(raw) : trigger.kind !== query.kind)
     || sample.status !== "current" || sample.instrument !== query.instrument || sample.observed_at_ms !== row.observed_at
     || sample.observed_at_ms > checked_at_ms || sample.source_time_ms > sample.observed_at_ms || checked_at_ms > row.received_at
-    || query.as_of_ms !== slot_ms || slot_ms !== get_market_watch_slot(checked_at_ms)) return;
+    || query.as_of_ms !== slot_ms || (live ? trigger.kind !== "price_cross" || slot_ms % market_watch_slot_ms !== 0
+      : slot_ms !== get_market_watch_slot(checked_at_ms))) return;
 
   if (query.kind === "candle_close") {
     if ((trigger.kind !== "candle_close" && trigger.kind !== "candle_reclaim" && trigger.kind !== "candle_close_streak") || trigger.interval !== query.interval) return;
@@ -47,7 +50,12 @@ function get_watch_chart_evidence(row: z.infer<typeof evidence_row>) {
         ({ start_ms: open_time_ms, prices: [open, high, low, close] })) };
   }
   if (sample.kind !== "best_bid" || sample.source_time_ms < slot_ms || sample.source_time_ms >= slot_ms + market_watch_slot_ms
-    || checked_at_ms - sample.source_time_ms > book_stale_after_ms) return;
+    || (live ? sample.observed_at_ms : checked_at_ms) - sample.source_time_ms > book_stale_after_ms) return;
+  if (live) {
+    const previous = bid_sample.safeParse(parsed.data.previous);
+    if (trigger.kind !== "price_cross" || !previous.success || previous.data.source_time_ms > previous.data.observed_at_ms
+      || !is_contiguous_bid(previous.data, sample) || !is_price_crossing(trigger, previous.data.price, sample.price)) return;
+  }
   return { record_ref, instrument: query.instrument, interval: "15m" as const, as_of_ms: sample.source_time_ms,
     anchors: [{ start_ms: sample.source_time_ms - sample.source_time_ms % candle_interval_ms["15m"], prices: [sample.price] }] };
 }

@@ -78,3 +78,32 @@ HRAFN_NATIVE_CHART_WATCH_FRAMES="$PWD/.local/historical-chart-watch" \
 ```
 
 `evidence.json` 保存归档地址和哈希、选区及触发 OHLCV、真实报价、两组 Core 检查、提醒 ID、原对话理由、重启后的图面状态及缺口前后读数。`desktop-transitions.json` 记录鼠标、键盘和用户提交的附件。`desktop/1-02a-dragged.png`、`desktop/1-02b-undone.png`、`desktop/1-03-submitted-line.png` 对应初拖、撤销和重拖。`restart/06-restarted-reminder.png`、`restart/07-original-and-revision.png`、`restart/10-trigger-candle-closed.png` 显示重开的提醒、两条线和触发 K 线。`continuous/11-continuous-studies.png` 与 `gap/12-gap-studies.png` 使用同一截止时间。
+
+## 分钟内实时买一首触
+
+从 `50437ec` 建立的工作树使用同一份 2025-11-01 UTC 公开归档，选取按归档接收时间落在 19:56:00–19:56:59 的 108 条 BTC 永续报价。19:45:20.892 的买一 110293 是前一轮记录的早期触线。该分钟末的买一仍低于旧修订线 110296，因此分钟内短触后恢复的对照选用 19:56 的独立样本。
+
+| 对照 | 结果 |
+| --- | --- |
+| 同一分钟首尾 | 19:56:00.238 收到 110340，19:56:59.832 收到 110341。交易所时间 19:56:00.556 和 19:56:59.653 的首尾价也分别为 110340 和 110341。两种时钟下的首尾均高于修订线 110337。 |
+| 分钟内触线并恢复 | 买一 110338 → 110337 → 110338。触线交易所时间 19:56:26.004，归档接收时间 19:56:26.543。 |
+| 旧 Core 检查 | 19:56:11 和 19:57:11 仅取当时已收到的最新买一，分别为 110340 和 110342，提醒 0 次。 |
+| 实时 Core | 原线 110336 维持 0 次。经原 HTTP 协议提交并替换为 110337 后，第一次有效触线完成 Watch，写入 1 条触发回执及 1 个提醒事件。重启后，同一提醒由本地 Agent 和 HTTP Outbox 发布，关联用户提交线。 |
+| 成交对照 | 同分钟 78 条归档成交的最低价为 110338。触发依据是 110337 的公开买一。 |
+| 断流对照 | 断线、暂停后恢复或 Core 重启，首笔位于另一侧的报价只重建基线。重新出现同一条连续穿越后才触发。 |
+
+历史回放把真实归档报价封装为 Hyperliquid `bbo` 报文送入隔离 WebSocket，再由生产 Core 消费。实时实验则由另一个隔离 Core 直连 `wss://api.hyperliquid.xyz/ws`，记录真实订阅确认、BTC 买一报文和 Watch 能力状态。交易所公开更新有自己的节奏，网络到达间隔随连接变化。涨跌发生在两次已收到更新之间时无法补证。逐条报价只在内存比较，分钟诊断和能力状态变化保留，SQLite 不写逐笔报价。
+
+```sh
+mise exec -- node tests/scenarios/prepare-subprocess-cache.ts
+archive="$PWD/../night23-chart-gap/.local/market-source"
+mkdir -p .local/evidence
+HRAFN_WATCH_QUOTES="$archive/quotes.csv.gz" \
+HRAFN_WATCH_TRADES="$archive/trades.csv.gz" \
+HRAFN_WATCH_EVIDENCE="$PWD/.local/evidence" \
+HRAFN_WATCH_LIVE=1 \
+  mise exec -- node --import tsx --test --test-concurrency=1 \
+  tests/scenarios/watch-price-intraminute.test.ts
+```
+
+`archive.json` 包含原始报价行、哈希、两种 Core 检查、图上引用及本地送达回执。`continuity.json` 保存断流状态和重建基线后的唯一事件。`public-live.json` 保存真实订阅与原始报文。未设置压缩归档环境变量时，测试可用提交内的原始报价摘录复跑。公网用例由 `HRAFN_WATCH_LIVE` 单独启用。

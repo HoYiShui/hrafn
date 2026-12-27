@@ -71,7 +71,7 @@ async function create_topic_watch_fixture_for_tests(t: TestContext, setting: "hy
   }
   t.after(stop_roles);
   function start_core_for_tests(config = core_config) {
-    core = start_core(config);
+    core = start_core(config, undefined, undefined, undefined, "minute");
     void core.catch(error => t.diagnostic(`Topic Watch Core exited: ${String(error)}`));
     return core;
   }
@@ -321,14 +321,14 @@ async function create_http_watch_fixture_for_tests(t: TestContext, options: { ac
   });
   const core_config = config.value;
   let startup_error: unknown;
-  let core = start_core(core_config);
+  let core = start_core(core_config, undefined, undefined, undefined, "minute");
   void core.catch(error => { startup_error = error; });
   t.after(async () => { process.emit("disconnect"); await core; });
   async function restart_core_for_tests(now: number, { wait_for_today = true } = {}) {
     process.emit("disconnect");
     await core;
     t.mock.timers.setTime(now);
-    core = start_core(core_config);
+    core = start_core(core_config, undefined, undefined, undefined, "minute");
     void core.catch(() => {});
     const started = performance.now();
     // Observe the startup heartbeat before any POST can cause its own schedule check.

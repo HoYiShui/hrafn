@@ -5,7 +5,7 @@ import { Decimal } from "decimal.js";
 import { parallel_channel } from "../contracts/session-dialogue.js";
 import { evaluate_channel_close, format_channel_condition } from "./channel-close.js";
 import { book_stale_after_ms, candle_interval_ms } from "../contracts/market.js";
-import { candle_query, market_watch_candle_count, market_watch_query, market_watch_sample, market_watch_slot_ms as slot_ms,
+import { bid_sample, candle_query, market_watch_candle_count, market_watch_query, market_watch_sample, market_watch_slot_ms as slot_ms,
   parse_watch_bid, parse_watch_candle, parse_watch_candle_read, type CandleQuery, type MarketWatchSample, type MarketWatchSource } from "../contracts/market-watch.js";
 import { instant, market_watch_source, observation, positive_price, type price_cross_trigger } from "../contracts/watch.js";
 import { enqueue_market_watch_input } from "../runtime/market-watch.js";
@@ -16,19 +16,22 @@ import { applicable, sampled_observation } from "./lifecycle.js";
 import { evaluate_combined_close, format_close_conditions, get_close_leg } from "./combined-close.js";
 import { evaluate_close_streak, format_streak_condition } from "./close-streak.js";
 import { evaluate_cross_interval_close, format_cross_interval_condition, get_cross_interval_close_duration } from "./cross-interval-close.js";
+import { is_contiguous_bid, is_price_crossing, live_bid_available, live_bid_unknown, live_price_crossing, live_price_health,
+  live_price_watch } from "./live-price-cross.js";
 
 // Allow the exchange to publish the bar while keeping the query cutoff at the close.
 const publication_delay_ms = 10_000;
 export const market_request_timeout_ms = 5_000;
 const scan = z.strictObject({ slot: instant.refine(value => value % slot_ms === 0) });
 const ticket = z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), previous_slot: instant.nullable(),
-  query: market_watch_query, companion_query: candle_query.optional() });
+  query: market_watch_query, companion_query: candle_query.optional(), live_bid: z.literal(true).optional() });
 type Ticket = z.infer<typeof ticket>;
 const reading = z.strictObject({ query: market_watch_query, sample: market_watch_sample });
-const commit = scan.extend({ checked_at_ms: instant, tickets: z.array(ticket), readings: z.array(reading) });
+const commit = scan.extend({ checked_at_ms: instant, tickets: z.array(ticket), readings: z.array(reading), live_bids: z.array(bid_sample).optional() });
 const bid_baseline = z.strictObject({ price: positive_price, source_time_ms: instant });
 const row = z.object({ watch_ref: z.uuid(), session_id: z.uuid(), pinned_version_id: z.uuid(), revision: z.int().positive(),
-  capability_status: z.string(), detail: z.string().nullable(), registered_at_ms: instant, resumed_at_ms: instant.nullable(), previous_slot: instant.nullable(),
+  capability_status: z.string(), detail: z.string().nullable(), registered_at_ms: instant, resumed_at_ms: instant.nullable(),
+  control_revision: z.int().nullable(), previous_slot: instant.nullable(),
   channel_json: z.string().nullable(), legacy_trigger_slot: instant.nullable(),
   last_trigger_source_time_ms: instant.nullable(), baseline_json: z.string().nullable(), intent_json: z.string() });
 type Watch = z.infer<typeof row>;
@@ -36,6 +39,7 @@ const active_market_watches = `SELECT w.id watch_ref,w.session_id,w.pinned_versi
     w.registration_json->'$.channel' channel_json,
     json_extract(w.registration_json,'$.market_registered_at_ms') registered_at_ms,
     json_extract(w.registration_json,'$.resumed_at_ms') resumed_at_ms,
+    json_extract(w.registration_json,'$.control_revision') control_revision,
     json_extract(w.registration_json,'$.detail') detail,
     coalesce(s.checked_slot_ms,json_extract(w.registration_json,'$.market_checked_slot_ms')) previous_slot,
     CASE WHEN s.watch_id IS NULL THEN json_extract(w.registration_json,'$.market_last_trigger_at_ms') END legacy_trigger_slot,
@@ -89,9 +93,10 @@ export function get_market_watch_slot(now: number) {
 }
 
 export async function read_market_watch_samples(source: MarketWatchSource | undefined,
-  tickets: readonly Pick<Ticket, "query" | "companion_query">[], slot: number, signal: AbortSignal): Promise<z.infer<typeof reading>[]> {
+  tickets: readonly Pick<Ticket, "query" | "companion_query" | "live_bid">[], slot: number, signal: AbortSignal): Promise<z.infer<typeof reading>[]> {
   const queries = new Map<string, Ticket["query"]>();
-  for (const { query, companion_query } of tickets) {
+  for (const { query, companion_query, live_bid } of tickets) {
+    if (live_bid) continue;
     queries.set(get_query_key(query), query);
     if (companion_query) queries.set(get_query_key(companion_query), companion_query);
   }
@@ -149,19 +154,18 @@ function evaluate_crossing(watch: Watch, trigger: z.infer<typeof price_cross_tri
     ? bid_baseline.parse(JSON.parse(watch.baseline_json)) : null;
   const cooldown_until_ms = last_trigger_source_time_ms === null ? null : last_trigger_source_time_ms + trigger.cooldown_ms;
   if (!previous) return { disposition: "baseline", previous, cooldown_until_ms };
-  const before = new Decimal(previous.price).cmp(trigger.price);
-  const after = new Decimal(bid.price).cmp(trigger.price);
-  const crossed = trigger.direction === "up" ? before < 0 && after >= 0 : before > 0 && after <= 0;
+  const crossed = is_price_crossing(trigger, previous.price, bid.price);
   const cooling_down = cooldown_until_ms !== null && bid.source_time_ms < cooldown_until_ms;
   const disposition = !crossed ? "no_crossing" : cooling_down ? "cooldown" : "triggered";
   return { disposition, previous, cooldown_until_ms };
 }
 
-function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, tickets, readings }: z.infer<typeof commit>) {
+function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, tickets, readings, live_bids }: z.infer<typeof commit>) {
   const by_query = new Map(readings.map(({ query, sample }) => [get_query_key(query), sample]));
+  const by_instrument = new Map(live_bids?.map(sample => [sample.instrument, sample]));
   const sessions = new Map<string, { triggers: number; checks: object[] }>();
   const get_watch = db.prepare(`${active_market_watches} AND w.id=? AND w.revision=?`);
-  for (const { watch_ref, revision, previous_slot } of tickets) {
+  for (const { watch_ref, revision, previous_slot, live_bid } of tickets) {
     const saved = get_watch.get(watch_ref, revision);
     if (!saved) continue;
     const watch = row.parse(saved);
@@ -170,7 +174,9 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
     const due = get_due_check(watch, slot);
     if (!due) continue;
     if (due.trigger.kind === "chart_retest" && due.trigger.expires_at_ms !== undefined && checked_at_ms >= due.trigger.expires_at_ms) continue;
-    const read_sample = (query: Ticket["query"]) => get_current_sample(query, by_query.get(get_query_key(query)), slot, checked_at_ms);
+    const read_sample = (query: Ticket["query"]) => get_current_sample(query, live_bid
+      ? by_instrument.get(query.instrument) ?? { status: "unknown", reason: "no_fresh_data" }
+      : by_query.get(get_query_key(query)), slot, checked_at_ms);
     const { query, trigger, purpose, condition, skipped_slots } = due;
     let sample = read_sample(query);
     let combined;
@@ -221,7 +227,8 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
     const baseline = sample.status === "current" && sample.kind === "best_bid" ? { price: sample.price, source_time_ms: sample.source_time_ms } : null;
     const check = { trigger, purpose, condition, skipped_slots, watch_ref, watch_revision: revision, system_version_ref: watch.pinned_version_id,
       ...(combined ?? { query, sample, ...(channel && { channel }), ...(projection ?? retest ?? reclaim ?? (streak && { disposition: streak.disposition, streak: streak.streak }) ?? (trigger.kind === "price_cross" && sample.status === "current" && sample.kind === "best_bid"
-        ? evaluate_crossing(watch, trigger, slot, sample, last_trigger_source_time_ms)
+        ? live_bid ? { disposition: "baseline", previous: null, cooldown_until_ms: null }
+          : evaluate_crossing(watch, trigger, slot, sample, last_trigger_source_time_ms)
         : { disposition: sample.status === "current" ? "triggered" : "unknown" })) }) };
     const triggered = check.disposition === "triggered";
     const terminal = channel && trigger.kind === "channel_close"
@@ -238,7 +245,7 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
       VALUES (?,?,?,?) ON CONFLICT(watch_id) DO UPDATE SET checked_slot_ms=excluded.checked_slot_ms,
         baseline_json=excluded.baseline_json,last_trigger_source_time_ms=excluded.last_trigger_source_time_ms`)
       .run(watch_ref, due.query.as_of_ms, retest ? JSON.stringify(retest.next)
-        : streak?.next ? JSON.stringify(streak.next) : baseline === null ? null : JSON.stringify(baseline),
+        : streak?.next ? JSON.stringify(streak.next) : baseline === null || live_bid ? null : JSON.stringify(baseline),
         triggered && sample.status === "current" && (baseline || reclaim) ? sample.source_time_ms : last_trigger_source_time_ms);
     const capability_status = current && retest?.stage !== "interrupted" ? "available" : "degraded";
     const detail = trigger.kind === "channel_close"
@@ -262,7 +269,7 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
           '$.detail',?,'$.terminal_record_ref',?,'$.outcome',?,'$.market_last_trigger_at_ms',?) WHERE id=? AND revision=?`)
         .run(Number(triggered), checked_at_ms, capability_status, detail, record_ref, retest?.stage ?? (triggered ? "triggered" : "expired"), triggered ? slot : null, watch_ref, revision);
       if (changed.changes !== 1) throw new Error("Chart Watch revision changed");
-    } else if (triggered || capability_status !== watch.capability_status || detail !== watch.detail) {
+    } else if (!live_bid && (triggered || capability_status !== watch.capability_status || detail !== watch.detail)) {
       const changed = db.prepare(`UPDATE watches SET revision=revision+1,trigger_generation=trigger_generation+?,
         capability_status=?,registration_json=CASE WHEN ? THEN json_set(registration_json,'$.detail',?,'$.market_last_trigger_at_ms',?)
           ELSE json_set(registration_json,'$.detail',?) END WHERE id=? AND revision=?`)
@@ -281,13 +288,83 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
   return null;
 }
 
+const active_price_crosses = `${active_market_watches} AND w.intent_json->>'$.trigger.kind'='price_cross'`;
+const live_watch_fence = `w.id=:watch_ref AND w.registration_json->>'$.market_registered_at_ms'=:registered_at_ms
+  AND w.registration_json->>'$.control_revision' IS :control_revision`;
+
+function record_live_price_crosses(db: DatabaseSync, { crossings, checked_at_ms }: z.infer<typeof live_cross_commit>) {
+  const get_watch = db.prepare(`${active_price_crosses} AND ${live_watch_fence}`);
+  const sessions = new Map<string, { record_ref: string; query: { as_of_ms: number } }[]>();
+  for (const { watch_ref, registered_at_ms, control_revision, previous, sample } of crossings) {
+    const saved = get_watch.get({ watch_ref, registered_at_ms, control_revision });
+    if (!saved) continue;
+    const watch = row.parse(saved);
+    const { trigger, purpose, condition } = observation.parse(JSON.parse(watch.intent_json));
+    if (trigger.kind !== "price_cross" || trigger.instrument !== sample.instrument || previous.source_time_ms < registered_at_ms
+      || previous.source_time_ms > previous.observed_at_ms || sample.source_time_ms > sample.observed_at_ms
+      || sample.observed_at_ms > checked_at_ms || !is_contiguous_bid(previous, sample)
+      || !is_price_crossing(trigger, previous.price, sample.price)) continue;
+    const last = get_last_trigger_source_time(db, watch);
+    const cooldown_until_ms = last === null ? null : last + trigger.cooldown_ms;
+    if (last !== null && (sample.source_time_ms <= last || sample.source_time_ms - last < trigger.cooldown_ms)) continue;
+
+    const slot = sample.source_time_ms - sample.source_time_ms % slot_ms;
+    const query = { kind: trigger.kind, instrument: trigger.instrument, as_of_ms: slot };
+    const record_ref = randomUUID();
+    const check = { trigger, purpose, condition, skipped_slots: 0, watch_ref, watch_revision: watch.revision,
+      system_version_ref: watch.pinned_version_id, query, sample, disposition: "triggered", previous,
+      cooldown_until_ms, observation_mode: "live_bbo" };
+    db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,source_revision,revision,content_json,
+      schema_version,observed_at,created_at) VALUES (?,'receipt',?,?,?,?,1,?,1,?,?)`).run(record_ref, watch.session_id,
+      JSON.stringify({ watch_ref, system_version_ref: watch.pinned_version_id }), market_watch_source, String(slot),
+      JSON.stringify({ ...check, slot_ms: slot, checked_at_ms }), sample.observed_at_ms, checked_at_ms);
+    db.prepare(`INSERT INTO market_watch_state (watch_id,checked_slot_ms,baseline_json,last_trigger_source_time_ms)
+      VALUES (?,?,NULL,?) ON CONFLICT(watch_id) DO UPDATE SET last_trigger_source_time_ms=excluded.last_trigger_source_time_ms`)
+      .run(watch_ref, slot, sample.source_time_ms);
+    db.prepare(`UPDATE watches SET revision=revision+1,trigger_generation=trigger_generation+1,status=?,finished_at=?,
+      capability_status='available',registration_json=json_patch(registration_json,?) WHERE id=?`)
+      .run(trigger.once ? "completed" : "active", trigger.once ? checked_at_ms : null, JSON.stringify({ detail: live_bid_available,
+        market_bid_checked_at_ms: sample.observed_at_ms, market_last_trigger_at_ms: slot,
+        ...(trigger.once && { terminal_record_ref: record_ref, outcome: "triggered" }) }), watch_ref);
+    const checks = sessions.get(watch.session_id) ?? [];
+    checks.push({ ...check, record_ref });
+    sessions.set(watch.session_id, checks);
+  }
+  for (const [session, checks] of sessions) {
+    const first = checks[0]!;
+    enqueue_market_watch_input(db, session, first.query.as_of_ms, checks, checked_at_ms, first.record_ref);
+  }
+  return null;
+}
+
+const live_cross_commit = z.strictObject({ checked_at_ms: instant, crossings: z.array(live_price_crossing) });
+const live_health_commit = z.strictObject({ checked_at_ms: instant, health: z.array(live_price_health) });
 export const market_watch_operations = {
-  list_due_market_watches: define_operation("read", scan, (db, { slot }) => db.prepare(`${active_market_watches} ORDER BY w.id`)
+  list_live_price_watches: define_operation("read", z.undefined(), db => db.prepare(`${active_price_crosses} ORDER BY w.id`).all().map(value => {
+    const watch = row.parse(value);
+    return live_price_watch.parse({ ...watch, trigger: observation.parse(JSON.parse(watch.intent_json)).trigger,
+      last_trigger_source_time_ms: get_last_trigger_source_time(db, watch) });
+  })),
+  record_live_price_crosses: define_operation("write", live_cross_commit, record_live_price_crosses),
+  record_live_price_health: define_operation("write", live_health_commit, (db, { checked_at_ms, health }) => {
+    const update = db.prepare(`UPDATE watches AS w SET revision=revision+1,capability_status=:status,
+      registration_json=json_set(registration_json,'$.detail',:detail,'$.market_bid_checked_at_ms',:checked_at_ms)
+      WHERE w.status='active' AND ${sampled_observation} AND ${applicable} AND ${live_watch_fence}
+      AND (w.capability_status IS NOT :status OR w.registration_json->>'$.detail' IS NOT :detail)`);
+    for (const { watch_ref, registered_at_ms, control_revision, available } of health) {
+      update.run({ status: available ? "available" : "degraded", detail: available ? live_bid_available : live_bid_unknown,
+        checked_at_ms, watch_ref, registered_at_ms, control_revision });
+    }
+    return null;
+  }),
+  list_due_market_watches: define_operation("read", scan.extend({ live_price_cross: z.boolean().optional() }),
+    (db, { slot, live_price_cross }) => db.prepare(`${active_market_watches} ORDER BY w.id`)
     .all().flatMap(value => {
       const watch = row.parse(value);
       const due = get_due_check(watch, slot);
       return due ? [{ watch_ref: watch.watch_ref, revision: watch.revision, previous_slot: watch.previous_slot,
-        query: due.query, ...("companion_query" in due && { companion_query: due.companion_query }) }] : [];
+        query: due.query, ...("companion_query" in due && { companion_query: due.companion_query }),
+        ...(live_price_cross && due.trigger.kind === "price_cross" && { live_bid: true as const }) }] : [];
     })),
   record_market_watch_samples: define_operation("write", commit, record_market_watch_samples),
 };
