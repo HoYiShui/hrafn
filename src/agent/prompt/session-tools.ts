@@ -43,6 +43,7 @@ export function build_tool_search_display(saved: unknown, tools: readonly ModelT
 
 function is_session_model_tool(name: string, mode: SessionPromptMode, has_chart_evidence: boolean) {
   if (is_telegram_session_tool(name)) return mode === "telegram";
+  if (name === "get_account_facts") return mode === "http" || mode === "telegram";
   if (mode === "telegram" && requires_http_input(name)) return false;
   if (mode === "fixed_watch") return name === "record_input_processing";
   if (mode === "attribute") return name === "record_fact_attribution" || name === "record_input_processing";

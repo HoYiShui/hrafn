@@ -284,9 +284,9 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
       throw new Error("Paired dialogue access changed");
     }
   }
-  if (is_research_tool(tool_name) && (origin?.kind !== "user" || !db.prepare(`SELECT 1 FROM model_calls m,
+  if ((is_research_tool(tool_name) || tool_name === "get_account_facts") && (origin?.kind !== "user" || !db.prepare(`SELECT 1 FROM model_calls m,
     json_each(m.request_json,'$.tools') tool WHERE m.id=? AND json_extract(tool.value,'$.name')=?`)
-    .get(host.model_call_ref, tool_name))) throw new Error("Research tool unavailable for this input");
+    .get(host.model_call_ref, tool_name))) throw new Error("Tool unavailable for this input");
   const watch_draw_chart = origin?.kind === "market_watch" && origin.input.channel === "http" && tool_name === "draw_chart";
   if (!origin || (origin.kind === "market_watch" && !is_market_watch_tool(tool_name, watch_draw_chart))
     || (origin.kind !== "user" && ((is_chart_tool(tool_name) && !watch_draw_chart)

@@ -488,6 +488,14 @@ function setup_registration_for_tests(t: TestContext, fixture: ReturnType<typeof
   };
 }
 
+test("Core refuses an account read when the HTTP discussion did not offer it", t => {
+  const app = setup_registration_for_tests(t, () => ({
+    text: discussion_input_prefix + JSON.stringify({ text: "解释图表" }), content: [tool("get_account_facts", "unoffered", {})],
+  }));
+  assert.throws(() => app.register(0), /Tool unavailable for this input/);
+  assert.equal(app.row(0), undefined);
+});
+
 test("Core saves two memories from one exact input excerpt and recovers a lost receipt", t => {
   const quote = "收回就观察新区间，再破低点就重评趋势。";
   const args = { target: { kind: "create" }, sources: [{ kind: "current_input" }], quote, content: "强势收回后观察新区间" };

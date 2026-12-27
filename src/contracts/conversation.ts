@@ -4,6 +4,7 @@ import { research_catalog, is_research_tool, skill_result, web_result } from "./
 import { tool_search_args, tool_search_result } from "./tool-search.js";
 import { chart_catalog, chart_context_result, chart_drawing_result, is_chart_tool } from "./chart.js";
 import { evidence } from "./evidence.js";
+import { session_facts } from "./facts.js";
 import { assistant_blocks, standard_completion as completion, general_access_request, general_work, parse_complete_message, response } from "./general.js";
 import { candle_interval, is_market_tool, market_catalog, public_market_result } from "./market.js";
 import { market_study_args, market_study_receipt, market_studies_result } from "./study.js";
@@ -124,7 +125,7 @@ export const telegram_form = z.discriminatedUnion("kind", [
 ]);
 export type TelegramForm = z.infer<typeof telegram_form>;
 export function is_telegram_session_tool(name: string) {
-  return name === "present_session_proposal" || name === "get_session_options" || name === "get_account_facts" || name === "read_recap";
+  return name === "present_session_proposal" || name === "get_session_options" || name === "read_recap";
 }
 export function requires_http_input(name: string) {
   return name === "read_market_studies" || name === "start_market_study" || name === "record_order_confirmation" || name === "register_watch" || name === "cancel_watch" || name === "pause_watch" || name === "resume_watch" || name === "record_fact_attribution";
@@ -275,6 +276,7 @@ export const session_receipt = z.strictObject({ schema_version: z.literal(1), ki
     if ("studies" in value || tool_name === "read_market_studies") return "studies" in value && tool_name === "read_market_studies";
     if ("task_ref" in value) return tool_name === "start_market_study" && value.task_ref === input_ref;
     if (tool_name === "start_market_study") return false;
+    if (tool_name === "get_account_facts") return "session_data" in value && session_facts.shape.account.safeParse(value.session_data.account).success;
     if ("session_data" in value) {
       if (tool_name === "present_session_proposal") return value.session_data.state === "needs_clarification"
         && typeof value.session_data.question === "string";

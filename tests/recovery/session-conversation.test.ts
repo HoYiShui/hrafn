@@ -6,6 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { discussion_input_prefix } from "../../src/adapters/http/protocol.js";
+import { account_facts, source_version } from "../../src/contracts/facts.js";
+import { execution_operations } from "../../src/trading/execution.js";
 import { is_model_session_context_current } from "../../src/context/conversation.js";
 import { list_input_watch_registrations } from "../../src/context/session-search.js";
 import { parse_session_reply } from "../../src/contracts/conversation.js";
@@ -129,6 +131,129 @@ async function setup_for_tests(t: TestContext, respond: (body: string, res: Serv
 }
 
 const memory_request = z.object({ messages: z.array(z.object({ role: z.string(), content: z.unknown() })) });
+
+test("HTTP Session uses its stored simulated positions for one independently approvable reduction display", async t => {
+  const positions = [
+    { market: "BTC", side: "short", quantity: "0.012" },
+    { market: "ETH", side: "short", quantity: "0.76" },
+    { market: "SOL", side: "short", quantity: "18.4" },
+  ];
+  const branches = ["如果走强，等新区间形成再考虑平掉剩余仓位", "如果再破低点，重新评估是否继续持有"];
+  const request = `BTC、ETH、SOL 空仓各减四成。${branches.join("。")}。请出订单。`;
+  const missing_reply = "当前已绑定模拟账户，但未观测到可用于三笔减仓的当前仓位快照。已保存两条后续判断。尚无观察在运行，未生成提案或提交订单。";
+  const tool_results = z.array(z.object({ tool_use_id: z.string(), content: z.string(), is_error: z.boolean().optional() }));
+  const model_request = z.object({ tools: z.array(z.object({ name: z.string() })), messages: memory_request.shape.messages });
+  const snapshot = z.object({ inputs: z.array(z.object({ active: z.boolean(), text: z.string().optional() })), context: z.object({
+    order_binding: z.object({ binding_ref: z.uuid() }).optional(), records: z.array(z.object({ record_ref: z.uuid(),
+      source: z.string(), revision: z.int(), content_json: z.string() })),
+  }) });
+  let version_ref: string, binding_ref: string, replay_ref: string;
+  const proposal = (basis: { record_ref: string; revision: number }) => tool("create_proposal", { items: positions.map(({ market }) => ({
+    kind: "order", intent: { action: "place", market, system_version_ref: version_ref, side: "buy", position_effect: "reduce",
+      quantity: { kind: "proportion", ratio: "0.4", basis, basis_description: "当前空仓", rounding_policy: "按交易场所数量规则" },
+      method: { kind: "market" }, protections: [], account_impact: "降低名义空头敞口" },
+  })) }, "proposal");
+  const app = await setup_for_tests(t, (body, res) => {
+    const { messages, tools } = model_request.parse(JSON.parse(body));
+    assert.ok(tools.some(({ name }) => name === "get_account_facts"));
+    const { inputs, context } = snapshot.parse(JSON.parse(z.string().parse(messages[0]?.content)));
+    const tail = messages.length > 1 ? tool_results.parse(messages.at(-1)?.content) : [];
+    if (inputs.find(input => input.active)?.text === "另一个未绑定会话的当前仓位？") {
+      assert.equal(context.order_binding, undefined);
+      if (!tail.length) return answer(res, [tool("get_account_facts", {}, "account")]);
+      assert.deepEqual(JSON.parse(tail[0]!.content), { session_data: { account: { status: "unknown", reason: "no_active_binding" } } });
+      return answer(res, [text("当前会话没有绑定账户。")]);
+    }
+    assert.equal(context.order_binding?.binding_ref, binding_ref);
+    const replay = context.records.find(record => record.source === "mark_replay");
+    assert.equal(replay?.record_ref, replay_ref);
+    assert.deepEqual(JSON.parse(replay!.content_json).net, { BTC: "-1", ETH: "-2", SOL: "-3" });
+    if (inputs.find(input => input.active)?.text === "用回放仓位作为减仓依据") {
+      if (!tail.length) return answer(res, [proposal({ record_ref: replay_ref, revision: 1 })]);
+      assert.deepEqual(JSON.parse(tail[0]!.content), { kind: "rejected", reason: "invalid_reference" });
+      return answer(res, [text(missing_reply)]);
+    }
+    const saved_branches = context.records.filter(record => branches.includes(JSON.parse(record.content_json).content));
+    if (!tail.length && !saved_branches.length) return answer(res, branches.map((quote, i) => tool("record_memory", {
+      sources: [{ kind: "current_input" }], quote, content: quote, target: { kind: "create" },
+    }, i === 0 ? "strong" : "weak")));
+    assert.equal(saved_branches.length, 2);
+    if (!tail.length || tail[0]?.tool_use_id === "strong") return answer(res, [tool("get_account_facts", {}, "account")]);
+    const returned = JSON.parse(tail[0]!.content).session_data.account;
+    if (returned.status === "unknown") {
+      assert.deepEqual(returned, { status: "unknown", reason: "not_observed" });
+      return answer(res, [text(missing_reply)]);
+    }
+    const facts = account_facts.parse(returned);
+    assert.equal(facts.status, "current");
+    assert.equal(facts.binding_ref, binding_ref);
+    assert.deepEqual(facts.positions.kind === "known" && facts.positions.value.map(({ market, side, quantity }) => ({ market, side, quantity })), positions);
+    assert.deepEqual(facts.reducible, { kind: "known", value: positions });
+    assert.notEqual(facts.source.record_ref, replay_ref);
+    return answer(res, [proposal(facts.source)]);
+  });
+  const session = await app.create("Position-relative proposals");
+  const other_session = await app.create("Unbound account read");
+  version_ref = z.uuid().parse((await app.post(session, (await app.post(session, { kind: "system_version", content: {
+    trading_logic: "合成测试", entry_exit_conditions: "退出时降低敞口", position_management: "按用户比例" },
+  })).approve as object)).version_ref);
+  const bound = await app.post(session, (await app.post(session, { kind: "account_bind", account_ref: "demo-open" })).approve as object);
+  binding_ref = z.uuid().parse(bound.binding_ref);
+  const cutoff = Date.UTC(2025, 0, 1, 1);
+  const replay = await app.post(session, { kind: "replay_mark", as_of_ms: cutoff,
+    fills: positions.map(({ market }, i) => ({ market, trade_id: String(i), delta: `-${i + 1}`, event_at_ms: cutoff - 1, acquired_at_ms: cutoff - 1 })),
+    text: JSON.stringify({ exchange: "backpack", price_type: "Mark", source: "synthetic", bars: [{ symbol: "BTC_USDC_PERP", interval: "1h",
+      open_at_ms: cutoff - 3_600_000, observed_at_ms: cutoff, open: "60000", high: "61000", low: "59000", close: "60500" }] }) });
+  replay_ref = z.uuid().parse(replay.record_ref);
+  const send = async (id: string, message: string, target = session) => {
+    const input = await app.send(target, id, message);
+    await wait_for_for_tests(() => app.state(id) === "processed");
+    return { ...input, result: await app.result(target, id) };
+  };
+  const submit_count = () => app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n;
+  await app.start_agent();
+  const missing = await send("ratio-missing-account", request);
+  assert.equal(missing.result.text, missing_reply);
+  const forged = await send("ratio-replay-reference", "用回放仓位作为减仓依据");
+  assert.equal(app.db.prepare("SELECT status FROM tool_calls WHERE input_id=? AND tool_name='create_proposal'").get(forged.event_ref)?.status, "failed");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_items WHERE kind='order'").get()?.n, 0);
+  assert.equal(submit_count(), 0);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM watches WHERE status='active'").get()?.n, 0);
+
+  const record = execution_operations.record_simulated_account;
+  assert.ok(run_transaction(app.db, record.mode, 1, undefined, () => record.run(app.db, {
+    binding: { session_ref: session, binding_ref, generation: bound.generation, account_ref: "demo-open" },
+    account: { account_id: "sim-demo-open", observed_at_ms: Date.now(), positions, open_orders: [],
+      margin: { kind: "known", value: { asset: "USDC", available: "2000" } },
+      execution: { frozen: false, combination: "independent", reducible: positions, accounted_attempt_refs: [] } },
+  })));
+  await send("ratio-unbound-session", "另一个未绑定会话的当前仓位？", other_session);
+  const shown = await send("ratio-current-account", request);
+  assert.equal(shown.result.state, "reply");
+  assert.match(String(shown.result.text), /BTC.*买入减仓[\s\S]*ETH.*买入减仓[\s\S]*SOL.*买入减仓/u);
+  const calls = app.db.prepare("SELECT tool_name,status,result_json FROM tool_calls WHERE input_id=? ORDER BY rowid").all(shown.event_ref);
+  assert.deepEqual(calls.map(({ tool_name, status }) => [tool_name, status]), [["get_account_facts", "succeeded"], ["create_proposal", "succeeded"]]);
+  const receipt = z.object({ state: z.literal("presented"), approve: z.object({ kind: z.literal("record_order_confirmation"),
+    args: z.object({ view_ref: z.uuid(), item_refs: z.tuple([z.uuid(), z.uuid(), z.uuid()]), decision: z.literal("approve") }) }),
+  }).parse(JSON.parse(String(calls[1]?.result_json)));
+  const basis = source_version.parse(JSON.parse(String(calls[0]?.result_json)).session_data.account.source);
+  const items = app.db.prepare(`SELECT i.status,i.intent_json FROM proposal_view_items m JOIN proposal_items i ON i.id=m.item_id
+    WHERE m.view_id=? ORDER BY m.ordinal`).all(receipt.approve.args.view_ref);
+  assert.deepEqual(items.map(({ status, intent_json }) => {
+    const { market, side, position_effect, method, quantity } = JSON.parse(String(intent_json));
+    return { status, market, side, position_effect, method, ratio: quantity.ratio, basis: quantity.basis };
+  }), positions.map(({ market }) => ({ status: "proposed", market, side: "buy", position_effect: "reduce",
+    method: { kind: "market" }, ratio: "0.4", basis })));
+  assert.equal(submit_count(), 0);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  const [selected, ...remaining] = receipt.approve.args.item_refs;
+  const approved = await app.post(session, { ...receipt.approve, args: { ...receipt.approve.args, item_refs: [selected] } });
+  assert.equal(approved.state, "approved");
+  assert.deepEqual(app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").all().map(row => row.item_id), [selected]);
+  assert.deepEqual(remaining.map(id => app.db.prepare("SELECT status FROM proposal_items WHERE id=?").get(id)?.status), ["proposed", "proposed"]);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
 const ema_preference = "这次临时看 EMA20，帮我记住这个偏好。";
 const memory_notice = /这次保存记忆未成功/;
 

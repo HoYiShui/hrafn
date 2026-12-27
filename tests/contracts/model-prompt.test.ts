@@ -86,13 +86,17 @@ for (const channel of ["http", "telegram"] as const) {
     for (const name of ["record_order_confirmation", "register_watch", "cancel_watch", "draw_chart"]) {
       assert.equal(names.includes(name), channel === "http", name);
     }
-    for (const name of ["get_session_options", "get_account_facts", "read_recap", "present_session_proposal"]) {
+    assert.ok(names.includes("get_account_facts"));
+    for (const name of ["get_session_options", "read_recap", "present_session_proposal"]) {
       assert.equal(names.includes(name), channel === "telegram", name);
     }
     assert.ok(!names.includes("record_fact_attribution"));
     assert.match(system, /strong reclaim[\s\S]*hard threshold/);
     assert.match(system, /Check material claims[\s\S]*even when the user is confident/);
-    assert.match(system, /buy to reduce[\s\S]*submitted[\s\S]*partially filled/);
+    assert.match(system, /call get_account_facts with \{\}[\s\S]*context\.order_binding is binding identity only[\s\S]*mark_replay[\s\S]*cannot stand in for account\.source/i);
+    assert.match(system, /separate Memory records, including when an order cannot be proposed/);
+    assert.match(system, /Buy to reduce[\s\S]*immediate reduction with no selected method, propose market[\s\S]*one separately confirmable item per market/);
+    assert.match(system, /submitted[\s\S]*partially filled/);
     if (channel === "telegram") assert.match(system, /use only context\.delivered_watch_closes[\s\S]*If partial or absent/);
     const memory_fields = JSON.stringify(require_tool_for_tests(request, "record_memory").input_schema);
     const search_fields = JSON.stringify(require_tool_for_tests(request, "search_context").input_schema);
@@ -103,8 +107,7 @@ for (const channel of ["http", "telegram"] as const) {
     else assert.match(system, /first call record_evidence[\s\S]*record source/);
     if (search_fields.includes('"known_at_ms":')) assert.match(system, /Set known_at_ms/);
     else assert.doesNotMatch(system, /known_at_ms/);
-    if (channel === "http") assert.doesNotMatch(system, /get_account_facts/);
-    else {
+    if (channel === "telegram") {
       assert.match(system, /Only an authenticated tap/);
       assert.match(system, /one-time market question[\s\S]*even without a confirmed system/);
       assert.doesNotMatch(system, /record_order_confirmation|\/attribute/);
@@ -116,7 +119,11 @@ for (const channel of ["http", "telegram"] as const) {
     assert.match(serialized, /GTC stays open/);
     assert.match(serialized, /positive decimal fraction up to 1/i);
     assert.match(serialized, /Display precision does not specify the venue step/u);
-    assert.ok(system.includes("ratio '0.5' on each item"));
+    assert.match(serialized, /Exact account\.source\.record_ref[\s\S]*Mark replay, Memory or historical/);
+    assert.match(order.description, /awaits approval and sends no order/);
+    const account = require_tool_for_tests(request, "get_account_facts");
+    assert.deepEqual(account.input_schema.properties, {});
+    assert.match(account.description, /authorized stored account snapshot[\s\S]*copy account\.source into quantity\.basis/);
     assert.match(JSON.stringify(require_tool_for_tests(request, channel === "http" ? "register_watch" : "present_session_proposal").input_schema), /crossing alerts/);
   });
 }
@@ -129,8 +136,8 @@ for (const read_only of [false, true]) {
     const names = request.tools.map(tool => tool.name);
     for (const name of ["get_chart_context", "get_candles", "search_context", "get_proposal_view"]) assert.ok(names.includes(name), name);
     for (const name of ["record_order_confirmation", "create_proposal", "replace_proposal_items", "record_fact_attribution",
-      "record_clarification_resolution"]) assert.ok(!names.includes(name), name);
-    assert.doesNotMatch(request.system, /record_order_confirmation|blocking_clarification|replace_proposal_items/);
+      "record_clarification_resolution", "get_account_facts"]) assert.ok(!names.includes(name), name);
+    assert.doesNotMatch(request.system, /record_order_confirmation|blocking_clarification|replace_proposal_items|get_account_facts/);
     assert.match(request.system, /user annotations for discussion only/);
     assert.equal(names.includes("draw_chart"), !read_only);
     assert.equal(names.includes("register_watch"), !read_only);
@@ -189,11 +196,10 @@ test("the final catalog controls guidance for account facts and newly registered
   const catalog = [...session_tools.filter(tool => tool.name !== "record_memory" && tool.name !== "search_context"),
     extended("record_memory", z.union([create, replace, close])),
     extended("search_context", z.strictObject({ query: z.string(), alternatives: z.array(z.string()).optional(), known_at_ms: z.int().optional() })),
-    extended("get_account_facts", z.strictObject({})),
   ];
   const tools = build_session_model_tools("telegram", false, catalog);
   const system = build_session_prompt({ tools, mode: "telegram", preferences: undefined, has_discussion_history: false });
-  assert.match(system, /call get_account_facts with \{\}/);
+  assert.match(system, /Call get_account_facts with \{\}/);
   assert.match(system, /sources \[\{kind:'current_input'\}\][\s\S]*replace target[\s\S]*close target[\s\S]*watch_feedback/);
   assert.match(system, /alternatives as candidate expansions[\s\S]*Set known_at_ms/);
   assert.doesNotMatch(system, /first call record_evidence/);

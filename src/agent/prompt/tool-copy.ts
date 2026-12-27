@@ -30,9 +30,9 @@ const quantity = (path: string) => ({
   [`${path}.quantity`]: "Positive exact decimal amount in the stated unit.",
   [`${path}.unit`]: "Unit of the displayed absolute amount, matching the market and venue basis.",
   [`${path}.ratio`]: "Positive decimal fraction up to 1. For half, use '0.5'.",
-  [`${path}.basis`]: "Readable versioned observation with the quantity used as the proportion's base.",
-  [`${path}.basis.record_ref`]: record_ref,
-  [`${path}.basis.revision`]: current_revision,
+  [`${path}.basis`]: "Copy account.source from get_account_facts when the active binding has a current, known position matching this market and side.",
+  [`${path}.basis.record_ref`]: "Exact account.source.record_ref for that position. Never use a Mark replay, Memory or historical record reference.",
+  [`${path}.basis.revision`]: "Exact account.source.revision returned with that record_ref.",
   [`${path}.basis_description`]: "Identify the displayed position and quantity used as the base for conversion.",
   [`${path}.rounding_policy`]: "Describe venue step conversion that stays within the approved proportion and reduce-only intent, where applicable.",
 });
@@ -44,7 +44,7 @@ const order_items = (path: string) => ({
   [`${path}[].intent.side`]: "Exchange side. Buy to close a short and sell to close a long.",
   [`${path}[].intent.position_effect`]: "Use reduce for an exit or decrease, increase for a new or larger position.",
   ...quantity(`${path}[].intent.quantity`),
-  [`${path}[].intent.method.kind`]: "The user's selected order method. Use market for immediate execution, limit for a limit price, or trigger for a conditional order.",
+  [`${path}[].intent.method.kind`]: "Use the selected method. If unspecified for an immediate reduction, display market for confirmation. Use limit for a limit price or trigger for a conditional order.",
   [`${path}[].intent.method.price`]: "Limit price as a positive plain decimal string.",
   [`${path}[].intent.method.time_in_force`]: "GTC stays open, IOC cancels any immediate remainder, and FOK requires an immediate full fill.",
   [`${path}[].intent.method.trigger_price`]: "Trigger threshold as a positive plain decimal string.",
@@ -103,7 +103,7 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
     instrument: market_instrument,
   } },
   get_health_status: { description: "Read Core readiness, configured market-data availability and pending status-message deliveries. Report what the projection actually says. Configuration alone does not verify venue connectivity or freshness.", fields: {} },
-  get_account_facts: { description: "Refresh the active AccountBinding's positions, balances, margin and open orders. Check source times, freshness and missing components before describing account state. Core resolves the binding.", fields: {} },
+  get_account_facts: { description: "Read the authorized stored account snapshot for this Session's active AccountBinding with {}. For a position-relative order, first check session_data.account.status and positions, then copy account.source into quantity.basis when the position is current and known. Report stale or missing facts and their reasons. This read neither refreshes the venue nor grants approval.", fields: {} },
   read_market_studies: { description: "Read the latest revision of up to three recent historical studies in this Session with {}, or one study by task_ref. original_request is the user's initial research aim. Core supplies the options, status and findings. This tool does not read Python execution reports or establish trading intent.", fields: {
     task_ref: "Optional exact task UUID from a receipt or earlier result, including older studies.",
   } },
@@ -130,7 +130,7 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
   remove_drawing: { description: "Remove an existing assistant drawing at its current revision. Read the drawing and chart context first. User-supplied annotations remain intact.", fields: {
     drawing_ref, expected_revision: current_revision, context_ref,
   } },
-  build_session_context: { description: "Refresh this input's visible Session context or reread a specific visible ContextRecord. Use the pinned SystemVersion for an ongoing Episode and the confirmed default for a future Episode.", fields: {
+  build_session_context: { description: "Read this input's visible Session context or a specific visible ContextRecord. Use the pinned SystemVersion for an ongoing Episode and the confirmed default for a future Episode. A binding reference identifies the account relationship. Replay, Memory and history describe prior evidence and judgments.", fields: {
     source: "Omit for the current projection. Supply both fields to read one exact accessible record.",
     "source.record_ref": record_ref, "source.revision": current_revision,
   } },
@@ -152,8 +152,8 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
   get_proposal_view: { description: "Read the exact items and order from a sealed Session display. Check the active user's actual reference and decision separately.", fields: {
     view_ref: "ViewRef of the original delivered display. Use its exact value from the active reply or visible context.",
   } },
-  create_proposal: { description: "Present specified orders from the active user's request for a separate decision. Core selects the Session's AccountBinding. This call publishes the display and completes the active input, so put it last after successful prerequisites.", fields: {
-    items: "One to eight distinct order intents in the intended display order.", ...order_items("items"),
+  create_proposal: { description: "Publish one display for separate decisions on the active user's order items. For a position fraction, first read get_account_facts and use its current account.source. Put this call last after successful prerequisites. A published display awaits approval and sends no order.", fields: {
+    items: "One to eight distinct order intents in the intended display order. Include one separately confirmable item per market of the requested group. Keep future branches in Memory.", ...order_items("items"),
   } },
   replace_proposal_items: { description: "Apply an explicit change to the active user's referenced display and present a new one. Retained and changed items must partition the original display. Changed items require a fresh decision. Put this call last.", fields: {
     proposal_ref: "Proposal identity from the original display.", expected_view_ref: "Current sealed ViewRef explicitly referenced by the active user.",
@@ -190,7 +190,7 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
     "content.assessments[].reason": "Explain which part of the cited judgment is affected and why this evidence changes its weight.",
     "content.dependents": "Send an empty array. This model tool cannot register dependents.",
   } },
-  record_memory: { description: "Save an attributable user judgment, independent future branch or reminder preference. A research question expresses a goal. Findings and assistant interpretations remain research evidence unless the user explicitly states a judgment. Saving Memory does not change orders, a SystemVersion or Watch conditions.", fields: {
+  record_memory: { description: "Save an attributable user judgment or reminder preference. Save each independent future branch in its own call. A research question expresses a goal. Findings and assistant interpretations remain research evidence unless the user explicitly states a judgment. Memory preserves intent and context. Its receipt provides no account snapshot, approval or active monitoring.", fields: {
     sources: "Use the source form supported by the chosen argument variant. Record sources must be readable and unsuperseded at the exact revision.",
     "sources[].kind": "Use current_input for the active eligible user's actual message body.",
     "sources[].record_ref": record_ref, "sources[].revision": current_revision,

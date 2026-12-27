@@ -184,7 +184,7 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
       return { session_data: { health, accounts, binding: get_topic_binding_status(db, session_ref), deferred,
         drafts: list_telegram_drafts(db, input), facts: list_attribution_facts(db, input) } };
     }
-    case "get_account_facts": return { session_data: { account: get_stored_session_account_facts(db, session_ref) } };
+    case "get_account_facts": return kind === "user" ? { session_data: { account: get_stored_session_account_facts(db, session_ref) } } : null;
     case "read_recap": {
       const refs = request.args.episode_refs;
       return { session_data: read_session_recap(db, input, refs && refs.length > 1 ? { kind: "read_recap", episode_refs: refs }
