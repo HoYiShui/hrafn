@@ -1624,6 +1624,31 @@ for (const disposition of ["triggered", "baseline"]) {
   });
 }
 
+test("pausing and resuming a crossed Watch cannot revive its old batched wake", t => {
+  const f = start_siblings_for_tests(t, undefined, undefined, "http");
+  f.sample_for_tests(f.slot - minute, "99");
+  f.sample_for_tests(f.slot, "101");
+  function control(kind: "pause_watch" | "resume_watch") {
+    const expected_revision = f.db.prepare("SELECT revision FROM watches WHERE id=?").get(f.eth_ref)?.revision;
+    return f.command_for_tests({ kind, args: { kind: "observation", watch_ref: f.eth_ref, expected_revision, reason: "Synthetic control" } });
+  }
+  assert.equal(control("pause_watch").state, "paused");
+  assert.equal(control("resume_watch").state, "resumed");
+  f.recover_for_tests();
+  const [original, sibling] = f.events_for_tests();
+  assert.equal(original?.semantic_status, "processed");
+  assert.ok(sibling);
+  assert.equal(sibling.semantic_status, "pending");
+  assert.deepEqual(sample_payload.parse(JSON.parse(sibling.payload_json)).checks, [{ watch_ref: f.btc_ref, disposition: "triggered" }]);
+  f.sample_for_tests(f.slot + minute, "101");
+  f.sample_for_tests(f.slot + 2 * minute, "99");
+  assert.equal(f.events_for_tests().length, 2);
+  f.sample_for_tests(f.slot + 3 * minute, "101");
+  f.recover_for_tests();
+  assert.deepEqual(f.events_for_tests().slice(2).map(row => sample_payload.parse(JSON.parse(row.payload_json)).checks),
+    [[{ watch_ref: f.eth_ref, disposition: "triggered" }]]);
+});
+
 test("cancelling ETH retires a queued mixed reply and evaluates only the BTC close", t => {
   const f = start_siblings_for_tests(t);
   f.sample_for_tests(f.slot - minute, "99");

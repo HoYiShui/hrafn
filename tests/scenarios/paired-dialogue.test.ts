@@ -79,7 +79,7 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
       const invalid = await app.api(path, { method: "POST", id: "invalid-audience",
         body: { text: "invalid", ...extra } });
       assert.equal(invalid.status, 400);
-      assert.equal((await invalid.json()).error.code, "INVALID_MESSAGE");
+      assert.equal(z.object({ error: z.object({ code: z.string() }) }).parse(await invalid.json()).error.code, "INVALID_MESSAGE");
     }
     const original_share = await send("shared", "shared-marker", true);
     assert.equal(original_share.status, 201);

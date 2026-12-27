@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, statSync, w
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { get_private_path } from "../../ops/sqlite-recovery.js";
