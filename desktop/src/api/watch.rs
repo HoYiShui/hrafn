@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
-use ureq::http::StatusCode;
+use ureq::http::{StatusCode, header};
 use uuid::Uuid;
 
 use super::{
@@ -27,6 +27,7 @@ pub(crate) struct Watch {
     pub network: Option<String>,
     pub condition: Option<String>,
     pub checked_slot_ms: Option<i64>,
+    pub control: Option<WatchAction>,
     pub origin: Option<DialogueSource>,
     pub chart_line: Option<WatchLine>,
     pub episode_ref: Option<Uuid>,
@@ -192,7 +193,100 @@ pub(crate) enum WatchReadError {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WatchAction {
+    Pause,
+    Resume,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WatchControl {
+    pub watch_ref: Uuid,
+    pub expected_revision: u64,
+    pub action: WatchAction,
+}
+
+#[derive(Debug)]
+pub(crate) enum WatchControlError {
+    Stale,
+    Unavailable,
+    Failed(String),
+    Uncertain(String),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ControlState {
+    Paused,
+    Resumed,
+    Refused,
+}
+
+#[derive(Deserialize)]
+struct ControlReceipt {
+    state: ControlState,
+    watch_ref: Option<Uuid>,
+    revision: Option<u64>,
+}
+
 impl Client {
+    pub(crate) fn submit_watch_control(
+        &self,
+        session: Uuid,
+        request: Uuid,
+        control: WatchControl,
+    ) -> Result<(), WatchControlError> {
+        let (kind, reason) = match control.action {
+            WatchAction::Pause => ("pause_watch", "用户从桌面暂停观察"),
+            WatchAction::Resume => ("resume_watch", "用户从桌面恢复观察"),
+        };
+        let body = serde_json::json!({
+            "kind": kind,
+            "args": {
+                "kind": "observation",
+                "watch_ref": control.watch_ref,
+                "expected_revision": control.expected_revision,
+                "reason": reason,
+            }
+        });
+        let response = self
+            .agent
+            .post(format!("{}/v1/sessions/{session}", self.base))
+            .header(header::AUTHORIZATION, self.authorization.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("Idempotency-Key", request.to_string())
+            .send(body.to_string().as_bytes())
+            .map_err(|error| WatchControlError::Uncertain(super::request_error(error)))?;
+        let status = response.status();
+        match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
+                return Err(WatchControlError::Unavailable);
+            }
+            StatusCode::CONFLICT => return Err(WatchControlError::Stale),
+            _ if status.is_client_error() => {
+                return Err(WatchControlError::Failed(status_error(status)));
+            }
+            _ => {}
+        }
+        let receipt: ControlReceipt =
+            read_json(response, StatusCode::OK).map_err(WatchControlError::Uncertain)?;
+        if matches!(receipt.state, ControlState::Refused) {
+            return Err(WatchControlError::Stale);
+        }
+        if matches!(
+            (control.action, receipt.state),
+            (WatchAction::Pause, ControlState::Paused)
+                | (WatchAction::Resume, ControlState::Resumed)
+        ) && receipt.watch_ref == Some(control.watch_ref)
+            && receipt.revision == control.expected_revision.checked_add(1)
+        {
+            Ok(())
+        } else {
+            Err(WatchControlError::Uncertain("观察回执不匹配".into()))
+        }
+    }
+
     pub(crate) fn get_watch_snapshot(
         &self,
         session: Uuid,

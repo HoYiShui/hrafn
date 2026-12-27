@@ -51,10 +51,10 @@ pub(super) fn record_button(id: &str, children: &[Bounds<Pixels>], window: &Wind
     }
 }
 
-pub(super) fn visible_study_controls() -> Vec<String> {
+pub(super) fn visible_controls(prefix: &str) -> Vec<String> {
     BUTTONS.with_borrow(|map| {
         map.keys()
-            .filter(|id| id.starts_with("study-"))
+            .filter(|id| id.starts_with(prefix))
             .cloned()
             .collect()
     })

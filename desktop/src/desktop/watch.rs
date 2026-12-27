@@ -19,6 +19,7 @@ use super::{
 };
 
 mod chart_origin;
+mod control;
 mod execution;
 #[path = "watch_inbox.rs"]
 mod inbox;
@@ -45,6 +46,7 @@ pub(super) struct WatchPanel {
     scroll: ListState,
     expanded: HashSet<RecordId>,
     inbox: inbox::Inbox,
+    controls: control::Controls,
 }
 
 #[derive(Default)]
@@ -69,6 +71,7 @@ impl Default for WatchPanel {
             scroll: ListState::new(0, ListAlignment::Top, px(160.)),
             expanded: HashSet::new(),
             inbox: Default::default(),
+            controls: Default::default(),
         }
     }
 }
@@ -105,6 +108,9 @@ impl WatchPanel {
                 {
                     watch.origin = None;
                     watch.chart_line = None;
+                    watch.control = None;
+                    self.controls.remove(watch.watch_ref);
+                    self.controls.notice = None;
                 }
             }
             for item in &mut snapshot.follow_ups {
@@ -134,6 +140,7 @@ impl WatchPanel {
     pub(super) fn deactivate(&mut self) {
         self.open = false;
         self.activate();
+        self.controls.notice = None;
         self.clear_content();
     }
 
@@ -143,6 +150,7 @@ impl WatchPanel {
 
     fn clear_snapshot(&mut self) {
         self.inbox.clear_publications();
+        self.controls = Default::default();
         self.clear_content();
     }
 
@@ -221,6 +229,7 @@ impl WatchPanel {
     }
 
     fn update_snapshot(&mut self, snapshot: WatchSnapshot, at: Timestamp) {
+        self.controls.reconcile(&snapshot);
         self.expanded = record_ids(&snapshot)
             .filter(|key| self.expanded.contains(key))
             .collect();
@@ -272,6 +281,10 @@ impl WatchPanel {
             .follow_ups
             .iter()
             .find(|item| item.is_published_market_reply())
+    }
+
+    pub(super) fn control_notice(&self) -> Option<(String, bool)> {
+        self.controls.notice.clone()
     }
 
     fn read_notice(&self, online: bool) -> Option<(String, bool)> {
@@ -593,7 +606,28 @@ impl Desktop {
                             .when(warning, |notice| notice.text_color(rgb(p.warning))),
                     )
                 },
-            );
+            )
+            .when_some(panel.control_notice(), |panel, (text, warning)| {
+                panel.child(
+                    div()
+                        .id("watch-control-notice")
+                        .role(if warning { Role::Alert } else { Role::Status })
+                        .mx(px(16.))
+                        .mt(px(8.))
+                        .px(px(9.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .flex_shrink_0()
+                        .text_size(px(12.))
+                        .text_color(rgb(if warning { p.warning } else { p.accent }))
+                        .bg(rgb(if warning {
+                            p.warning_fill
+                        } else {
+                            p.accent_fill
+                        }))
+                        .child(text),
+                )
+            });
         if panel.last.is_some() {
             if panel.scroll.item_count() == 0 {
                 body = body.child(
@@ -854,6 +888,11 @@ fn render_record(
             return div();
         };
         let id = RecordId::Watch(watch.watch_ref);
+        let owner = &desktop.read(cx).sessions[session];
+        let can_control = owner.ready
+            && owner.remote.is_some()
+            && !owner.is_personal()
+            && !owner.navigation_activity.dialogue_only;
         (
             id,
             render_watch(p, watch).child(
@@ -861,6 +900,11 @@ fn render_record(
                     .flex_wrap()
                     .gap(px(4.))
                     .children(chart_origin::line_button(p, watch, session, desktop, None))
+                    .when(can_control, |row| {
+                        row.children(control::watch_control_button(
+                            panel, p, watch, session, desktop,
+                        ))
+                    })
                     .children(watch.origin.map(|source| {
                         super::evidence::source_button(
                             p,
@@ -886,7 +930,10 @@ fn render_record(
                     ),
             ),
             panel.expanded.contains(&id).then(|| {
-                let mut ids = vec![format!("Watch {}", watch.watch_ref)];
+                let mut ids = vec![format!(
+                    "Watch {} · 修订 {}",
+                    watch.watch_ref, watch.revision
+                )];
                 for (label, id) in [
                     ("触碰", watch.touch_ref),
                     ("收盘", watch.close_ref),
@@ -1220,19 +1267,34 @@ fn follow_up_details(item: &FollowUp) -> Vec<String> {
 
 fn render_watch(p: &'static Palette, watch: &Watch) -> Div {
     let source = watch_source(watch);
-    let status = match watch.status.as_str() {
-        _ if watch.stage.as_deref() == Some("paused") => "已暂停",
-        _ if watch.stage.as_deref() == Some("expired") => "已到期",
-        "active" if watch.stage.as_deref() == Some("unsampled") => "暂无采样",
-        "active" if watch.capability_status.as_deref() == Some("available") => "监测中",
-        "active" => "已登记 · 监测受限",
-        "pending" => "等待注册",
-        "interrupted" => "已中断",
-        "completed" => "已完成",
-        "cancelled" => "已取消",
-        raw => raw,
+    let (status, warning) = match (watch.status.as_str(), watch.stage.as_deref()) {
+        (_, Some("paused")) => ("用户已暂停", false),
+        (_, Some("expired")) => ("已到期", false),
+        ("active", Some("interrupted")) => ("采样中断", true),
+        ("active", _) if watch.capability_status.as_deref() == Some("available") => {
+            ("监测中", false)
+        }
+        ("active", _) if watch.control.is_some() && watch.checked_slot_ms.is_some() => {
+            ("采样中断", true)
+        }
+        ("active", Some("unsampled")) | ("active", _) if watch.control.is_some() => (
+            match watch.trigger.as_deref() {
+                Some("price_cross" | "chart_retest") => "等待新基线",
+                _ => "等待新采样",
+            },
+            false,
+        ),
+        ("active", Some("unsampled")) => ("暂无采样", false),
+        ("active", _) => ("已登记 · 监测受限", true),
+        ("pending", _) => ("等待注册", false),
+        ("interrupted", _) => ("观察不可用", true),
+        ("completed", _) => ("已完成", false),
+        ("cancelled", _) => ("已取消", false),
+        ("superseded", _) => ("已替换", false),
+        (raw, _) => (raw, false),
     };
     let capability = match watch.capability_status.as_deref() {
+        Some("degraded") if !warning => None,
         Some("degraded") => Some("行情能力受限"),
         Some("unavailable") => Some("数据不可用"),
         _ => None,
@@ -1241,12 +1303,7 @@ fn render_watch(p: &'static Palette, watch: &Watch) -> Div {
         .flex()
         .flex_col()
         .gap(px(3.))
-        .child(record_heading(
-            p,
-            source,
-            status,
-            watch.status == "interrupted",
-        ))
+        .child(record_heading(p, source, status, warning))
         .when_some(watch.due_at_ms, |entry, at| {
             entry.child(metadata(p, format!("下次计划 {}", format_ms(at))))
         })
