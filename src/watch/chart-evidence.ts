@@ -9,6 +9,8 @@ import type { SessionInput } from "../contracts/session.js";
 import { chart_retest_trigger, instant, market_watch_source, market_watch_trigger } from "../contracts/watch.js";
 import { applicable } from "./lifecycle.js";
 import { get_market_watch_slot } from "./market.js";
+import { api_principal } from "../adapters/http/protocol.js";
+import { get_watch_chart_line } from "./submitted-line.js";
 
 const draw_chart_args = chart_catalog.draw_chart[0];
 type DrawChartArgs = z.infer<typeof draw_chart_args>;
@@ -48,7 +50,8 @@ function get_watch_chart_evidence(row: z.infer<typeof evidence_row>) {
 
 export function list_watch_chart_evidence(db: DatabaseSync, input: WatchChartInput, context_ref?: string) {
   const rows = db.prepare(`SELECT entry.value check_json,r.content_json receipt_json,w.intent_json->'$.trigger' trigger_json,
-      e.payload_json->>'$.slot_ms' slot_ms,r.observed_at,r.created_at checked_at_ms,e.received_at
+      e.payload_json->>'$.slot_ms' slot_ms,r.observed_at,r.created_at checked_at_ms,e.received_at,
+      origin.payload_json->>'$.text' input_text
     FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session' AND c.session_id=?
     JOIN trading_sessions s ON s.id=c.session_id AND s.route_json='{"channel":"http"}'
     JOIN json_each(e.payload_json,'$.checks') entry
@@ -61,11 +64,17 @@ export function list_watch_chart_evidence(db: DatabaseSync, input: WatchChartInp
       AND w.id=r.scope_json->>'$.watch_ref' AND w.pinned_version_id=r.scope_json->>'$.system_version_ref'
       AND w.pinned_version_id=entry.value->>'$.system_version_ref'
       AND w.intent_json->'$.scope'=w.scope_json AND w.intent_json->>'$.system_version_ref'=w.pinned_version_id
+    LEFT JOIN inbox_events origin ON origin.scope_id=e.scope_id AND origin.seq<e.seq AND origin.kind='user_message'
+      AND origin.source='http' AND origin.principal_json=? AND json_type(origin.payload_json,'$.text')='text'
+      AND origin.id=CASE w.intent_json->>'$.trigger.kind'
+        WHEN 'price_cross' THEN w.registration_json->>'$.input_ref'
+        WHEN 'chart_retest' THEN w.intent_json->>'$.trigger.line.event_ref' END
     WHERE e.id=? AND e.scope_id=? AND e.kind='watch' AND e.source=? AND e.principal_json IS NULL
       AND e.payload_json->>'$.kind'='market_observation' AND e.payload_json->'$.target'=s.route_json
       AND entry.value->>'$.disposition'='triggered' AND (? IS NULL OR r.id=?) AND ${applicable}
       AND NOT EXISTS (SELECT 1 FROM context_records newer WHERE newer.supersedes_id=r.id)`)
-    .all(input.session_ref, input.input_ref, input.scope_ref, market_watch_source, context_ref ?? null, context_ref ?? null);
+    .all(input.session_ref, JSON.stringify(api_principal), input.input_ref, input.scope_ref, market_watch_source,
+      context_ref ?? null, context_ref ?? null);
   const evidence = rows.flatMap(row => {
     const saved = evidence_row.safeParse(row);
     const value = saved.success ? get_watch_chart_evidence(saved.data) : undefined;
@@ -78,7 +87,9 @@ export function list_watch_chart_evidence(db: DatabaseSync, input: WatchChartInp
       });
       return eligible.length ? [{ start_ms, prices: [...new Set(eligible)] }] : [];
     });
-    return anchors.length ? [{ ...value, anchors }] : [];
+    const line = typeof row.input_text === "string" && get_watch_chart_line(row.input_text, row.trigger_json);
+    const submitted_line = line && line.as_of_ms <= value.as_of_ms && line.start_ms <= line.as_of_ms ? line : undefined;
+    return anchors.length ? [{ ...value, anchors, ...(submitted_line && { submitted_line }) }] : [];
   });
   const by_ref = Map.groupBy(evidence, ({ record_ref }) => record_ref);
   return evidence.filter(({ record_ref }) => by_ref.get(record_ref)?.length === 1);
@@ -86,10 +97,18 @@ export function list_watch_chart_evidence(db: DatabaseSync, input: WatchChartInp
 
 export function get_watch_chart_market(db: DatabaseSync, input: WatchChartInput, { context_ref, drawings }: DrawChartArgs) {
   const [evidence] = list_watch_chart_evidence(db, input, context_ref);
-  if (!evidence || drawings.some(({ annotation }) => !("kind" in annotation) || annotation.kind !== "horizontal_line"
-    || !evidence.anchors.some(({ start_ms, prices }) => annotation.start_ms === start_ms && prices.includes(annotation.price)))) return;
-  const { instrument, interval, as_of_ms } = evidence;
-  return { instrument, interval, as_of_ms };
+  if (!evidence) return;
+  const { instrument, interval, as_of_ms, submitted_line } = evidence;
+  // A submitted threshold and a later bid are distinct facts, potentially on different charts.
+  if (drawings.every(({ annotation }) => "kind" in annotation && annotation.kind === "horizontal_line"
+    && evidence.anchors.some(({ start_ms, prices }) => annotation.start_ms === start_ms && prices.includes(annotation.price)))) {
+    return { instrument, interval, as_of_ms };
+  }
+  const mark = drawings.length === 1 && drawings[0]?.annotation;
+  if (submitted_line && mark && "kind" in mark && mark.kind === "horizontal_line"
+    && mark.start_ms === submitted_line.start_ms && mark.price === submitted_line.price) {
+    return { instrument, interval: submitted_line.interval, as_of_ms };
+  }
 }
 
 export function is_watch_chart_result_current(db: DatabaseSync, input: WatchChartInput, args: unknown, result: unknown) {

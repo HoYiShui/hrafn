@@ -580,10 +580,21 @@ test("HTTP chart retest with simulated market data links each stage to the submi
   first.send([{ type: "text", text: "模拟行情原图" }], "end_turn");
   const review = await llm.next(1);
   const { input_ref } = get_watch_input_for_tests(review);
-  review.send([tool("retest", "draw_chart", { context_ref: hit.record_ref,
-    drawings: [build_watch_drawing_for_tests(close, "100", "模拟行情回踩")] })]);
+  const original = build_watch_drawing_for_tests(mark.start_ms, "100", "用户已提交的观察线");
+  const sampled = build_watch_drawing_for_tests(close, "100", "模拟行情回踩");
+  review.send([
+    tool("retest", "draw_chart", { context_ref: hit.record_ref, drawings: [sampled] }),
+    tool("original", "draw_chart", { context_ref: hit.record_ref, drawings: [original] }),
+    tool("wrong-line", "draw_chart", { context_ref: hit.record_ref,
+      drawings: [build_watch_drawing_for_tests(mark.start_ms, "99", "未触发的另一条线")] }),
+    tool("mixed", "draw_chart", { context_ref: hit.record_ref, drawings: [sampled, original] }),
+  ]);
   const reply = await llm.next(2);
-  get_accepted_drawings_for_tests(reply, "retest");
+  assert.equal(get_accepted_drawings_for_tests(reply, "retest")[0]?.interval, "15m");
+  assert.partialDeepStrictEqual(get_accepted_drawings_for_tests(reply, "original")[0], { interval: "1h", annotation: mark });
+  for (const id of ["wrong-line", "mixed"]) {
+    assert.deepEqual(get_tool_result_for_tests(reply, id), { error: true, value: { kind: "rejected", reason: "invalid_reference" } });
+  }
   reply.send([{ type: "text", text: "模拟行情回踩" }], "end_turn");
   await wait_for_for_tests(() => get_delivery_for_tests(input_ref)?.status === "sent");
   const published = (await history()).follow_up;

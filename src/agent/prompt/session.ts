@@ -87,6 +87,7 @@ const watch_feedback_instructions = "In context.watch_feedback, use only entries
   + "Compare with the latest delivered or API-available report for that Watch. Use silent checks as evidence of what happened and why reporting was skipped, without claiming the user saw them.";
 const watch_chart_instructions = "For a warranted HTTP Watch discussion with chart_evidence, call draw_chart for relevant checks when a line would help, unless the user wants text only. "
   + "Use one check's record_ref and its verified anchors. For a candle use that bar's open time and exact OHLC price. For price crossing use the sampled best bid at its 15-minute bar's open time. "
+  + "When the user requests their original level, use that check's submitted_line.start_ms and submitted_line.price together in a separate one-line draw_chart call. Label it as the user's observed level and explain the sampled bid separately. Never substitute an unverified trigger price. "
   + "Give each line a brief label explaining the evidence. Avoid ASCII charts. Wait for receipts and describe only lines actually added.";
 
 export function build_session_prompt({ mode, tools, preferences, has_discussion_history, has_watch_feedback }: PromptInput) {
