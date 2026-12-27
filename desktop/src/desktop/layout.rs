@@ -175,6 +175,23 @@ fn levels(p: &'static Palette, mark: Annotation) -> Div {
     )
 }
 
+fn attachment_levels(p: &'static Palette, mark: Annotation) -> Div {
+    match mark {
+        Annotation::Fibonacci(fib) => row()
+            .gap(px(6.))
+            .flex_wrap()
+            .min_w_0()
+            .child(div().text_color(rgb(p.accent)).child("斐波那契回撤"))
+            .child(format!(
+                "{} · 100% {} → 0% {}",
+                fib.direction_label(),
+                fib.start_price,
+                fib.end_price
+            )),
+        _ => levels(p, mark),
+    }
+}
+
 fn cutoff_label(as_of_ms: i64) -> String {
     jiff::Timestamp::from_millisecond(as_of_ms).map_or_else(
         |_| format!("行情截止 {as_of_ms} ms"),
@@ -623,7 +640,7 @@ impl Desktop {
                                     false,
                                 )
                             } else {
-                                levels(p, mark)
+                                attachment_levels(p, mark)
                             },
                         )
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -743,7 +760,7 @@ impl Desktop {
                                     .or_else(|| s.conversation.original_annotation(discussion, i));
                                 adjustment_label(p, mark, original, true)
                             } else {
-                                levels(p, mark)
+                                attachment_levels(p, mark)
                             },
                         )
                         .child(

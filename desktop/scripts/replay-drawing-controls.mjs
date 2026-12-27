@@ -223,7 +223,8 @@ try {
   assert.equal(returnedBtc.fibonacci_start, false);
   assert.deepEqual(returnedBtc.annotations, createdFib.annotations);
 
-  const [historical] = await replay('fibonacci-history', 'button,snapshot-16', 'wait,900', 'inspect-chart', 'shot,07-history');
+  const [historical] = await replay('fibonacci-history',
+    'button,restore-layout', 'button,snapshot-16', 'wait,900', 'inspect-chart', 'shot,07-history');
   assert.deepEqual(historical.history_mark, mark);
   assert.equal(historical.as_of_ms, fibMessage.discussion.as_of_ms);
   assert.deepEqual(historical.fibonacci_levels, createdFib.fibonacci_levels);
@@ -234,7 +235,7 @@ try {
     'button,focus-chart', ...newLines, fibTool, 'click,690,490', 'click,420,255',
     'inspect-chart', 'shot,08-nine',
     'button,discuss-drawings', 'commit,限额边界', 'key,enter', 'wait,500', 'inspect-chart', 'shot,09-blocked',
-    'button,detach-0', 'inspect-chart', 'key,enter', 'wait,900', 'inspect-chart', 'shot,10-eight-sent');
+    'button,detach-0', 'inspect-chart', 'button,discuss-drawings', 'key,enter', 'wait,900', 'inspect-chart', 'shot,10-eight-sent');
   assert.equal(nine.attachments, 9);
   assert.deepEqual(blocked.discussion, nine.discussion);
   assert.equal(eight.attachments, 8);
