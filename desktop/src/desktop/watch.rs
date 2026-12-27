@@ -1072,9 +1072,13 @@ fn watch_source(watch: &Watch) -> String {
         ("discussion_timer", _) => "定时复议",
         (_, Some("review")) => "计划复查",
         (_, Some("mark_replay")) => "Backpack 合成回放",
-        (_, Some("candle_close" | "candle_close_all" | "price_cross" | "chart_retest")) => {
-            "Hyperliquid MAINNET"
-        }
+        (
+            _,
+            Some(
+                "candle_close" | "candle_close_all" | "candle_reclaim" | "price_cross"
+                | "chart_retest",
+            ),
+        ) => "Hyperliquid MAINNET",
         _ => "Watch",
     }
     .into()
@@ -1154,7 +1158,11 @@ fn sample_label(sample: &MarketSample) -> String {
         return "BTC 与 ETH · 缺少同一时点的收盘数据".into();
     }
     let evidence = if let (Some(interval), Some(close)) = (&sample.interval, &sample.close) {
-        format!("{interval} 收盘 {close}")
+        if sample.kind.as_deref() == Some("candle_reclaim") {
+            format!("{interval} 收盘扫回 · 收盘 {close}")
+        } else {
+            format!("{interval} 收盘 {close}")
+        }
     } else if let Some(price) = &sample.price {
         format!("买一价 {price}")
     } else {
