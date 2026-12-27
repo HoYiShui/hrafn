@@ -46,6 +46,8 @@ const close_leg = z.strictObject({ query: candle_query, sample: z.union([closed_
 export const combined_close_sample = z.strictObject({ kind: z.literal("candle_close_all"), status: z.enum(["current", "unknown"]),
   observed_at_ms: instant.nullable(), legs: z.tuple([close_leg, close_leg]) });
 export type CombinedCloseSample = z.infer<typeof combined_close_sample>;
+export const cross_interval_close_sample = combined_close_sample.extend({ kind: z.literal("cross_interval_close") });
+export type CrossIntervalCloseSample = z.infer<typeof cross_interval_close_sample>;
 
 export function parse_watch_candle_read(query: CandleQuery, result: unknown): MarketWatchSample {
   // A partial read can still establish the slot close. Validate its window before taking the contiguous suffix.

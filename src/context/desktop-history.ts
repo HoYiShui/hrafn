@@ -6,6 +6,7 @@ import { format_reclaim_condition, get_candle_reclaim_check } from "../watch/can
 import { get_latest_candle_reclaim_check } from "./reclaim-check.js";
 import { get_watch_chart_line } from "../watch/submitted-line.js";
 import { get_closed_candle_check, get_close_streak_check, get_combined_close_check } from "../watch/close-display.js";
+import { get_cross_interval_close_check } from "../watch/cross-interval-close.js";
 import { source_version } from "../contracts/facts.js";
 import { market_watch_sample } from "../contracts/market-watch.js";
 import { history_episode } from "../contracts/session-history.js";
@@ -142,6 +143,18 @@ export function project_desktop_follow_up(db: DatabaseSync, session_ref: string,
         instrument, venue, network, basis, observed_at_ms, close: bar.close, close_time_ms: bar.close_time_ms,
         condition: combined.trigger.conditions[instrument === "BTC" ? "BTC" : "ETH"],
       })) } };
+    const cross_interval = get_cross_interval_close_check({ sample, query, trigger, disposition: fields.disposition });
+    if (cross_interval?.disposition === "triggered") {
+      const legs = cross_interval.sample.legs.flatMap(({ sample }, index) => sample.status === "current"
+        ? [{ instrument: sample.instrument, interval: sample.interval, venue: sample.venue, network: sample.network, basis: sample.basis,
+          close: sample.candles[0].close, close_time_ms: sample.source_time_ms, condition: cross_interval.trigger.conditions[index] }] : []);
+      const first = legs[0];
+      // Existing Desktop versions summarize one candle. The verified reply and legs carry both closes.
+      return { ...fields, record_ref, trigger: cross_interval.trigger, query: cross_interval.query,
+        sample: { kind: "cross_interval_close", status: "current", instrument: cross_interval.query.instrument,
+          source_time_ms: cross_interval.query.as_of_ms, observed_at_ms: cross_interval.sample.observed_at_ms,
+          interval: first?.interval, close: first?.close, legs } };
+    }
     const reclaim = get_candle_reclaim_check({ sample, query, trigger, cooldown_until_ms, disposition: fields.disposition });
     if (reclaim?.disposition === "triggered" && reclaim.sample.status === "current") {
       const { instrument, interval, venue, network, basis, observed_at_ms, source_time_ms, candles: [bar] } = reclaim.sample;

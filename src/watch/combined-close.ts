@@ -14,7 +14,7 @@ export function get_close_leg(query: CombinedCloseSample["legs"][number]["query"
     ? { status: "unknown", reason: "invalid_sample" } : sample };
 }
 
-function matches_close_price(close: string, { operator, price }: CandleCloseAll["conditions"]["BTC"]) {
+export function matches_close_price(close: string, { operator, price }: CandleCloseAll["conditions"]["BTC"]) {
   const comparison = new Decimal(close).cmp(price);
   switch (operator) {
     case "gt": return comparison > 0;

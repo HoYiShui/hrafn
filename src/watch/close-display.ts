@@ -6,6 +6,7 @@ import { close_streak_evidence, format_streak_condition } from "./close-streak.j
 import { parallel_channel } from "../contracts/session-dialogue.js";
 import { evaluate_channel_close, format_channel_condition } from "./channel-close.js";
 import { format_close_conditions } from "./combined-close.js";
+import { format_cross_interval_condition, get_cross_interval_close_check } from "./cross-interval-close.js";
 import { format_reclaim_condition, get_candle_reclaim_check } from "./candle-reclaim.js";
 
 export const market_observation = z.looseObject({ kind: z.literal("market_observation"), checks: z.array(z.unknown()) });
@@ -67,6 +68,12 @@ export function build_market_watch_display_for_model(event: unknown) {
         return { query, sample: { ...close, candles: close.candles.map(build_candle_display) } };
       }) } };
     }
+    const cross_interval = get_cross_interval_close_check(check);
+    if (cross_interval?.disposition === "triggered") {
+      const { sample, ...fields } = cross_interval;
+      return { ...fields, sample: { ...sample, legs: sample.legs.map(leg => leg.sample.status === "current"
+        ? { ...leg, sample: { ...leg.sample, candles: leg.sample.candles.map(build_candle_display) } } : leg) } };
+    }
     const streak = get_close_streak_check(check);
     const closed = streak ?? get_closed_candle_check(check);
     if (!closed) return check;
@@ -93,6 +100,14 @@ export function build_market_watch_close_label(event: unknown) {
       const time = format_close_time_utc(combined.query.as_of_ms);
       const [btc, eth] = combined.closes;
       conditions.add(`Core 已验同一收盘（UTC）${time} · ${combined.query.interval} · BTC ${btc.candles[0].close}、ETH ${eth.candles[0].close} · ${format_close_conditions(combined.trigger)}`);
+      continue;
+    }
+    const cross_interval = get_cross_interval_close_check(check);
+    if (cross_interval?.disposition === "triggered") {
+      const time = format_close_time_utc(cross_interval.query.as_of_ms);
+      const prices = cross_interval.sample.legs.flatMap(({ sample }) => sample.status === "current"
+        ? [`${sample.interval} 收 ${sample.candles[0].close}`] : []);
+      conditions.add(`Core 已验跨周期收盘（UTC）${time} · ${format_cross_interval_condition(cross_interval.trigger)} · ${prices.join("、")}`);
       continue;
     }
     const reclaim = get_candle_reclaim_check(check);

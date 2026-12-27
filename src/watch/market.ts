@@ -15,6 +15,7 @@ import { evaluate_retest, get_retest_progress, get_retest_query } from "./chart-
 import { applicable, sampled_observation } from "./lifecycle.js";
 import { evaluate_combined_close, format_close_conditions, get_close_leg } from "./combined-close.js";
 import { evaluate_close_streak, format_streak_condition } from "./close-streak.js";
+import { evaluate_cross_interval_close, format_cross_interval_condition, get_cross_interval_close_duration } from "./cross-interval-close.js";
 
 // Allow the exchange to publish the bar while keeping the query cutoff at the close.
 const publication_delay_ms = 10_000;
@@ -46,13 +47,16 @@ const active_market_watches = `SELECT w.id watch_ref,w.session_id,w.pinned_versi
 function get_due_check(watch: Watch, slot: number) {
   const { trigger, purpose, condition } = observation.parse(JSON.parse(watch.intent_json));
   if (trigger.kind !== "channel_close" && trigger.kind !== "candle_close" && trigger.kind !== "candle_close_all" && trigger.kind !== "candle_reclaim"
-    && trigger.kind !== "price_cross" && trigger.kind !== "chart_retest" && trigger.kind !== "candle_close_streak") return null;
+    && trigger.kind !== "price_cross" && trigger.kind !== "chart_retest" && trigger.kind !== "candle_close_streak"
+    && trigger.kind !== "cross_interval_close") return null;
   if (trigger.kind === "chart_retest" && trigger.expires_at_ms !== undefined && slot >= trigger.expires_at_ms) return null;
-  const duration = trigger.kind === "price_cross" || trigger.kind === "chart_retest" ? slot_ms : candle_interval_ms[trigger.interval];
+  const duration = trigger.kind === "price_cross" || trigger.kind === "chart_retest" ? slot_ms
+    : trigger.kind === "cross_interval_close" ? get_cross_interval_close_duration(trigger) : candle_interval_ms[trigger.interval];
   const channel = trigger.kind === "channel_close" ? parallel_channel.parse(JSON.parse(watch.channel_json!)) : undefined;
   const cutoff = Math.min(slot, channel?.end_ms ?? slot);
   const as_of_ms = cutoff - cutoff % duration;
-  const registered = Math.max(watch.registered_at_ms, channel ? (watch.resumed_at_ms ?? 0) : 0);
+  const registered = Math.max(watch.registered_at_ms,
+    channel || trigger.kind === "cross_interval_close" ? (watch.resumed_at_ms ?? 0) : 0);
   const since = Math.max(watch.previous_slot ?? 0, registered - registered % duration,
     channel ? (Math.ceil(channel.start_ms / duration) - 1) * duration : 0);
   if (as_of_ms <= since) return null;
@@ -61,6 +65,11 @@ function get_due_check(watch: Watch, slot: number) {
   if (trigger.kind === "candle_close_all") {
     const query: CandleQuery = { kind: "candle_close", instrument: "BTC", interval: trigger.interval, as_of_ms };
     return { query, companion_query: { ...query, instrument: "ETH" } satisfies CandleQuery, trigger, ...check };
+  }
+  if (trigger.kind === "cross_interval_close") {
+    const [first, second] = trigger.conditions;
+    const query: CandleQuery = { kind: "candle_close", instrument: trigger.instrument, interval: first.interval, as_of_ms };
+    return { query, companion_query: { ...query, interval: second.interval } satisfies CandleQuery, trigger, ...check };
   }
   const query: Ticket["query"] = trigger.kind === "channel_close" || trigger.kind === "candle_close" || trigger.kind === "candle_reclaim"
     || trigger.kind === "candle_close_streak"
@@ -164,8 +173,13 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
     const read_sample = (query: Ticket["query"]) => get_current_sample(query, by_query.get(get_query_key(query)), slot, checked_at_ms);
     const { query, trigger, purpose, condition, skipped_slots } = due;
     let sample = read_sample(query);
-    const combined = "companion_query" in due ? evaluate_combined_close(due.trigger, [get_close_leg(due.query, sample),
-      get_close_leg(due.companion_query, read_sample(due.companion_query))]) : null;
+    let combined;
+    if ("companion_query" in due) {
+      const legs: Parameters<typeof evaluate_combined_close>[1] = [get_close_leg(due.query, sample),
+        get_close_leg(due.companion_query, read_sample(due.companion_query))];
+      combined = due.trigger.kind === "cross_interval_close"
+        ? evaluate_cross_interval_close(due.trigger, query.as_of_ms, legs) : evaluate_combined_close(due.trigger, legs);
+    }
     const last_trigger_source_time_ms = trigger.kind === "price_cross" ? get_last_trigger_source_time(db, watch)
       : trigger.kind === "candle_reclaim" ? watch.last_trigger_source_time_ms : null;
     const channel = due.channel;
@@ -234,6 +248,8 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
       : trigger.kind === "candle_close_all"
       ? `Hyperliquid 主网 ${trigger.interval} 同一收盘 · ${format_close_conditions(trigger)} · ${
         triggered ? "同时满足" : current ? "未同时满足" : "缺少行情，条件未知"}`
+      : trigger.kind === "cross_interval_close" ? `${format_cross_interval_condition(trigger)} · ${
+        triggered ? "同时满足" : current ? "未同时满足" : "缺少有效收盘，条件未知"}${skipped_slots ? ` · 漏检 ${skipped_slots} 个共同收盘` : ""}`
       : trigger.kind === "candle_close_streak" ? `${format_streak_condition(trigger)} · ${
         !current ? "缺少有效收盘，已重置" : `${streak?.streak?.count ?? 0}/${trigger.count}${
           triggered ? " · 已触发" : streak?.disposition === "already_triggered" ? " · 本轮已触发" : ""}`}`

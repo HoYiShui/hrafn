@@ -11,6 +11,7 @@ import { apply_fact_attribution, list_attribution_facts } from "../trading/fact-
 import { present_session_proposal, telegram_card_lifetime_ms } from "../trading/session-proposals.js";
 import { format_reclaim_condition } from "../watch/candle-reclaim.js";
 import { format_close_conditions } from "../watch/combined-close.js";
+import { format_cross_interval_condition } from "../watch/cross-interval-close.js";
 import { format_streak_condition } from "../watch/close-streak.js";
 import { applicable, apply_watch_command } from "../watch/lifecycle.js";
 
@@ -52,6 +53,7 @@ function describe_observation({ trigger, purpose, condition, basis }: Extract<Te
       + (trigger.expires_at_ms !== undefined ? `，到期 ${new Date(trigger.expires_at_ms).toISOString()}` : "")
     : trigger.kind === "candle_close" ? `Hyperliquid 主网 ${trigger.instrument} ${trigger.interval} K 线收盘`
     : trigger.kind === "candle_close_all" ? `Hyperliquid 主网 ${trigger.interval} 同一收盘 · ${format_close_conditions(trigger)}`
+    : trigger.kind === "cross_interval_close" ? format_cross_interval_condition(trigger)
     : trigger.kind === "candle_close_streak" ? `Hyperliquid 主网 ${format_streak_condition(trigger)}`
     : trigger.kind === "channel_close" ? "仅支持桌面用户原图"
     : trigger.kind === "candle_reclaim" ? format_reclaim_condition(trigger)

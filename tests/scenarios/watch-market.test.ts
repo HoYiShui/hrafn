@@ -13,7 +13,7 @@ import { start_core } from "../../src/bootstrap/core.js";
 import { chart_context_result, chart_drawing, chart_drawing_result } from "../../src/contracts/chart.js";
 import { session_tools } from "../../src/contracts/conversation.js";
 import { candle_interval_ms, candles_result } from "../../src/contracts/market.js";
-import { market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
+import { cross_interval_close_trigger, market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
 import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
@@ -395,11 +395,11 @@ async function create_chart_watch_session_for_tests(fixture: Awaited<ReturnType<
   return { session_ref, path, version_ref, register_watch_for_tests, get_follow_up_for_tests, get_delivery_for_tests };
 }
 
-function get_watch_input_for_tests(step: WatchModelStep) {
+function get_watch_input_for_tests(step: WatchModelStep, has_chart_evidence = true) {
   const { inputs } = z.object({ inputs: z.array(z.object({ active: z.boolean() }).loose()) })
     .parse(JSON.parse(z.string().parse(step.body.messages[0]?.content)));
   const tools = step.body.tools.map(({ name }) => name);
-  assert.ok(tools.includes("draw_chart"), "HTTP market Watch must offer draw_chart");
+  assert.equal(tools.includes("draw_chart"), has_chart_evidence, "Watch chart tool availability must follow its chart evidence");
   for (const forbidden of ["create_proposal", "replace_proposal_items", "record_order_confirmation", "trading.submit_approved_item"]) {
     assert.ok(!tools.includes(forbidden), `Market Watch must not offer ${forbidden}`);
   }
@@ -1130,6 +1130,172 @@ for (const live of [false, true]) test(`BTC/ETH same-close Watch through HTTP an
     assert.equal(llm.requests.length, 3);
   }
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
+for (const public_candles of [false, true]) test(`Cross-interval close Watch through HTTP and Core (${public_candles ? "public candles" : "controlled closes"})`,
+  { timeout: 45_000, skip: public_candles && !process.env.HRAFN_VERIFY_PUBLIC_WATCH }, async t => {
+  const intervals = ["1h", "15m"] as const;
+  const first = Math.floor(Date.now() / hour) * hour - 5 * hour;
+  const hit = first + (public_candles ? 1 : 2) * hour;
+  const observed = new Map<string, string>();
+  if (public_candles) await Promise.all(intervals.map(async interval => {
+    const duration = candle_interval_ms[interval];
+    const response = await reference_candles_for_tests({ coin: "BTC", interval, startTime: first - duration, endTime: hit - 1 });
+    assert.equal(response.status, 200);
+    const bars = z.array(z.object({ s: z.literal("BTC"), i: z.literal(interval), t: z.int(), T: z.int(), c: z.string() })).parse(await response.json());
+    for (const cutoff of [first, hit]) {
+      const bar = bars.find(bar => bar.t === cutoff - duration && bar.T === cutoff - 1);
+      assert.ok(bar, `Missing public ${interval} bar ending ${new Date(cutoff).toISOString()}`);
+      observed.set(`${interval}:${cutoff}`, bar.c);
+    }
+  }));
+  const prices = intervals.map(interval => public_candles ? z.string().parse(observed.get(`${interval}:${hit}`))
+    : interval === "1h" ? "100.0000000000000000001" : "98");
+  if (public_candles) assert.ok(intervals.some((interval, index) => !new Decimal(prices[index]!).eq(observed.get(`${interval}:${first}`)!)));
+  const trigger = { kind: "cross_interval_close", instrument: "BTC", conditions: [
+    { interval: "1h", operator: public_candles ? "eq" : "gt", price: public_candles ? prices[0] : "100" },
+    { interval: "15m", operator: public_candles ? "eq" : "lte", price: prices[1] },
+  ] };
+  const reads: [string, number][] = [];
+  const fixture = await create_http_watch_fixture_for_tests(t, { close_at_ms: first, public_candles, start_before_ms: 20 * 60_000,
+    candles_at: ({ coin, interval, endTime }) => {
+      assert.equal(coin, "BTC");
+      const cutoff = endTime + 1;
+      reads.push([interval, cutoff]);
+      const duration = candle_interval_ms[interval];
+      const bar = (end: number, price: string) => ({ s: coin, i: interval, t: end - duration, T: end - 1,
+        o: price, h: price, l: price, c: price, v: "1" });
+      const price = interval === "1h" ? prices[0]! : prices[1]!;
+      const previous = bar(cutoff - duration, price);
+      const forming = bar(cutoff + duration, price);
+      if (interval === "15m" && cutoff === first + hour) return [previous, forming];
+      return [previous, bar(cutoff, interval === "1h" && cutoff === first ? "100" : price), forming];
+    } });
+  const { db, f, llm, start_agent_for_tests, restart_core_for_tests } = fixture;
+  const { path, session_ref, version_ref, get_follow_up_for_tests, get_delivery_for_tests } = await create_chart_watch_session_for_tests(fixture);
+  const text = `观察 BTC 永续，只在同一 UTC 时点的 1 小时和 15 分钟 K 线都已收盘，且 1 小时收盘${public_candles
+    ? `等于 ${prices[0]}` : "严格高于 100"}、15 分钟收盘${public_candles ? "等于" : "不高于"} ${prices[1]} 时提醒。复评我等待大周期确认的判断，仅讨论。`;
+  const post_message = (text: string) => f.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(), body: { text } });
+  const input = await post_message(text);
+  assert.equal(input.status, 201);
+  const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await input.json());
+  start_agent_for_tests();
+  const registration = await llm.next(0);
+  assert.match(registration.body.system, /cross_interval_close/);
+  assert.match(JSON.stringify(registration.body.messages), /等待大周期确认/);
+  assert.match(JSON.stringify(registration.body.tools.find(tool => tool.name === "register_watch")), /cross_interval_close/);
+  const draft = { kind: "observation", purpose: "复评我等待大周期确认的判断", condition: "只在同一 UTC 时点两根 K 线均已收盘时判断", trigger };
+  assert.equal(cross_interval_close_trigger.safeParse({ ...trigger, conditions: [trigger.conditions[0], trigger.conditions[0]] }).success, false);
+  registration.send([tool("cross", "register_watch", { kind: "create", draft })]);
+  const saved = await llm.next(1);
+  const receipt = get_tool_result_for_tests(saved, "cross");
+  assert.equal(receipt.error, false);
+  const { watch_ref } = z.object({ watch_ref: z.uuid(), registration: z.literal("pending") }).parse(receipt.value);
+  saved.send([{ type: "text", text: "已提交跨周期观察。" }], "end_turn");
+  const state = () => db.prepare(`SELECT status,pinned_version_id,trigger_generation,capability_status,registration_json->>'$.input_ref' origin_ref
+    FROM watches WHERE id=?`).get(watch_ref);
+  await wait_for_for_tests(() => state()?.status === "active"
+    && db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event_ref)?.semantic_status === "processed");
+  assert.partialDeepStrictEqual(state(), { origin_ref: event_ref, pinned_version_id: version_ref, trigger_generation: 0 });
+  assert.equal(db.prepare("SELECT count(*) n FROM watches").get()?.n, 1);
+  const checks = () => db.prepare(`SELECT id,observed_at,content_json->>'disposition' disposition,content_json
+    FROM context_records WHERE source=? AND scope_json->>'watch_ref'=? ORDER BY created_at`).all(market_watch_source, watch_ref);
+  const wakes = () => db.prepare("SELECT count(*) n FROM inbox_events WHERE source=?").get(market_watch_source)?.n;
+  const advance = (cutoff: number) => t.mock.timers.setTime(cutoff + 11_000);
+  if (!public_candles) {
+    advance(first - candle_interval_ms["15m"]);
+    await new Promise<void>(resolve => setTimeout(resolve, 1100));
+    assert.deepEqual(reads, []);
+    assert.deepEqual(checks(), []);
+  }
+  advance(first);
+  await wait_for_for_tests(() => checks().length === 1, 7000);
+  const no_match = checks()[0]!;
+  assert.equal(no_match.disposition, "not_matched");
+  assert.equal(wakes(), 0);
+  const first_prices = intervals.map(interval => public_candles ? observed.get(`${interval}:${first}`) : interval === "1h" ? "100" : "98");
+  assert.partialDeepStrictEqual(JSON.parse(String(no_match.content_json)).sample, { status: "current",
+    legs: intervals.map((interval, index) => ({ sample: { interval, candles: [{ close: first_prices[index], close_time_ms: first }] } })) });
+  if (!public_candles) {
+    const gap = first + hour;
+    advance(gap);
+    await wait_for_for_tests(() => checks().length === 2, 8000);
+    const missing = checks()[1]!;
+    assert.equal(missing.disposition, "unknown");
+    assert.equal(missing.observed_at, null);
+    assert.equal(state()?.capability_status, "degraded");
+    assert.partialDeepStrictEqual(JSON.parse(String(missing.content_json)).sample, { status: "unknown", legs: [
+      { sample: { status: "current", interval: "1h" } }, { sample: { status: "unknown", reason: "no_fresh_data" } },
+    ] });
+    assert.deepEqual(reads.filter(([, cutoff]) => cutoff === gap), [["1h", gap], ["15m", gap], ["15m", gap]]);
+    await restart_core_for_tests(gap + 12_000, { wait_for_today: false });
+    assert.equal(checks().length, 2);
+    assert.equal(wakes(), 0);
+  }
+  advance(hit);
+  const review = await llm.next(2);
+  assert.match(review.body.system, /For cross_interval_close report both verified interval closes/);
+  const { input_ref, event } = get_watch_input_for_tests(review, false);
+  const match = checks().at(-1)!;
+  assert.equal(match.disposition, "triggered");
+  assert.equal(event.checks.length, 1);
+  assert.partialDeepStrictEqual(event.checks[0], { watch_ref, record_ref: match.id, sample: { kind: "cross_interval_close", status: "current",
+    legs: intervals.map((interval, index) => ({ sample: { instrument: "BTC", interval, network: "MAINNET", basis: "perpetual_trade_ohlcv",
+      candles: [{ close: prices[index], close_time_utc: new Date(hit).toISOString() }] } })) } });
+  review.send([{ type: "text", text: "这次两根已收盘 K 线满足你要求的跨周期确认，支持重新评估原判断。" }], "end_turn");
+  await wait_for_for_tests(() => get_delivery_for_tests(input_ref)?.kind === "api_available");
+  const follow_up = await get_follow_up_for_tests();
+  assert.equal(follow_up.length, 1);
+  assert.match(follow_up[0]!.text, /Core 已验跨周期收盘/);
+  assert.partialDeepStrictEqual(follow_up[0]!.event, { checks: [{ watch_ref, record_ref: match.id, system_version_ref: version_ref,
+    query: { instrument: "BTC", as_of_ms: hit } }] });
+  const desktop = http_history.parse(await (await f.api(`${path}?limit=100&desktop=1`)).json());
+  assert.partialDeepStrictEqual(desktop.follow_up[0]?.event, { sources: [{ event_ref }], checks: [{ watch_ref, record_ref: match.id,
+    sample: { kind: "cross_interval_close", source_time_ms: hit, interval: intervals[0], close: prices[0],
+      legs: intervals.map((interval, index) => ({ interval, close: prices[index] })) } }] });
+  assert.equal(wakes(), 1);
+  assert.partialDeepStrictEqual(state(), { trigger_generation: 1, capability_status: "available" });
+
+  assert.equal((await post_message("复盘刚才 BTC 的跨周期观察。为什么之前没提醒，哪次才确认？对应原请求和系统版本是什么？")).status, 201);
+  const recap = await llm.next(3);
+  assert.match(recap.body.system, /reviewing a cross_interval_close decision/);
+  recap.send([tool("recall-checks", "list_watches", {})]);
+  const answer = await llm.next(4);
+  const recalled = get_tool_result_for_tests(answer, "recall-checks");
+  assert.equal(recalled.error, false);
+  const { context_json } = z.object({ context_json: z.string() }).parse(recalled.value);
+  const expected_checks = [match, ...(!public_candles ? [checks()[1]!] : []), no_match];
+  assert.partialDeepStrictEqual(JSON.parse(context_json), { watches: [{ watch_ref, origin_ref: event_ref, version_ref,
+    trigger_details: trigger, condition: draft.condition, recent_checks: expected_checks.map(({ id, disposition, content_json }) => ({
+      record_ref: id, disposition, as_of_ms: JSON.parse(String(content_json)).query.as_of_ms,
+    })) }] });
+  answer.send([{ type: "text", text: `先前未满足${public_candles ? "" : "，下一次缺少 15 分钟收盘"}。两条件同刻确认见 ${match.id}，归属于 ${event_ref} 中的原请求及系统版本 ${version_ref}。` }], "end_turn");
+  await wait_for_for_tests(() => db.prepare(`SELECT count(*) n FROM outbox_messages WHERE content_json LIKE ? AND status='sent'`).get(`%${match.id}%`)?.n === 1);
+  await restart_core_for_tests(hit + 13_000, { wait_for_today: false });
+  assert.equal(wakes(), 1);
+  assert.equal(checks().length, public_candles ? 2 : 3);
+  if (!public_candles) {
+    const missed = hit + 2 * hour;
+    await restart_core_for_tests(missed + 71_000, { wait_for_today: false });
+    await wait_for_for_tests(() => checks().length === 4);
+    assert.ok(reads.every(([, cutoff]) => cutoff <= hit));
+    assert.equal(wakes(), 1);
+    assert.partialDeepStrictEqual(JSON.parse(String(checks()[3]!.content_json)), { query: { as_of_ms: missed },
+      disposition: "unknown", skipped_slots: 1, sample: { status: "unknown", legs: intervals.map(interval => ({
+        query: { interval }, sample: { status: "unknown", reason: "missed_slot" },
+      })) } });
+  }
+  assert.equal(db.prepare("SELECT count(*) n FROM orders").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  assert.equal(db.prepare(`SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json<>'{"channel":"http"}'`).get()?.n, 0);
+  t.diagnostic(JSON.stringify({ source: public_candles ? "Hyperliquid MAINNET public perpetual trade OHLCV" : "controlled candles",
+    session_ref, watch_ref, version_ref, origin_ref: event_ref, input_ref, delivery: "isolated HTTP api_available",
+    checks: expected_checks.map(({ id, disposition, content_json }) => {
+      const { query, sample } = JSON.parse(String(content_json));
+      return { record_ref: id, disposition, cutoff: new Date(query.as_of_ms).toISOString(), legs: sample.legs.map(({ query, sample }: {
+        query: { interval: string }; sample: { reason?: string; candles?: { close: string }[] };
+      }) => ({ interval: query.interval, close: sample.candles?.[0]?.close, reason: sample.reason })) };
+    }) }));
 });
 
 const streak_frames = process.env.HRAFN_NATIVE_STREAK_FRAMES;

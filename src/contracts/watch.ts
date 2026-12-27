@@ -38,6 +38,11 @@ const close_price_condition = z.strictObject({ operator: z.enum(["gt", "gte", "l
 export const candle_close_all_trigger = z.strictObject({ kind: z.literal("candle_close_all"), interval: candle_interval,
   conditions: z.strictObject({ BTC: close_price_condition, ETH: close_price_condition }) });
 export type CandleCloseAll = z.infer<typeof candle_close_all_trigger>;
+const interval_close_condition = close_price_condition.extend({ interval: candle_interval });
+export const cross_interval_close_trigger = z.strictObject({ kind: z.literal("cross_interval_close"), instrument: watch_instrument,
+  conditions: z.tuple([interval_close_condition, interval_close_condition]) })
+  .refine(({ conditions: [first, second] }) => first.interval !== second.interval, "Use two distinct candle intervals");
+export type CrossIntervalClose = z.infer<typeof cross_interval_close_trigger>;
 export const chart_retest_trigger = z.strictObject({ kind: z.literal("chart_retest"), instrument: watch_instrument,
   interval: candle_interval, price: price_cross_trigger.shape.price, direction: price_cross_trigger.shape.direction,
   line: z.strictObject({ event_ref: z.uuid(), annotation_index: z.int().nonnegative() }).optional(),
@@ -52,7 +57,7 @@ export const candle_close_streak_trigger = candle_close_trigger.extend({ kind: z
   direction: price_cross_trigger.shape.direction, price: price_cross_trigger.shape.price, count: z.int().positive() });
 export type CandleCloseStreak = z.infer<typeof candle_close_streak_trigger>;
 export const sampled_watch_triggers = [channel_close_trigger, ...market_watch_trigger.options, chart_retest_trigger,
-  candle_close_all_trigger, candle_close_streak_trigger] as const;
+  candle_close_all_trigger, candle_close_streak_trigger, cross_interval_close_trigger] as const;
 export const observation = z.strictObject({ kind: z.literal("observation"), system_version_ref: z.uuid(),
   scope: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("session"), session_ref: z.uuid() }),
     z.strictObject({ kind: z.literal("episodes"), episode_refs: z.tuple([z.uuid()]) })]),

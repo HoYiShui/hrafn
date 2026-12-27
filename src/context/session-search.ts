@@ -3,7 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { api_principal, is_discussion_only_input, restore_user_message } from "../adapters/http/protocol.js";
-import { candle_reclaim_trigger, channel_close_trigger } from "../contracts/watch.js";
+import { candle_reclaim_trigger, channel_close_trigger, cross_interval_close_trigger } from "../contracts/watch.js";
+import { list_cross_interval_close_checks } from "./cross-interval-check.js";
 import { watch_registration_receipt } from "../contracts/conversation.js";
 import { source_version } from "../contracts/facts.js";
 import { search_context_args, session_history_snapshot, type SessionHistoryQuery } from "../contracts/session-search.js";
@@ -480,7 +481,7 @@ export function list_input_watch_registrations(db: DatabaseSync, session: string
   return z.array(watch_registration_receipt).parse(rows);
 }
 
-function list_watches(db: DatabaseSync, session: string, { limit = default_limit, offset = 0, kind, status }:
+function list_watches(db: DatabaseSync, session: string, received_at_ms: number, { limit = default_limit, offset = 0, kind, status }:
   Extract<SessionHistoryQuery, { tool_name: "list_watches" }>["args"], batch?: WatchCancellationBatch,
   prior_page?: { input_ref: string; snapshot: string; by: string | null }, page_version = 3) {
   const legacy = page_version === 1;
@@ -502,7 +503,10 @@ function list_watches(db: DatabaseSync, session: string, { limit = default_limit
         CASE WHEN w.intent_json->>'$.trigger.kind' IN ('channel_close','candle_reclaim') THEN w.intent_json->'$.trigger' END reclaim_trigger_json,
         CASE WHEN w.intent_json->>'$.trigger.kind'='candle_reclaim' THEN w.intent_json->>'$.condition' END reclaim_condition`}
       ${page_version === 3 ? `,${build_watch_sampling_status_sql(watch_status)} sampling_status,
-        w.intent_json->>'$.trigger.instrument' instrument` : ""}
+        w.intent_json->>'$.trigger.instrument' instrument,
+        CASE WHEN w.intent_json->>'$.trigger.kind'='cross_interval_close' THEN w.intent_json->'$.trigger' END cross_interval_trigger_json,
+        CASE WHEN w.intent_json->>'$.trigger.kind'='cross_interval_close' THEN w.intent_json->>'$.condition' END cross_interval_condition,
+        CASE WHEN w.intent_json->>'$.trigger.kind'='cross_interval_close' THEN w.registration_json->>'$.input_ref' END cross_interval_origin` : ""}
     FROM watches w JOIN system_versions v ON v.id=w.pinned_version_id AND v.system_id=w.system_id
     ${page_version === 3 ? "LEFT JOIN market_watch_state sampling ON sampling.watch_id=w.id" : ""}
     ${watch_cancellation_join}
@@ -524,9 +528,15 @@ function list_watches(db: DatabaseSync, session: string, { limit = default_limit
       model: batch?.model_call_ref ?? null, cancellation_input: batch?.input_ref ?? null,
       ...(legacy ? {} : { now: Date.now() }) });
   return { ...(!legacy && { watch_page_version: page_version }),
-    watches: rows.slice(0, limit).map(({ stage, channel_json, channel_detail, reclaim_trigger_json, reclaim_condition, ...row }) => {
+    watches: rows.slice(0, limit).map(({ stage, channel_json, channel_detail, reclaim_trigger_json, reclaim_condition,
+      cross_interval_trigger_json, cross_interval_condition, cross_interval_origin, ...row }) => {
       const listed = { ...row, status: stage ?? row.status };
-      if (typeof reclaim_trigger_json !== "string" || typeof row.watch_ref !== "string") return listed;
+      if (typeof row.watch_ref !== "string") return listed;
+      if (typeof cross_interval_trigger_json === "string") return { ...listed,
+        trigger_details: cross_interval_close_trigger.parse(JSON.parse(cross_interval_trigger_json)),
+        ...(cross_interval_condition !== null && { condition: cross_interval_condition }), origin_ref: cross_interval_origin,
+        recent_checks: list_cross_interval_close_checks(db, session, row.watch_ref, received_at_ms) };
+      if (typeof reclaim_trigger_json !== "string") return listed;
       if (typeof channel_json === "string") return { ...listed, channel: JSON.parse(channel_json), detail: channel_detail,
         trigger_details: channel_close_trigger.parse(JSON.parse(reclaim_trigger_json)) };
       const trigger_details = candle_reclaim_trigger.parse(JSON.parse(reclaim_trigger_json));
@@ -582,7 +592,7 @@ export function get_session_history_result(db: DatabaseSync, session: string, ac
   switch (query.tool_name) {
     case "list_episodes": return { ...metadata, ...list_episodes(db, session, grants, query.args) };
     case "get_episode": return { ...metadata, ...get_episode(db, scope, grants, query.args.episode_ref, reader.read_record) };
-    case "list_watches": return { ...metadata, ...list_watches(db, session, query.args, batch, prior_page, watch_page_version) };
+    case "list_watches": return { ...metadata, ...list_watches(db, session, scope.received_at_ms, query.args, batch, prior_page, watch_page_version) };
   }
 }
 

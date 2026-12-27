@@ -12,6 +12,7 @@ import { format_reclaim_condition } from "./candle-reclaim.js";
 import { get_channel_source, format_channel_condition } from "./channel-close.js";
 import { is_retest_line_valid } from "./chart-retest.js";
 import { format_close_conditions } from "./combined-close.js";
+import { format_cross_interval_condition } from "./cross-interval-close.js";
 import { format_streak_condition } from "./close-streak.js";
 import { is_price_cross_line_valid } from "./submitted-line.js";
 import { timer_target_is_deferred } from "./timer.js";
@@ -141,7 +142,8 @@ export function create_observation(db: DatabaseSync, input: SessionInput, draft:
         detail: draft.trigger.kind === "mark_replay" ? mark_scope
           : draft.trigger.kind === "channel_close" ? format_channel_condition(draft.trigger)
           : draft.trigger.kind === "candle_reclaim" ? `${format_reclaim_condition(draft.trigger)} · 等待注册`
-          : draft.trigger.kind === "candle_close_streak" ? `${format_streak_condition(draft.trigger)} · 等待注册` : undefined }), input.now);
+          : draft.trigger.kind === "candle_close_streak" ? `${format_streak_condition(draft.trigger)} · 等待注册`
+          : draft.trigger.kind === "cross_interval_close" ? `${format_cross_interval_condition(draft.trigger)} · 等待注册` : undefined }), input.now);
   if (!db.prepare(`SELECT 1 FROM watches w WHERE id=? AND ${applicable}`).get(ref)) throw new Error("Inapplicable watch");
   for (const source of new Set(draft.basis?.map(entry => entry.record_ref))) {
     db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_watch_id,created_at) VALUES (?,?,'depends_on',?,?)`)
@@ -322,7 +324,8 @@ export const registration_operations = {
           trigger.kind === "candle_close_all" ? `${trigger.interval} 同一收盘 · ${format_close_conditions(trigger)} · ${detail}`
             : trigger.kind === "channel_close" ? `${format_channel_condition(trigger)} · ${detail}`
             : trigger.kind === "candle_reclaim" ? `${format_reclaim_condition(trigger)} · ${detail}`
-            : trigger.kind === "candle_close_streak" ? `${format_streak_condition(trigger)} · ${detail}` : detail,
+            : trigger.kind === "candle_close_streak" ? `${format_streak_condition(trigger)} · ${detail}`
+            : trigger.kind === "cross_interval_close" ? `${format_cross_interval_condition(trigger)} · ${detail}` : detail,
           args.now, args.watch_ref, args.revision, args.intent_json).changes === 1;
     }
     const unsupported = trigger.kind === "unsupported" || (book && (trigger.exchange !== args.market?.exchange

@@ -73,6 +73,7 @@ Telegram 遇到限流后，core 在再次发送前核对原 Topic、发送权限
 | `review` | `condition` 写在 `draft` 上。到 `due_at_ms` 提醒人工复核，不取新行情。可用 `interval_ms` 指定周期，最短 60 秒。下一期到点时上一期提醒失效。停机错过多期时合并为一次检查，说明缺失时段，沿原节奏继续。 |
 | `candle_close` | 观察 Hyperliquid 主网 BTC、ETH、SOL 永续的 UTC `15m`、`1h`、`4h`、`1d` 收盘。把要复核的问题写在 `condition`，例如 BTC 15m 收盘后 EMA 趋势判断是否仍成立。截止时间为收盘边界。停机错过的收盘记为未知，从下一次可取得的收盘继续。同一 Session 同刻收盘合并为一次评估，模型可静默。 |
 | `candle_close_streak` | 观察同一标的连续 `count` 根已收盘成交 K 线，全部严格高于或严格低于给定价位时提醒并发起复评。见[连续收盘](#连续收盘)。 |
+| `cross_interval_close` | 核验同一标的两个不同周期在共同 UTC 截止点的成交 K 线。两条价格条件同时成立才发起复评。见[同币跨周期收盘](#同币跨周期收盘)。 |
 | `price_cross` | 每分钟采样 Hyperliquid 主网永续的买一价。连续两次有效采样由阈值下方到达或越过上方为 `up`，由上方到达或越过下方为 `down`。`cooldown_ms` 限制重复提醒。缺样后下一次有效读数只重建基准，采样间的触碰可能漏掉。 |
 | `btc_bid_below` | 指定 `exchange`、`network` 和十进制字符串 `price`。仅使用与登记来源一致的 [08 盘口](READ_ONLY_FACTS.md)。陈旧报价不触发。有效 BTC 买一价严格低于阈值时完成一次观察。采样间隔内的行情未知。 |
 | `mark_replay` | `signal` 固定为 `btc_hour_reclaim_previous_utc_day_low`，省略 `condition`。仅对 `replay_mark` 提交的合成 Backpack BTC Mark 小时线核对下破并收回前一 UTC 日低点。没有实时订阅。 |
@@ -113,6 +114,34 @@ HRAFN_NATIVE_STREAK_FRAMES="$PWD/.local/watch-streak-metal" mise exec -- node --
 ```
 
 复测实际模型时，在[独立 HTTP 会话](SESSION_BINDINGS.md#启动独立服务)开启 `HRAFN_MARKET=hyperliquid`，接入已授权的 Astra，确认系统版本后发送上面的自然语言请求。复测用的价位和根数应由测试者明确指定。用原会话历史核对注册和 `follow_up`，并比对公开 K 线截止时间和价格。再用缺少价位或根数的表述确认模型会追问，检查没有新增 Watch。实际模型回答和实际跨边界等待须由该复测记录。
+
+## 同币跨周期收盘
+
+在已确认系统版本的会话里说「观察 BTC 永续，只有同一 UTC 时点的 1 小时和 15 分钟 K 线都已收盘，且小时线收盘严格高于 70000、15 分钟线收盘不低于 70100 时才提醒我，复评原来的突破判断。」这适用于 [UsageScenario 的小时反应与日线判断](UsageScenario.md#story-two) 中明确要求两个周期共同确认的分支。若要先提醒小时线早期迹象，再等日线独立确认，先问清楚两个时点分别该做什么。定性的交易判断可以留在 `condition`，价位、比较符和周期沿用用户给出的条件。
+
+结构化接口沿用 `register_watch`，以下对象放入 `draft.trigger`。标的为 BTC、ETH 或 SOL。两条 `conditions` 使用不同周期，各自设十进制字符串价位及 `gt`、`gte`、`lt`、`lte` 或 `eq`。
+
+```json
+{
+  "kind": "cross_interval_close",
+  "instrument": "BTC",
+  "conditions": [
+    { "interval": "1h", "operator": "gt", "price": "70000" },
+    { "interval": "15m", "operator": "gte", "price": "70100" }
+  ]
+}
+```
+
+Core 在注册后的共同 UTC 收盘点核验 Hyperliquid 主网永续成交 K 线。两种周期各取结束于该点的一根，同一笔末尾成交可以使两根收盘价相同。较早的短周期收盘和仍在形成的长周期都不能补上另一条条件。有效收盘有一条不满足时记 `not_matched`，任一条缺失时记 `unknown`。Core 沿用同一截止点的补读，错过的采样记为未知并记下跳过的共同收盘数。下次共同收盘独立核验，重启保留已处理的截止点。
+
+命中后接续原会话。复盘时，`list_watches` 返回登记条件、原输入 `origin_ref`、绑定的 `version_ref`，以及截至提问时最近三条仍有权限读取的 `recent_checks`。每条给出 `record_ref`、共同截止点、各周期的收盘或缺失原因。用这些凭证区分行情确认、反例和未知，成交与用户决定仍需各自的证据。
+
+以下测试运行生产 Core、Agent 工具执行、HTTP 跟进和原会话复盘。本地模型替身提供工具调用和回复。加上 `HRAFN_VERIFY_PUBLIC_WATCH=1` 会另外读取真实 Hyperliquid 主网历史收盘，在受控时钟下复放，并用独立的公开请求核对各周期的值。短周期先收、单腿缺数和 Core 重启由离线场景控制。
+
+```sh
+HRAFN_VERIFY_PUBLIC_WATCH=1 mise exec -- node --import tsx --test \
+  --test-name-pattern='Cross-interval close Watch' tests/scenarios/watch-market.test.ts
+```
 
 ## 穿越后核对收盘
 
