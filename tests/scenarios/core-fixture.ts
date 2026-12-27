@@ -23,7 +23,7 @@ export async function reserve_port_for_tests(): Promise<number> {
   return address.port;
 }
 
-export function run_entry_for_tests(entry: string, args: string[], env: NodeJS.ProcessEnv, input = "") {
+export function run_entry_for_tests(entry: string, args: string[], env: NodeJS.ProcessEnv, input: string | null = "") {
   const child_env = { ...env };
   if (env.HRAFN_DB_PATH && args.some(arg => arg.startsWith("--roles="))) {
     child_env.HRAFN_CONFIG_DIR ??= env.HRAFN_DB_PATH + ".config";
@@ -36,7 +36,7 @@ export function run_entry_for_tests(entry: string, args: string[], env: NodeJS.P
   let stdout = "";
   let stderr = "";
   child.stdin.on("error", () => {});
-  child.stdin.end(input);
+  if (input !== null) child.stdin.end(input);
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
   child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
   const finished = new Promise<{ status: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>(
