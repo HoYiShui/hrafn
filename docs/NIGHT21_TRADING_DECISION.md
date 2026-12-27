@@ -62,13 +62,18 @@ U11 EventRef `b477d3d8-b6f1-44d8-b8b5-ef3fde876010`，成功提案的 ModelCallR
 
 ## 复验
 
-使用 [隔离验证脚本](../ops/verify-usage-decision.py)。在 Omarchy 的 `~/.local/share/hrafn/lab-night21-decision` 准备待测仓库和可用依赖，可复用 `../lab-recall20/node_modules`。脚本使用已有 `../bin/node`，以只读模式从 `../data/study-0a2eebe9.sqlite` 读取模型选择，并核对现有 `../config/provider/magpie.json`。它在每次运行的私有目录内临时复制这一个授权文件，退出时移除副本。Core 和 Agent 使用随机本地端口、新 SQLite 和干净环境，未配置提交器、交易所私有接口或 Telegram。传输守卫仅放行 Magpie Messages 与隔离的本地工具接口，阻断原生 HTTP 客户端及 HTTP 重定向。
+使用 [隔离验证脚本](../ops/verify-usage-decision.py)。从待测提交所在工作树执行以下命令，可复用 Omarchy 的现有隔离依赖。
 
 ```sh
-python3 -B ops/verify-usage-decision.py binding-first
-python3 -B ops/verify-usage-decision.py system-first
+git archive HEAD | ssh -o BatchMode=yes omarchy 'umask 077 && cd ~/.local/share/hrafn && mkdir lab-night21-decision && tar -xf - -C lab-night21-decision && cd lab-night21-decision && ln -s ../lab-recall20/node_modules node_modules'
+ssh -o BatchMode=yes omarchy 'cd ~/.local/share/hrafn/lab-night21-decision && python3 -B ops/verify-usage-decision.py binding-first'
+ssh -o BatchMode=yes omarchy 'cd ~/.local/share/hrafn/lab-night21-decision && python3 -B ops/verify-usage-decision.py system-first'
 ```
 
+脚本使用已有 `../bin/node`，以只读模式从 `../data/study-0a2eebe9.sqlite` 读取模型选择，并核对现有 `../config/provider/magpie.json`。它在每次运行的私有目录内临时复制这一个授权文件，退出时移除副本。Core 和 Agent 使用随机本地端口、新 SQLite 和干净环境，未配置提交器、交易所私有接口或 Telegram。传输守卫仅放行 Magpie Messages 与隔离的本地工具接口，阻断原生 HTTP 客户端及 HTTP 重定向。
+
 每次运行在 `binding-first-*` 或 `system-first-*` 私有目录产生 `trace.jsonl`。该文件记录原始输入、响应摘要、真实回复、工具引用、逐项 sizing 和最终计数。`verified` 为全部断言通过标记。市场的历史公开核验使用前述基线回执，当前复验专门覆盖来源缺失时的措辞和行为。
+
+原始回复和事件证据保存在共享工作区 `.local/Hrafn-Day` 下的 `night21-decision-baseline-binding-first.log`、`night21-decision-baseline-system-first.log`、`night21-decision-regression-system-first.log` 和 `night21-decision-binding-first.jsonl`。临时数据库和 Omarchy 实验副本在存证后清理。
 
 本地 `tsc --noEmit` 已通过。场景回放与 Telegram 订单卡专项共 21 个测试通过。全仓检查由主会话统一执行。
