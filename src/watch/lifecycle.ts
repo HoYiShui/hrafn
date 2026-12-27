@@ -3,11 +3,12 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { instant, mark_scope, mark_signal, market_watch_reply, market_watch_source, observation, watch_control_receipt,
-  type ObservationDraft, type WatchCommand } from "../contracts/watch.js";
+  sampled_watch_triggers, type ObservationDraft, type WatchCommand } from "../contracts/watch.js";
 import { finish_idle_session_driver } from "../runtime/ingress.js";
 import { enqueue_market_watch_recheck, market_watch_recheck_key } from "../runtime/market-watch.js";
 import { define_operation } from "../store/db-operation.js";
 import { is_retest_line_valid } from "./chart-retest.js";
+import { format_close_conditions } from "./combined-close.js";
 import { timer_target_is_deferred } from "./timer.js";
 
 const current_version = `EXISTS (SELECT 1 FROM trading_sessions s
@@ -35,8 +36,9 @@ const current_scope = `EXISTS (SELECT 1 FROM trading_sessions s
 export const invalidation_reason = `CASE WHEN NOT ${current_scope} THEN 'scope_exited'
   WHEN NOT ${current_version} THEN 'version_obsolete' END`;
 export const applicable = `(${invalidation_reason} IS NULL)`;
+const sampled_watch_kinds = sampled_watch_triggers.map(schema => schema.shape.kind.value);
 export const sampled_observation = `w.kind='observation'
-  AND w.intent_json->>'$.trigger.kind' IN ('candle_close','price_cross','chart_retest')`;
+  AND w.intent_json->>'$.trigger.kind' IN (${sampled_watch_kinds.map(kind => `'${kind}'`).join(",")})`;
 export const is_retest_expired_at = (time: string) => `w.finished_at IS NULL AND w.intent_json->>'$.trigger.kind'='chart_retest'
   AND w.intent_json->>'$.trigger.expires_at_ms'<=${time}`;
 export const watch_list_stage = `CASE
@@ -266,13 +268,14 @@ export const registration_operations = {
     const { trigger } = parsed.data;
     const review = trigger.kind === "review";
     const book = trigger.kind === "btc_bid_below";
-    if (trigger.kind === "candle_close" || trigger.kind === "price_cross" || trigger.kind === "chart_retest") {
+    if (sampled_watch_kinds.some(kind => kind === trigger.kind)) {
       const supported = args.market_watch === true;
+      const detail = supported ? "等待 Hyperliquid 主网新鲜行情，条件未知" : "缺少 Hyperliquid 主网观察来源，条件未知";
       return db.prepare(`UPDATE watches AS w SET revision=revision+1,status=?,capability_status=?,
         registration_json=json_set(registration_json,'$.registration',?,'$.detail',?,'$.market_registered_at_ms',?)
         WHERE id=? AND revision=? AND status='pending' AND intent_json=? AND ${applicable}`)
         .run(supported ? "active" : "interrupted", supported ? "degraded" : "unavailable", supported ? "registered" : "unsupported",
-          supported ? "等待 Hyperliquid 主网新鲜行情，条件未知" : "缺少 Hyperliquid 主网观察来源，条件未知",
+          trigger.kind === "candle_close_all" ? `${trigger.interval} 同一收盘 · ${format_close_conditions(trigger)} · ${detail}` : detail,
           args.now, args.watch_ref, args.revision, args.intent_json).changes === 1;
     }
     const unsupported = trigger.kind === "unsupported" || (book && (trigger.exchange !== args.market?.exchange

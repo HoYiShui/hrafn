@@ -2,6 +2,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { chart_retest_trigger } from "../contracts/watch.js";
 import { get_watch_chart_line } from "../watch/submitted-line.js";
+import { get_combined_close_check } from "../watch/close-display.js";
 import { source_version } from "../contracts/facts.js";
 import { market_watch_sample } from "../contracts/market-watch.js";
 import { history_episode } from "../contracts/session-history.js";
@@ -75,7 +76,7 @@ const follow_up_event = z.object({ kind: z.string(), watch_ref: z.uuid().optiona
   observed_at_ms: z.int().optional(), acquired_at_ms: z.int().optional(),
   checks: z.array(z.object({ watch_ref: z.uuid(), record_ref: z.uuid().optional(), disposition: z.enum(["triggered", "baseline", "no_crossing", "cooldown", "unknown", "invalidated"]).optional(),
     stage: z.enum(["waiting", "touched", "confirmed", "interrupted", "invalidated", "retested"]).optional(),
-    sample: z.unknown() })).optional() });
+    sample: z.unknown(), query: z.unknown().optional(), trigger: z.unknown().optional() })).optional() });
 
 export function project_topic_price_alert(db: DatabaseSync, session_ref: string, payload_json: string) {
   const event = follow_up_event.safeParse(JSON.parse(payload_json)).data;
@@ -113,7 +114,14 @@ export function project_desktop_follow_up(db: DatabaseSync, session_ref: string,
   if (!refs.size) return;
   const sources = [...refs].map(ref => get_watch_source(db, session_ref, ref));
   if (sources.some(source => !source || source.stage === "expired")) return;
-  const checks_public = checks?.map(({ sample, record_ref, ...fields }) => {
+  const checks_public = checks?.map(({ sample, record_ref, query, trigger, ...fields }) => {
+    const combined = get_combined_close_check({ sample, query, trigger, disposition: fields.disposition });
+    if (combined) return { ...fields, record_ref, sample: { kind: "candle_close_all", status: "current",
+      interval: combined.query.interval, source_time_ms: combined.query.as_of_ms, observed_at_ms: combined.sample.observed_at_ms,
+      legs: combined.closes.map(({ instrument, venue, network, basis, observed_at_ms, candles: [bar] }) => ({
+        instrument, venue, network, basis, observed_at_ms, close: bar.close, close_time_ms: bar.close_time_ms,
+        condition: combined.trigger.conditions[instrument === "BTC" ? "BTC" : "ETH"],
+      })) } };
     const check = fields.stage ? { ...fields, record_ref } : fields;
     const value = market_watch_sample.safeParse(sample).data;
     if (!value || value.status === "unknown") return { ...check, sample: { status: "unknown", reason: value?.reason ?? "invalid_sample" } };

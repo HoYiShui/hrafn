@@ -19,7 +19,7 @@ import { start_watch_control_replay_for_tests } from "./watch-control-replay.js"
 const hour = 3_600_000;
 const day = hour * 24;
 const candle_request = z.strictObject({ type: z.literal("candleSnapshot"), req: z.strictObject({
-  coin: z.literal("BTC"), interval: z.enum(["15m", "1h", "4h", "1d"]), startTime: z.int(), endTime: z.int(),
+  coin: z.enum(["BTC", "ETH"]), interval: z.enum(["15m", "1h", "4h", "1d"]), startTime: z.int(), endTime: z.int(),
 }) });
 
 async function create_topic_watch_fixture_for_tests(t: TestContext, setting: "hyperliquid" | "hyperliquid-testnet" | undefined) {
@@ -261,11 +261,14 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
 
 async function create_http_watch_fixture_for_tests(t: TestContext, options: { account_ref?: string;
   start_before_ms?: number;
+  close_at_ms?: number;
+  public_candles?: boolean;
   chart_history?: boolean;
   missing_at?: (close: number) => boolean;
+  candles_at?: (req: z.infer<typeof candle_request>["req"]) => object[];
   best_bid_at?: (now: number) => { time: number; price: string } } = {}) {
   const { account_ref, best_bid_at } = options;
-  const close = Math.floor(Date.now() / day) * day - day;
+  const close = options.close_at_ms ?? Math.floor(Date.now() / day) * day - day;
   t.mock.timers.enable({ apis: ["Date"], now: close - (options.start_before_ms ?? 20_000) });
   const f = await create_core_fixture_for_tests(t);
   const llm = await start_model_for_tests(t);
@@ -293,6 +296,8 @@ async function create_http_watch_fixture_for_tests(t: TestContext, options: { ac
       return Response.json({ coin: "BTC", time, levels: [[{ px: price, sz: "1" }], [{ px: "104", sz: "1" }]] });
     }
     const { req } = candle_request.parse(query);
+    if (options.public_candles) return fetch(input, init);
+    if (options.candles_at) return Response.json(options.candles_at(req));
     if (options.missing_at?.(req.endTime + 1)) return Response.json([]);
     const duration = candle_interval_ms[req.interval];
     const count = options.chart_history ? Math.ceil((req.endTime + 1 - req.startTime) / duration) : 1;
@@ -376,7 +381,7 @@ async function create_chart_watch_session_for_tests(fixture: Awaited<ReturnType<
   const outbox = db.prepare(`SELECT id,status,finished_at,delivery_result_json->>'kind' kind,delivery_result_json->>'reason' reason
     FROM outbox_messages WHERE dedupe_key=?`);
   const get_delivery_for_tests = (input_ref: string) => outbox.get(`${market_watch_reply}${input_ref}`);
-  return { session_ref, path, register_watch_for_tests, get_follow_up_for_tests, get_delivery_for_tests };
+  return { session_ref, path, version_ref, register_watch_for_tests, get_follow_up_for_tests, get_delivery_for_tests };
 }
 
 function get_watch_input_for_tests(step: WatchModelStep) {
@@ -515,6 +520,141 @@ test("Core Today groups actual Watch hits, keeps approvals separate and applies 
   const recovered = await check();
   assert.deepEqual(recovered.notices.map(n => n.kind), ["catchup", ...revoked.notices.map(n => n.kind)]);
   assert.deepEqual((await check()).notices, recovered.notices);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
+const combo_interval = candle_interval_ms["15m"];
+const combo_trigger = { kind: "candle_close_all", interval: "15m", conditions: {
+  BTC: { operator: "gt", price: "100" }, ETH: { operator: "lte", price: "10" },
+} };
+
+for (const live of [false, true]) test(`BTC/ETH same-close Watch through HTTP and Core (${live ? "public candles" : "simulated closes"})`,
+  { timeout: 45_000, skip: live && !process.env.HRAFN_VERIFY_PUBLIC_WATCH }, async t => {
+  const public_cutoff = Math.floor(Date.now() / combo_interval) * combo_interval - combo_interval;
+  const reads: [string, number][] = [];
+  const fixture = await create_http_watch_fixture_for_tests(t, live ? { public_candles: true, close_at_ms: public_cutoff }
+    : { candles_at: ({ coin, interval, endTime }) => {
+      const cutoff = endTime + 1;
+      reads.push([coin, cutoff]);
+      const index = (cutoff - close) / combo_interval;
+      const bar = (end: number, price: string) => ({ s: coin, i: interval, t: end - combo_interval, T: end - 1,
+        o: price, h: price, l: price, c: price, v: "1" });
+      const matching = coin === "BTC" ? "100.0000000000000000001" : "10";
+      const previous = bar(cutoff - combo_interval, coin === "ETH" && index === 2 ? "10" : matching);
+      const forming = bar(cutoff + combo_interval, matching);
+      if (coin === "ETH" && index === 2) return [previous, forming];
+      return [previous, bar(cutoff, coin === "BTC" && index === 1 ? "100" : coin === "ETH" && index === 0 ? "11" : matching), forming];
+    } });
+  const { close, db, f, llm, post_for_tests, start_agent_for_tests, restart_core_for_tests } = fixture;
+  const { path, session_ref, version_ref, get_follow_up_for_tests, get_delivery_for_tests } = await create_chart_watch_session_for_tests(fixture);
+  const prices = live ? await Promise.all((["BTC", "ETH"] as const).map(async coin => {
+    const response = await fetch("https://api.hyperliquid.xyz/info", { method: "POST", credentials: "omit",
+      headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({ type: "candleSnapshot", req: { coin, interval: "15m", startTime: close - combo_interval, endTime: close - 1 } }) });
+    assert.equal(response.status, 200);
+    const bars = z.array(z.object({ s: z.literal(coin), i: z.literal("15m"), t: z.int(), T: z.int(), c: z.string() })).parse(await response.json());
+    const bar = bars.find(bar => bar.t === close - combo_interval && bar.T === close - 1);
+    assert.ok(bar, `${coin} is missing public cutoff ${close}`);
+    return bar.c;
+  })) : ["100.0000000000000000001", "10"];
+  const [btc, eth] = prices;
+  assert.ok(btc && eth);
+  const trigger = live ? { ...combo_trigger, conditions: { BTC: { operator: "gte", price: btc }, ETH: { operator: "lte", price: eth } } } : combo_trigger;
+  const draft = { kind: "observation", purpose: "BTC 与 ETH 同一根 15 分钟 K 线同时满足才提醒", trigger };
+  const text = `请观察 BTC 和 ETH，只有同一个已收盘的 15 分钟周期里，BTC 收盘${live ? "不低于" : "高于"} ${live ? btc : "100"}，且 ETH 收盘不高于 ${eth} 时才叫我。`;
+  const input = await f.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(), body: { text } });
+  assert.equal(input.status, 201);
+  const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await input.json());
+  start_agent_for_tests();
+  const start = await llm.next(0);
+  assert.match(JSON.stringify(start.body.messages), /同一个已收盘/);
+  assert.ok(start.body.tools.some(tool => tool.name === "register_watch"));
+  assert.match(JSON.stringify(session_tools.find(tool => tool.name === "register_watch")), /candle_close_all/);
+  const args = { kind: "create", draft };
+  start.send([tool("combo", "register_watch", args), tool("combo-retry", "register_watch", args)]);
+  const saved = await llm.next(1);
+  const receipt = get_tool_result_for_tests(saved, "combo");
+  assert.equal(receipt.error, false);
+  assert.deepEqual(get_tool_result_for_tests(saved, "combo-retry"), receipt);
+  const { watch_ref } = z.object({ watch_ref: z.uuid(), registration: z.literal("pending") }).parse(receipt.value);
+  saved.send([{ type: "text", text: "组合观察已提交注册。" }], "end_turn");
+  const state = (ref = watch_ref) => db.prepare(`SELECT status,revision,trigger_generation,registration_json->>'$.input_ref' source
+    FROM watches WHERE id=?`).get(ref);
+  await wait_for_for_tests(() => state()?.status === "active"
+    && db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event_ref)?.semantic_status === "processed");
+  assert.equal(state()?.source, event_ref);
+  assert.equal(db.prepare("SELECT count(*) n FROM watches").get()?.n, 1);
+  const checks = (ref = watch_ref) => db.prepare(`SELECT id,observed_at,content_json->>'disposition' disposition,content_json
+    FROM context_records WHERE source=? AND scope_json->>'watch_ref'=? ORDER BY created_at`).all(market_watch_source, ref);
+  const events = () => db.prepare("SELECT count(*) n FROM inbox_events WHERE source=?").get(market_watch_source)?.n;
+  const sample_at = (slot: number) => t.mock.timers.setTime(slot + 11_000);
+  let hit = close;
+  if (!live) {
+    for (const [index, expected] of ["not_matched", "not_matched", "unknown"].entries()) {
+      sample_at(close + index * combo_interval);
+      await wait_for_for_tests(() => checks().length === index + 1, 7000);
+      assert.equal(checks().at(-1)?.disposition, expected);
+      assert.equal(events(), 0);
+    }
+    const missing = JSON.parse(String(checks().at(-1)?.content_json));
+    assert.equal(missing.sample.legs[1].sample.status, "unknown");
+    const missing_slot = close + 2 * combo_interval;
+    assert.deepEqual(reads.filter(([, slot]) => slot === missing_slot).map(([coin]) => coin), ["BTC", "ETH", "ETH"]);
+    hit += 3 * combo_interval;
+  }
+  sample_at(hit);
+  const review = await llm.next(2);
+  assert.match(review.body.system, /candle_close_all/);
+  const { inputs } = JSON.parse(z.string().parse(review.body.messages[0]?.content));
+  const { input_ref, event } = z.array(watch_input).parse(inputs.filter((input: { active: boolean }) => input.active))[0]!;
+  assert.equal(event.checks.length, 1);
+  const check = event.checks[0];
+  assert.equal(check?.watch_ref, watch_ref);
+  assert.equal(check?.record_ref, checks().at(-1)?.id);
+  assert.deepEqual(z.object({ legs: z.array(z.object({ sample: z.object({ instrument: z.string(), network: z.string(),
+    candles: z.array(z.object({ close: z.string(), close_time_utc: z.string() })) }) })) }).parse(check?.sample).legs,
+  ["BTC", "ETH"].map((instrument, index) => ({ sample: { instrument, network: "MAINNET", candles: [
+    { close: prices[index], close_time_utc: new Date(hit).toISOString() },
+  ] } })));
+  review.send([{ type: "text", text: "BTC 与 ETH 同一收盘满足观察条件。" }], "end_turn");
+  await wait_for_for_tests(() => get_delivery_for_tests(input_ref)?.kind === "api_available");
+  const follow_up = await get_follow_up_for_tests();
+  assert.equal(follow_up.length, 1);
+  assert.match(follow_up[0]!.text, /Core 已验同一收盘/);
+  assert.partialDeepStrictEqual(follow_up[0]?.event, { checks: [{ watch_ref, record_ref: check?.record_ref,
+    query: { kind: "candle_close_all", as_of_ms: hit } }] });
+  const desktop = http_history.parse(await (await f.api(`${path}?limit=100&desktop=1`)).json());
+  assert.partialDeepStrictEqual(desktop.follow_up[0]?.event, { sources: [{ event_ref }], checks: [{ watch_ref, record_ref: check?.record_ref,
+    sample: { kind: "candle_close_all", source_time_ms: hit, legs: [{ instrument: "BTC", close: btc }, { instrument: "ETH", close: eth }] } }] });
+  assert.equal(state()?.trigger_generation, 1);
+  t.diagnostic(JSON.stringify({ source: live ? "Hyperliquid MAINNET public candles" : "simulated", cutoff: new Date(hit).toISOString(),
+    BTC: btc, ETH: eth, origin_ref: event_ref, watch_ref, record_ref: check?.record_ref, input_ref, delivery: "isolated HTTP api_available" }));
+  if (!live) {
+    await restart_core_for_tests(hit + 12_000, { wait_for_today: false });
+    assert.equal(events(), 1);
+    assert.equal(checks().length, 4);
+    const control = (kind: string, ref = watch_ref, extra = {}) => post_for_tests(path, { kind, args: { kind: "observation", watch_ref: ref,
+      expected_revision: state(ref)?.revision, reason: "Synthetic control", ...extra } });
+    assert.equal((await control("pause_watch")).state, "paused");
+    await restart_core_for_tests(hit + combo_interval + 11_000, { wait_for_today: false });
+    await new Promise<void>(resolve => setTimeout(resolve, 1100));
+    assert.ok(reads.every(([, slot]) => slot < hit + combo_interval));
+    assert.equal(checks().length, 4);
+    assert.equal((await control("resume_watch")).state, "resumed");
+    const replacement = await control("replace_watch", watch_ref, { draft: { ...draft,
+      scope: { kind: "session", session_ref }, system_version_ref: version_ref } });
+    const replacement_ref = z.uuid().parse(replacement.watch_ref);
+    await wait_for_for_tests(() => state(replacement_ref)?.status === "active");
+    assert.equal(state()?.status, "superseded");
+    // Revoke the version in the isolated fixture without manufacturing a closed trading episode.
+    assert.equal(db.prepare("UPDATE trading_sessions SET default_version_id=NULL WHERE id=?").run(session_ref).changes, 1);
+    await restart_core_for_tests(hit + 2 * combo_interval + 11_000, { wait_for_today: false });
+    await new Promise<void>(resolve => setTimeout(resolve, 1100));
+    assert.ok(reads.every(([, slot]) => slot < hit + 2 * combo_interval));
+    assert.equal(checks(replacement_ref).length, 0);
+    assert.equal(events(), 1);
+    assert.equal(llm.requests.length, 3);
+  }
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 });
 

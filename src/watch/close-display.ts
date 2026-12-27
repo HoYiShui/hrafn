@@ -1,8 +1,24 @@
 import { z } from "zod";
-import { candle_query, parse_watch_candle, type MarketWatchSample } from "../contracts/market-watch.js";
+import { candle_query, combined_close_sample, parse_watch_candle, type MarketWatchSample } from "../contracts/market-watch.js";
+import { candle_close_all_trigger } from "../contracts/watch.js";
+import { format_close_conditions } from "./combined-close.js";
 
 export const market_observation = z.looseObject({ kind: z.literal("market_observation"), checks: z.array(z.unknown()) });
 const candle_check = z.looseObject({ query: candle_query, sample: z.unknown() });
+const combined_check = z.looseObject({ disposition: z.literal("triggered"), trigger: candle_close_all_trigger,
+  query: candle_query.omit({ instrument: true }).extend({ kind: z.literal("candle_close_all") }), sample: combined_close_sample });
+
+export function get_combined_close_check(check: unknown) {
+  const result = combined_check.safeParse(check);
+  if (!result.success) return null;
+  const { query, trigger, sample } = result.data;
+  const [btc, eth] = sample.legs;
+  if (sample.status !== "current" || query.interval !== trigger.interval
+    || btc.query.instrument !== "BTC" || eth.query.instrument !== "ETH" || btc.sample.status !== "current" || eth.sample.status !== "current"
+    || !sample.legs.every(leg => leg.query.as_of_ms === query.as_of_ms && leg.query.interval === query.interval
+      && parse_watch_candle(leg.query, leg.sample).status === "current")) return null;
+  return { ...result.data, closes: [btc.sample, eth.sample] as const };
+}
 type ClosedCandle = Extract<MarketWatchSample, { kind: "candles" }>["candles"][number];
 
 export function get_closed_candle_check(check: unknown) {
@@ -24,6 +40,14 @@ export function build_market_watch_display_for_model(event: unknown) {
   const parsed = market_observation.safeParse(event);
   if (!parsed.success) return null;
   const checks = parsed.data.checks.map(check => {
+    const combined = get_combined_close_check(check);
+    if (combined) {
+      const { closes, sample, ...fields } = combined;
+      return { ...fields, sample: { ...sample, legs: sample.legs.map(({ query }, index) => {
+        const close = closes[index]!;
+        return { query, sample: { ...close, candles: close.candles.map(build_candle_display) } };
+      }) } };
+    }
     const closed = get_closed_candle_check(check);
     if (!closed) return check;
     const { sample } = closed;
@@ -37,7 +61,15 @@ export function build_market_watch_close_label(event: unknown) {
   const parsed = market_observation.safeParse(event);
   if (!parsed.success) return null;
   const closes = new Map<string, Set<string>>();
+  const combinations = new Set<string>();
   for (const check of parsed.data.checks) {
+    const combined = get_combined_close_check(check);
+    if (combined) {
+      const time = format_close_time_utc(combined.query.as_of_ms);
+      const [btc, eth] = combined.closes;
+      combinations.add(`Core 已验同一收盘（UTC）${time} · ${combined.query.interval} · BTC ${btc.candles[0].close}、ETH ${eth.candles[0].close} · ${format_close_conditions(combined.trigger)}`);
+      continue;
+    }
     const closed = get_closed_candle_check(check);
     if (!closed) continue;
     const { instrument, interval, candles: [bar] } = closed.sample;
@@ -46,6 +78,7 @@ export function build_market_watch_close_label(event: unknown) {
     labels.add(`${instrument} ${interval}`);
     closes.set(time, labels);
   }
-  return closes.size ? Array.from(closes, ([time, labels]) =>
-    `Core 已验收盘（UTC）${time} · ${[...labels].sort().join("、")}`).join("\n") : null;
+  const labels = Array.from(closes, ([time, instruments]) => `Core 已验收盘（UTC）${time} · ${[...instruments].sort().join("、")}`);
+  labels.push(...combinations);
+  return labels.length ? labels.join("\n") : null;
 }

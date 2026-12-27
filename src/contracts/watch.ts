@@ -28,12 +28,17 @@ export const price_cross_trigger = z.strictObject({ kind: z.literal("price_cross
   price: z.string().regex(/^\d{1,64}(?:\.\d{1,64})?$/).pipe(positive_price),
   direction: z.enum(["up", "down"]), cooldown_ms: z.int().nonnegative().max(604_800_000) });
 export const market_watch_trigger = z.discriminatedUnion("kind", [candle_close_trigger, price_cross_trigger]);
+const close_price_condition = z.strictObject({ operator: z.enum(["gt", "gte", "lt", "lte", "eq"]), price: price_cross_trigger.shape.price });
+export const candle_close_all_trigger = z.strictObject({ kind: z.literal("candle_close_all"), interval: candle_interval,
+  conditions: z.strictObject({ BTC: close_price_condition, ETH: close_price_condition }) });
+export type CandleCloseAll = z.infer<typeof candle_close_all_trigger>;
 export const chart_retest_trigger = z.strictObject({ kind: z.literal("chart_retest"), instrument: watch_instrument,
   interval: candle_interval, price: price_cross_trigger.shape.price, direction: price_cross_trigger.shape.direction,
   line: z.strictObject({ event_ref: z.uuid(), annotation_index: z.int().nonnegative() }).optional(),
   expires_at_ms: instant.optional(), invalidation_price: price_cross_trigger.shape.price.optional(),
   min_close_volume: z.string().regex(/^\d{1,64}(?:\.\d{1,64})?$/).pipe(decimal).optional() });
 export type ChartRetest = z.infer<typeof chart_retest_trigger>;
+export const sampled_watch_triggers = [...market_watch_trigger.options, chart_retest_trigger, candle_close_all_trigger] as const;
 export const observation = z.strictObject({ kind: z.literal("observation"), system_version_ref: z.uuid(),
   scope: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("session"), session_ref: z.uuid() }),
     z.strictObject({ kind: z.literal("episodes"), episode_refs: z.tuple([z.uuid()]) })]),
@@ -43,9 +48,8 @@ export const observation = z.strictObject({ kind: z.literal("observation"), syst
     z.strictObject({ kind: z.literal("mark_replay"), signal: z.literal(mark_signal) }),
     z.strictObject({ kind: z.literal("btc_bid_below"), price: positive_price,
       exchange: z.enum(["hyperliquid", "backpack"]), network: z.enum(["MAINNET", "TESTNET", "replay"]) }),
-    ...market_watch_trigger.options,
     z.strictObject({ kind: z.literal("unsupported"), source: note }),
-    chart_retest_trigger,
+    ...sampled_watch_triggers,
   ]),
 }).refine(({ trigger, condition }) => {
   if (trigger.kind === "review") return condition !== undefined;

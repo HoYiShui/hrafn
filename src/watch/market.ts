@@ -3,19 +3,21 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { Decimal } from "decimal.js";
 import { book_stale_after_ms, candle_interval_ms } from "../contracts/market.js";
-import { market_watch_candle_count, market_watch_query, market_watch_sample, market_watch_slot_ms as slot_ms,
-  parse_watch_bid, parse_watch_candle, parse_watch_candle_read, type MarketWatchSample, type MarketWatchSource } from "../contracts/market-watch.js";
+import { candle_query, market_watch_candle_count, market_watch_query, market_watch_sample, market_watch_slot_ms as slot_ms,
+  parse_watch_bid, parse_watch_candle, parse_watch_candle_read, type CandleQuery, type MarketWatchSample, type MarketWatchSource } from "../contracts/market-watch.js";
 import { instant, market_watch_source, observation, positive_price, type price_cross_trigger } from "../contracts/watch.js";
 import { enqueue_market_watch_input } from "../runtime/market-watch.js";
 import { define_operation } from "../store/db-operation.js";
 import { evaluate_retest, get_retest_progress, get_retest_query } from "./chart-retest.js";
 import { applicable, sampled_observation } from "./lifecycle.js";
+import { evaluate_combined_close, format_close_conditions, get_close_leg } from "./combined-close.js";
 
 // Allow the exchange to publish the bar while keeping the query cutoff at the close.
 const publication_delay_ms = 10_000;
 export const market_request_timeout_ms = 5_000;
 const scan = z.strictObject({ slot: instant.refine(value => value % slot_ms === 0) });
-const ticket = z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), previous_slot: instant.nullable(), query: market_watch_query });
+const ticket = z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), previous_slot: instant.nullable(),
+  query: market_watch_query, companion_query: candle_query.optional() });
 type Ticket = z.infer<typeof ticket>;
 const reading = z.strictObject({ query: market_watch_query, sample: market_watch_sample });
 const commit = scan.extend({ checked_at_ms: instant, tickets: z.array(ticket), readings: z.array(reading) });
@@ -38,17 +40,23 @@ const active_market_watches = `SELECT w.id watch_ref,w.session_id,w.pinned_versi
 
 function get_due_check(watch: Watch, slot: number) {
   const { trigger, purpose, condition } = observation.parse(JSON.parse(watch.intent_json));
-  if (trigger.kind !== "candle_close" && trigger.kind !== "price_cross" && trigger.kind !== "chart_retest") return null;
+  if (trigger.kind !== "candle_close" && trigger.kind !== "candle_close_all"
+    && trigger.kind !== "price_cross" && trigger.kind !== "chart_retest") return null;
   if (trigger.kind === "chart_retest" && trigger.expires_at_ms !== undefined && slot >= trigger.expires_at_ms) return null;
-  const duration = trigger.kind === "candle_close" ? candle_interval_ms[trigger.interval] : slot_ms;
+  const duration = trigger.kind === "candle_close" || trigger.kind === "candle_close_all" ? candle_interval_ms[trigger.interval] : slot_ms;
   const as_of_ms = slot - slot % duration;
   const since = Math.max(watch.previous_slot ?? 0, watch.registered_at_ms - watch.registered_at_ms % duration);
   if (as_of_ms <= since) return null;
   const skipped_slots = (as_of_ms - since) / duration - 1;
+  const check = { purpose, condition, skipped_slots };
+  if (trigger.kind === "candle_close_all") {
+    const query: CandleQuery = { kind: "candle_close", instrument: "BTC", interval: trigger.interval, as_of_ms };
+    return { query, companion_query: { ...query, instrument: "ETH" } satisfies CandleQuery, trigger, ...check };
+  }
   const query: Ticket["query"] = trigger.kind === "candle_close" ? { ...trigger, as_of_ms }
     : trigger.kind === "chart_retest" ? get_retest_query(trigger, get_retest_progress(skipped_slots ? null : watch.baseline_json), as_of_ms)
     : { kind: trigger.kind, instrument: trigger.instrument, as_of_ms };
-  return { query, trigger, purpose, condition, skipped_slots };
+  return { query, trigger, ...check };
 }
 
 export function get_query_key(query: Ticket["query"]) {
@@ -60,9 +68,13 @@ export function get_market_watch_slot(now: number) {
   return end - end % slot_ms;
 }
 
-export async function read_market_watch_samples(source: MarketWatchSource | undefined, tickets: readonly Ticket[], slot: number,
-  signal: AbortSignal): Promise<z.infer<typeof reading>[]> {
-  const queries = new Map(tickets.map(({ query }) => [get_query_key(query), query]));
+export async function read_market_watch_samples(source: MarketWatchSource | undefined,
+  tickets: readonly Pick<Ticket, "query" | "companion_query">[], slot: number, signal: AbortSignal): Promise<z.infer<typeof reading>[]> {
+  const queries = new Map<string, Ticket["query"]>();
+  for (const { query, companion_query } of tickets) {
+    queries.set(get_query_key(query), query);
+    if (companion_query) queries.set(get_query_key(companion_query), companion_query);
+  }
   return Promise.all(Array.from(queries.values(), async query => {
     let sample: MarketWatchSample;
     if (query.as_of_ms < slot) sample = { status: "unknown", reason: "missed_slot" };
@@ -138,32 +150,39 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
     const due = get_due_check(watch, slot);
     if (!due) continue;
     if (due.trigger.kind === "chart_retest" && due.trigger.expires_at_ms !== undefined && checked_at_ms >= due.trigger.expires_at_ms) continue;
-    const sample = get_current_sample(due.query, by_query.get(get_query_key(due.query)), slot, checked_at_ms);
+    const read_sample = (query: Ticket["query"]) => get_current_sample(query, by_query.get(get_query_key(query)), slot, checked_at_ms);
+    const { query, trigger, purpose, condition, skipped_slots } = due;
+    const sample = read_sample(query);
+    const combined = "companion_query" in due ? evaluate_combined_close(due.trigger, [get_close_leg(due.query, sample),
+      get_close_leg(due.companion_query, read_sample(due.companion_query))]) : null;
     const last_trigger_source_time_ms = due.trigger.kind === "price_cross" ? get_last_trigger_source_time(db, watch) : null;
     const record_ref = randomUUID();
     const resumed = watch.resumed_at_ms !== null && (watch.previous_slot ?? -1) <= watch.resumed_at_ms;
     const retest = due.trigger.kind === "chart_retest"
       ? evaluate_retest(due.trigger, get_retest_progress(watch.baseline_json), sample, due.skipped_slots, record_ref, resumed) : null;
-    const evaluation = retest ?? (due.trigger.kind === "price_cross" && sample.status === "current" && sample.kind === "best_bid"
-      ? evaluate_crossing(watch, due.trigger, slot, sample, last_trigger_source_time_ms)
-      : { disposition: sample.status === "current" ? "triggered" : "unknown" });
-    const triggered = evaluation.disposition === "triggered";
+    const baseline = sample.status === "current" && sample.kind === "best_bid" ? { price: sample.price, source_time_ms: sample.source_time_ms } : null;
+    const check = { trigger, purpose, condition, skipped_slots, watch_ref, watch_revision: revision, system_version_ref: watch.pinned_version_id,
+      ...(combined ?? { query, sample, ...(retest ?? (trigger.kind === "price_cross" && sample.status === "current" && sample.kind === "best_bid"
+        ? evaluate_crossing(watch, trigger, slot, sample, last_trigger_source_time_ms)
+        : { disposition: sample.status === "current" ? "triggered" : "unknown" })) }) };
+    const triggered = check.disposition === "triggered";
     const terminal = !!retest && (triggered || retest.stage === "invalidated");
-    const current = sample.status === "current";
-    const baseline = current && sample.kind === "best_bid" ? { price: sample.price, source_time_ms: sample.source_time_ms } : null;
-    const check = { ...due, watch_ref, watch_revision: revision, system_version_ref: watch.pinned_version_id, sample, ...evaluation };
+    const current = check.sample.status === "current";
     db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,source_revision,revision,content_json,
       schema_version,observed_at,created_at) VALUES (?,'receipt',?,?,?,?,1,?,1,?,?)`)
       .run(record_ref, watch.session_id, JSON.stringify({ watch_ref, system_version_ref: watch.pinned_version_id }), market_watch_source,
         String(due.query.as_of_ms), JSON.stringify({ ...check, slot_ms: slot, checked_at_ms }),
-        sample.status === "current" ? sample.observed_at_ms : null, checked_at_ms);
+        check.sample.status === "current" ? check.sample.observed_at_ms : null, checked_at_ms);
     db.prepare(`INSERT INTO market_watch_state (watch_id,checked_slot_ms,baseline_json,last_trigger_source_time_ms)
       VALUES (?,?,?,?) ON CONFLICT(watch_id) DO UPDATE SET checked_slot_ms=excluded.checked_slot_ms,
         baseline_json=excluded.baseline_json,last_trigger_source_time_ms=excluded.last_trigger_source_time_ms`)
       .run(watch_ref, due.query.as_of_ms, retest ? JSON.stringify(retest.next) : baseline === null ? null : JSON.stringify(baseline),
-        triggered && current && sample.kind === "best_bid" ? sample.source_time_ms : last_trigger_source_time_ms);
+        triggered && baseline ? baseline.source_time_ms : last_trigger_source_time_ms);
     const capability_status = current && retest?.stage !== "interrupted" ? "available" : "degraded";
-    const detail = retest?.detail ?? (current ? "已取得 Hyperliquid 主网新鲜行情" : "缺少新鲜行情，条件未知");
+    const detail = trigger.kind === "candle_close_all"
+      ? `Hyperliquid 主网 ${trigger.interval} 同一收盘 · ${format_close_conditions(trigger)} · ${
+        triggered ? "同时满足" : current ? "未同时满足" : "缺少行情，条件未知"}`
+      : retest?.detail ?? (current ? "已取得 Hyperliquid 主网新鲜行情" : "缺少新鲜行情，条件未知");
     if (terminal) {
       const changed = db.prepare(`UPDATE watches SET revision=revision+1,trigger_generation=trigger_generation+?,
         status='completed',finished_at=?,capability_status=?,registration_json=json_set(registration_json,
@@ -177,6 +196,7 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
         .run(Number(triggered), capability_status, Number(triggered), detail, slot, detail, watch_ref, revision);
       if (changed.changes !== 1) throw new Error("Market Watch revision changed");
     }
+    if (combined && !triggered) continue;
     const session = sessions.get(watch.session_id) ?? { triggers: 0, checks: [] };
     session.triggers += Number(triggered || terminal || retest?.interruption === true);
     session.checks.push({ ...check, record_ref });
@@ -193,7 +213,8 @@ export const market_watch_operations = {
     .all().flatMap(value => {
       const watch = row.parse(value);
       const due = get_due_check(watch, slot);
-      return due ? [{ watch_ref: watch.watch_ref, revision: watch.revision, previous_slot: watch.previous_slot, query: due.query }] : [];
+      return due ? [{ watch_ref: watch.watch_ref, revision: watch.revision, previous_slot: watch.previous_slot,
+        query: due.query, ...("companion_query" in due && { companion_query: due.companion_query }) }] : [];
     })),
   record_market_watch_samples: define_operation("write", commit, record_market_watch_samples),
 };

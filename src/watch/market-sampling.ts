@@ -21,8 +21,7 @@ export async function sample_with_late_closes(source: Inputs[0], tickets: Inputs
   if (!time_left(retry_delay_ms)) return readings;
   await wait(retry_delay_ms, undefined, { signal });
   if (!time_left(0)) return readings;
-  const missing = new Set(pending.map(({ query }) => get_query_key(query)));
-  const retry = await read_market_watch_samples(source, tickets.filter(({ query }) => missing.has(get_query_key(query))), slot, signal);
+  const retry = await read_market_watch_samples(source, pending.map(({ query }) => ({ query })), slot, signal);
   const recovered = new Map(retry.filter(({ sample }) => sample.status === "current").map(row => [get_query_key(row.query), row]));
   return readings.map(row => recovered.get(get_query_key(row.query)) ?? row);
 }

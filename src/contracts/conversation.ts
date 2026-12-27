@@ -9,7 +9,7 @@ import { candle_interval, is_market_tool, market_catalog, public_market_result }
 import { market_study_args, market_study_receipt, market_studies_result } from "./study.js";
 export { market_study_args, market_study_receipt, market_studies_result } from "./study.js";
 import { session_draft } from "./session.js";
-import { chart_retest_trigger, instant, market_watch_trigger, note, observation, watch_control_args, watch_control_receipt } from "./watch.js";
+import { instant, note, observation, price_cross_trigger, sampled_watch_triggers, watch_control_args, watch_control_receipt } from "./watch.js";
 import { model_order_intent, order_confirmation, order_intent, order_publication, order_receipt, order_replacement } from "./order-proposals.js";
 import { parse_revision, parse_timestamp_ms } from "./parsers.js";
 import { get_episode_args, is_session_read_tool, list_episodes_args, list_watches_args, search_context_args } from "./session-search.js";
@@ -81,7 +81,7 @@ const watch_draft = z.strictObject({ kind: z.literal("observation"), condition: 
   basis: z.array(reference).min(1).max(16).optional() });
 const register_watch = z.strictObject({ kind: z.literal("create"), draft: z.union([
   watch_draft.extend({ trigger: z.strictObject({ kind: z.literal("review"), due_at_ms: instant }) }),
-  watch_draft.extend({ trigger: z.discriminatedUnion("kind", [...market_watch_trigger.options, chart_retest_trigger]), condition: note.optional() }),
+  watch_draft.extend({ trigger: z.discriminatedUnion("kind", sampled_watch_triggers), condition: note.optional() }),
 ]) });
 const cancel = watch_control_args;
 function attribution_ref<T extends string>() {
@@ -111,8 +111,8 @@ const fact_attribution_receipt = z.strictObject({ fact, input_ref: attribution_r
 
 const telegram_observation = watch_draft.extend({
   trigger: z.discriminatedUnion("kind", [observation.shape.trigger.options[0], observation.shape.trigger.options[1],
-    observation.shape.trigger.options[2].extend({ price: market_watch_trigger.options[1].shape.price }),
-    ...market_watch_trigger.options, observation.shape.trigger.options[5], chart_retest_trigger]), condition: note.optional(),
+    observation.shape.trigger.options[2].extend({ price: price_cross_trigger.shape.price }),
+    observation.shape.trigger.options[3], ...sampled_watch_triggers]), condition: note.optional(),
 }).refine(({ trigger, condition }) => trigger.kind === "review" ? !!condition
   : (trigger.kind !== "mark_replay" && trigger.kind !== "btc_bid_below") || condition === undefined);
 export const telegram_form = z.discriminatedUnion("kind", [
@@ -165,7 +165,9 @@ const catalog = {
     + "Saving memory grants no authorization and does not change any Watch, system, or order."],
   register_watch: [register_watch, "Register an ordinary observation under this Session's confirmed system version. "
     + `Use candle_close for Hyperliquid Mainnet UTC closed candles (${candle_interval.options.join(", ")}). `
-    + "Put the question to evaluate in condition. "
+    + "Use one candle_close_all for BTC and ETH price conditions that must both hold at the same UTC candle close. "
+    + "Set one interval and both conditions.BTC and conditions.ETH with decimal string prices and operators gt, gte, lt, lte or eq. "
+    + "Put any additional qualitative question in condition. "
     + "Use price_cross for sampled Hyperliquid Mainnet perpetual best bid crossing a decimal price up or down, with per-Watch cooldown_ms. "
     + "Use chart_retest for sampled bid touch, next strict directional candle close and later bid retest. "
     + "For a user horizontal line include line {event_ref, annotation_index} from that message. Require min_close_volume only when requested. "

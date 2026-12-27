@@ -27,6 +27,30 @@ HTTP 会话中的 Agent 可以调用 `register_watch`，参数示例如下。Cor
 
 在工作树根目录运行 `mise exec -- node --import tsx --test tests/scenarios/watch-chart-retest.test.ts`。测试使用临时 SQLite 和合成行情，输出原线、替换线和中断回执 ID。可从末次回执的 `prior.touch.record_ref`、`prior.close.record_ref` 追到触碰和收盘样本。场景覆盖原线零命中、改线一次命中、关闭重开数据库、重复写回、收盘前后缺口、撤权、暂停恢复、到期和同分钟多条件。
 
+## BTC 和 ETH 同周期收盘观察
+
+在已确认系统版本的会话里说「请观察 BTC 和 ETH，只有同一个已收盘的 15 分钟周期里，BTC 收盘高于 70000，且 ETH 收盘不低于 3500 时才叫我」。Agent 通过 `register_watch` 登记一条观察，在 Telegram 由原 Topic 的确认卡授权。HTTP 可直接使用下列 `trigger`，范围、用途和版本沿用上面的登记示例。
+
+```json
+{
+  "kind": "candle_close_all",
+  "interval": "15m",
+  "conditions": {
+    "BTC": { "operator": "gt", "price": "70000" },
+    "ETH": { "operator": "gte", "price": "3500" }
+  }
+}
+```
+
+Core 用 Hyperliquid 主网永续成交 K 线，在同一个 UTC 收盘边界用十进制比较两项条件。支持 `gt`（大于）、`gte`（不低于）、`lt`（小于）、`lte`（不高于）和 `eq`（等于）。每个合格收盘最多触发一次。该边界任一标的的有效 K 线缺失时，回执记为未知。两边均有效但有条件未满足时，回执记为未同时满足。两种情况均不产生该观察的提醒。通过会话历史的 `record_ref` 可定位回执，其中保存两边查询、收盘价、行情来源和原观察身份。
+
+定向验证在临时数据库和本地模型替身中执行。默认只跑模拟行情。加下述环境变量也跑真实公共行情场景。后者独立请求原始 K 线取得真值，再将该边界交给实际 Core 取样路径，核对两根收盘和本地 HTTP 提醒。运行输出记录截止时间、两币价格和回执 ID。
+
+```sh
+HRAFN_VERIFY_PUBLIC_WATCH=1 mise exec -- node --import tsx --test \
+  --test-name-pattern='BTC/ETH same-close Watch' tests/scenarios/watch-market.test.ts
+```
+
 ## 其他 Watch
 
 处理观察与复议提醒的适用范围、注册、取消和触发判断。在 Telegram 原 Topic 用自然语言提出安排或修改，核对后点卡片按钮。提交观察注册申请后还需查询注册结果。固定提醒由 core 投递，回复提醒进行对话需要 agent。详见[Topic 操作和 HTTP、CLI 接口](../../docs/SESSION_WATCH.md#在-topic-操作)。

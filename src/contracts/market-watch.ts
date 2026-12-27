@@ -7,7 +7,7 @@ import { candle_close_trigger, instant, positive_price, watch_instrument } from 
 export const market_watch_slot_ms = 60_000;
 export const market_watch_candle_count = 3;
 export const candle_query = candle_close_trigger.extend({ as_of_ms: instant });
-type CandleQuery = z.infer<typeof candle_query>;
+export type CandleQuery = z.infer<typeof candle_query>;
 const book_query = z.strictObject({ kind: z.literal("price_cross"), instrument: watch_instrument, as_of_ms: instant });
 type BookQuery = z.infer<typeof book_query>;
 export const market_watch_query = z.discriminatedUnion("kind", [candle_query, book_query]);
@@ -42,6 +42,10 @@ const bid_sample = identity.extend({ kind: z.literal("best_bid"), status: z.lite
   source_time_ms: instant, price: positive_price });
 export const market_watch_sample = z.union([closed_candle, bid_sample, unknown_market_sample]);
 export type MarketWatchSample = z.infer<typeof market_watch_sample>;
+const close_leg = z.strictObject({ query: candle_query, sample: z.union([closed_candle, unknown_market_sample]) });
+export const combined_close_sample = z.strictObject({ kind: z.literal("candle_close_all"), status: z.enum(["current", "unknown"]),
+  observed_at_ms: instant.nullable(), legs: z.tuple([close_leg, close_leg]) });
+export type CombinedCloseSample = z.infer<typeof combined_close_sample>;
 
 export function parse_watch_candle_read(query: CandleQuery, result: unknown): MarketWatchSample {
   // A partial read can still establish the slot close. Validate its window before taking the contiguous suffix.
