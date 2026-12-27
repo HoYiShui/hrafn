@@ -21,6 +21,8 @@ pub(super) struct Today {
 struct Editor {
     revision: u64,
     enabled: bool,
+    proactive_supported: bool,
+    proactive: Option<bool>,
     updates: Option<bool>,
     system: Option<bool>,
     quiet_important: Option<bool>,
@@ -48,6 +50,8 @@ impl Editor {
         Self {
             revision: brief.revision,
             enabled: s.enabled,
+            proactive_supported: brief.proactive_supported,
+            proactive: s.proactive,
             updates: s.updates,
             system: s.system,
             quiet_important: s.quiet_important,
@@ -62,6 +66,7 @@ impl Editor {
             .map(|f| f.read(cx).committed().trim().to_owned());
         let settings = Settings {
             enabled: self.enabled,
+            proactive: self.proactive,
             updates: self.updates,
             system: self.system,
             quiet_important: self.quiet_important,
@@ -102,9 +107,9 @@ fn is_quiet(s: &Settings, now_ms: i64) -> bool {
 fn should_notify(previous: Option<&Brief>, brief: &Brief) -> bool {
     let Some(old) = previous else { return false };
     old.revision == brief.revision
-        && old.settings.enabled
+        && old.settings.is_active()
         && old.settings.system == Some(true)
-        && brief.settings.enabled
+        && brief.settings.is_active()
         && brief.settings.system == Some(true)
         && !is_quiet(&brief.settings, brief.now_ms)
         && brief.notices.iter().any(|notice| {
@@ -121,7 +126,7 @@ fn notify_today() {
         let _ = std::process::Command::new("/usr/bin/osascript")
             .args([
                 "-e",
-                r#"display notification "请打开「今日」查看新简报" with title "Hrafn""#,
+                r#"display notification "请打开「今日」核对新消息" with title "Hrafn""#,
             ])
             .status();
     });
@@ -411,13 +416,23 @@ impl Desktop {
             return body.child(self.today_editor(editor, cx));
         }
         let s = &brief.settings;
-        let status = if !s.enabled {
-            "定时简报已关闭"
-        } else if is_quiet(s, brief.now_ms) {
-            "定时简报已开启 · 静默中"
-        } else {
+        let schedule = if s.enabled {
             "定时简报已开启"
+        } else {
+            "定时简报已关闭"
         };
+        let follow = match s.proactive {
+            Some(true) if s.updates == Some(false) => " · 仅跟进重要变化",
+            Some(true) => " · 跟进新结论",
+            Some(false) => " · 主动跟进已停用",
+            None => "",
+        };
+        let quiet = if s.is_active() && is_quiet(s, brief.now_ms) {
+            " · 静默中"
+        } else {
+            ""
+        };
+        let status = format!("{schedule}{follow}{quiet}");
         let checked = brief
             .checked_at_ms
             .map(|ms| {
@@ -595,6 +610,8 @@ impl Desktop {
                             );
                         }
                         for (feedback, label) in [("useful", "有用"), ("irrelevant", "不相关")]
+                            .into_iter()
+                            .filter(|_| notice.feedback_available != Some(false))
                         {
                             let chosen = notice.feedback.as_deref() == Some(feedback);
                             actions = actions.child(
@@ -715,10 +732,20 @@ impl Desktop {
         }
         let mut preferences = row().gap(px(6.)).flex_wrap();
         type Toggle = fn(&mut Editor) -> &mut Option<bool>;
-        let toggles: [(_, _, _, Toggle); 3] = [
+        let toggles: [(_, _, _, Toggle); 4] = [
+            (
+                "proactive",
+                "跟进新结论",
+                editor.proactive.unwrap_or(false),
+                |e| &mut e.proactive,
+            ),
             (
                 "updates",
-                "进展提醒",
+                if editor.proactive == Some(true) {
+                    "普通进展"
+                } else {
+                    "进展提醒"
+                },
                 editor.updates.unwrap_or(true),
                 |e| &mut e.updates,
             ),
@@ -736,6 +763,11 @@ impl Desktop {
             ),
         ];
         for (key, label, on, field) in toggles {
+            if (key == "proactive" && !editor.proactive_supported)
+                || (key == "updates" && editor.proactive == Some(false))
+            {
+                continue;
+            }
             preferences = preferences.child(
                 button(p, format!("today-{key}"), on)
                     .child(format!("{label} · {}", if on { "开" } else { "关" }))
@@ -747,47 +779,57 @@ impl Desktop {
                     })),
             );
         }
-        fields.child(preferences).child(
-            row()
-                .gap(px(6.))
-                .child(
-                    button(p, "today-save", true)
-                        .child("保存")
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            if app.current != index {
-                                return;
-                            }
-                            let today = &mut app.sessions[index].today;
-                            let Some(editor) = &today.editor else { return };
-                            let revision = editor.revision;
-                            match editor.settings(cx) {
-                                Ok(settings) => app.request_today(
-                                    Some(Change::Configure { revision, settings }),
-                                    None,
-                                    window,
-                                    cx,
-                                ),
-                                Err(message) => {
-                                    today.message = Some(message);
-                                    cx.notify();
+        fields
+            .child(preferences)
+            .when(editor.proactive == Some(true), |fields| {
+                fields.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(p.muted))
+                        .child("普通进展可单独关停或降频。审批和执行按重要变化提醒。"),
+                )
+            })
+            .child(
+                row()
+                    .gap(px(6.))
+                    .child(
+                        button(p, "today-save", true)
+                            .child("保存")
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if app.current != index {
+                                    return;
                                 }
-                            }
-                        })),
-                )
-                .child(
-                    button(p, "today-cancel", false)
-                        .child("取消")
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            let today = &mut app.sessions[index].today;
-                            today.editor = None;
-                            today.message = None;
-                            today.brief = None;
-                            app.request_today(None, None, window, cx);
-                            cx.notify();
-                        })),
-                )
-                .child("周一为 1 · HH:mm"),
-        )
+                                let today = &mut app.sessions[index].today;
+                                let Some(editor) = &today.editor else { return };
+                                let revision = editor.revision;
+                                match editor.settings(cx) {
+                                    Ok(settings) => app.request_today(
+                                        Some(Change::Configure { revision, settings }),
+                                        None,
+                                        window,
+                                        cx,
+                                    ),
+                                    Err(message) => {
+                                        today.message = Some(message);
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    )
+                    .child(
+                        button(p, "today-cancel", false)
+                            .child("取消")
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                let today = &mut app.sessions[index].today;
+                                today.editor = None;
+                                today.message = None;
+                                today.brief = None;
+                                app.request_today(None, None, window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child("周一为 1 · HH:mm"),
+            )
     }
 }
 
@@ -876,6 +918,7 @@ mod tests {
     fn today_quiet_hours_use_the_server_offset_and_exclude_the_end() {
         let mut settings = Settings {
             enabled: true,
+            proactive: None,
             updates: None,
             system: None,
             quiet_important: None,

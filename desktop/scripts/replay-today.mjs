@@ -10,7 +10,7 @@ export function createToday(session_ref) {
   const settings = { enabled: false, morning: '08:30', evening: '20:30', weekly_day: 7,
     quiet_start: '23:00', quiet_end: '07:00', utc_offset: 480 };
   const item = { session_ref, kind: 'approval', title: '盘中观察 · 待确认', detail: '回到原会话核对最新提案和适用范围' };
-  const data = { revision: 3, settings, checked_at_ms: null, now_ms, through: 40,
+  const data = { revision: 3, proactive_supported: true, settings, checked_at_ms: null, now_ms, through: 40,
     notices: [notice(41), notice(40)], items: [item], more: false };
   const posts = [];
   let reads = 0, status = 200, hold, release;
@@ -36,7 +36,7 @@ export function createToday(session_ref) {
       assert.equal(change.revision, data.revision);
       data.revision++;
       data.settings = change.settings;
-      data.checked_at_ms = change.settings.enabled ? now_ms - 91_000 : null;
+      data.checked_at_ms = change.settings.enabled || change.settings.proactive ? now_ms - 91_000 : null;
     } else {
       assert.deepEqual(change, { action: 'read', through: 41 });
       data.through = change.through;
@@ -92,18 +92,35 @@ export function createToday(session_ref) {
     release();
     assert.equal((await inspect('wait,400')).active_scope, 'general');
     await click('today-edit');
+    await click('today-proactive');
     await click('today-updates');
     await click('today-quiet-important');
     await inspect('shot,today-quiet-importance');
     await click('today-save');
+    assert.equal(posts[4].settings.enabled, false);
+    assert.equal(posts[4].settings.proactive, true);
     assert.equal(posts[4].settings.updates, false);
     assert.equal(posts[4].settings.quiet_important, true);
     assert.equal(posts[4].settings.system, undefined);
+    data.notices = [{ ...notice(44), title: "重要变化 · 请核对", summary: item.title, source_index: 0, feedback_available: true }];
+    await click('today-refresh');
+    await inspect('shot,today-important-only');
+    data.items = [];
+    data.notices[0] = { ...notice(44), summary: "历史通知 · 原始来源无法复核", feedback_available: false };
+    await click('today-refresh');
+    await inspect('no-button,today-check-44', 'no-button,today-useful-44', 'shot,today-proactive-revoked');
+    await click('today-edit');
+    await click('today-proactive');
+    await click('today-save');
+    assert.equal(posts[5].settings.enabled, false);
+    assert.equal(posts[5].settings.proactive, false);
+    assert.equal(data.checked_at_ms, null);
     const state = create_briefing_state();
     state.latest = 42;
     state.settings.enabled = true;
     state.settings.weekly_day = 3;
     data.settings = state.settings;
+    data.items = [item];
     const at = Date.UTC(2026, 6, 1, 0, 30);
     record_briefing_check(state, at - 1000, [null], data);
     record_briefing_check(state, at, [null], data);
@@ -146,7 +163,7 @@ export function createToday(session_ref) {
     await click('today-close');
     await click('personal-overview');
     await until(s => s.overview?.[0]?.includes('Core 不支持'), 'legacy account overview');
-    assert.equal(posts.length, 6);
+    assert.equal(posts.length, 7);
     console.log(JSON.stringify({ reads, posts, scope: 'general' }));
   }
   return { request, run };

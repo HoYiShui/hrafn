@@ -9,6 +9,8 @@ pub(crate) struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updates: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub proactive: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quiet_important: Option<bool>,
@@ -21,6 +23,10 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
+    pub fn is_active(&self) -> bool {
+        self.enabled || self.proactive == Some(true)
+    }
+
     pub fn valid(&self) -> bool {
         (1..=7).contains(&self.weekly_day)
             && [
@@ -45,6 +51,8 @@ pub(crate) struct Brief {
     schema_version: u64,
     pub revision: u64,
     pub settings: Settings,
+    #[serde(default)]
+    pub proactive_supported: bool,
     pub checked_at_ms: Option<i64>,
     pub now_ms: i64,
     pub through: u64,
@@ -70,6 +78,7 @@ pub(crate) struct Notice {
     pub summary: Option<String>,
     pub source_index: Option<usize>,
     pub feedback: Option<String>,
+    pub feedback_available: Option<bool>,
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
