@@ -16,19 +16,26 @@ const other_user = { ...general, principal: { ...general.principal, id: "another
 async function open_inbox_for_tests(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "hrafn-inbox-test-"));
   const path = join(dir, "inbox.sqlite");
-  const clients = new Set<Awaited<ReturnType<typeof open_database>>>();
+  const clients = new Set<ReturnType<typeof open_database>>();
+  let closing = false;
   let sql: DatabaseSync | undefined;
   t.after(async () => {
+    closing = true;
     try {
       if (sql?.isOpen) sql.close();
-      await Promise.all([...clients].map((client) => client.close()));
+      const opened = await Promise.allSettled(clients);
+      await Promise.all(opened.map(result => result.status === "fulfilled" ? result.value.close() : undefined));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
   const open = async () => {
-    const client = await open_database(path);
-    clients.add(client);
+    assert.ok(!closing, "Cannot reopen a disposed inbox fixture");
+    // A timeout can start cleanup while the database worker is still starting.
+    const opening = open_database(path);
+    clients.add(opening);
+    const client = await opening;
+    assert.ok(!closing, "Inbox fixture closed while opening the database");
     return client;
   };
   const db = await open();

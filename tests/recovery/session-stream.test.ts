@@ -1050,6 +1050,8 @@ test("Study analysis binds Session replies, survives Core interruption and fence
     const initial = await next(cursor++);
     const initial_request = requests[cursor - 1]!.request;
     assert.match(initial_request, /read_study_analysis/);
+    const context = JSON.parse(JSON.parse(initial_request).messages[0].content);
+    assert.partialDeepStrictEqual(context.inputs.filter((i: { active: boolean }) => i.active), [{ input_ref: event_ref }]);
     const read = async () => reply.parse(await (await app.api(`/v1/results/${id}?scope=${scope}&progress=1`)).json());
     return { event_ref, initial, initial_request, read };
   }
@@ -1365,6 +1367,16 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   const withheld = await wait_for_snapshot(async () => reply.parse(await (await app.api(lookup_url)).json()), s => s.state !== "pending");
   assert.equal(withheld.state, "failed");
   assert.notEqual(withheld.text, "过期的研究结果");
+  // The invalidated lookup can leave a disconnected retry in the transport queue.
+  // Account for it before posting the next user input. Never consume a live request here.
+  while (cursor < requests.length) {
+    const abandoned = requests[cursor++]!;
+    const context = JSON.parse(JSON.parse(abandoned.request).messages[0].content);
+    assert.deepEqual(context.inputs.filter((i: { active: boolean }) => i.active)
+      .map((i: { input_ref: string }) => i.input_ref), [lookup_ref]);
+    await wait_for_for_tests(() => abandoned.response.destroyed);
+    assert.doesNotMatch(abandoned.request, /过期的研究结果/);
+  }
   await wait_for_for_tests(() => status() === "cancelled");
   assert.partialDeepStrictEqual(await (await history(revoke_ref)).json(), { analysis: { status: "cancelled", code: null, result: null } });
   assert.deepEqual(await (await history(final.run_ref)).json(), result);
