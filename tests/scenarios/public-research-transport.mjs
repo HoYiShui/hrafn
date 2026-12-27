@@ -84,6 +84,17 @@ https.get = (url, options, callback) => {
   }
   if (live) {
     trace("research_fixture_start", target);
+    if (mixed_live && target === `${coinbase_api}.json` && process.env.HRAFN_TEST_RESEARCH_FEED_RESET === "1") {
+      // web_fetch uses a keep-alive agent, while discovery runs without one.
+      if (options.agent && !attempts.has(target)) {
+        attempts.set(target, 1);
+        void setTimeout(320, undefined, { signal: options.signal }).then(() => {
+          trace("research_fixture_reset", target, { phase: "headers" });
+          request.emit("error", reset_for_tests());
+        }, error => request.emit("error", error));
+        return request;
+      }
+    }
     return real_get(url, options, response => {
       response.once("end", () => trace("research_fixture_read", target));
       callback(response);

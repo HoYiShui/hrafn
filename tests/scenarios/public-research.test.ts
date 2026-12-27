@@ -537,7 +537,8 @@ test("Session Agent separates a failed Coinbase detail from a live Fed body in t
   const llm = await start_model_for_tests(t);
   const runtime = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
   const core = await app.start({ ...runtime, NODE_OPTIONS: "--import=./tests/scenarios/public-research-transport.mjs",
-    HRAFN_TEST_RESEARCH_SOURCE: "mixed_live" }, "src/bootstrap/role-process.ts");
+    HRAFN_TEST_RESEARCH_SOURCE: "mixed_live", HRAFN_TEST_RESEARCH_FEED_RESET: process.env.HRAFN_TEST_RESEARCH_FEED_RESET },
+    "src/bootstrap/role-process.ts");
   app.launch({ ...runtime, ...llm.env }, undefined, "agent");
   const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "Official research" } });
   const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
@@ -573,8 +574,18 @@ test("Session Agent separates a failed Coinbase detail from a live Fed body in t
   const [started, aborted] = transport.filter(entry => entry.url === detail_url);
   assert.deepEqual(transport.filter(entry => entry.url === detail_url).map(entry => entry.kind),
     ["research_fixture_start", "research_fixture_aborted"]);
-  const feed_started = transport.findLast(entry => entry.kind === "research_fixture_start" && entry.url === coinbase.feed_url);
-  const elapsed_ms = aborted.at_ms - feed_started.at_ms;
+  // The deadline begins before the feed request and covers all retries and the detail.
+  const attempt_ms = z.int().positive().parse(receipts[0]!.content.attempted_at_ms);
+  const feed_attempts = transport.filter(entry => entry.kind === "research_fixture_start"
+    && entry.url === coinbase.feed_url && entry.at_ms >= attempt_ms && entry.at_ms <= started.at_ms);
+  assert.ok(feed_attempts.length >= 1 && feed_attempts.length <= 3);
+  const elapsed_ms = aborted.at_ms - attempt_ms;
+  const last_attempt_ms = aborted.at_ms - feed_attempts.at(-1).at_ms;
+  if (process.env.HRAFN_TEST_RESEARCH_FEED_RESET === "1") {
+    assert.equal(transport.filter(entry => entry.kind === "research_fixture_reset" && entry.url === coinbase.feed_url).length, 1);
+    assert.ok(feed_attempts.length >= 2 && elapsed_ms - last_attempt_ms >= 300);
+  }
+  t.diagnostic(`Coinbase fetch feed attempts=${feed_attempts.length}, total=${elapsed_ms}ms, last feed to abort=${last_attempt_ms}ms`);
   assert.ok(elapsed_ms >= public_source_read_timeout_ms - 100 && elapsed_ms < public_source_read_timeout_ms + 750, `${elapsed_ms}ms`);
   assert.ok(aborted.at_ms - started.at_ms < elapsed_ms);
   for (const [url, count] of [[coinbase.feed_url, 2], [fed.feed_url, 2], [fed_url, 1]] as const) {
