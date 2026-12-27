@@ -8,7 +8,7 @@ import { market_studies_result, parse_session_reply, session_assistant_content, 
 import { episode_evidence_source } from "../contracts/session-history.js";
 import type { SessionHistoryQuery } from "../contracts/session-search.js";
 import { market_watch_source, watch_control_receipt } from "../contracts/watch.js";
-import { current_follow_up, current_watch_input, list_input_watch_controls } from "../watch/lifecycle.js";
+import { build_watch_sampling_status_sql, current_follow_up, current_watch_input, list_input_watch_controls } from "../watch/lifecycle.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { list_attribution_facts } from "../trading/fact-attribution.js";
 import { source_version } from "../contracts/facts.js";
@@ -1107,8 +1107,11 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     if (++visible_recaps === 3) break;
   }
   const watches = db.prepare(`SELECT w.id watch_ref,w.kind,w.pinned_version_id version_ref,w.status,w.revision,w.next_due_at due_at_ms,
-    w.capability_status,json_extract(w.intent_json,'$.purpose') purpose,json_extract(w.intent_json,'$.condition') condition
-    FROM watches w LEFT JOIN inbox_events a ON a.id=? AND a.scope_id=?
+    w.capability_status,${build_watch_sampling_status_sql("w.status")} sampling_status,
+    w.intent_json->>'$.trigger.kind' trigger,w.intent_json->>'$.trigger.instrument' instrument,w.intent_json->>'$.trigger.interval' interval,
+    json_extract(w.intent_json,'$.purpose') purpose,json_extract(w.intent_json,'$.condition') condition
+    FROM watches w LEFT JOIN market_watch_state sampling ON sampling.watch_id=w.id
+    LEFT JOIN inbox_events a ON a.id=? AND a.scope_id=?
     WHERE w.session_id=? AND (a.source IS NOT '${market_watch_source}' OR EXISTS (
       SELECT 1 FROM json_each(a.payload_json,'$.checks') c WHERE json_extract(c.value,'$.watch_ref')=w.id))
     ORDER BY w.rowid DESC LIMIT 12`).all(active, scope, session);

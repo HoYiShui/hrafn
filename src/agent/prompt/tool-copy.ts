@@ -145,7 +145,7 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
   get_episode: { description: "Read one TradingEpisode's pinned SystemVersion and currently readable evidence for its participation, decisions and recap.", fields: {
     episode_ref: "Exact Episode reference from the Session context or list_episodes.",
   } },
-  list_watches: { description: "Read Watch status, revision, scope, due time and pinned SystemVersion to check current coverage or locate an existing Watch before registering again.", fields: {
+  list_watches: { description: "Read Watch status, revision, scope, due time and pinned SystemVersion to check current coverage or locate an existing Watch before registering again. For sampled Watches, use sampling_status to distinguish the first wait, baseline rebuilding after resume, a recorded sample gap, and a usable sample.", fields: {
     limit: page_limit, offset: page_offset, kind: "Filter ordinary observations separately from discussion timers.",
     status: "Use paused for observations explicitly suspended by the user, expired for observations past their deadline, or omit to include every state.",
   } },
@@ -190,7 +190,7 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
     "content.assessments[].reason": "Explain which part of the cited judgment is affected and why this evidence changes its weight.",
     "content.dependents": "Send an empty array. This model tool cannot register dependents.",
   } },
-  record_memory: { description: "Save an attributable user judgment or reminder preference. Save each independent future branch in its own call. A research question expresses a goal. Findings and assistant interpretations remain research evidence unless the user explicitly states a judgment. Memory preserves intent and context. Its receipt provides no account snapshot, approval or active monitoring.", fields: {
+  record_memory: { description: "Save an attributable user judgment or reminder preference. Save each independent future branch in its own call. A research question expresses a goal. Findings and assistant interpretations remain research evidence unless the user explicitly states a judgment. Memory preserves the user's intent and context. Use Watch receipts and current sampling status for temporary waiting or data gaps. A Memory receipt provides no account snapshot, approval or active monitoring.", fields: {
     sources: "Use the source form supported by the chosen argument variant. Record sources must be readable and unsuperseded at the exact revision.",
     "sources[].kind": "Use current_input for the active eligible user's actual message body.",
     "sources[].record_ref": record_ref, "sources[].revision": current_revision,
@@ -203,7 +203,7 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
     "watch_feedback.expected_revision": current_revision,
     "watch_feedback.quote": "Exact part of the outer quote that explicitly gives reporting feedback for this Watch.",
   } },
-  register_watch: { description: "Save an ordinary observation tied to this Session's confirmed SystemVersion. Use a real source and a supported trigger, with qualitative purpose and condition preserved. Reuse matching coverage. A pending receipt confirms registration only.", fields: {
+  register_watch: { description: "Save an ordinary observation tied to this Session's confirmed SystemVersion. Use a real source and a supported trigger, with qualitative purpose and condition preserved. Reuse matching coverage. A pending receipt confirms the request was saved. After registration, check sampling_status before describing active monitoring or a data gap.", fields: {
     "draft.purpose": "Why this evidence matters to the user's current judgment or future branch.",
     "draft.condition": "Observable question with the user's actual reference levels and qualifications. Required for review. Do not invent a numeric threshold for qualitative intent.",
     "draft.basis": "Optional dependency on current evidence or correction records in this Session. Omit for a branch from the user's message alone. A Memory receipt, prior notice, or Watch ID is invalid here.",

@@ -21,7 +21,7 @@ const personal_memory_instructions = "Treat context.personal_memory as private, 
 const memory_instructions = "Save useful user judgments, corrections, and feedback with readable sources. Preserve the user's wording, scope, and evidence that would change each future branch. "
   + "Save independently useful future outcomes as separate Memory records, including when an order cannot be proposed. Use Memory to recover the user's reasons, market references and follow-up intent. Remembered sizes and historical positions do not establish current account state or order quantity. A Memory receipt only confirms that the note was saved. "
   + "A research request establishes what the user wanted investigated. Attribute findings and interpretations to the study or assistant. Save a trading judgment from research only when the user explicitly states their own conclusion. "
-  + "When the same judgment changes, identify its earlier version, explain why it changed, and use the new conclusion for this decision. Keep independently useful branches, independent counterevidence, and temporary exceptions distinct. "
+  + "When the same judgment changes, identify its earlier version, explain why it changed, and use the new conclusion for this decision. Keep independently useful branches, independent counterevidence, and temporary exceptions distinct. Keep transient Watch sampling states in operational receipts and context. Preserve the user's explicit judgment or reporting preference separately. "
   + "A choice for this Episode does not revise the standing system. Keep an unresolved conflict visible if you cannot determine whether it is a correction. "
   + "context.memory_save_failed signals an unresolved save for this input. For record sources use the exact revision of a current readable ContextRecord. "
   + "Retry with valid sources only if the same judgment still applies. A successful evidence receipt alone does not save Memory. "
@@ -49,6 +49,11 @@ function build_search_instructions(tool: ModelTool) {
   ];
 }
 
+const watch_sampling_instructions = "For sampled Watches, use sampling_status in context.watches or a current list_watches result alongside status and capability_status. "
+  + "awaiting_first_sample means Core registered the Watch and is waiting for its first eligible sample (the first scheduled close for a candle Watch). awaiting_rebuild means Core resumed sampling and needs a fresh sample to rebuild its baseline. Neither establishes observed data or a source outage. "
+  + "sample_gap means a recorded check found missing or unusable data or a break in sampling continuity. Report only the recorded scope. sampled means the latest recorded check received usable data. It establishes that check only. paused means sampling is suspended by user request. "
+  + "With sampling_status absent or null, use the available receipt and evidence. capability_status alone does not distinguish why a sampled Watch is degraded. A pending registration confirms the request was saved. A resume receipt confirms the resume action. Describe current evidence explicitly before claiming monitoring is working.";
+
 const watch_registration_instructions = "A meaningful future branch can express ongoing follow-up intent without a separate monitoring request. Keep a one-off question as a one-off query. "
   + "Retain qualitative conditions such as a strong reclaim and what would change the judgment. Use register_watch or reuse a matching Watch for the parts the actual source can observe under a confirmed system and valid scope. "
   + "State coverage gaps. Do not substitute guessed levels, an arbitrary bar count, EMA or a hard threshold for the user's condition. A scheduled fixed review needs an explicit time. "
@@ -56,7 +61,7 @@ const watch_registration_instructions = "A meaningful future branch can express 
   + "For a confirmed first touch by sampled Hyperliquid best bid, use price_cross with once:true and cooldown_ms:0. Copy the submitted line's input_ref into line.event_ref and its zero-based line.annotation_index. Use the attached price even when confirmation is a later message. State that minute sampling can miss touches and that a touch is independent of the candle close. "
   + "For one instrument closing strictly beyond a stated price for N consecutive bars use candle_close_streak with the user's instrument, interval, count, price and direction (up or down). Ask for any missing detail before registering this condition. "
   + "For a requested first strict close above or below a user parallel_channel call register_watch with channel_close. Copy the original input_ref as event_ref, zero-based annotation_index, discussion.as_of_ms, instrument and interval. Select rail upper/lower independently of direction up/down. Only future UTC closes inside the anchors count. No extension, midline, adjusted drawings or guessed levels. Ask for a new segment if no eligible close remains. Reading a chart never registers a Watch. Require a successful tool receipt. "
-  + "Check context.watch_registrations before retrying. Retry an unresolved attempt only with current support. A pending registration is saved but does not establish monitoring. Say you are following a condition only when a current active Watch covers it with available data. Otherwise state what was saved and which condition or data source is missing. "
+  + "Check context.watch_registrations before retrying. Retry an unresolved attempt only with current support. State what was saved or registered. Claim coverage only when a current active Watch covers the condition with available evidence. "
   + "Distinguish a change to the market condition from feedback about what to report. Confirm only what the receipts show was saved or applied. "
   + "For independent future branches, preserve each judgment once. Save only missing branches. For a Watch based on the user's stated intent, omit draft.basis unless an actual current Evidence or Correction is a dependency. Never put a Memory reference there. A rejected Watch does not undo successful memory receipts.";
 
@@ -124,6 +129,7 @@ export function build_session_prompt({ mode, tools, preferences, has_discussion_
     has_tool("build_session_context") && "Use build_session_context to reread the authorized Session projection or a visible record at its exact revision if it is needed for the check.",
     has_tool("get_proposal_view") && "When checking the relation to an existing arrangement, use get_proposal_view only for a relevant sealed display already identified in the visible context. A displayed proposal is neither an execution result nor authority to act.",
     market_watch_instructions,
+    watch_sampling_instructions,
     !!has_watch_feedback && watch_feedback_instructions,
     mode === "http_watch" && has_tool("draw_chart") && watch_chart_instructions,
     finish,
@@ -138,7 +144,7 @@ export function build_session_prompt({ mode, tools, preferences, has_discussion_
   const search = tools.find(tool => tool.name === "search_context");
   const memory = tools.find(tool => tool.name === "record_memory");
   return build_prompt_instructions("one TradingSession", preferences, [
-    source_instructions, judgment_instructions,
+    source_instructions, judgment_instructions, watch_sampling_instructions,
     mode !== "telegram" && personal_memory_instructions,
     mode === "telegram" && "For service health or receipt diagnostics use get_session_options. Acknowledge only messages actually available to you. Receiving the current message does not prove past deliveries, market connectivity or the health of other services.",
     mode === "telegram" && "Telegram displays plain text. Avoid Markdown tables and formatting marks. Answer simple questions such as who you are briefly. Refer to the current topic, never require a separate setup message.",

@@ -7,7 +7,7 @@ import { candle_reclaim_trigger, channel_close_trigger } from "../contracts/watc
 import { watch_registration_receipt } from "../contracts/conversation.js";
 import { source_version } from "../contracts/facts.js";
 import { search_context_args, session_history_snapshot, type SessionHistoryQuery } from "../contracts/session-search.js";
-import { applicable, watch_list_stage } from "../watch/lifecycle.js";
+import { applicable, build_watch_sampling_status_sql, watch_list_stage } from "../watch/lifecycle.js";
 import { episode_history_query, get_episode_history_grants } from "./episode-history.js";
 import { get_latest_candle_reclaim_check } from "./reclaim-check.js";
 
@@ -482,11 +482,12 @@ export function list_input_watch_registrations(db: DatabaseSync, session: string
 
 function list_watches(db: DatabaseSync, session: string, { limit = default_limit, offset = 0, kind, status }:
   Extract<SessionHistoryQuery, { tool_name: "list_watches" }>["args"], batch?: WatchCancellationBatch,
-  prior_page?: { input_ref: string; snapshot: string; by: string | null }, legacy = false) {
+  prior_page?: { input_ref: string; snapshot: string; by: string | null }, page_version = 3) {
+  const legacy = page_version === 1;
   // Reconstruct this batch's input page before filtering and pagination. A later revision invalidates the receipt's match.
+  const watch_status = "(CASE WHEN t.id IS NULL THEN w.status ELSE w.registration_json->>'$.cancellation.previous_status' END)";
   const rows = db.prepare(`WITH watch_page_source AS (
-    SELECT w.id watch_ref,w.kind,
-      CASE WHEN t.id IS NULL THEN w.status ELSE w.registration_json->>'$.cancellation.previous_status' END status,
+    SELECT w.id watch_ref,w.kind,${watch_status} status,
       w.revision-(t.id IS NOT NULL) revision,
       CASE WHEN t.id IS NULL THEN w.next_due_at ELSE w.registration_json->>'$.cancellation.previous_due_at_ms' END due_at_ms,
       w.created_at created_at_ms,CASE WHEN t.id IS NULL THEN w.finished_at END finished_at_ms,
@@ -500,7 +501,10 @@ function list_watches(db: DatabaseSync, session: string, { limit = default_limit
         CASE WHEN w.intent_json->>'$.trigger.kind'='channel_close' THEN w.registration_json->>'$.detail' END channel_detail,
         CASE WHEN w.intent_json->>'$.trigger.kind' IN ('channel_close','candle_reclaim') THEN w.intent_json->'$.trigger' END reclaim_trigger_json,
         CASE WHEN w.intent_json->>'$.trigger.kind'='candle_reclaim' THEN w.intent_json->>'$.condition' END reclaim_condition`}
+      ${page_version === 3 ? `,${build_watch_sampling_status_sql(watch_status)} sampling_status,
+        w.intent_json->>'$.trigger.instrument' instrument` : ""}
     FROM watches w JOIN system_versions v ON v.id=w.pinned_version_id AND v.system_id=w.system_id
+    ${page_version === 3 ? "LEFT JOIN market_watch_state sampling ON sampling.watch_id=w.id" : ""}
     ${watch_cancellation_join}
     WHERE w.session_id=:session AND (:kind IS NULL OR w.kind=:kind)
       AND (:prior_page IS NULL OR NOT EXISTS (
@@ -519,7 +523,7 @@ function list_watches(db: DatabaseSync, session: string, { limit = default_limit
       by: prior_page?.by ?? null, kind: kind ?? null, status: status ?? null, limit: limit + 1, offset,
       model: batch?.model_call_ref ?? null, cancellation_input: batch?.input_ref ?? null,
       ...(legacy ? {} : { now: Date.now() }) });
-  return { ...(!legacy && { watch_page_version: 2 }),
+  return { ...(!legacy && { watch_page_version: page_version }),
     watches: rows.slice(0, limit).map(({ stage, channel_json, channel_detail, reclaim_trigger_json, reclaim_condition, ...row }) => {
       const listed = { ...row, status: stage ?? row.status };
       if (typeof reclaim_trigger_json !== "string" || typeof row.watch_ref !== "string") return listed;
@@ -568,7 +572,7 @@ export function get_history_recall(db: DatabaseSync, session: string, active: st
 
 export function get_session_history_result(db: DatabaseSync, session: string, active: string, query: SessionHistoryQuery,
   reader: HistoryReader, batch?: WatchCancellationBatch, prior_page?: { input_ref: string; snapshot: string; by: string | null },
-  legacy_watch_page = false) {
+  watch_page_version = 3) {
   const scope = query.tool_name === "search_context" ? get_search_scope(db, session, active) : get_query_scope(db, session, active);
   if (!scope) return;
   if (query.tool_name === "search_context") return get_search_result(db, scope, query.args, reader);
@@ -578,7 +582,7 @@ export function get_session_history_result(db: DatabaseSync, session: string, ac
   switch (query.tool_name) {
     case "list_episodes": return { ...metadata, ...list_episodes(db, session, grants, query.args) };
     case "get_episode": return { ...metadata, ...get_episode(db, scope, grants, query.args.episode_ref, reader.read_record) };
-    case "list_watches": return { ...metadata, ...list_watches(db, session, query.args, batch, prior_page, legacy_watch_page) };
+    case "list_watches": return { ...metadata, ...list_watches(db, session, query.args, batch, prior_page, watch_page_version) };
   }
 }
 
@@ -624,11 +628,12 @@ export function is_session_history_snapshot_current(db: DatabaseSync, session: s
       ...search_legacy_context(db, scope, history_query.args, reader.read_record, memory_successors) }) === JSON.stringify(snapshot);
   }
   const encoded = JSON.stringify(snapshot);
-  const legacy_watch_page = history_query.tool_name === "list_watches" && !("watch_page_version" in snapshot);
-  if (JSON.stringify(get_session_history_result(db, session, input_ref, history_query, reader, batch, undefined, legacy_watch_page)) === encoded) return true;
+  const watch_page_version = !("watch_page_version" in snapshot) ? 1 : snapshot.watch_page_version;
+  if (watch_page_version !== 1 && watch_page_version !== 2 && watch_page_version !== 3) return false;
+  if (JSON.stringify(get_session_history_result(db, session, input_ref, history_query, reader, batch, undefined, watch_page_version)) === encoded) return true;
   // A lookup that predates our own pending registrations remains a valid provenance check.
   // Do not replay this page to the model as the current list, or ignore external mutations.
   return history_query.tool_name === "list_watches" && !!origin
     && JSON.stringify(get_session_history_result(db, session, input_ref, history_query, reader, batch,
-      { input_ref, snapshot: encoded, by: origin.historical ? null : origin.model_call_ref }, legacy_watch_page)) === encoded;
+      { input_ref, snapshot: encoded, by: origin.historical ? null : origin.model_call_ref }, watch_page_version)) === encoded;
 }

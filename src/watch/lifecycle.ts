@@ -53,6 +53,24 @@ export const watch_list_stage = `CASE
   WHEN (w.status='completed' AND w.registration_json->>'$.reason'='expired') OR (${is_watch_expired_at(":now")}) THEN 'expired'
   WHEN w.status='interrupted' AND w.registration_json->>'$.paused'=1 THEN 'paused' END`;
 
+const market_watch_checked_slot = `coalesce(sampling.checked_slot_ms,w.registration_json->>'$.market_checked_slot_ms')`;
+
+export function build_watch_sampling_status_sql(status: string) {
+  const resumed_at = "w.registration_json->>'$.resumed_at_ms'";
+  return `CASE
+    WHEN NOT (${sampled_observation}) THEN NULL
+    WHEN ${status}='interrupted' AND w.registration_json->>'$.paused'=1 THEN 'paused'
+    WHEN ${status}<>'active' OR NOT (${applicable}) THEN NULL
+    WHEN ${resumed_at} IS NOT NULL AND (${market_watch_checked_slot} IS NULL OR ${market_watch_checked_slot}<=${resumed_at})
+      THEN 'awaiting_rebuild'
+    WHEN ${market_watch_checked_slot} IS NULL AND w.capability_status='degraded'
+      AND w.registration_json->>'$.registration'='registered' AND w.registration_json->>'$.market_registered_at_ms' IS NOT NULL
+      THEN 'awaiting_first_sample'
+    WHEN ${market_watch_checked_slot} IS NOT NULL AND w.capability_status='degraded' THEN 'sample_gap'
+    WHEN ${market_watch_checked_slot} IS NOT NULL AND w.capability_status='available' THEN 'sampled'
+  END`;
+}
+
 export const current_follow_up = `EXISTS (SELECT 1 FROM watches w JOIN conversation_scopes c ON c.session_id=w.session_id
   WHERE c.id=e.scope_id AND w.id=json_extract(e.payload_json,'$.watch_ref') AND w.status IN ('active','completed')
     AND w.trigger_generation=json_extract(e.payload_json,'$.trigger_generation')
