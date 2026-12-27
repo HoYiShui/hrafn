@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { nonnegative_decimal } from "../adapters/exchanges/hyperliquid/native.js";
+import { Finance } from "../adapters/exchanges/wire.js";
 import { order_confirmation, order_intent, order_publication, order_receipt, type OrderIntentFields, type OrderReplacement,
   type OrderSelection } from "../contracts/order-proposals.js";
 import { build_testnet_basis, get_hl_job, get_hl_mode, get_testnet_grant, testnet_basis, type HlNetwork, type TestnetGrant, type TestnetGrants,
@@ -32,7 +33,7 @@ const cancellation_basis = z.object({ exchange_namespace: z.string(), exchange_o
 type CancellationBasis = z.output<typeof cancellation_basis>;
 const cancellable_status = cancellation_basis.shape.status;
 const order_basis = z.object({ item_ref: z.uuid(), generation: z.int().positive(), version_ref: z.uuid(),
-  quantities: z.array(z.string()), cancellation: z.union([cancellation_basis, z.string()]).nullable(),
+  quantities: z.array(z.string()), quantity_target: z.string().optional(), cancellation: z.union([cancellation_basis, z.string()]).nullable(),
   testnet: testnet_basis.optional(), account_observation: execution_observation_ref.nullable().optional() });
 type OrderBasis = z.infer<typeof order_basis>;
 type CurrentBasis = Omit<OrderBasis, "item_ref" | "cancellation" | "account_observation"> & { cancellation: CancellationBasis | null };
@@ -64,7 +65,7 @@ function get_order_version(db: DatabaseSync, input: OrderContext) {
 }
 
 function get_quantity_basis(db: DatabaseSync, input: OrderContext, intent: Place, quantity: Quantity, generation: number) {
-  if (quantity.kind === "absolute") return `${quantity.quantity} ${quantity.unit}`;
+  if (quantity.kind === "absolute") return { display: `${quantity.quantity} ${quantity.unit}` };
   const row = db.prepare(`SELECT content_json,observed_at FROM context_records r WHERE r.id=? AND r.revision=?
     AND r.kind='observation' AND r.account_id=? AND r.observed_at IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
@@ -85,7 +86,10 @@ function get_quantity_basis(db: DatabaseSync, input: OrderContext, intent: Place
   if (intent.position_effect !== "reduce" || matches.length !== 1 || !entry
     || entry.quantity.startsWith("-") || !/[1-9]/u.test(entry.quantity)) return;
   const { record_ref, revision } = quantity.basis;
-  return `比例 ${quantity.ratio} × ${entry.side === "short" ? "空仓" : "多仓"} ${entry.quantity}（${record_ref} v${revision}，${date.toISOString()}）；${quantity.basis_description}；${quantity.rounding_policy}`;
+  return {
+    display: `比例 ${quantity.ratio} × ${entry.side === "short" ? "空仓" : "多仓"} ${entry.quantity}（${record_ref} v${revision}，${date.toISOString()}）；${quantity.basis_description}；${quantity.rounding_policy}`,
+    target: new Finance(entry.quantity).times(quantity.ratio).toFixed(),
+  };
 }
 
 function get_testnet_order_placement(db: DatabaseSync, intent: Extract<OrderIntentFields, { action: "cancel" }>, session_ref: string, network?: HlNetwork) {
@@ -143,13 +147,16 @@ function build_order_basis(db: DatabaseSync, input: OrderContext, intent: OrderI
     return { generation, version_ref, quantities: [], cancellation, testnet };
   }
   if (intent.system_version_ref !== version_ref) return null;
-  const quantities = [];
-  for (const value of [intent.quantity, ...intent.protections.map(p => p.quantity)]) {
-    const basis = get_quantity_basis(db, input, intent, value, generation);
-    if (basis === undefined) return null;
-    quantities.push(basis);
+  const primary = get_quantity_basis(db, input, intent, intent.quantity, generation);
+  if (!primary) return null;
+  const quantities = [primary.display];
+  for (const protection of intent.protections) {
+    const basis = get_quantity_basis(db, input, intent, protection.quantity, generation);
+    if (!basis) return null;
+    quantities.push(basis.display);
   }
-  return { generation, version_ref, quantities, cancellation: null, testnet };
+  return { generation, version_ref, quantities, cancellation: null, testnet,
+    ...(primary.target !== undefined && { quantity_target: primary.target }) };
 }
 
 function build_order_item(db: DatabaseSync, input: OrderContext, intent: OrderIntentFields): DisplayItem | null {
@@ -231,7 +238,9 @@ function render_order(item: DisplayItem, ordinal: number, telegram: boolean, gra
   const advisory = plan ? [`\n计划 ${plan.objective}`, plan.risk && `风险判据 ${plan.risk}`,
     plan.invalidation && `失效条件 ${plan.invalidation}`, line && `参考线 ${line.market} ${line.trigger_basis} ${line.trigger_price}（${line.purpose === "stop_loss" ? "止损" : "止盈"}讨论依据）`]
     .filter(Boolean).join("\n") : "";
-  return `${ordinal}. ${intent.market} ${intent.side === "buy" ? "买入" : "卖出"}${intent.position_effect === "reduce" ? "减仓" : "增仓"} · ${execution}${status}\n${details}\n数量 ${quantities[0]}\n保护 ${protection.join("；") || "未要求"}${warning}${advisory}\n预期影响 ${intent.account_impact.trimEnd().replace(/[。]+$/u, "")}。实际成交、资金与保证金影响未知。`;
+  const target = basis.quantity_target === undefined ? ""
+    : `\n理论减仓量 ${basis.quantity_target} ${intent.market}（步长换算前）`;
+  return `${ordinal}. ${intent.market} ${intent.side === "buy" ? "买入" : "卖出"}${intent.position_effect === "reduce" ? "减仓" : "增仓"} · ${execution}${status}\n${details}\n数量 ${quantities[0]}${target}\n保护 ${protection.join("；") || "未要求"}${warning}${advisory}\n预期影响 ${intent.account_impact.trimEnd().replace(/[。]+$/u, "")}。实际成交、资金与保证金影响未知。`;
 }
 
 function render_order_view_choices({ view_ref, ordinals, simulate, testnet, mainnet, telegram }: {

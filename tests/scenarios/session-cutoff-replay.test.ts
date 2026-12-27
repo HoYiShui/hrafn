@@ -351,12 +351,12 @@ test("Session replays cutoff evidence, the A9–U11 discussion and U12 approval 
   assert.equal(item_refs.length, reductions.length);
   const displayed_items = a11.text.split("\n\n").filter(block => /^\d+\. /u.test(block));
   assert.equal(displayed_items.length, reductions.length);
-  for (const [index, { market, position }] of reductions.entries()) {
+  for (const [index, { market, position, target }] of reductions.entries()) {
     const item = z.string().parse(displayed_items[index]);
     assert.ok(item.startsWith(`${index + 1}. ${market} 买入减仓 · 市价\n`), item);
     assert.ok(item.includes(`项 ${item_refs[index]}\n`), item);
     assert.ok(item.includes(`比例 0.5 × 空仓 ${position}（${basis.record_ref} v1`), item);
-    assert.ok(item.includes("；按展示空仓数量减半；floor\n保护 未要求"), item);
+    assert.ok(item.includes(`；按展示空仓数量减半；floor\n理论减仓量 ${target} ${market}（步长换算前）\n保护 未要求`), item);
   }
   assert.deepEqual(jobs.all(scope_ref), []);
 
