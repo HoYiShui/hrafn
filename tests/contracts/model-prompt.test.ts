@@ -96,6 +96,11 @@ for (const channel of ["http", "telegram"] as const) {
     assert.match(system, /call get_account_facts with \{\}[\s\S]*context\.order_binding is binding identity only[\s\S]*mark_replay[\s\S]*cannot stand in for account\.source/i);
     assert.match(system, /separate Memory records, including when an order cannot be proposed/);
     assert.match(system, /Buy to reduce[\s\S]*immediate reduction with no selected method, propose market[\s\S]*one separately confirmable item per market/);
+    assert.match(system, /quantity\.rounding_policy to the exact string 'floor'/);
+    for (const name of ["create_proposal", "replace_proposal_items"]) {
+      const schema = JSON.stringify(require_tool_for_tests(request, name).input_schema);
+      assert.match(schema, /"rounding_policy":\{[^}]*Use exactly 'floor' for a proportional reduction/);
+    }
     assert.match(system, /submitted[\s\S]*partially filled/);
     if (channel === "telegram") assert.match(system, /use only context\.delivered_watch_closes[\s\S]*If partial or absent/);
     const memory_fields = JSON.stringify(require_tool_for_tests(request, "record_memory").input_schema);

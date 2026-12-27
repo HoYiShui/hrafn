@@ -34,7 +34,7 @@ const quantity = (path: string) => ({
   [`${path}.basis.record_ref`]: "Exact account.source.record_ref for that position. Never use a Mark replay, Memory or historical record reference.",
   [`${path}.basis.revision`]: "Exact account.source.revision returned with that record_ref.",
   [`${path}.basis_description`]: "Identify the displayed position and quantity used as the base for conversion.",
-  [`${path}.rounding_policy`]: "Describe venue step conversion that stays within the approved proportion and reduce-only intent, where applicable.",
+  [`${path}.rounding_policy`]: "Use exactly 'floor' for a proportional reduction. Core rounds down to the venue quantity step. Put explanatory text in basis_description.",
 });
 const order_items = (path: string) => ({
   [`${path}[].kind`]: "An order item presented for a separate user decision.",
