@@ -51,6 +51,10 @@ HRAFN_VERIFY_PUBLIC_WATCH=1 mise exec -- node --import tsx --test \
   --test-name-pattern='BTC/ETH same-close Watch' tests/scenarios/watch-market.test.ts
 ```
 
+## BTC 或 ETH 同根收盘扫回
+
+`candle_reclaim` 在一个已收盘 UTC 周期内独立核对开盘、极值与收盘。用精确十进制价位登记、通过 `list_watches` 查看条件和最新回执、用 Watch 当前修订号暂停或恢复。方向、等号、冷却和复验命令见[收盘扫回复验](../../docs/WATCH_CANDLE_RECLAIM_VERIFICATION.md)。
+
 ## 其他 Watch
 
 处理观察与复议提醒的适用范围、注册、取消和触发判断。在 Telegram 原 Topic 用自然语言提出安排或修改，核对后点卡片按钮。提交观察注册申请后还需查询注册结果。固定提醒由 core 投递，回复提醒进行对话需要 agent。详见[Topic 操作和 HTTP、CLI 接口](../../docs/SESSION_WATCH.md#在-topic-操作)。

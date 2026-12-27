@@ -27,7 +27,10 @@ export const candle_close_trigger = z.strictObject({ kind: z.literal("candle_clo
 export const price_cross_trigger = z.strictObject({ kind: z.literal("price_cross"), instrument: watch_instrument,
   price: z.string().regex(/^\d{1,64}(?:\.\d{1,64})?$/).pipe(positive_price),
   direction: z.enum(["up", "down"]), cooldown_ms: z.int().nonnegative().max(604_800_000) });
-export const market_watch_trigger = z.discriminatedUnion("kind", [candle_close_trigger, price_cross_trigger]);
+export const candle_reclaim_trigger = price_cross_trigger.extend({ kind: z.literal("candle_reclaim"),
+  instrument: z.enum(["BTC", "ETH"]), interval: candle_interval });
+export type CandleReclaim = z.infer<typeof candle_reclaim_trigger>;
+export const market_watch_trigger = z.discriminatedUnion("kind", [candle_close_trigger, price_cross_trigger, candle_reclaim_trigger]);
 const close_price_condition = z.strictObject({ operator: z.enum(["gt", "gte", "lt", "lte", "eq"]), price: price_cross_trigger.shape.price });
 export const candle_close_all_trigger = z.strictObject({ kind: z.literal("candle_close_all"), interval: candle_interval,
   conditions: z.strictObject({ BTC: close_price_condition, ETH: close_price_condition }) });

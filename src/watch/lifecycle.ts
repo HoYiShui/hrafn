@@ -7,6 +7,7 @@ import { instant, mark_scope, mark_signal, market_watch_reply, market_watch_sour
 import { finish_idle_session_driver } from "../runtime/ingress.js";
 import { enqueue_market_watch_recheck, market_watch_recheck_key } from "../runtime/market-watch.js";
 import { define_operation } from "../store/db-operation.js";
+import { format_reclaim_condition } from "./candle-reclaim.js";
 import { is_retest_line_valid } from "./chart-retest.js";
 import { format_close_conditions } from "./combined-close.js";
 import { timer_target_is_deferred } from "./timer.js";
@@ -104,7 +105,8 @@ export function create_observation(db: DatabaseSync, input: SessionInput, draft:
     VALUES (?,?,?,?,?,'observation',?,?,?,'unverified','pending',1,?)`).run(ref, input.session_ref, input.system_ref,
       draft.system_version_ref, draft.scope.kind === "session" ? null : draft.scope.episode_refs[0], JSON.stringify(draft),
       JSON.stringify(draft.scope), JSON.stringify({ input_ref: input.input_ref, registration: "pending",
-        detail: draft.trigger.kind === "mark_replay" ? mark_scope : undefined }), input.now);
+        detail: draft.trigger.kind === "mark_replay" ? mark_scope
+          : draft.trigger.kind === "candle_reclaim" ? `${format_reclaim_condition(draft.trigger)} · 等待注册` : undefined }), input.now);
   if (!db.prepare(`SELECT 1 FROM watches w WHERE id=? AND ${applicable}`).get(ref)) throw new Error("Inapplicable watch");
   for (const source of new Set(draft.basis?.map(entry => entry.record_ref))) {
     db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_watch_id,created_at) VALUES (?,?,'depends_on',?,?)`)
@@ -275,7 +277,8 @@ export const registration_operations = {
         registration_json=json_set(registration_json,'$.registration',?,'$.detail',?,'$.market_registered_at_ms',?)
         WHERE id=? AND revision=? AND status='pending' AND intent_json=? AND ${applicable}`)
         .run(supported ? "active" : "interrupted", supported ? "degraded" : "unavailable", supported ? "registered" : "unsupported",
-          trigger.kind === "candle_close_all" ? `${trigger.interval} 同一收盘 · ${format_close_conditions(trigger)} · ${detail}` : detail,
+          trigger.kind === "candle_close_all" ? `${trigger.interval} 同一收盘 · ${format_close_conditions(trigger)} · ${detail}`
+            : trigger.kind === "candle_reclaim" ? `${format_reclaim_condition(trigger)} · ${detail}` : detail,
           args.now, args.watch_ref, args.revision, args.intent_json).changes === 1;
     }
     const unsupported = trigger.kind === "unsupported" || (book && (trigger.exchange !== args.market?.exchange

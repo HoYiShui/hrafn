@@ -7,6 +7,7 @@ import { market_watch_query, market_watch_sample, market_watch_slot_ms, parse_wa
 import { is_annotation_price_valid } from "../contracts/session-dialogue.js";
 import type { SessionInput } from "../contracts/session.js";
 import { chart_retest_trigger, instant, market_watch_source, market_watch_trigger } from "../contracts/watch.js";
+import { get_candle_reclaim_check } from "./candle-reclaim.js";
 import { current_market_watch } from "./lifecycle.js";
 import { get_market_watch_slot } from "./market.js";
 import { api_principal } from "../adapters/http/protocol.js";
@@ -29,13 +30,14 @@ function get_watch_chart_evidence(row: z.infer<typeof evidence_row>) {
   const { slot_ms, checked_at_ms } = row;
   if (!isDeepStrictEqual(JSON.parse(row.receipt_json), { ...original_check, slot_ms, checked_at_ms })
     || !isDeepStrictEqual(trigger, JSON.parse(row.trigger_json)) || trigger.instrument !== query.instrument
-    || (trigger.kind === "chart_retest" ? query.kind !== "price_cross" || parsed.data.stage !== "retested" : trigger.kind !== query.kind)
+    || (trigger.kind === "chart_retest" ? query.kind !== "price_cross" || parsed.data.stage !== "retested"
+      : trigger.kind === "candle_reclaim" ? !get_candle_reclaim_check(raw) : trigger.kind !== query.kind)
     || sample.status !== "current" || sample.instrument !== query.instrument || sample.observed_at_ms !== row.observed_at
     || sample.observed_at_ms > checked_at_ms || sample.source_time_ms > sample.observed_at_ms || checked_at_ms > row.received_at
     || query.as_of_ms !== slot_ms || slot_ms !== get_market_watch_slot(checked_at_ms)) return;
 
   if (query.kind === "candle_close") {
-    if (trigger.kind !== "candle_close" || trigger.interval !== query.interval) return;
+    if ((trigger.kind !== "candle_close" && trigger.kind !== "candle_reclaim") || trigger.interval !== query.interval) return;
     const closed = parse_watch_candle(query, sample);
     if (closed.status !== "current" || closed.kind !== "candles") return;
     return { record_ref, instrument: query.instrument, interval: query.interval, as_of_ms: query.as_of_ms,

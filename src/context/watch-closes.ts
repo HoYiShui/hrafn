@@ -6,6 +6,7 @@ import { telegram_message_id, telegram_target } from "../adapters/telegram/proto
 import { source_version } from "../contracts/facts.js";
 import { instant, market_watch_reply, market_watch_source } from "../contracts/watch.js";
 import { read_proposal_view } from "../trading/proposal-views.js";
+import { get_candle_reclaim_check } from "../watch/candle-reclaim.js";
 import { is_watch_chart_result_current } from "../watch/chart-evidence.js";
 import { format_close_time_utc, get_closed_candle_check, market_observation } from "../watch/close-display.js";
 
@@ -18,7 +19,8 @@ const legacy_watch_batch = z.object({ model_call_ref: z.uuid(), request_json: z.
 const watch_request_checkpoint = z.strictObject({ version: z.literal(1), kind: z.literal("watch_request"),
   model_call_ref: z.uuid(), replayed_model_call_refs: z.array(z.uuid()).max(11), request_digest: z.string() });
 const observation = market_observation.extend({ slot_ms: instant });
-const candle_entry = z.object({ query: z.object({ kind: z.literal("candle_close") }), disposition: z.string().optional() });
+const candle_entry = z.object({ query: z.object({ kind: z.literal("candle_close") }), disposition: z.string().optional(),
+  trigger: z.object({ kind: z.string() }).optional() });
 const watch_basis = z.array(source_version).max(16);
 const saved_receipt = z.object({ tool_call_ref: z.uuid(),
   tool_name: z.enum(["build_session_context", "get_proposal_view", "draw_chart", "record_input_processing"]),
@@ -238,7 +240,11 @@ function list_delivered_watch_checks(db: DatabaseSync, session: string, brief: D
     FROM context_records r JOIN watches w ON w.id=r.scope_json->>'watch_ref' AND w.session_id=r.session_id
       AND w.pinned_version_id=r.scope_json->>'system_version_ref' AND w.kind='observation'
       AND w.intent_json->'$.scope'=w.scope_json AND w.intent_json->>'system_version_ref'=w.pinned_version_id
-      AND w.intent_json->'$.trigger'=?1->'$.trigger' AND json_remove(?1->'$.query','$.as_of_ms')=w.intent_json->'$.trigger'
+      AND w.intent_json->'$.trigger'=?1->'$.trigger'
+      AND CASE WHEN w.intent_json->>'$.trigger.kind'='candle_reclaim' THEN
+        w.intent_json->>'$.trigger.instrument'=?1->>'$.query.instrument'
+        AND w.intent_json->>'$.trigger.interval'=?1->>'$.query.interval'
+        ELSE json_remove(?1->'$.query','$.as_of_ms')=w.intent_json->'$.trigger' END
     WHERE r.id=?1->>'record_ref' AND r.session_id=?2 AND r.kind='receipt' AND r.source='${market_watch_source}' AND r.account_id IS NULL
       AND r.scope_json->>'watch_ref'=?1->>'watch_ref' AND r.scope_json->>'system_version_ref'=?1->>'system_version_ref'
       AND r.source_revision=?3 AND r.content_json->>'slot_ms'=?4 AND r.observed_at=?5
@@ -255,7 +261,8 @@ function list_delivered_watch_checks(db: DatabaseSync, session: string, brief: D
     const entry = candle_entry.safeParse(raw);
     if (!entry.success) continue;
     const check = get_closed_candle_check(raw);
-    const basis_json = check && entry.data.disposition === "triggered" && check.query.as_of_ms === at
+    const reclaim_valid = entry.data.trigger?.kind !== "candle_reclaim" || !!get_candle_reclaim_check(raw);
+    const basis_json = check && reclaim_valid && entry.data.disposition === "triggered" && check.query.as_of_ms === at
       ? receipt.get(JSON.stringify(raw), session, String(at), at, check.sample.observed_at_ms)?.basis_json : undefined;
     const basis = typeof basis_json === "string" && watch_basis.safeParse(JSON.parse(basis_json));
     if (!check || !basis || !basis.success) {

@@ -1,6 +1,8 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
-import { chart_retest_trigger } from "../contracts/watch.js";
+import { candle_reclaim_trigger, chart_retest_trigger } from "../contracts/watch.js";
+import { format_reclaim_condition, get_candle_reclaim_check } from "../watch/candle-reclaim.js";
+import { get_latest_candle_reclaim_check } from "./reclaim-check.js";
 import { get_watch_chart_line } from "../watch/submitted-line.js";
 import { get_combined_close_check } from "../watch/close-display.js";
 import { source_version } from "../contracts/facts.js";
@@ -58,15 +60,21 @@ function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: stri
     episode_ref: watch.episode_ref, ...check, ...(stage && { stage }), ...(control && { control }),
     ...(stage === "expired" && { status: "completed", detail: "观察已到期" }),
     ...(stage === "unsampled" && watch.status === "active" && { detail: "等待有效采样" }),
-    checked_slot_ms: trigger && !check ? null : watch.checked_slot_ms, applicable: watch.applicable === 1, user_paused };
+    checked_slot_ms: trigger && !check ? null : watch.checked_slot_ms, applicable: watch.applicable === 1, user_paused,
+    reclaim: typeof watch.trigger_json === "string" ? candle_reclaim_trigger.safeParse(JSON.parse(watch.trigger_json)).data : undefined };
 }
 
 export function project_desktop_watch(db: DatabaseSync, session_ref: string, row: Row) {
   if (typeof row.watch_ref !== "string") return null;
   const watch = get_watch_source(db, session_ref, row.watch_ref);
   if (!watch) return null;
-  const { applicable, user_paused, ...references } = watch;
-  return { ...row, ...references, ...(!applicable && (user_paused || row.status === "active" || row.status === "pending") && {
+  const { applicable, user_paused, reclaim, ...references } = watch;
+  const reclaim_check = applicable && reclaim ? get_latest_candle_reclaim_check(db, row.watch_ref) : undefined;
+  const detail = reclaim ? format_reclaim_condition(reclaim) : undefined;
+  return { ...row, ...references, ...(reclaim && { trigger_details: reclaim }),
+    ...(reclaim_check && { reclaim_check }),
+    ...(detail && (typeof row.detail !== "string" || !row.detail.startsWith(detail))
+      && { detail: [detail, row.detail].filter(Boolean).join(" · ") }), ...(!applicable && (user_paused || row.status === "active" || row.status === "pending") && {
     status: "interrupted", detail: "观察的系统版本或监测范围已失效。", due_at_ms: null,
   }) };
 }
@@ -76,7 +84,8 @@ const follow_up_event = z.object({ kind: z.string(), watch_ref: z.uuid().optiona
   observed_at_ms: z.int().optional(), acquired_at_ms: z.int().optional(),
   checks: z.array(z.object({ watch_ref: z.uuid(), record_ref: z.uuid().optional(), disposition: z.enum(["triggered", "baseline", "no_crossing", "cooldown", "unknown", "invalidated"]).optional(),
     stage: z.enum(["waiting", "touched", "confirmed", "interrupted", "invalidated", "retested"]).optional(),
-    sample: z.unknown(), query: z.unknown().optional(), trigger: z.unknown().optional() })).optional() });
+    sample: z.unknown(), query: z.unknown().optional(), trigger: z.unknown().optional(),
+    cooldown_until_ms: z.int().nonnegative().nullable().optional() })).optional() });
 
 export function project_topic_price_alert(db: DatabaseSync, session_ref: string, payload_json: string) {
   const event = follow_up_event.safeParse(JSON.parse(payload_json)).data;
@@ -114,7 +123,7 @@ export function project_desktop_follow_up(db: DatabaseSync, session_ref: string,
   if (!refs.size) return;
   const sources = [...refs].map(ref => get_watch_source(db, session_ref, ref));
   if (sources.some(source => !source || source.stage === "expired")) return;
-  const checks_public = checks?.map(({ sample, record_ref, query, trigger, ...fields }) => {
+  const checks_public = checks?.map(({ sample, record_ref, query, trigger, cooldown_until_ms, ...fields }) => {
     const combined = get_combined_close_check({ sample, query, trigger, disposition: fields.disposition });
     if (combined) return { ...fields, record_ref, sample: { kind: "candle_close_all", status: "current",
       interval: combined.query.interval, source_time_ms: combined.query.as_of_ms, observed_at_ms: combined.sample.observed_at_ms,
@@ -122,6 +131,13 @@ export function project_desktop_follow_up(db: DatabaseSync, session_ref: string,
         instrument, venue, network, basis, observed_at_ms, close: bar.close, close_time_ms: bar.close_time_ms,
         condition: combined.trigger.conditions[instrument === "BTC" ? "BTC" : "ETH"],
       })) } };
+    const reclaim = get_candle_reclaim_check({ sample, query, trigger, cooldown_until_ms, disposition: fields.disposition });
+    if (reclaim?.disposition === "triggered" && reclaim.sample.status === "current") {
+      const { instrument, interval, venue, network, basis, observed_at_ms, source_time_ms, candles: [bar] } = reclaim.sample;
+      return { ...fields, record_ref, trigger: reclaim.trigger, query: reclaim.query,
+        sample: { kind: "candle_reclaim", status: "current", instrument, interval, venue, network, basis,
+          observed_at_ms, source_time_ms, ...bar } };
+    }
     const check = fields.stage ? { ...fields, record_ref } : fields;
     const value = market_watch_sample.safeParse(sample).data;
     if (!value || value.status === "unknown") return { ...check, sample: { status: "unknown", reason: value?.reason ?? "invalid_sample" } };

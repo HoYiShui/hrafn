@@ -9,6 +9,7 @@ import { mark_scope, observation } from "../contracts/watch.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { apply_fact_attribution, list_attribution_facts } from "../trading/fact-attribution.js";
 import { present_session_proposal, telegram_card_lifetime_ms } from "../trading/session-proposals.js";
+import { format_reclaim_condition } from "../watch/candle-reclaim.js";
 import { format_close_conditions } from "../watch/combined-close.js";
 import { applicable, apply_watch_command } from "../watch/lifecycle.js";
 
@@ -50,6 +51,7 @@ function describe_observation({ trigger, purpose, condition, basis }: Extract<Te
       + (trigger.expires_at_ms !== undefined ? `，到期 ${new Date(trigger.expires_at_ms).toISOString()}` : "")
     : trigger.kind === "candle_close" ? `Hyperliquid 主网 ${trigger.instrument} ${trigger.interval} K 线收盘`
     : trigger.kind === "candle_close_all" ? `Hyperliquid 主网 ${trigger.interval} 同一收盘 · ${format_close_conditions(trigger)}`
+    : trigger.kind === "candle_reclaim" ? format_reclaim_condition(trigger)
     : `Hyperliquid 主网 ${trigger.instrument} 采样买一价${trigger.direction === "up" ? "上穿" : "下穿"} ${trigger.price}，冷却 ${trigger.cooldown_ms / 1000} 秒`;
   return [`触发　${when}`, condition && `条件　${condition}`, `用途　${purpose}`,
     basis && `依据　${basis.map(ref => `${ref.record_ref.slice(0, 8)} 第 ${ref.revision} 版`).join("、")}`].filter(Boolean).join("\n");

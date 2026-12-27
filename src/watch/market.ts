@@ -8,6 +8,7 @@ import { candle_query, market_watch_candle_count, market_watch_query, market_wat
 import { instant, market_watch_source, observation, positive_price, type price_cross_trigger } from "../contracts/watch.js";
 import { enqueue_market_watch_input } from "../runtime/market-watch.js";
 import { define_operation } from "../store/db-operation.js";
+import { evaluate_candle_reclaim, format_reclaim_condition } from "./candle-reclaim.js";
 import { evaluate_retest, get_retest_progress, get_retest_query } from "./chart-retest.js";
 import { applicable, sampled_observation } from "./lifecycle.js";
 import { evaluate_combined_close, format_close_conditions, get_close_leg } from "./combined-close.js";
@@ -40,10 +41,10 @@ const active_market_watches = `SELECT w.id watch_ref,w.session_id,w.pinned_versi
 
 function get_due_check(watch: Watch, slot: number) {
   const { trigger, purpose, condition } = observation.parse(JSON.parse(watch.intent_json));
-  if (trigger.kind !== "candle_close" && trigger.kind !== "candle_close_all"
+  if (trigger.kind !== "candle_close" && trigger.kind !== "candle_close_all" && trigger.kind !== "candle_reclaim"
     && trigger.kind !== "price_cross" && trigger.kind !== "chart_retest") return null;
   if (trigger.kind === "chart_retest" && trigger.expires_at_ms !== undefined && slot >= trigger.expires_at_ms) return null;
-  const duration = trigger.kind === "candle_close" || trigger.kind === "candle_close_all" ? candle_interval_ms[trigger.interval] : slot_ms;
+  const duration = trigger.kind === "price_cross" || trigger.kind === "chart_retest" ? slot_ms : candle_interval_ms[trigger.interval];
   const as_of_ms = slot - slot % duration;
   const since = Math.max(watch.previous_slot ?? 0, watch.registered_at_ms - watch.registered_at_ms % duration);
   if (as_of_ms <= since) return null;
@@ -53,7 +54,8 @@ function get_due_check(watch: Watch, slot: number) {
     const query: CandleQuery = { kind: "candle_close", instrument: "BTC", interval: trigger.interval, as_of_ms };
     return { query, companion_query: { ...query, instrument: "ETH" } satisfies CandleQuery, trigger, ...check };
   }
-  const query: Ticket["query"] = trigger.kind === "candle_close" ? { ...trigger, as_of_ms }
+  const query: Ticket["query"] = trigger.kind === "candle_close" || trigger.kind === "candle_reclaim"
+    ? { kind: "candle_close", instrument: trigger.instrument, interval: trigger.interval, as_of_ms }
     : trigger.kind === "chart_retest" ? get_retest_query(trigger, get_retest_progress(skipped_slots ? null : watch.baseline_json), as_of_ms)
     : { kind: trigger.kind, instrument: trigger.instrument, as_of_ms };
   return { query, trigger, ...check };
@@ -152,17 +154,30 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
     if (due.trigger.kind === "chart_retest" && due.trigger.expires_at_ms !== undefined && checked_at_ms >= due.trigger.expires_at_ms) continue;
     const read_sample = (query: Ticket["query"]) => get_current_sample(query, by_query.get(get_query_key(query)), slot, checked_at_ms);
     const { query, trigger, purpose, condition, skipped_slots } = due;
-    const sample = read_sample(query);
+    let sample = read_sample(query);
     const combined = "companion_query" in due ? evaluate_combined_close(due.trigger, [get_close_leg(due.query, sample),
       get_close_leg(due.companion_query, read_sample(due.companion_query))]) : null;
-    const last_trigger_source_time_ms = due.trigger.kind === "price_cross" ? get_last_trigger_source_time(db, watch) : null;
+    const last_trigger_source_time_ms = trigger.kind === "price_cross" ? get_last_trigger_source_time(db, watch)
+      : trigger.kind === "candle_reclaim" ? watch.last_trigger_source_time_ms : null;
+    let reclaim;
+    if (trigger.kind === "candle_reclaim" && sample.status === "current" && sample.kind === "candles") {
+      const cooldown_until_ms = last_trigger_source_time_ms === null ? null : last_trigger_source_time_ms + trigger.cooldown_ms;
+      const disposition = evaluate_candle_reclaim(trigger, sample.candles[0], cooldown_until_ms);
+      if (disposition === "unknown") sample = { status: "unknown", reason: "invalid_sample" };
+      else {
+        // The shared candle read may carry earlier bars for other Watches. This receipt uses one bar.
+        const { previous_candles: _history, ...closed } = sample;
+        sample = closed;
+        reclaim = { disposition, cooldown_until_ms };
+      }
+    }
     const record_ref = randomUUID();
     const resumed = watch.resumed_at_ms !== null && (watch.previous_slot ?? -1) <= watch.resumed_at_ms;
     const retest = due.trigger.kind === "chart_retest"
       ? evaluate_retest(due.trigger, get_retest_progress(watch.baseline_json), sample, due.skipped_slots, record_ref, resumed) : null;
     const baseline = sample.status === "current" && sample.kind === "best_bid" ? { price: sample.price, source_time_ms: sample.source_time_ms } : null;
     const check = { trigger, purpose, condition, skipped_slots, watch_ref, watch_revision: revision, system_version_ref: watch.pinned_version_id,
-      ...(combined ?? { query, sample, ...(retest ?? (trigger.kind === "price_cross" && sample.status === "current" && sample.kind === "best_bid"
+      ...(combined ?? { query, sample, ...(retest ?? reclaim ?? (trigger.kind === "price_cross" && sample.status === "current" && sample.kind === "best_bid"
         ? evaluate_crossing(watch, trigger, slot, sample, last_trigger_source_time_ms)
         : { disposition: sample.status === "current" ? "triggered" : "unknown" })) }) };
     const triggered = check.disposition === "triggered";
@@ -177,11 +192,13 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
       VALUES (?,?,?,?) ON CONFLICT(watch_id) DO UPDATE SET checked_slot_ms=excluded.checked_slot_ms,
         baseline_json=excluded.baseline_json,last_trigger_source_time_ms=excluded.last_trigger_source_time_ms`)
       .run(watch_ref, due.query.as_of_ms, retest ? JSON.stringify(retest.next) : baseline === null ? null : JSON.stringify(baseline),
-        triggered && baseline ? baseline.source_time_ms : last_trigger_source_time_ms);
+        triggered && sample.status === "current" && (baseline || reclaim) ? sample.source_time_ms : last_trigger_source_time_ms);
     const capability_status = current && retest?.stage !== "interrupted" ? "available" : "degraded";
     const detail = trigger.kind === "candle_close_all"
       ? `Hyperliquid 主网 ${trigger.interval} 同一收盘 · ${format_close_conditions(trigger)} · ${
         triggered ? "同时满足" : current ? "未同时满足" : "缺少行情，条件未知"}`
+      : trigger.kind === "candle_reclaim" ? `${format_reclaim_condition(trigger)} · ${
+        !current ? "缺少有效收盘，条件未知" : triggered ? "已触发" : check.disposition === "cooldown" ? "冷却中" : "未满足"}`
       : retest?.detail ?? (current ? "已取得 Hyperliquid 主网新鲜行情" : "缺少新鲜行情，条件未知");
     if (terminal) {
       const changed = db.prepare(`UPDATE watches SET revision=revision+1,trigger_generation=trigger_generation+?,
@@ -196,7 +213,7 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
         .run(Number(triggered), capability_status, Number(triggered), detail, slot, detail, watch_ref, revision);
       if (changed.changes !== 1) throw new Error("Market Watch revision changed");
     }
-    if (combined && !triggered) continue;
+    if ((combined || trigger.kind === "candle_reclaim") && !triggered) continue;
     const session = sessions.get(watch.session_id) ?? { triggers: 0, checks: [] };
     session.triggers += Number(triggered || terminal || retest?.interruption === true);
     session.checks.push({ ...check, record_ref });

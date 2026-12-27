@@ -3,11 +3,13 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { api_principal, is_discussion_only_input, restore_user_message } from "../adapters/http/protocol.js";
+import { candle_reclaim_trigger } from "../contracts/watch.js";
 import { watch_registration_receipt } from "../contracts/conversation.js";
 import { source_version } from "../contracts/facts.js";
 import { search_context_args, session_history_snapshot, type SessionHistoryQuery } from "../contracts/session-search.js";
 import { applicable, watch_list_stage } from "../watch/lifecycle.js";
 import { episode_history_query, get_episode_history_grants } from "./episode-history.js";
+import { get_latest_candle_reclaim_check } from "./reclaim-check.js";
 
 const default_limit = 6;
 const excerpt_length = 360;
@@ -493,7 +495,9 @@ function list_watches(db: DatabaseSync, session: string, { limit = default_limit
         WHEN w.registration_json->>'$.paused'=1 THEN 'paused' END stage,
         w.intent_json->>'$.purpose' purpose,w.intent_json->>'$.trigger.kind' trigger,
         w.intent_json->>'$.trigger.price' price,w.intent_json->>'$.trigger.interval' interval,
-        w.intent_json->>'$.trigger.expires_at_ms' expires_at_ms`}
+        w.intent_json->>'$.trigger.expires_at_ms' expires_at_ms,
+        CASE WHEN w.intent_json->>'$.trigger.kind'='candle_reclaim' THEN w.intent_json->'$.trigger' END reclaim_trigger_json,
+        CASE WHEN w.intent_json->>'$.trigger.kind'='candle_reclaim' THEN w.intent_json->>'$.condition' END reclaim_condition`}
     FROM watches w JOIN system_versions v ON v.id=w.pinned_version_id AND v.system_id=w.system_id
     ${watch_cancellation_join}
     WHERE w.session_id=:session AND (:kind IS NULL OR w.kind=:kind)
@@ -514,7 +518,14 @@ function list_watches(db: DatabaseSync, session: string, { limit = default_limit
       model: batch?.model_call_ref ?? null, cancellation_input: batch?.input_ref ?? null,
       ...(legacy ? {} : { now: Date.now() }) });
   return { ...(!legacy && { watch_page_version: 2 }),
-    watches: rows.slice(0, limit).map(({ stage, ...row }) => ({ ...row, status: stage ?? row.status })), truncated: rows.length > limit };
+    watches: rows.slice(0, limit).map(({ stage, reclaim_trigger_json, reclaim_condition, ...row }) => {
+      const listed = { ...row, status: stage ?? row.status };
+      if (typeof reclaim_trigger_json !== "string" || typeof row.watch_ref !== "string") return listed;
+      const trigger_details = candle_reclaim_trigger.parse(JSON.parse(reclaim_trigger_json));
+      const last_check = listed.status === "active" ? get_latest_candle_reclaim_check(db, row.watch_ref) : undefined;
+      return { ...listed, trigger_details, ...(reclaim_condition !== null && { condition: reclaim_condition }),
+        ...(last_check && { last_check }) };
+    }), truncated: rows.length > limit };
 }
 
 function is_discussion_reanswer(db: DatabaseSync, scope: QueryScope) {
