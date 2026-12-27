@@ -33,6 +33,7 @@ pub(super) struct Workspace {
     previous_focus: Option<FocusHandle>,
     field: Entity<TextInput>,
     run: Option<Analysis>,
+    history: Option<Uuid>,
     preview: Preview,
     request: Option<Uuid>,
     writing: bool,
@@ -57,6 +58,7 @@ impl Workspace {
             previous_focus: window.focused(cx),
             field,
             run: None,
+            history: None,
             preview: Preview::Result,
             request: None,
             writing: false,
@@ -238,6 +240,28 @@ impl Desktop {
         }
     }
 
+    fn open_analysis_version(
+        &mut self,
+        index: usize,
+        history: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(w) = &mut self.sessions[index].studies.analysis else {
+            return;
+        };
+        if w.writing || !w.loaded {
+            return;
+        }
+        w.request = None;
+        w.history = history;
+        w.run = None;
+        w.loaded = false;
+        w.feedback = None;
+        w.next = Some(Instant::now());
+        self.request_study_analysis(index, None, cx);
+        cx.notify();
+    }
+
     fn request_study_analysis(
         &mut self,
         index: usize,
@@ -255,13 +279,16 @@ impl Desktop {
             || w.writing
             || (!writing && w.request.is_some())
             || (w.delegation.is_none() && !state.items.iter().any(|s| w.matches(s)))
-            || (writing && (!w.loaded || w.notice.is_some()))
+            || (writing && (!w.loaded || w.notice.is_some() || w.history.is_some()))
         {
             return;
         }
         // A failed transport may still commit. Reuse the same id when retrying
         // the same question against the same run, until a read resolves it.
-        if let Some(Command::Start { run_ref, question }) = &mut command {
+        if let Some(Command::Start {
+            run_ref, question, ..
+        }) = &mut command
+        {
             let previous = w.run.as_ref().map(|r| r.run_ref);
             if let Some(pending) = &w.pending_start
                 && pending.previous == previous
@@ -283,7 +310,7 @@ impl Desktop {
                 .map_or_else(|| "today".into(), |(event, _)| event.to_string()),
             expected_run_ref: w.run.as_ref().map(|r| r.run_ref),
         });
-        let (task, revision) = (w.task, w.revision);
+        let (task, revision, history) = (w.task, w.revision, w.history);
         let token = Uuid::new_v4();
         w.request = Some(token);
         w.writing = writing;
@@ -294,7 +321,7 @@ impl Desktop {
             cx.notify();
         }
         let load = cx.background_spawn(async move {
-            client.request_study_analysis(session, task, revision, command, personal)
+            client.request_study_analysis(session, task, revision, command, personal, history)
         });
         cx.spawn(async move |this, cx| {
             let response = load.await;
@@ -331,7 +358,9 @@ impl Desktop {
                             w.next = Some(Instant::now() + Duration::from_millis(500));
                         }
                         w.loaded = true;
-                        if let Some(pending) = &w.pending_start {
+                        if history.is_none()
+                            && let Some(pending) = &w.pending_start
+                        {
                             let latest = run.as_ref().map(|r| r.run_ref);
                             if latest == Some(pending.run_ref) {
                                 w.pending_start = None;
@@ -521,7 +550,7 @@ impl Desktop {
                     ),
             )
             .child(div().text_color(rgb(p.muted)).child(source))
-            .child(w.field.clone());
+            .children(w.history.is_none().then(|| w.field.clone()));
         let mut actions = row().flex_wrap().gap(px(8.));
         if study.status != Status::Completed {
             actions = actions.child(study.progress());
@@ -533,12 +562,24 @@ impl Desktop {
             } else {
                 w.notice.unwrap_or("正在读取分析…")
             });
+        } else if w.history.is_some() {
+            actions =
+                actions.child("历史分析 · 只读").child(
+                    button(p, "study-analysis-latest", true)
+                        .child("回到最新分析")
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.open_analysis_version(index, None, cx)
+                        })),
+                );
         } else {
+            let expected_run_ref = w.run.as_ref().map(|r| r.run_ref);
             let field = w.field.clone();
             actions = actions.child(
                 button(p, "study-analysis-start", true)
-                    .child(if w.run.is_some() {
-                        "提交新分析（替换当前）"
+                    .child(if w.run.as_ref().is_some_and(|r| r.status.active()) {
+                        "取消当前并提交新分析"
+                    } else if w.run.is_some() {
+                        "提交新分析（保留历史）"
                     } else {
                         "开始分析"
                     })
@@ -558,6 +599,18 @@ impl Desktop {
                             window.focus(&input.focus().clone(), cx);
                             return;
                         }
+                        if let Some(w) = &mut app.sessions[index].studies.analysis
+                            && let Some(run) = &w.run
+                            && run.question == question
+                        {
+                            w.feedback = Some(if run.status.active() {
+                                "相同问题正在分析中，未重复提交"
+                            } else {
+                                "问题没有变化。如需再算一次，请点「重新运行」"
+                            });
+                            cx.notify();
+                            return;
+                        }
                         if question.encode_utf16().count() > 4096 || question.contains('\0') {
                             window.focus(&input.focus().clone(), cx);
                             if let Some(w) = &mut app.sessions[index].studies.analysis {
@@ -571,6 +624,7 @@ impl Desktop {
                             Some(Command::Start {
                                 run_ref: Uuid::new_v4(),
                                 question,
+                                expected_run_ref,
                             }),
                             cx,
                         );
@@ -612,6 +666,7 @@ impl Desktop {
                                     Some(Command::Start {
                                         run_ref: Uuid::new_v4(),
                                         question: question.clone(),
+                                        expected_run_ref,
                                     }),
                                     cx,
                                 )
@@ -619,6 +674,18 @@ impl Desktop {
                     );
                 }
             }
+        }
+        if !w.writing
+            && w.notice.is_none()
+            && let Some(id) = w.run.as_ref().and_then(|r| r.previous_run_ref)
+        {
+            actions = actions.child(
+                button(p, "study-analysis-previous", false)
+                    .child("上一次分析")
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.open_analysis_version(index, Some(id), cx)
+                    })),
+            );
         }
         body = body.child(actions);
         if let Some(feedback) = w.feedback {
@@ -631,7 +698,12 @@ impl Desktop {
                     .id("analysis-question")
                     .max_h(px(76.))
                     .overflow_y_scroll()
-                    .child(format!("{}  ·  {}", run.status.label(), run.question)),
+                    .child(format!(
+                        "{}  ·  {}  ·  {}",
+                        run.status.label(),
+                        run.run_ref,
+                        run.question
+                    )),
             );
             if let Some(error) = &run.error {
                 body = body.child(div().text_color(rgb(p.negative)).child(error.clone()));

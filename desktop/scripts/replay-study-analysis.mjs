@@ -16,7 +16,7 @@ const state = await mkdtemp(resolve('target/analysis-state-'));
 const [token, session, other] = Array.from({length:3},()=>randomUUID());
 const sessions = [{session_ref:session,name:'选区研究'}, {session_ref:other,name:'另一会话'}];
 const hour = 3600000, cutoff = 499000 * hour;
-const writes = [], reads = [], processes = [];
+const writes = [], reads = [], processes = [], history = new Map();
 let message, study, analysis = null, denied = false, hold = false, release;
 function candles(params) {
   const requested_count = Number(params.get('limit'));
@@ -63,9 +63,15 @@ const server = createServer(async (req,res)=>{
       analysis.status='cancelled';
     } else {
       assert.equal(body.action,'start');
-      assert.deepEqual(Object.keys(body).sort(),['action','question','revision','run_ref']);
+      assert.deepEqual(Object.keys(body).sort(),['action','expected_run_ref','question','revision','run_ref']);
+      assert.equal(body.expected_run_ref,analysis?.run_ref ?? null);
       assert(!writes.some(w=>w.run_ref===body.run_ref));
-      analysis = {run_ref:body.run_ref,revision:body.revision,question:body.question,status:'queued',code:null,result:null,error:null};
+      if (analysis) {
+        if (['queued','generating','running'].includes(analysis.status)) analysis.status='cancelled';
+        history.set(analysis.run_ref,analysis);
+      }
+      analysis = {run_ref:body.run_ref,previous_run_ref:body.expected_run_ref,revision:body.revision,
+        question:body.question,status:'queued',code:null,result:null,error:null};
     }
     writes.push(body);
     return send({analysis});
@@ -82,6 +88,12 @@ const server = createServer(async (req,res)=>{
   }
   if (pathname.endsWith('/analysis')) {
     assert.equal(pathname,`${path}/studies/${study.task_ref}/analysis`);
+    if (searchParams.has('run_ref')) {
+      const prior = history.get(searchParams.get('run_ref'));
+      assert.equal(prior.revision,study.revision);
+      reads.push({revision:prior.revision,status:prior.status,run_ref:prior.run_ref});
+      return denied ? send({},403) : send({analysis:prior});
+    }
     assert.equal(search,`?revision=${study.revision}`);
     reads.push({revision:study.revision,status:analysis?.status,run_ref:analysis?.run_ref});
     if (denied) return send({},403);
@@ -172,6 +184,27 @@ try {
       result:{columns:['首日方向','样本数','七天中位数'],rows:[['上涨',11,'1.24%'],['下跌',8,'-0.67%']]}};
     await until(visible('rerun'));
     await inspect('shot,05-table',button('code'),'shot,06-code',button('report'),'shot,07-report',button('result'));
+    await until(visible('cancel'),button('edit'),'commit,改看三天。',button('start'));
+    assert.equal(writes[4].question,question+extra+'改看三天。');
+    await inspect(button('start'),'wait,300');
+    assert.equal(writes.length,5);
+    analysis.status='failed';
+    analysis.error='原会话未返回匹配的最终 Python 代码块。';
+    await until(visible('rerun'));
+    await inspect('shot,07a-failure');
+    const prior = await until(visible('latest'),button('previous'));
+    assert(!['start','rerun','cancel','edit'].some(id=>visible(id)(prior)));
+    assert.equal(reads.at(-1).run_ref,writes[3].run_ref);
+    await inspect('shot,07b-history',button('code'),'shot,07c-code',button('report'),'shot,07d-source');
+    await until(visible('rerun'),button('latest'));
+    assert.equal(reads.at(-1).run_ref,writes[4].run_ref);
+    await until(visible('cancel'),button('rerun'));
+    assert.equal(writes[5].question,writes[4].question);
+    analysis.status='completed';
+    analysis.code='print(summary)';
+    analysis.result={source:{task_ref:study.task_ref,revision:study.revision},result:{rows:[{'三天样本数':19}]}};
+    await until(visible('rerun'));
+    await inspect('shot,07e-rerun');
     const snapshot = await until(s=>s.history && s.chart?.history_mark,button('back'));
     assert.deepEqual(snapshot.chart.history_mark,message.discussion.annotations[0]);
     await inspect('shot,08-original');

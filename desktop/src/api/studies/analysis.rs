@@ -15,6 +15,7 @@ pub(crate) enum Phase {
 pub(crate) struct Analysis {
     pub run_ref: Uuid,
     pub revision: u64,
+    pub previous_run_ref: Option<Uuid>,
     pub question: String,
     pub status: Phase,
     pub code: Option<String>,
@@ -32,8 +33,14 @@ struct ResponseBody {
 #[derive(Serialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub(crate) enum Command {
-    Start { run_ref: Uuid, question: String },
-    Cancel { run_ref: Uuid },
+    Start {
+        run_ref: Uuid,
+        question: String,
+        expected_run_ref: Option<Uuid>,
+    },
+    Cancel {
+        run_ref: Uuid,
+    },
 }
 
 impl ResponseBody {
@@ -71,6 +78,7 @@ impl Client {
         revision: u64,
         command: Option<Command>,
         personal: Option<PersonalSource>,
+        history: Option<Uuid>,
     ) -> Result<(Option<Study>, Option<Analysis>), Failure> {
         let path = format!("/v1/sessions/{session}/studies/{task}/analysis");
         let response = if let Some(change) = &command {
@@ -87,6 +95,9 @@ impl Client {
                 .map_err(|_| Failure::Unavailable)?
         } else {
             let mut query = format!("{path}?revision={revision}");
+            if let Some(id) = history {
+                query.push_str(&format!("&run_ref={id}"));
+            }
             if let Some(source) = &personal {
                 query.push_str(&format!(
                     "&personal_ref={}&source_ref={}",
@@ -105,7 +116,9 @@ impl Client {
         {
             return Err(Failure::Denied);
         }
-        if command.is_some() && body.analysis.is_none() {
+        if history.is_some_and(|id| body.analysis.as_ref().map(|r| r.run_ref) != Some(id))
+            || (command.is_some() && body.analysis.is_none())
+        {
             return Err(Failure::Conflict);
         }
         Ok((study, body.into_analysis(revision, command.as_ref())?))
