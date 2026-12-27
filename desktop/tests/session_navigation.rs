@@ -25,7 +25,8 @@ fn replay_session_navigation_for_tests() {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join(format!("navigation-{}", Uuid::new_v4()));
-    std::fs::create_dir(&root).unwrap();
+    // With CARGO_TARGET_DIR outside the checkout, the local evidence directory may not exist yet.
+    std::fs::create_dir_all(&root).unwrap();
     println!("Metal evidence {}", root.display());
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
