@@ -23,7 +23,8 @@ import { personal_binding } from "../contracts/personal.js";
 import { can_access_analysis_input } from "../research/tasks.js";
 
 const scope_row = z.object({ id: z.string(), kind: z.enum(["general", "session"]) });
-const reply_delivery = z.object({ status: outbox_status, attempts: z.int().nonnegative(), finished_at: z.int().nonnegative().nullable() });
+// Paired history also consults delivery receipts. Resolve the schema after both modules load.
+const reply_delivery = z.object({ status: z.lazy(() => outbox_status), attempts: z.int().nonnegative(), finished_at: z.int().nonnegative().nullable() });
 const topic_text = inbound_record_request.omit({ event: true }).extend({
   source_event_id: inbound_record_request.shape.event.shape.source_event_id,
   target: telegram_target, text: telegram_text, message_id: telegram_message_id.optional(), reply: topic_reply.optional(),
