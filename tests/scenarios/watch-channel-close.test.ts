@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { restore_user_message } from "../../src/adapters/http/protocol.js";
-import { parallel_channel } from "../../src/contracts/session-dialogue.js";
 import { writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
+import { restore_user_message } from "../../src/adapters/http/protocol.js";
+import { parallel_channel } from "../../src/contracts/session-dialogue.js";
+import { build_market_watch_close_label } from "../../src/watch/close-display.js";
 import { parse_role_config } from "../../src/bootstrap/config.js";
 import { start_core } from "../../src/bootstrap/core.js";
 import { channel_close_trigger, market_watch_source } from "../../src/contracts/watch.js";
@@ -138,7 +139,9 @@ test("Core binds submitted channel, checks once per close and retains terminal e
   const path = `/v1/sessions/${session}`;
   const proposal = await post_for_tests(path, { kind: "system_version", content: { trading_logic: "Observe candle levels",
     entry_exit_conditions: "Discuss clearly defined prices", position_management: "Observation only" } });
-  assert.equal((await post_for_tests(path, z.looseObject({}).parse(proposal.approve))).state, "confirmed");
+  const approval = await post_for_tests(path, z.looseObject({}).parse(proposal.approve));
+  assert.equal(approval.state, "confirmed");
+  const version = z.uuid().parse(approval.version_ref);
   // The Agent runs in a separate process. Its queue uses Date.now() to claim eligible events.
   const clock = f.db + ".clock";
   function advance_for_tests(at: number) {
@@ -201,14 +204,26 @@ test("Core binds submitted channel, checks once per close and retains terminal e
   assert.match(JSON.stringify(first.body.messages), /parallel_channel/);
   const draft = (fields: object) => ({ kind: "create", draft: { kind: "observation", purpose: "首次满足时提醒",
     trigger: { ...trigger, ...fields } } });
+  assert.equal(db.prepare("SELECT count(*) n FROM watches").get()?.n, 0);
   first.send([tool("upper", "register_watch", draft({})), tool("retry", "register_watch", draft({})),
-    tool("lower", "register_watch", draft({ rail: "lower", direction: "down" }))]);
+    tool("lower", "register_watch", draft({ rail: "lower", direction: "down" })),
+    tool("wrong-cutoff", "register_watch", draft({ as_of_ms: trigger.as_of_ms - 1 })),
+    tool("wrong-index", "register_watch", draft({ annotation_index: 1 })),
+    tool("wrong-market", "register_watch", draft({ instrument: "ETH" })),
+    tool("wrong-source", "register_watch", draft({ event_ref: randomUUID() }))]);
   const saved = await llm.next(1);
+  for (const id of ["wrong-cutoff", "wrong-index", "wrong-market", "wrong-source"]) {
+    const block = saved.body.messages.flatMap(({ content }) => Array.isArray(content) ? content : [])
+      .map(content => step_block.safeParse(content).data).find(result => result?.tool_use_id === id);
+    assert.equal(block?.is_error, true, id);
+    assert.match(block.content, /invalid_reference/);
+  }
   const upper = z.uuid().parse(get_tool_result_for_tests(saved, "upper").watch_ref);
   assert.equal(get_tool_result_for_tests(saved, "retry").watch_ref, upper);
   const lower = z.uuid().parse(get_tool_result_for_tests(saved, "lower").watch_ref);
   saved.send([{ type: "text", text: "已提交观察。" }], "end_turn");
   await wait_for_for_tests(() => processed(event_ref) && [upper, lower].every(ref => state(ref)?.status === "active"));
+  assert.deepEqual(db.prepare("SELECT pinned_version_id FROM watches").all().map(row => row.pinned_version_id), [version, version]);
   advance_for_tests(now + 11_000);
   await wait_for_for_tests(() => checks(lower).length === 1);
   assert.deepEqual(checks(upper).map(c => c.disposition), ["no_crossing"]);
@@ -224,6 +239,9 @@ test("Core binds submitted channel, checks once per close and retains terminal e
   assert.equal(active.event.checks.length, 1);
   assert.partialDeepStrictEqual(active.event.checks[0], { watch_ref: upper, trigger, channel: mark,
     disposition: "triggered", projected_price: expected, close: hit_price, close_time_ms: now + 2 * duration });
+  const raw = db.prepare("SELECT payload_json FROM inbox_events WHERE id=?").get(active.input_ref);
+  assert.equal(build_market_watch_close_label(JSON.parse(z.string().parse(raw?.payload_json))),
+    `Core 已验通道收盘（UTC）${new Date(now + 2 * duration).toISOString()} · BTC ${interval} · 通道 #1 · 首次收盘高于上沿（仅线段内） · 收 ${hit_price} · 沿价 ${expected}`);
   review.send([{ type: "text", text: "收盘高于上沿。" }], "end_turn");
   await wait_for_for_tests(() => processed(active.input_ref));
   await restart_for_tests(now + (native ? 2 : 3) * duration + 11_000);
@@ -245,5 +263,15 @@ test("Core binds submitted channel, checks once per close and retains terminal e
     assert.deepEqual(history_chart.history_mark, mark);
     assert.equal(history_chart.as_of_ms, trigger.as_of_ms);
   }
-  assert.partialDeepStrictEqual(history.watches.find(w => w.watch_ref === upper), { origin: { event_ref } });
+  assert.partialDeepStrictEqual(history.watches.find(w => w.watch_ref === upper), { origin: { event_ref }, trigger_details: trigger });
+  const listing = await post_for_tests(`/v1/messages?scope=session:${session}`, { text: "上沿观察的来源和结果是什么？" }, 201);
+  (await llm.next(3)).send([tool("list", "list_watches", {})]);
+  const listed = await llm.next(4);
+  const result = get_tool_result_for_tests(listed, "list");
+  const watches = z.array(z.looseObject({})).parse(result.watches ?? JSON.parse(z.string().parse(result.context_json)).watches);
+  const row = watches.find(w => w.watch_ref === upper);
+  assert.partialDeepStrictEqual(row, { trigger_details: trigger, channel: mark, status: "completed", version_ref: version });
+  assert.ok(z.string().parse(row?.detail).includes("沿价 " + expected));
+  listed.send([{ type: "text", text: "已核对上沿收盘。" }], "end_turn");
+  await wait_for_for_tests(() => processed(z.uuid().parse(listing.event_ref)));
 });
