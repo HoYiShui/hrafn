@@ -247,6 +247,7 @@ fn render_web_receipt(p: &'static Palette, call: Uuid, receipt: &WebSourceReceip
 fn render_observation(p: &'static Palette, observation: &WebObservation) -> Div {
     let publisher = match observation.source.as_str() {
         "ecb" => "欧洲央行 ECB",
+        "boc" => "加拿大央行 Bank of Canada",
         "fed" => "美联储 Federal Reserve",
         "kraken" => "Kraken",
         name => name,
@@ -280,8 +281,10 @@ fn render_web_item(p: &'static Palette, call: Uuid, i: usize, item: &WebItem) ->
                 .iter()
                 .filter_map(|claim| {
                     let origin = match claim.field.as_str() {
-                        "fed_rss_pub_date" | "ecb_rss_pub_date" => "Feed",
-                        "fed_release_header" | "ecb_page_publication_date" => "原文",
+                        "fed_rss_pub_date" | "ecb_rss_pub_date" | "boc_rss_dc_date" => "Feed",
+                        "fed_release_header"
+                        | "ecb_page_publication_date"
+                        | "boc_page_publication_date" => "原文",
                         "kraken_incident_created_at" => "事件记录",
                         _ => "来源记录",
                     };
