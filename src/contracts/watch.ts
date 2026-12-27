@@ -24,10 +24,13 @@ export const market_watch_reply = "watch-reply:";
 export const watch_instrument = z.enum(["BTC", "ETH", "SOL"]);
 export const positive_price = decimal.refine(price => !price.startsWith("-") && /[1-9]/.test(price));
 export const candle_close_trigger = z.strictObject({ kind: z.literal("candle_close"), instrument: watch_instrument, interval: candle_interval });
-export const price_cross_trigger = z.strictObject({ kind: z.literal("price_cross"), instrument: watch_instrument,
+const price_cross_fields = z.strictObject({ kind: z.literal("price_cross"), instrument: watch_instrument,
   price: z.string().regex(/^\d{1,64}(?:\.\d{1,64})?$/).pipe(positive_price),
   direction: z.enum(["up", "down"]), cooldown_ms: z.int().nonnegative().max(604_800_000) });
-export const candle_reclaim_trigger = price_cross_trigger.extend({ kind: z.literal("candle_reclaim"),
+const submitted_line = z.strictObject({ event_ref: z.uuid(), annotation_index: z.int().nonnegative() });
+export const price_cross_trigger = price_cross_fields.extend({ line: submitted_line.optional(), once: z.literal(true).optional() });
+export type PriceCross = z.infer<typeof price_cross_trigger>;
+export const candle_reclaim_trigger = price_cross_fields.extend({ kind: z.literal("candle_reclaim"),
   instrument: z.enum(["BTC", "ETH"]), interval: candle_interval });
 export type CandleReclaim = z.infer<typeof candle_reclaim_trigger>;
 export const market_watch_trigger = z.discriminatedUnion("kind", [candle_close_trigger, price_cross_trigger, candle_reclaim_trigger]);

@@ -13,6 +13,7 @@ import { get_channel_source, format_channel_condition } from "./channel-close.js
 import { is_retest_line_valid } from "./chart-retest.js";
 import { format_close_conditions } from "./combined-close.js";
 import { format_streak_condition } from "./close-streak.js";
+import { is_price_cross_line_valid } from "./submitted-line.js";
 import { timer_target_is_deferred } from "./timer.js";
 
 const current_version = `EXISTS (SELECT 1 FROM trading_sessions s
@@ -69,7 +70,8 @@ const applicable_market_watch_check = `EXISTS (
   WHERE c.id=e.scope_id AND w.id=json_extract(check_entry.value,'$.watch_ref')
     AND w.pinned_version_id=json_extract(check_entry.value,'$.system_version_ref')
     AND w.kind='observation' AND (w.status='active' OR (w.status='completed'
-      AND w.intent_json->>'$.trigger.kind' IN ('chart_retest','channel_close')
+      AND (w.intent_json->>'$.trigger.kind' IN ('chart_retest','channel_close')
+        OR (w.intent_json->>'$.trigger.kind'='price_cross' AND w.intent_json->>'$.trigger.once'=1))
       AND w.registration_json->>'$.terminal_record_ref'=check_entry.value->>'$.record_ref'))
     AND CASE WHEN w.registration_json->>'$.control_revision' IS NOT NULL AND check_entry.value->>'$.watch_revision' IS NOT NULL
       THEN check_entry.value->>'$.watch_revision'>=w.registration_json->>'$.control_revision'
@@ -94,6 +96,7 @@ const invalid = () => refuse_session_command("invalid_watch", "请核对本会�
 function is_valid_draft(db: DatabaseSync, input: SessionInput, draft: ObservationDraft) {
   if (draft.trigger.kind === "channel_close" && (draft.scope.kind !== "session"
     || !get_channel_source(db, input, draft.trigger))) return false;
+  if (draft.trigger.kind === "price_cross" && !is_price_cross_line_valid(db, input, draft.trigger)) return false;
   if (draft.trigger.kind === "chart_retest" && (!is_retest_line_valid(db, input.session_ref, draft.trigger)
     || (draft.trigger.expires_at_ms !== undefined && draft.trigger.expires_at_ms <= input.now))) return false;
   if (draft.basis?.some(source => !db.prepare(`SELECT 1 FROM context_records r WHERE r.session_id=? AND r.id=?

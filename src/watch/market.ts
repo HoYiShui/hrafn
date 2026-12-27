@@ -212,6 +212,7 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
     const triggered = check.disposition === "triggered";
     const terminal = channel && trigger.kind === "channel_close"
       ? triggered || query.as_of_ms + candle_interval_ms[trigger.interval] > channel.end_ms
+      : trigger.kind === "price_cross" ? trigger.once === true && triggered
       : !!retest && (triggered || retest.stage === "invalidated");
     const current = check.sample.status === "current";
     db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,source_revision,revision,content_json,

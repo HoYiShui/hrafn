@@ -1,6 +1,6 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
-import { candle_close_streak_trigger, candle_reclaim_trigger, channel_close_trigger, chart_retest_trigger } from "../contracts/watch.js";
+import { candle_close_streak_trigger, candle_reclaim_trigger, channel_close_trigger, chart_retest_trigger, price_cross_trigger } from "../contracts/watch.js";
 import { close_streak_evidence, format_streak_condition } from "../watch/close-streak.js";
 import { format_reclaim_condition, get_candle_reclaim_check } from "../watch/candle-reclaim.js";
 import { get_latest_candle_reclaim_check } from "./reclaim-check.js";
@@ -43,13 +43,16 @@ function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: stri
     const sources = z.array(source_version).safeParse(JSON.parse(watch.basis));
     if (!sources.success || !sources.data.every(ref => get_readable_record(db, session_ref, ref, input_ref))) return;
   }
-  const trigger = typeof watch.trigger_json === "string" && chart_retest_trigger.safeParse(JSON.parse(watch.trigger_json)).data;
-  const rail = typeof watch.trigger_json === "string" && channel_close_trigger.safeParse(JSON.parse(watch.trigger_json)).data;
-  const source_ref = rail ? rail.event_ref : trigger && trigger.line?.event_ref;
+  const saved_trigger: unknown = typeof watch.trigger_json === "string" ? JSON.parse(watch.trigger_json) : undefined;
+  const trigger = chart_retest_trigger.safeParse(saved_trigger).data;
+  const crossing = price_cross_trigger.safeParse(saved_trigger).data;
+  const rail = channel_close_trigger.safeParse(saved_trigger).data;
+  const submitted_line = trigger?.line ?? crossing?.line;
+  const source_ref = rail?.event_ref ?? submitted_line?.event_ref;
   const line_origin = source_ref ? get_client_dialogue_source(db, session_ref, source_ref) : origin;
   if (rail && !line_origin) return;
-  const chart_line = line_origin && (!trigger || trigger.line) ? get_watch_chart_line(line_origin.input_text, watch.trigger_json) : undefined;
-  if (trigger && trigger.line && !chart_line) return;
+  const chart_line = line_origin && (!trigger || submitted_line) ? get_watch_chart_line(line_origin.input_text, watch.trigger_json) : undefined;
+  if (submitted_line && !chart_line) return;
   const expired = rail ? !watch.terminal && (watch.reason === "expired" || (watch.status === "interrupted"
     && typeof watch.last_close_ms === "number" && watch.last_close_ms <= Date.now()))
     : trigger && !watch.terminal && (watch.status === "completed" && watch.reason === "expired"

@@ -63,15 +63,17 @@ export function list_watch_chart_evidence(db: DatabaseSync, input: WatchChartInp
       AND r.source=e.source AND r.account_id IS NULL AND r.revision=1
       AND r.source_revision=CAST(entry.value->>'$.query.as_of_ms' AS TEXT)
     JOIN watches w ON w.id=entry.value->>'$.watch_ref' AND w.session_id=s.id AND w.kind='observation'
-      AND (w.status='active' OR (w.status='completed' AND w.intent_json->>'$.trigger.kind'='chart_retest'
-        AND w.registration_json->>'terminal_record_ref'=r.id AND w.registration_json->>'outcome'='retested'))
+      AND (w.status='active' OR (w.status='completed' AND w.registration_json->>'terminal_record_ref'=r.id AND (
+        (w.intent_json->>'$.trigger.kind'='chart_retest' AND w.registration_json->>'outcome'='retested')
+        OR (w.intent_json->>'$.trigger.kind'='price_cross' AND w.intent_json->>'$.trigger.once'=1
+          AND w.registration_json->>'outcome'='triggered'))))
       AND w.id=r.scope_json->>'$.watch_ref' AND w.pinned_version_id=r.scope_json->>'$.system_version_ref'
       AND w.pinned_version_id=entry.value->>'$.system_version_ref'
       AND w.intent_json->'$.scope'=w.scope_json AND w.intent_json->>'$.system_version_ref'=w.pinned_version_id
     LEFT JOIN inbox_events origin ON origin.scope_id=e.scope_id AND origin.seq<e.seq AND origin.kind='user_message'
       AND origin.source='http' AND origin.principal_json=? AND json_type(origin.payload_json,'$.text')='text'
       AND origin.id=CASE w.intent_json->>'$.trigger.kind'
-        WHEN 'price_cross' THEN w.registration_json->>'$.input_ref'
+        WHEN 'price_cross' THEN coalesce(w.intent_json->>'$.trigger.line.event_ref',w.registration_json->>'$.input_ref')
         WHEN 'chart_retest' THEN w.intent_json->>'$.trigger.line.event_ref' END
     WHERE e.id=? AND e.scope_id=? AND e.kind='watch' AND e.source=? AND e.principal_json IS NULL
       AND e.payload_json->>'$.kind'='market_observation' AND e.payload_json->'$.target'=s.route_json
