@@ -19,8 +19,10 @@ function get_month_start(end: number, months: number) {
 }
 
 export function get_entry_window(text: string, through_ms: number) {
-  if (!/收盘|收线/.test(text) || !/进场|入场|开仓|提前|履行|遵守/.test(text)
-    || !/最近|过去|近\d|多少|几次|几笔|统计|复盘|以前|历史|有没有|是否曾|遵守|履行|总是|经常/.test(text)) return;
+  const execution = /成交|进场|开仓|入场|执行/.test(text)
+    && /偏差|滑点|偏离|事前|原计划|批准时间|成交差额|计划.{0,12}(差|比较|对比|一致)|对比.{0,12}计划/.test(text);
+  if (!execution && (!/收盘|收线/.test(text) || !/进场|入场|开仓|提前|履行|遵守/.test(text)
+    || !/最近|过去|近\d|多少|几次|几笔|统计|复盘|以前|历史|有没有|是否曾|遵守|履行|总是|经常/.test(text))) return;
   const duration = /(?:最近|过去|近)\s*([一二两三四五六七八九十]|\d+)\s*个?(月|周|天|日|年)/.exec(text);
   if (!duration) return { from_ms: get_month_start(through_ms, 3), through_ms };
   const n = Number(duration[1]) || "零一二三四五六七八九十".indexOf(duration[1]!.replace("两", "二"));
@@ -72,6 +74,7 @@ function get_evidence({ kind, at_ms, known_at_ms, text, refs, revision }: Entry)
 function list_session_entries(db: DatabaseSync, review: Review, from_ms: number, through_ms: number) {
   const { session_ref, timeline } = review;
   const cases: Case[] = [];
+  const comparisons: EntryReview["comparisons"] = [];
   const url = `/v1/sessions/${session_ref}/review?as_of_ms=${through_ms}`;
   const used = new Set<Entry>();
   const decisions = timeline.filter(e => e.kind === "decision" && e.action === "approve" && e.outcome === "accepted");
@@ -80,7 +83,7 @@ function list_session_entries(db: DatabaseSync, review: Review, from_ms: number,
   const inputs = timeline.filter(e => e.kind === "discussion" && e.role === "user" && e.refs.event_ref && readable.get(e.refs.event_ref));
   const proposals = timeline.filter(e => e.kind === "proposal" && decisions.some(d => d.refs.item_ref === e.refs.item_ref
     && d.refs.view_ref === e.refs.view_ref));
-  const increasing = z.object({ position_effect: z.literal("increase"), market: z.string(), side: z.string(), account_impact: z.string() });
+  const increasing = z.object({ system_version_ref: z.uuid(), position_effect: z.literal("increase"), market: z.string(), side: z.string(), account_impact: z.string() });
   const sources = new Map<Entry, string>();
   for (const input of inputs) sources.set(input, input.text);
   for (const p of proposals) {
@@ -100,23 +103,27 @@ function list_session_entries(db: DatabaseSync, review: Review, from_ms: number,
     const { episode_ref, started_at_ms: start, pinned_version_ref, attribution_record_ref } = episode;
     const fill = timeline.find(e => e.kind === "fill" && e.episode_ref === episode_ref && e.at_ms === start
       && e.refs.attribution_record_ref === attribution_record_ref);
-    const order = fill && proposals.find(p => p.episode_ref === episode_ref && p.refs.item_ref === fill.refs.item_ref
-      && p.refs.view_ref === fill.refs.view_ref && decisions.some(d => d.refs.decision_ref === fill.refs.decision_ref
-        && d.refs.item_ref === p.refs.item_ref && d.refs.view_ref === p.refs.view_ref && d.at_ms <= start));
+    const decision = fill && decisions.find(d => d.refs.decision_ref === fill.refs.decision_ref
+      && d.refs.item_ref === fill.refs.item_ref && d.refs.view_ref === fill.refs.view_ref && d.at_ms <= start);
+    const order = decision && proposals.find(p => p.episode_ref === episode_ref && p.refs.item_ref === decision.refs.item_ref
+      && p.refs.view_ref === decision.refs.view_ref && p.at_ms <= decision.at_ms);
+    const version = timeline.find(e => e.kind === "system_version" && e.refs.version_ref === pinned_version_ref
+      && e.known_at_ms <= (decision?.at_ms ?? start) && decisions.some(d => d.refs.item_ref === e.refs.item_ref
+        && d.refs.view_ref === e.refs.view_ref && d.refs.decision_ref === e.refs.decision_ref && d.at_ms <= e.at_ms));
     const plan = increasing.safeParse(order?.plan).data;
     const related = claims.filter(({ entry }) => {
-      if (entry.kind === "system_version") return entry.refs.version_ref === pinned_version_ref;
+      if (entry.kind === "system_version") return entry === version;
       if (!order || !plan || entry.episode_ref !== episode_ref) return false;
       return entry === order || (entry.role === "user" && entry.refs.event_ref === order.refs.event_ref);
     });
     for (const { entry } of related) used.add(entry);
-    if (start < from_ms || !related.some(c => !c.negative)) continue;
+    if (start < from_ms) continue;
     const deadlines = new Set(related.flatMap(c => c.deadline === null ? [] : [c.deadline]));
     const close_at_ms = deadlines.size === 1 ? [...deadlines][0]! : null;
     const row: Case = { session_ref, episode_ref, review_url: `${url}&episode_ref=${episode_ref}`,
       status: "insufficient", reason: "missing_entry_fill", close_at_ms,
       commitments: [...new Set(related.map(c => c.entry))].map(get_evidence), fill: fill ? get_evidence(fill) : null };
-    cases.push(row);
+    if (related.some(c => !c.negative)) cases.push(row);
     if (!fill) continue;
     // A manual assignment to an existing episode says nothing about entry.
     // Require the exact fill selected as its start, not a citation or an order.
@@ -131,23 +138,65 @@ function list_session_entries(db: DatabaseSync, review: Review, from_ms: number,
         AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)`)
       .get(attribution_record_ref, session_ref, episode_ref, fill.refs.record_ref!, Number(fill.revision),
         fill.refs.fill_ref!, fill.refs.fill_ref!, start, pinned_version_ref);
-    const approved = plan && fill.attribution_source === "submission" && db.prepare(`SELECT 1 FROM context_records r
+    const approved = version && decision && order && plan?.system_version_ref === pinned_version_ref && fill.attribution_source === "submission" && db.prepare(`SELECT 1 FROM context_records r
       JOIN orders o ON o.id=r.content_json->>'$.order_ref' AND o.origin_session_id=r.session_id AND o.episode_id=?
       WHERE r.id=? AND r.source='episode:participation' AND r.session_id=? AND r.scope_json->>'$.episode_ref'=?
         AND r.content_json->>'$.fill_ref'=? AND r.content_json->>'$.order_ref'=? AND r.content_json->>'$.item_ref'=?
-        AND r.content_json->>'$.pinned_version_ref'=? AND r.content_json->>'$.position_effect'='increase'`)
+        AND r.content_json->>'$.pinned_version_ref'=? AND r.content_json->>'$.position_effect'='increase'
+        AND r.content_json->>'$.decision_ref'=? AND r.content_json->>'$.attempt_ref'=o.attempt_id`)
       .get(episode_ref, attribution_record_ref, session_ref, episode_ref, fill.refs.fill_ref!, fill.refs.order_ref!,
-        fill.refs.item_ref!, pinned_version_ref);
+        fill.refs.item_ref!, pinned_version_ref, decision.refs.decision_ref!);
     if ((!manual && !approved) || (order && !plan)) {
       row.reason = "unverified_entry";
       row.fill = null;
       continue;
     }
-    if (fill.mode === "simulated" || order?.mode === "simulated") {
-      row.status = "simulated"; row.reason = "simulation"; continue;
+    const simulated = fill.mode === "simulated" || order?.mode === "simulated";
+    const matches = approved && plan.market === fill.market && plan.side === fill.side;
+    const approval = matches ? decision : undefined;
+    const cutoff = approval?.at_ms ?? version?.at_ms;
+    const prior = timeline.filter(e => {
+      if (cutoff === undefined || e.known_at_ms > cutoff) return false;
+      if (e === version || e === approval || (matches && e === order)) return true;
+      if (e.kind === "decision" && e.refs.decision_ref === version?.refs.decision_ref && e.refs.item_ref === version?.refs.item_ref) return true;
+      if (e.kind === "discussion") return matches && inputs.includes(e) && e.refs.event_ref === order.refs.event_ref;
+      return e.kind === "basis" && (e.refs.version_ref === pinned_version_ref || (version && e.refs.item_ref === version.refs.item_ref)
+        || (matches && e.refs.item_ref === order.refs.item_ref));
+    });
+    const executions = matches ? timeline.filter(e => e.kind === "fill" && e.episode_ref === episode_ref
+      && e.refs.order_ref === fill.refs.order_ref && e.refs.decision_ref === fill.refs.decision_ref
+      && e.refs.item_ref === fill.refs.item_ref && e.refs.view_ref === fill.refs.view_ref
+      && e.market === plan.market && e.side === plan.side && e.attribution_source === "submission") : [fill];
+    const unknown = ["slippage"];
+    if (!version) unknown.push("system_version");
+    if (!approval) unknown.push("order_decision");
+    if (!prior.some(e => e.kind === "discussion")) unknown.push("original_input");
+    if (!prior.some(e => e.kind === "basis")) unknown.push("basis");
+    if (!matches || !fill.limit_price) unknown.push("limit_price");
+    if (!matches || !fill.planned_quantity) unknown.push("planned_quantity");
+    const comparison: EntryReview["comparisons"][number] = {
+      session_ref, episode_ref, pinned_version_ref, review_url: row.review_url, unknown,
+      mode: simulated ? "simulated" : fill.mode === "mainnet" ? "mainnet" : "unknown",
+      decision_at_ms: approval?.at_ms ?? null, decision_to_fill_ms: approval ? start - approval.at_ms : null,
+      close_at_ms: null, decision_minus_close_ms: null, fill_minus_close_ms: null,
+      timeline: prior.map(e => ({ ...get_evidence(e),
+        original: e.kind === "discussion" ? e.text : typeof e.original === "string" ? e.original : null,
+        relation: typeof e.relation === "string" ? e.relation : null,
+        verification: typeof e.verification === "string" ? e.verification : null })),
+      executions: executions.map(e => {
+        const amount = (value: unknown) => matches && typeof value === "string" ? value : null;
+        return { ...get_evidence(e), price: String(e.price), quantity: String(e.quantity),
+          limit_price: amount(e.limit_price), adverse_limit_delta: amount(e.adverse_limit_delta),
+          planned_quantity: amount(e.planned_quantity), visible_quantity: amount(e.visible_quantity), quantity_delta: amount(e.quantity_delta) };
+      }),
+    };
+    comparisons.push(comparison);
+    if (simulated) {
+      row.status = "simulated"; row.reason = "simulation";
+    } else if (fill.mode !== "mainnet") { row.reason = "unknown_source"; continue; }
+    if (related.some(c => c.entry.at_ms >= start || c.entry.known_at_ms > (approval?.at_ms ?? start))) {
+      row.reason = "late_plan"; continue;
     }
-    if (fill.mode !== "mainnet") { row.reason = "unknown_source"; continue; }
-    if (related.some(c => c.entry.at_ms >= start)) { row.reason = "late_plan"; continue; }
     const symbols = related.flatMap(c => c.line.match(/\b[A-Z]{2,10}\b/g) ?? []).filter(s => s !== "UTC");
     if (symbols.some(s => s !== fill.market)) { row.reason = "ambiguous_market"; continue; }
     if (deadlines.size > 1 || related.some(c => c.negative) || (plan && (plan.market !== fill.market || plan.side !== fill.side))
@@ -155,6 +204,10 @@ function list_session_entries(db: DatabaseSync, review: Review, from_ms: number,
       row.status = "conflict"; row.reason = "inconsistent_evidence"; continue;
     }
     if (close_at_ms === null) { row.reason = "unknown_close"; continue; }
+    comparison.close_at_ms = close_at_ms;
+    comparison.fill_minus_close_ms = start - close_at_ms;
+    if (approval) comparison.decision_minus_close_ms = approval.at_ms - close_at_ms;
+    if (simulated) continue;
     row.status = start < close_at_ms ? "early" : "fulfilled";
     row.reason = `${manual ? "user_selected_start" : "approved_increase"}_${row.status === "early" ? "before_close" : "at_or_after_close"}`;
   }
@@ -165,24 +218,28 @@ function list_session_entries(db: DatabaseSync, review: Review, from_ms: number,
     cases.push({ session_ref, episode_ref: null, review_url: url, status: "insufficient", reason: "unlinked_commitment",
       commitments: [get_evidence(entry)], close_at_ms: deadline, fill: null });
   }
-  return cases;
+  return { cases, comparisons };
 }
 
 export function get_entry_review(db: DatabaseSync, { through_ms = Date.now(), from_ms = get_month_start(through_ms, 3) }:
   z.infer<typeof entry_window>, personal = false): EntryReview {
   const counts = { early: 0, fulfilled: 0, insufficient: 0, simulated: 0, conflict: 0 };
   const cases: Case[] = [];
+  const comparisons: EntryReview["comparisons"] = [];
   const sessions = db.prepare(`SELECT s.id ${operator_sessions} AND s.status='active' AND t.status<>'archived'
     AND s.created_at<=:end ORDER BY s.id`).all({ principal: client_principal, end: through_ms });
   for (const row of sessions) {
     const review = get_decision_review.run(db, { session_ref: row.id, as_of_ms: through_ms });
     if (!review) continue;
-    for (const item of list_session_entries(db, review, from_ms, through_ms)) {
+    const entries = list_session_entries(db, review, from_ms, through_ms);
+    comparisons.push(...entries.comparisons);
+    for (const item of entries.cases) {
       counts[item.status]++;
       if (!personal || counts[item.status] <= 2) cases.push(item);
     }
   }
-  return { from_ms, through_ms, counts, evaluated: counts.early + counts.fulfilled, cases,
+  comparisons.sort((a, b) => b.executions[0]!.at_ms - a.executions[0]!.at_ms);
+  return { from_ms, through_ms, counts, comparisons, evaluated: counts.early + counts.fulfilled, cases,
     more: cases.length < Object.values(counts).reduce((a, b) => a + b, 0) };
 }
 

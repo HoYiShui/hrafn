@@ -1,4 +1,12 @@
-# 等收盘确认后进场的复盘
+# 入场计划与成交复盘
+
+在 Personal 问「最近成交与事前计划有什么偏差？」可以跨会话读取 `entry_review.comparisons`。同一个本地接口也返回这些记录。每个已核对起始成交的轮次对应一条记录，即使原计划未要求等收盘。收盘承诺的 `cases` 和分母单独统计。
+
+- `timeline` 按可知时间排列。按轮次固定的 `pinned_version_ref` 核对确认版，按批准的提案视图、条目和决定定位入场订单。只有批准时已知的直接来源输入、订单或版本关联证据进入事前截面。`original` 保留可读原话，`relation` 和 `verification` 保留支持、反证与核实状态。提案文字本身不能当作用户原话。通过 `review_url` 和 `refs` 可回查原会话中截至查询时可见的记录，包括事后补录。
+- `decision_at_ms` 是批准订单的时刻。`decision_minus_close_ms`、`fill_minus_close_ms` 分别用批准和首笔成交时刻减去可核对的收盘时刻，负值表示提前。`decision_to_fill_ms` 是两者间隔。手工指定起点只能回看当时已确认的系统版本及其确认时已知的依据，无法推断下单决定时刻。缺证项见 `unknown`。
+- `executions` 按可知顺序列出同一入场订单在本轮的可见成交。绝对基础数量的 `quantity_delta` 是可见累计减计划量，部分成交的负差额不证明最终少成交。限价买入的 `adverse_limit_delta` 为成交价减限价，卖出反向，正值表示不利。市价单无此基准。缺少独立的同期执行报价时，滑点未知。时间差和限价差都不能证明用户动机或滑点。
+
+## 收盘承诺
 
 本人在 Desktop Personal 可以直接问「最近三个月说等收盘确认的交易有多少实际提前进场」。在已认证的本地 HTTP 客户端中，`GET /v1/personal/entry-review` 返回全部可见样本。`from_ms` 和 `through_ms` 是包含两端的 Unix 毫秒时间。默认截止当前，向前推三个 UTC 自然月，月末按目标月最后一天截断。例如 `GET /v1/personal/entry-review?from_ms=1704067200000&through_ms=1711929599999` 查询 2024 年第一季度当时已知的证据，读取权限仍按当前状态检查。
 
@@ -12,7 +20,12 @@
 ## 隔离回放
 
 ```sh
-mise exec -- node --import tsx --test tests/scenarios/entry-review.test.ts tests/scenarios/personal-memory.test.ts
+mise exec -- pnpm typecheck
+mise exec -- node --import tsx --test \
+  --test-name-pattern='Personal entry review|decision review|private entry|adverse limit|calendar months|Private trader memory' \
+  tests/scenarios/{episodes,entry-review,personal-memory}.test.ts
 ```
 
-定向回放共 3 项通过。测试用临时库，通过 HTTP 建立会话、确认计划和绑定，离线插入合成观察与归属事实。跨会话样本中可判定 2 轮，提前 1 轮，收盘时履行 1 轮。另有模拟 1、冲突 1、证据不足 4，分别缺成交、错归属、缺时刻和未关联原话。升级后直接进场的下一轮没有借用上一轮承诺。查询前后输入、上下文记录和成交行数相同，订单尝试数为零。撤销读取授权后旧快照失效。Personal 场景用本地模型替身核实已确认安排进入请求，未关联的安排在可判定数中贡献零笔。以上均为合成样本。
+定向回放共 6 项通过。Core、reconciler 与本地模拟器走完批准、拆单成交和归属，模拟数量 0.2 拆成两笔 0.1，可见差额依次为 -0.1 和 0。另一起模拟入场在批准前记录反证，批准后、成交前补录同一事件时间的解释。Personal 的本地模型替身收到原反证和成交引用，补录只出现在回查页。模拟器执行市价单，限价差的方向和精度用独立十进制样例验证。
+
+手工归属场景使用临时库，通过 HTTP 建立会话、确认计划和绑定，离线插入合成观察与归属事实。跨会话样本中可判定 2 轮，提前 1 轮，收盘时履行 1 轮。另有模拟 1、冲突 1、证据不足 4，分别缺成交、错归属、缺时刻和未关联原话。升级后直接进场的下一轮没有借用上一轮承诺。查询前后输入、上下文记录和成交行数相同，订单尝试数为零。撤销读取授权后旧快照失效。Personal 场景用本地模型替身核实已确认安排进入请求，未关联的安排在可判定数中贡献零笔。以上均为合成样本。

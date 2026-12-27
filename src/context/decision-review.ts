@@ -37,7 +37,7 @@ function list_review_episodes({ db, session, grants, cutoff }: Review) {
 
 function list_review_versions({ db, session, cutoff, timeline }: Review, pinned: Set<string>) {
   const versions = new Map<string, { revision: number; content: z.infer<typeof system_content> }>();
-  for (const row of db.prepare(`SELECT v.id,v.revision,v.definition_json,v.created_at,i.id item_ref
+  for (const row of db.prepare(`SELECT v.id,v.revision,v.definition_json,v.created_at,i.id item_ref,i.approval_decision_id,i.approved_view_id
     FROM system_versions v JOIN trading_sessions s ON s.system_id=v.system_id
     LEFT JOIN proposal_items i ON i.id=v.approval_item_id AND i.session_id=s.id
     WHERE s.id=? AND v.created_at<=? ORDER BY v.revision`).all(session, cutoff)) {
@@ -49,6 +49,10 @@ function list_review_versions({ db, session, cutoff, timeline }: Review, pinned:
     versions.set(version_ref, version);
     const refs: Record<string, string> = { version_ref };
     if (row.item_ref) refs.item_ref = String(row.item_ref);
+    if (row.approval_decision_id && row.approved_view_id) {
+      refs.decision_ref = String(row.approval_decision_id);
+      refs.view_ref = String(row.approved_view_id);
+    }
     timeline.push({ kind: "system_version", episode_ref: null, refs, at_ms: Number(row.created_at),
       known_at_ms: Number(row.created_at), text: Object.values(content).join("\n"), ...version });
   }
@@ -83,6 +87,8 @@ function list_review_records({ db, session, cutoff, timeline }: Review, episodes
     r.content_json->>'$.content.event_time.at_ms' event_at,r.content_json->>'$.content.published_time.at_ms' published_at,
     r.content_json->>'$.content.acquired_time.at_ms' acquired_at,r.content_json->>'$.content.verification.kind' verification,
     CASE WHEN r.kind='receipt' THEN r.content_json->>'$.text' ELSE r.content_json->>'$.content.claim' END text,
+    CASE WHEN r.source='user' AND e.source='http' AND e.principal_json=?3 AND e.processing_json->>'kind' IS NOT 'withdrawn_text'
+      AND json_type(r.content_json,'$.original')='text' THEN r.content_json->>'$.original' END original,
     e.id event_ref,l.target_episode_id,l.relation,l.created_at linked_at,i.id item_ref,v.id version_ref
     FROM context_records r LEFT JOIN conversation_scopes c ON c.session_id=r.session_id
     LEFT JOIN inbox_events e ON e.scope_id=c.id AND e.id=r.content_json->>'$.input_ref' AND e.received_at<=?2
@@ -93,7 +99,7 @@ function list_review_records({ db, session, cutoff, timeline }: Review, episodes
       AND v.system_id=(SELECT system_id FROM trading_sessions WHERE id=?1)
     WHERE r.session_id=?1 AND r.account_id IS NULL AND r.created_at<=?2
       AND (r.kind IN ('evidence','correction') OR (r.kind='receipt' AND r.source='discussion'))
-    ORDER BY r.created_at,r.id,l.id`).all(session, cutoff);
+    ORDER BY r.created_at,r.id,l.id`).all(session, cutoff, client_principal);
   for (const row of rows) {
     if (typeof row.text !== "string") continue;
     const known_at_ms = Math.max(...[row.created_at, row.observed_at, row.event_at, row.published_at, row.acquired_at,
@@ -104,7 +110,7 @@ function list_review_records({ db, session, cutoff, timeline }: Review, episodes
     const episode_ref = typeof row.target_episode_id === "string" && episodes.has(row.target_episode_id) ? row.target_episode_id : null;
     timeline.push({ kind: row.kind === "receipt" ? "discussion" : "basis", refs, episode_ref, known_at_ms,
       at_ms: Number(row.event_at ?? row.observed_at ?? row.created_at), text: row.text, revision: row.revision,
-      record_kind: row.kind, verification: row.verification ?? "unknown", relation: episode_ref || refs.item_ref || refs.version_ref ? row.relation : null });
+      record_kind: row.kind, original: row.original, verification: row.verification ?? "unknown", relation: episode_ref || refs.item_ref || refs.version_ref ? row.relation : null });
   }
 }
 
@@ -151,6 +157,7 @@ function list_review_fills({ db, session, grants, cutoff, timeline }: Review, ep
     const side = evidence?.side ?? participation?.side ?? null;
     let planned_quantity: string | null = null;
     let deviation = "unknown";
+    let adverse_limit_delta: string | null = null;
     let limit_price: string | null = null;
     if (row.order_session === session && Number(row.order_recorded) <= cutoff) {
       refs.order_ref = String(row.order_ref);
@@ -163,9 +170,8 @@ function list_review_fills({ db, session, grants, cutoff, timeline }: Review, ep
           if (intent.quantity.kind === "absolute" && intent.quantity.unit === "base") planned_quantity = intent.quantity.quantity;
           if (intent.method.kind === "limit" && /^\d+(\.\d+)?$/.test(String(row.price))) {
             limit_price = intent.method.price;
-            const price = new Decimal(String(row.price));
-            const outside = side === "buy" ? price.gt(limit_price) : price.lt(limit_price);
-            deviation = outside ? "outside_limit" : "within_limit";
+            adverse_limit_delta = get_adverse_limit_delta(intent.side, String(row.price), limit_price);
+            deviation = new Amount(adverse_limit_delta).gt(0) ? "outside_limit" : "within_limit";
           }
         }
       }
@@ -175,21 +181,26 @@ function list_review_fills({ db, session, grants, cutoff, timeline }: Review, ep
       known_at_ms: Math.max(Number(row.known_at_ms), Number(proof?.known_at_ms ?? 0)),
       text: `${label} ${market ?? "品种未知"} ${side ?? "方向未知"} ${row.quantity} @ ${row.price} · ${deviation === "unknown" ? "价格偏差未知" : deviation === "within_limit" ? "符合限价" : "超出限价"}`,
       price: row.price, quantity: row.quantity, fee: row.fee, fee_asset: row.fee_asset, market, side, mode,
-      deviation, limit_price, planned_quantity, revision: row.revision, attribution_source: row.attribution_source });
+      deviation, limit_price, adverse_limit_delta, planned_quantity, revision: row.revision, attribution_source: row.attribution_source });
   }
 }
 
 // Absolute order amounts have up to 64 integer and 64 fractional digits.
-// Sum visible fills in knowledge order. A partial sum is not a terminal shortfall.
 const Amount = Decimal.clone({ precision: 160 });
+export function get_adverse_limit_delta(side: "buy" | "sell", price: string, limit: string) {
+  return (side === "buy" ? new Amount(price).minus(limit) : new Amount(limit).minus(price)).toFixed();
+}
+
 function add_visible_quantity_deltas(timeline: Entry[]) {
   const totals = new Map<string, Decimal>();
   for (const entry of timeline) {
     const item = entry.refs.item_ref;
     if (entry.kind !== "fill" || !item || typeof entry.planned_quantity !== "string"
       || typeof entry.quantity !== "string" || !/^\d{1,64}(\.\d{1,64})?$/.test(entry.quantity)) continue;
-    const total = (totals.get(item) ?? new Amount(0)).plus(entry.quantity);
-    totals.set(item, total);
+    // A session-wide review must give the same running sum as the episode link.
+    const key = `${entry.episode_ref}:${entry.refs.order_ref}:${item}:${entry.attribution_source}`;
+    const total = (totals.get(key) ?? new Amount(0)).plus(entry.quantity);
+    totals.set(key, total);
     entry.visible_quantity = total.toFixed();
     entry.quantity_delta = total.minus(entry.planned_quantity).toFixed();
     entry.text += ` · 可见累计 ${entry.visible_quantity} / 计划 ${entry.planned_quantity}，差额 ${entry.quantity_delta}`;
@@ -219,7 +230,8 @@ function list_review_proposals({ db, session, cutoff, timeline }: Review, episod
     if (!seen.has(key)) {
       seen.add(key);
       const intent = row.kind === "order" ? order_intent.safeParse(JSON.parse(String(row.intent_json))).data : undefined;
-      const plan = intent?.action === "place" ? { market: intent.market, side: intent.side, position_effect: intent.position_effect,
+      const plan = intent?.action === "place" ? { system_version_ref: intent.system_version_ref,
+        market: intent.market, side: intent.side, position_effect: intent.position_effect,
         quantity: intent.quantity, method: intent.method, protections: intent.protections, account_impact: intent.account_impact } : null;
       const arrangement = row.kind === "arrangement" ? z.object({ judgment: z.string(), capital: z.string(), risk: z.string() })
         .safeParse(JSON.parse(String(row.intent_json))).data : undefined;

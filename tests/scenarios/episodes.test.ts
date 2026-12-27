@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { entry_review } from "../../src/contracts/entry-review.js";
 import { session_facts } from "../../src/contracts/facts.js";
 import { history_fill } from "../../src/contracts/session-history.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
@@ -151,8 +152,74 @@ async function create_market_session_for_tests(t: TestContext, options: { entry?
     assert.equal(episodes.size, 1);
     return { episode_ref: z.uuid().parse([...episodes][0]), positions };
   }
-  return { app, db, core, simulator, session_ref, version_ref, send, command, confirm, episodes, recaps, order, trade, halve_shorts };
+  return { app, db, core, simulator, session_ref, version_ref, send, command, confirm, episodes, recaps, order, trade, fill_approved, halve_shorts };
 }
+
+test("Personal entry review separates approval from simulated execution and excludes evidence added between them", async t => {
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const f = await create_market_session_for_tests(t, { core_env: tools });
+  const close = Date.now() + 60000;
+  const order = f.order("BTC", "0.02", "increase");
+  order.items[0]!.account_impact = `等 ${new Date(close).toISOString()} 收盘确认再进场做空`;
+  const pending = display.parse(await f.command(order));
+  const time = { kind: "known", at_ms: Date.now() };
+  async function record(claim: string) {
+    const saved = await f.command({ kind: "record_evidence", args: { kind: "evidence", content: {
+      claim, sources: [{ kind: "current_input" }], event_time: time, published_time: time, acquired_time: time,
+      market: { kind: "not_applicable", reason: "statement" }, verification: { kind: "unverified", limitations: "user only" },
+      assessments: [{ relation: "contradicts", target: { kind: "system_version", system_version_ref: f.version_ref } }], dependents: [],
+    } } });
+    assert.equal(saved.state, "recorded");
+    return saved.record_ref;
+  }
+  const prior = await record("反证原话：已经收回区间");
+  const approval = await f.command(pending.approve);
+  const item = z.tuple([z.uuid()]).parse(approval.item_refs)[0];
+  await record("事后追加的解释");
+  const { episode_ref } = await f.fill_approved(item, "BTC", "0.02", "increase");
+  const result = entry_review.extend({ schema_version: z.literal(1) }).parse(await (await f.app.api("/v1/personal/entry-review")).json());
+  assert.equal(result.counts.simulated, 1);
+  assert.equal(result.evaluated, 0);
+  const [entry] = result.comparisons;
+  assert.equal(entry?.episode_ref, episode_ref);
+  assert.equal(entry.mode, "simulated");
+  assert.ok(entry.decision_at_ms && entry.executions[0]);
+  assert.equal(entry.decision_minus_close_ms, entry.decision_at_ms - close);
+  assert.equal(entry.fill_minus_close_ms, entry.executions[0].at_ms - close);
+  const basis = entry.timeline.find(e => e.refs.record_ref === prior);
+  assert.equal(basis?.relation, "contradicts");
+  assert.equal(basis.original, "反证原话：已经收回区间");
+  assert.equal(basis.verification, "unverified");
+  assert.doesNotMatch(JSON.stringify(entry), /事后追加/);
+  assert.match(JSON.stringify(await (await f.app.api(entry.review_url)).json()), /事后追加/);
+
+  const requests: string[] = [];
+  const model = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push(Buffer.concat(chunks).toString());
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model: "synthetic-review", stop_reason: "end_turn",
+      usage: { input_tokens: 10, output_tokens: 10 }, content: [{ type: "text", text: "模拟复盘" }] }));
+  });
+  model.listen(0, "127.0.0.1");
+  await once(model, "listening");
+  const address = model.address();
+  assert.ok(address && typeof address !== "string");
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: f.app.db,
+    TEST_MODEL: "synthetic-review", TEST_MODEL_KEY: randomUUID(), TEST_MODEL_URL: `http://127.0.0.1:${address.port}` });
+  t.after(async () => { agent.child.kill("SIGTERM"); model.close(); model.closeAllConnections(); await agent.finished; });
+  await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
+  const response = await f.app.api("/v1/messages?scope=general", { method: "POST", id: randomUUID(),
+    body: { text: "最近成交与事前计划有什么偏差？" } });
+  assert.equal(response.status, 201);
+  await wait_for_for_tests(() => requests.length > 0, 8000);
+  const request = requests[0]!;
+  assert.ok(request.includes(episode_ref) && request.includes(entry.executions[0].refs.fill_ref!));
+  assert.match(request, /反证原话/);
+  assert.match(request, /decision_minus_close_ms/);
+  assert.doesNotMatch(request, /事后追加/);
+});
 
 test("decision review isolates sessions and reveals only evidence known at the cutoff", async t => {
   const f = await create_market_session_for_tests(t);
@@ -223,6 +290,27 @@ test("decision review isolates sessions and reveals only evidence known at the c
   assert.deepEqual(second.timeline.filter(entry => entry.kind === "fill").map(entry => [entry.market, entry.visible_quantity,
     entry.quantity_delta]), [["ETH", "0.1", "-0.1"], ["ETH", "0.2", "0"]]);
   assert.ok(second.unknown.includes("basis"));
+  const response = await f.app.api("/v1/personal/entry-review");
+  const summary = entry_review.extend({ schema_version: z.literal(1) }).parse(await response.json());
+  assert.equal(summary.evaluated, 0);
+  assert.equal(summary.comparisons.length, 2);
+  const [split, original] = summary.comparisons;
+  assert.equal(split?.episode_ref, next.episode_ref);
+  assert.equal(split.mode, "simulated");
+  assert.deepEqual(split.executions.map(e => [e.visible_quantity, e.quantity_delta, e.adverse_limit_delta]),
+    [["0.1", "-0.1", null], ["0.2", "0", null]]);
+  assert.ok(split.unknown.includes("slippage"));
+  assert.equal(original?.episode_ref, episode_ref);
+  assert.equal(original.executions.length, 1);
+  assert.equal(original.pinned_version_ref, f.version_ref);
+  const approval = original.timeline.find(e => e.refs.decision_ref === fill.refs.decision_ref);
+  assert.ok(approval && original.timeline.some(e => e.text.includes("原判断")));
+  assert.equal(original.decision_at_ms, approval.at_ms);
+  assert.equal(original.decision_to_fill_ms, fill.at_ms - approval.at_ms);
+  assert.ok(original.timeline.every(e => e.known_at_ms <= approval.at_ms));
+  assert.ok(original.unknown.includes("basis"));
+  assert.doesNotMatch(JSON.stringify(original), /late statement/);
+  assert.match(JSON.stringify(await (await f.app.api(original.review_url)).json()), /late statement/);
 });
 
 test("three short markets close together and only a separately approved upgrade changes a later episode", { timeout: 90_000 }, async t => {

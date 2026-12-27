@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { z } from "zod";
 import { api_principal } from "../../src/adapters/http/protocol.js";
+import { get_adverse_limit_delta } from "../../src/context/decision-review.js";
 import { get_entry_review, get_entry_window } from "../../src/context/entry-review.js";
 import { can_read_personal_memory, get_personal_memory } from "../../src/context/personal-memory.js";
 import { entry_review } from "../../src/contracts/entry-review.js";
@@ -11,6 +12,14 @@ import { create_core_fixture_for_tests } from "./core-fixture.js";
 
 const path = "/v1/personal/entry-review";
 const question = "最近三个月说等收盘确认的交易有多少实际提前进场";
+
+test("adverse limit difference keeps exact price precision and reverses for sells", () => {
+  const price = "12345678901234567890.000000000000000001";
+  const limit = "12345678901234567890";
+  assert.equal(get_adverse_limit_delta("buy", price, limit), "0.000000000000000001");
+  assert.equal(get_adverse_limit_delta("sell", price, limit), "-0.000000000000000001");
+  assert.equal(get_adverse_limit_delta("sell", limit, limit), "0");
+});
 
 test("Personal uses calendar months and explicit durations", () => {
   const end = Date.UTC(2024, 4, 31, 12);
@@ -122,7 +131,19 @@ test("private entry review compares confirmed plans with attributed episode star
   assert.ok(!JSON.stringify(result).includes(wrong.fill));
   assert.deepEqual(result.counts, { early: 1, fulfilled: 1, conflict: 1, simulated: 1, insufficient: 4 });
   assert.equal(result.evaluated, 2);
-  assert.ok(!JSON.stringify(result).includes(later.fill));
+  assert.ok(!JSON.stringify(result.cases).includes(later.fill));
+  const direct = result.comparisons.find(c => c.episode_ref === later.episode);
+  assert.equal(direct?.executions[0]?.refs.fill_ref, later.fill);
+  assert.equal(direct.pinned_version_ref, later.version);
+  assert.equal(direct.close_at_ms, null);
+  assert.ok(!JSON.stringify(direct).includes(early.version));
+  const manual = result.comparisons.find(c => c.episode_ref === kept.episode);
+  assert.equal(manual?.fill_minus_close_ms, 0);
+  assert.equal(manual.decision_at_ms, null);
+  assert.equal(manual.decision_minus_close_ms, null);
+  assert.ok(manual.unknown.includes("order_decision") && manual.unknown.includes("slippage"));
+  assert.equal(manual.executions[0]?.quantity_delta, null);
+  assert.ok(!result.comparisons.some(c => c.episode_ref === missing.episode || c.episode_ref === wrong.episode));
   assert.equal(result.cases.find(c => !c.episode_ref)?.commitments[0]?.refs.event_ref, unlinked);
   for (const target of [early, kept]) {
     const item = result.cases.find(c => c.session_ref === target.session && c.episode_ref);
@@ -148,5 +169,7 @@ test("private entry review compares confirmed plans with attributed episode star
   assert.ok(can_read_personal_memory(db, saved));
   db.prepare(`UPDATE accounts SET read_authorization_json='{}' WHERE id=?`).run(early.account);
   assert.equal(can_read_personal_memory(db, saved), false);
+  assert.equal((await app.api(direct.review_url)).status, 404);
+  assert.ok(!JSON.stringify(await query()).includes(later.fill));
   assert.ok(!JSON.stringify(await query()).includes(early.fill));
 });
