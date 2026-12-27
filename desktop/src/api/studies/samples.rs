@@ -118,6 +118,18 @@ impl Client {
             study.task_ref, study.revision
         );
         let detail: Detail = read(self.get(&path).map_err(|_| Failure::Unavailable)?)?;
+        detail.into_series(study)
+    }
+}
+
+pub(super) fn validate_evidence(value: &serde_json::Value, study: &Study) -> Result<(), Failure> {
+    let detail: Detail = serde_json::from_value(value.clone()).map_err(|_| Failure::Conflict)?;
+    detail.into_series(study).map(|_| ())
+}
+
+impl Detail {
+    fn into_series(self, study: &Study) -> Result<Vec<Series>, Failure> {
+        let detail = self;
         let artifact = detail.artifact;
         if detail.schema_version != 1
             || artifact.schema_version != 1

@@ -1,5 +1,6 @@
 mod analysis;
 mod control;
+mod export;
 mod links;
 mod samples;
 
@@ -33,6 +34,7 @@ pub(super) struct Studies {
     pub selected: Option<Uuid>,
     pub cited: Option<(Uuid, u64)>,
     pub link_notice: Option<&'static str>,
+    export: Option<export::Save>,
     analysis: Option<analysis::Workspace>,
     control: Option<control::Control>,
     replay: Option<samples::Replay>,
@@ -525,6 +527,9 @@ impl Desktop {
                 card = card.child("正在提交…");
             } else {
                 card = card.child(Self::study_actions(index, study, desktop, p));
+                if study.status == Status::Completed {
+                    card = card.child(self.study_export_controls(index, study, None, desktop, p));
+                }
             }
         }
         if study.status == Status::Completed && !study.highlights.is_empty() {

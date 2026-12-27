@@ -1,19 +1,32 @@
 // From desktop: mise exec -- node scripts/replay-study-analysis.mjs
-// Real GPUI window, AppKit text input and Metal frames. Only synthetic loopback HTTP data.
+// Real GPUI window, AppKit text input and Metal frames. Pass an analysis folder to replay export.
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
-import {copyFile, mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile} from 'node:fs/promises';
+import {existsSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 
-execFileSync('cargo',['build','--locked','--offline','--features','replay-gpu,progress-replay','--example','window'],{stdio:'inherit'});
+execFileSync('cargo',['build','-j1','--locked','--offline','--features','replay-gpu,progress-replay','--example','window'],{stdio:'inherit'});
+// Optional read-only analysis bundle. Serve it only over authenticated loopback.
+const fixture = process.argv[2];
+const member = name => readFile(resolve(fixture,name),'utf8');
+const manifest = fixture && JSON.parse(await member('source.json'));
+const saved = fixture && JSON.parse(await member('evidence.json'));
+if (fixture) {
+  delete saved.sha256;
+  delete saved.session_ref;
+}
+let mode = 'ok';
+const exportsRead = [];
 await mkdir('target',{recursive:true});
 const root = await mkdtemp(resolve('target/study-analysis-'));
 const state = await mkdtemp(resolve('target/analysis-state-'));
-const [token, session, other] = Array.from({length:3},()=>randomUUID());
+const [token, other] = [randomUUID(), randomUUID()];
+const session = manifest?.session_ref ?? randomUUID();
 const sessions = [{session_ref:session,name:'选区研究'}, {session_ref:other,name:'另一会话'}];
 const hour = 3600000, cutoff = 499000 * hour;
 const writes = [], reads = [], processes = [], history = new Map();
@@ -94,6 +107,17 @@ const server = createServer(async (req,res)=>{
     if (pathname===base+'/messages') return core({...s,messages:own?[message,followup].filter(Boolean):[],next_before:null});
     if (pathname===base+'/studies') return denied && own ? send({},403) : core({studies:own && study?[study]:[]});
   }
+  if (fixture && pathname.endsWith('/export')) {
+    assert.equal(pathname,`${path}/studies/${study.task_ref}/export`);
+    assert.equal(search,`?revision=${study.revision}&run_ref=${manifest.analysis.run_ref}`);
+    exportsRead.push(mode);
+    if (mode==='denied') return send({},404);
+    if (mode==='missing') return core({session_ref:session,evidence:saved});
+    const {run_ref,question} = manifest.analysis;
+    if (mode==='revoked') await new Promise(resolve=>{release=resolve;});
+    return core({session_ref:session,evidence:saved,analysis:{run_ref:mode==='wrong'?randomUUID():run_ref,question,revision:study.revision,
+      code:await member('analysis.py'),result_json:await member('analysis-result.json')}});
+  }
   if (pathname.endsWith('/analysis')) {
     assert.equal(pathname,`${path}/studies/${study.task_ref}/analysis`);
     if (searchParams.has('run_ref')) {
@@ -154,9 +178,68 @@ async function replay(name,scenario) {
 }
 const question = '按首日涨跌分组，比较七天收益。';
 const extra = '追加样本数。';
-try {
-  // Both launches must use the same build even when another replay relinks window.
-  await copyFile(resolve(process.env.CARGO_TARGET_DIR ?? 'target','debug/examples/window'),resolve(state,'window'));
+async function replay_export() {
+  study = saved.study;
+  const {task_ref,revision} = study;
+  const {question,run_ref} = manifest.analysis;
+  message = {event_ref:task_ref,session_ref:session,seq:1,request_id:randomUUID(),received_at_ms:cutoff,
+    text:'研究冻结行情',result:{state:'reply',text:'研究完成。'}};
+  history.set(run_ref,{run_ref,revision,question,status:'completed',code:await member('analysis.py'),
+    result:JSON.parse(await member('analysis-result.json'))});
+  analysis = {run_ref:randomUUID(),revision,question:'后续分析',status:'failed',previous_run_ref:run_ref};
+  const parent = await mkdtemp(resolve(root,'本地 目录-'));
+  const output = resolve(parent,`Hrafn-${task_ref}-v${revision}-${run_ref}`);
+  const control = id=>s=>s.study_controls.includes(`study-save-${id}`);
+  const click = id=>`button,study-save-${id}`;
+  await replay('export',async(inspect,until)=>{
+    await until(visible(task_ref));
+    await until(visible('previous'),button(task_ref));
+    await until(control(run_ref),button('previous'));
+    await until(control('confirm'),click(run_ref));
+    await until(control(run_ref),`commit,${parent}`,'shot,01-selection',click('cancel'));
+    assert.deepEqual(exportsRead,[]);
+    assert.deepEqual(await readdir(parent),[]);
+    await until(control('confirm'),click(run_ref));
+    await inspect(`commit,${parent}`);
+    let original;
+    for (mode of ['denied','missing','wrong','ok','repeat']) {
+      const count = exportsRead.length;
+      await until(s=>exportsRead.length>count && control('confirm')(s),click('confirm'));
+      assert.equal(exportsRead.length,count+1);
+      await inspect(`shot,02-${mode}`);
+      if (!['ok','repeat'].includes(mode)) {
+        assert.deepEqual(await readdir(parent),[]);
+        continue;
+      }
+      assert(existsSync(output));
+      const info = await stat(output);
+      assert.equal(info.mode & 0o777,0o700);
+      const names = ['analysis-input.json','analysis-result.json','analysis.py','candles.csv','evidence.json','source.json'];
+      assert.deepEqual((await readdir(output)).sort(),names);
+      for (const name of names) {
+        const path = resolve(output,name);
+        assert.equal((await stat(path)).mode & 0o777,0o600);
+        const bytes = await readFile(path);
+        assert(!bytes.includes(token) && bytes.equals(await readFile(resolve(fixture,name))),name);
+      }
+      if (mode==='ok') original = info.ino;
+      else assert.equal(info.ino,original);
+    }
+    console.log(execFileSync('/usr/bin/python3',['-SB','../ops/study_files.py','verify',output],{encoding:'utf8',env:{}}).trim());
+    await until(control(run_ref),click('cancel'));
+    const revoked = await mkdtemp(resolve(root,'revoked-'));
+    await until(control('confirm'),click(run_ref));
+    mode='revoked';
+    await until(()=>release,`commit,${revoked}`,click('confirm'));
+    denied=true;
+    await until(s=>!s.studies.length);
+    release();
+    await inspect('wait,900','shot,03-revoked');
+    assert.deepEqual(await readdir(revoked),[]);
+    console.log('PASS Metal historical analysis, cancellation, authenticated reads',exportsRead,'six identical files');
+  });
+}
+async function replay_synthetic() {
   await replay('first',async(inspect,until)=>{
     await inspect('button,矩形 · 拖动标记区间','down,1122,472','drag,1202,639','up,1202,639');
     await until(s=>study && s.study_controls.includes(`study-replay-${study.task_ref}`),'click,320,780','commit,研究矩形内的走势','key,enter');
@@ -265,6 +348,12 @@ try {
   });
   await writeFile(resolve(root,'passed.json'),JSON.stringify({processes,reads,writes},null,2));
   console.log('PASS Metal study analysis, stale poll, cancel, rerun, replace, restart, previews, original selection, switch, revision, failure, denial');
+}
+try {
+  // Both launches must use the same build even when another replay relinks window.
+  await copyFile(resolve(process.env.CARGO_TARGET_DIR ?? 'target','debug/examples/window'),resolve(state,'window'));
+  if (fixture) await replay_export();
+  else await replay_synthetic();
 } finally {
   server.close();
   await rm(state,{recursive:true,force:true});

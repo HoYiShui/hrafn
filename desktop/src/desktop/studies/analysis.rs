@@ -72,6 +72,36 @@ impl Workspace {
         }
     }
 
+    pub(super) fn question_focus(&self, cx: &App) -> Option<FocusHandle> {
+        self.history
+            .is_none()
+            .then(|| self.field.read(cx).focus().clone())
+    }
+
+    pub(super) fn can_export(&self, study: &Study, run: Option<Uuid>) -> bool {
+        self.matches(study)
+            && !self.writing
+            && self.loaded
+            && self.notice.is_none()
+            && match (&self.run, run) {
+                (Some(current), Some(id)) => {
+                    current.status == Phase::Completed
+                        && current.revision == study.revision
+                        && current.run_ref == id
+                        && current.code.is_some()
+                        && current.result.is_some()
+                }
+                (None, None) => self.delegation.is_some(),
+                _ => false,
+            }
+    }
+
+    pub(super) fn export_source(&self) -> Option<(Uuid, Option<Uuid>)> {
+        self.delegation
+            .as_ref()
+            .map(|d| (d.personal, d.citation.as_ref().map(|(id, _)| *id)))
+    }
+
     pub(super) fn matches(&self, study: &Study) -> bool {
         study.task_ref == self.task
             && study.revision == self.revision
@@ -163,7 +193,7 @@ impl Desktop {
         self.poll_study_analysis(index, cx);
     }
 
-    fn analysis_remote(&self, index: usize) -> Option<&(Client, Uuid)> {
+    pub(super) fn analysis_remote(&self, index: usize) -> Option<&(Client, Uuid)> {
         let w = self.sessions[index].studies.analysis.as_ref()?;
         let Some(d) = &w.delegation else {
             return self.study_remote(index);
@@ -186,7 +216,7 @@ impl Desktop {
         self.sessions[target].remote.as_ref()
     }
 
-    fn discard_personal_analysis(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn discard_personal_analysis(&mut self, index: usize, cx: &mut Context<Self>) {
         let source = &mut self.sessions[index];
         if let Some(workspace) = source.studies.analysis.take()
             && let Some(d) = workspace.delegation
@@ -780,6 +810,10 @@ impl Desktop {
             if let Some(error) = &run.error {
                 body = body.child(div().text_color(rgb(p.negative)).child(error.clone()));
             }
+        }
+        let run_id = run.map(|r| r.run_ref);
+        if w.can_export(study, run_id) {
+            body = body.child(self.study_export_controls(index, study, run_id, &cx.entity(), p));
         }
         let mut tabs = row().gap(px(6.));
         for (tab, id, label) in [
