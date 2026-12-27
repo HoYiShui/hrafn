@@ -20,6 +20,7 @@ pub(crate) mod studies;
 mod text_recovery;
 pub(crate) mod today;
 pub(crate) mod watch;
+pub(crate) mod web_sources;
 pub use candles::{CandleHistory, Interval};
 pub(crate) use candles::{CandlePage, ChartKey, LiveCandle, LiveCandleStatus};
 pub(crate) use dialogue::{

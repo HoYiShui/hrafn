@@ -31,6 +31,7 @@ pub(super) struct Message {
     pub study_links: Vec<crate::api::studies::StudyLink>,
     pub evidence: DialogueEvidence,
     pub evidence_open: bool,
+    pub web_source_open: Option<Uuid>,
     pub receipt_open: bool,
     pub state: MessageState,
     pub progress: MessageProgress,
@@ -58,6 +59,19 @@ impl Message {
         self.identity
             .as_ref()
             .map_or(self.local_id, |id| id.event_ref)
+    }
+
+    pub fn web_sources(&self) -> &[crate::api::web_sources::WebSourceCall] {
+        if matches!(self.state, MessageState::Reply { .. }) && self.evidence.reply_ref.is_some() {
+            &self.evidence.web_sources
+        } else {
+            &[]
+        }
+    }
+
+    fn clear_web_sources(&mut self) {
+        self.evidence.web_sources.clear();
+        self.web_source_open = None;
     }
 
     pub fn question_document(&self) -> Option<std::rc::Rc<Document>> {
@@ -100,6 +114,7 @@ impl Message {
             study_links: Vec::new(),
             evidence: DialogueEvidence::default(),
             evidence_open: false,
+            web_source_open: None,
             receipt_open: false,
             state: MessageState::Received,
             progress: MessageProgress::default(),
@@ -178,6 +193,7 @@ impl Message {
             study_links: message.study_links,
             evidence: message.evidence,
             evidence_open: false,
+            web_source_open: None,
             receipt_open: false,
             state: message.result.state,
             progress: MessageProgress::default(),
@@ -270,6 +286,7 @@ impl Message {
         let changed = self.state != state || checked_stopped;
         if self.state != state {
             self.study_links.clear();
+            self.clear_web_sources();
         }
         self.state = state;
         let progress_changed = self
@@ -357,6 +374,7 @@ impl Conversation {
                 || m.is_telegram()
                 || !m.study_links.is_empty()
                 || !m.evidence.memories.is_empty()
+                || !m.evidence.web_sources.is_empty()
                 || m.evidence_open)
                 .then(|| m.identity.as_ref().map(|id| id.seq))
                 .flatten()
@@ -387,9 +405,11 @@ impl Conversation {
                 removed.insert(event);
             } else if !message.study_links.is_empty()
                 || !message.evidence.memories.is_empty()
+                || !message.evidence.web_sources.is_empty()
                 || message.evidence_open
             {
                 message.study_links.clear();
+                message.web_source_open = None;
                 message.evidence = DialogueEvidence::default();
                 self.scroll.remeasure_items(row..row + 1);
             }
@@ -444,6 +464,7 @@ impl Conversation {
             if incoming.history_observation < message.observation && incoming.state != message.state
             {
                 incoming.study_links.clear();
+                incoming.clear_web_sources();
             }
             let content_changed = message.text != incoming.text
                 || message.discussion != incoming.discussion
@@ -462,6 +483,14 @@ impl Conversation {
             let has_terminal_snapshot = !incoming.state.is_pending();
             let state_changed =
                 message.apply_history_state(incoming.state, incoming.history_observation);
+            if message.web_source_open.is_some_and(|selected| {
+                !message
+                    .web_sources()
+                    .iter()
+                    .any(|call| call.tool.tool_call_ref == selected)
+            }) {
+                message.web_source_open = None;
+            }
             if has_terminal_snapshot
                 && let Some(drawings) =
                     message.take_drawing_snapshot(incoming.history_observation, drawings)
@@ -643,6 +672,7 @@ impl Conversation {
                 message.result_checked = true;
                 let changed = message.state != MessageState::Unavailable;
                 message.study_links.clear();
+                message.clear_web_sources();
                 message.state = MessageState::Unavailable;
                 message.progress.apply_snapshot(None, false) || changed
             }
@@ -691,7 +721,12 @@ impl Conversation {
                 .identity
                 .as_ref()
                 .is_some_and(|id| id.event_ref == event_ref)
-                && !message.progress.tools.is_empty()
+                && (message
+                    .progress
+                    .tools
+                    .iter()
+                    .any(|tool| !tool.is_web_source() || message.state.is_pending())
+                    || !message.web_sources().is_empty())
         }) {
             message.progress.expanded = !message.progress.expanded;
             self.scroll.remeasure_items(row..row + 1);

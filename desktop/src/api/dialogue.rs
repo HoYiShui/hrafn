@@ -220,6 +220,8 @@ pub(crate) struct DialogueEvidence {
     pub reply_ref: Option<Uuid>,
     #[serde(default)]
     pub memories: Vec<DialogueMemory>,
+    #[serde(default, deserialize_with = "super::web_sources::read_web_sources")]
+    pub web_sources: Vec<super::web_sources::WebSourceCall>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]

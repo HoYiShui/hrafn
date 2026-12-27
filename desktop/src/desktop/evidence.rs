@@ -5,6 +5,9 @@ use super::{
 use crate::api::DialogueSource;
 use gpui::prelude::FluentBuilder;
 
+mod web_sources;
+pub(super) use web_sources::web_source_button;
+
 #[derive(Clone, Copy)]
 pub(super) struct SourceJump {
     source: DialogueSource,

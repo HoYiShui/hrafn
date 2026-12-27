@@ -3,6 +3,7 @@ use super::{
     *,
 };
 use crate::api::ToolStatus;
+use gpui::prelude::FluentBuilder;
 
 progress_replay!({
     use super::replay::{PaintedKind, paint_probe};
@@ -15,7 +16,14 @@ pub(super) fn tool_activity(
     p: &'static Palette,
 ) -> Option<Div> {
     let event = message.identity.as_ref()?.event_ref;
-    let tools = &message.progress.tools;
+    let mut tools = message
+        .progress
+        .tools
+        .iter()
+        .filter(|tool| !tool.is_web_source() || message.state.is_pending())
+        .chain(message.web_sources().iter().map(|source| &source.tool))
+        .collect::<Vec<_>>();
+    tools.sort_by_key(|tool| tool.started_at_ms);
     let latest = tools
         .iter()
         .rfind(|tool| tool.status == ToolStatus::Running)
@@ -55,7 +63,7 @@ pub(super) fn tool_activity(
     } else {
         p.positive
     };
-    let desktop = desktop.clone();
+    let activity_target = desktop.clone();
     let activity = button(p, format!("activity-{event}"), false)
         .relative()
         .max_w_full()
@@ -77,7 +85,7 @@ pub(super) fn tool_activity(
         .child(div().min_w_0().truncate().child(summary.clone()))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(move |_, _, cx| {
-            desktop.update(cx, |app, cx| {
+            activity_target.update(cx, |app, cx| {
                 if app.current == index && app.sessions[index].conversation.toggle_activity(event) {
                     app.invalidate_timeline(index, cx);
                 }
@@ -126,7 +134,26 @@ pub(super) fn tool_activity(
                     progress_replay!({
                         let detail = detail.child(paint_probe(PaintedKind::Detail, label));
                     });
-                    detail
+                    let selected = tool.tool_call_ref;
+                    let has_source = message
+                        .web_sources()
+                        .iter()
+                        .any(|source| source.tool.tool_call_ref == selected);
+                    row().min_w_0().flex_wrap().gap(px(5.)).child(detail).when(
+                        has_source,
+                        |entry| {
+                            entry.child(super::evidence::web_source_button(
+                                index,
+                                event,
+                                Some(selected),
+                                format!("tool-source-{selected}"),
+                                "来源".into(),
+                                message.web_source_open == Some(selected),
+                                desktop.clone(),
+                                p,
+                            ))
+                        },
+                    )
                 })),
         );
     }

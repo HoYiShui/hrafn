@@ -55,9 +55,19 @@ pub struct ToolProgress {
 }
 
 impl ToolProgress {
+    pub(crate) fn is_web_source(&self) -> bool {
+        matches!(
+            self.tool_name.as_str(),
+            "web_search" | "web_fetch" | "read_web_fetch"
+        )
+    }
+
     // Keep the public projection aligned with the Core allowlist.
     pub fn label(&self) -> Option<&str> {
         let label = match self.tool_name.as_str() {
+            "web_search" => "检索公开公告与市场事件",
+            "web_fetch" => "核对公开来源原文",
+            "read_web_fetch" => "续读已取得的公开来源正文",
             "get_health_status" => "检查服务状态",
             "get_candles" => "查询 K 线",
             "get_market_snapshot" => "查询市场快照",
