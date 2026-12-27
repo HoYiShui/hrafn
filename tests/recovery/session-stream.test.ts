@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { linkSync } from "node:fs";
+import { linkSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -14,7 +14,8 @@ import { is_model_session_context_current } from "../../src/context/conversation
 import { personal_context_current } from "../../src/context/personal.js";
 import { chart_context_result, chart_drawing, chart_drawing_result } from "../../src/contracts/chart.js";
 import { get_session_tool_args_json, session_receipt } from "../../src/contracts/conversation.js";
-import { personal_study_summary } from "../../src/contracts/study.js";
+import { personal_study_summary, study_analysis_read_result } from "../../src/contracts/study.js";
+import { read_session_study_analysis } from "../../src/research/analysis-recall.js";
 import { study_operations } from "../../src/research/tasks.js";
 import { run_claim } from "../../src/runtime/run_lifecycle.js";
 import { SessionPreviews, session_preview_binding } from "../../src/runtime/session-preview.js";
@@ -922,9 +923,10 @@ test("Study analysis binds Session replies, survives Core interruption and fence
     "import json, test_study_evidence as ev; print(json.dumps(ev.fixture()))"],
   { cwd: new URL("../../ops/", import.meta.url), env: {}, encoding: "utf8" }));
   const real_model = process.env.STUDY_MODEL_LIVE === "1";
-  const live = process.env.STUDY_PYTHON_LIVE === "1";
-  const { app, create, next, requests, db, restart } = await setup(t, true, "src/bootstrap/role-process.ts", {
-    HRAFN_STUDY_PYTHON: live ? "omarchy" : "local-linux",
+  const remote_python = process.env.STUDY_PYTHON_LIVE === "1";
+  const live = remote_python || process.env.STUDY_PYTHON_LOCAL === "1";
+  const { app, create, next, requests, db, restart, agent, start_agent } = await setup(t, true, "src/bootstrap/role-process.ts", {
+    HRAFN_STUDY_PYTHON: remote_python ? "omarchy" : "local-linux",
   }, real_model ? 90000 : 6500);
   const { annotation_index, instrument, interval, as_of_ms, ...rectangle } = fixture.selection;
   const session = await create("Analysis", randomUUID(), { text: "研究这段走势", discussion: {
@@ -1026,9 +1028,40 @@ test("Study analysis binds Session replies, survives Core interruption and fence
     for (;;) {
       const result = await request_study_model_for_tests(requests[cursor - 1]!.request);
       response.writeHead(200, { "content-type": "application/json" }).end(result.response_json);
-      if (result.tools.some(tool => tool.tool_name === "record_input_processing")) return;
+      if (!result.tools.length || result.tools.some(tool => tool.tool_name === "record_input_processing")) return;
       response = await next(cursor++);
     }
+  }
+  function use_tool(response: ServerResponse, name: string, args: object) {
+    begin(response);
+    response.end(message_start() + block_start(0, { type: "tool_use", id: randomUUID(), name, input: {} })
+      + block_delta(0, { type: "input_json_delta", partial_json: JSON.stringify(args) }) + block_stop(0) + stop("tool_use"));
+  }
+  async function send_recall(scope = session.scope, text = "刚才的统计跑完了吗，样本数与结果是什么？依据呢？") {
+    const id = randomUUID();
+    const posted = await app.api(`/v1/messages?scope=${scope}`, { method: "POST", id, body: { text } });
+    assert.equal(posted.status, 201);
+    const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await posted.json());
+    const initial = await next(cursor++);
+    const initial_request = requests[cursor - 1]!.request;
+    assert.match(initial_request, /read_study_analysis/);
+    const read = async () => reply.parse(await (await app.api(`/v1/results/${id}?scope=${scope}&progress=1`)).json());
+    return { event_ref, initial, initial_request, read };
+  }
+  async function read_analysis(response: ServerResponse, args: object) {
+    use_tool(response, "read_study_analysis", args);
+    const following = await next(cursor++);
+    const request = requests[cursor - 1]!.request;
+    const [result] = JSON.parse(request).messages.at(-1).content;
+    return { following, request, result: result.is_error ? null : study_analysis_read_result.parse(JSON.parse(result.content)) };
+  }
+  async function check_analysis(args: object, expected: object | null, scope = session.scope) {
+    const turn = await send_recall(scope);
+    const { following, result } = await read_analysis(turn.initial, args);
+    if (expected === null) assert.equal(result, null);
+    else assert.partialDeepStrictEqual(result, expected);
+    answer(following, "已核对该运行的可见状态。");
+    await wait_for_snapshot(turn.read, s => s.state === "reply");
   }
   const foreground = await next(cursor++);
   assert.equal(held.destroyed, false);
@@ -1041,6 +1074,9 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   assert.equal(held.destroyed, false);
   assert.partialDeepStrictEqual(await (await delegated()).json(), { analysis: { status: "generating", run_ref: start.run_ref } });
   assert.equal(requests.length, cursor);
+  const exact = (run_ref: string) => ({ task_ref, revision: 2, run_ref });
+  await check_analysis(exact(start.run_ref), { analysis: { status: "generating", report: null } });
+  await check_analysis({ task_ref, revision: 1 }, { study: { status: "failed" }, analysis: null });
   const cancel = { action: "cancel", revision: 2, run_ref: start.run_ref };
   for (let i = 0; i < 2; i++) assert.partialDeepStrictEqual(await (await post(cancel)).json(), { analysis: { status: "cancelled" } });
   await wait_for_for_tests(() => held.destroyed);
@@ -1064,6 +1100,8 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   const failed = await (await history(retry.run_ref)).json();
   assert.partialDeepStrictEqual(failed, { analysis: { status: "failed", question: retry.question,
     previous_run_ref: start.run_ref, error: "未能提取分析代码。请调整问题，要求只返回一个完整的 Python 代码块。" } });
+  await check_analysis(exact(start.run_ref), { analysis: { status: "cancelled", report: null } });
+  await check_analysis(exact(retry.run_ref), { analysis: { status: "failed", report: null } });
   const final = { ...start, run_ref: randomUUID(), question: "改成只计第一个币种 bars 的总数，输出 JSON 对象，键名 samples", expected_run_ref: retry.run_ref };
   assert.equal((await post(final)).status, 200);
   const response = await next(cursor++);
@@ -1120,7 +1158,7 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   if (process.platform !== "linux" && !live) assert.equal(status(), "failed");
   if (live || status() === "completed") {
     assert.partialDeepStrictEqual(result, { analysis: { status: "completed", result: { result: { samples: 21 },
-      source: { task_ref, revision: 2 }, backend: live ? "omarchy/bwrap+seccomp" : "local/bwrap+seccomp" } } });
+      source: { task_ref, revision: 2 }, backend: remote_python ? "omarchy/bwrap+seccomp" : "local/bwrap+seccomp" } } });
     const digest = z.hash("sha256");
     const { analysis: { result: report } } = z.object({ analysis: z.object({ result: z.object({
       script_sha256: digest, input_sha256: digest, worker_sha256: digest, sha256: digest,
@@ -1137,6 +1175,64 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   } else {
     assert.partialDeepStrictEqual(result, { analysis: { status: "failed", result: null } });
   }
+  agent.child.kill("SIGTERM");
+  await agent.finished;
+  start_agent();
+  const primary = await send_recall();
+  assert.doesNotMatch(primary.initial_request, /print\(json|"samples":21/);
+  const primary_expected = status();
+  if (real_model && primary_expected === "completed") {
+    await answer_with_model_for_tests(primary.initial);
+  } else {
+    use_tool(primary.initial, "tool_search", { query: "Python 统计" });
+    const discovered = await next(cursor++);
+    const [search] = JSON.parse(requests[cursor - 1]!.request).messages.at(-1).content;
+    assert.deepEqual(JSON.parse(search.content).matches.map((match: { name: string }) => match.name), ["read_study_analysis"]);
+    const recent = await read_analysis(discovered, {});
+    assert.ok(recent.result?.view === "recent");
+    assert.partialDeepStrictEqual(recent.result.runs[0], { study: { task_ref, revision: 2 }, analysis: { run_ref: final.run_ref } });
+    const matched = await read_analysis(recent.following, exact(final.run_ref));
+    assert.partialDeepStrictEqual(matched.result, { analysis: { status: primary_expected } });
+    answer(matched.following, primary_expected === "completed" ? "已执行，样本数为 21 根。" : "执行失败，没有结果。");
+  }
+  const primary_reply = await wait_for_snapshot(primary.read, s => s.state === "reply");
+  const recalls = db.prepare(`SELECT result_json FROM tool_calls WHERE input_id=? AND tool_name='read_study_analysis'
+    AND status='succeeded' ORDER BY rowid`).all(primary.event_ref).map(row => study_analysis_read_result.parse(JSON.parse(String(row.result_json))));
+  const matching = recalls.find(item => item.view === "study" && item.analysis?.run_ref === final.run_ref);
+  assert.ok(matching?.view === "study");
+  assert.equal(matching.analysis?.status, primary_expected);
+  if (primary_expected === "completed") {
+    const report = matching.analysis?.report;
+    assert.ok(report);
+    assert.deepEqual(JSON.parse(report.result_page.text), { samples: 21 });
+    assert.partialDeepStrictEqual(matching, { study: { study_receipt_ref: db.prepare("SELECT tool_call_id FROM market_studies WHERE task_ref=? AND revision=2").get(task_ref)?.tool_call_id },
+      analysis: { analysis_input_ref: receipt.event_ref, report: { retrospective: true, candle_coverage: [{ instrument, bars: 21,
+        first_open_ms: fixture.artifact.results[0].data.pages[0].candles[0].open_time_ms,
+        last_close_ms: fixture.artifact.results[0].data.pages[0].source_time_ms }] } } });
+    assert.match(primary_reply.text ?? "", /21|二十一/);
+    // Simulate an incomplete stored report in this temporary database and roll the fault back.
+    db.exec("SAVEPOINT missing_report");
+    try {
+      db.exec("DROP TRIGGER study_analyses_guard");
+      db.prepare("UPDATE study_analyses SET result_json='{}' WHERE run_ref=?").run(final.run_ref);
+      assert.partialDeepStrictEqual(read_session_study_analysis(db, session_ref, exact(final.run_ref)),
+        { analysis: { status: "completed", report: null } });
+    } finally {
+      db.exec("ROLLBACK TO missing_report; RELEASE missing_report");
+    }
+    t.diagnostic(`Verified saved analysis in the original Session after Core and Agent restarts: ${primary_reply.text}`);
+  } else assert.equal(matching.analysis?.report, null);
+  const evidence_path = process.env.HRAFN_STUDY_RECALL_EVIDENCE;
+  if (evidence_path) writeFileSync(evidence_path, JSON.stringify({ question: "刚才的统计跑完了吗，样本数与结果是什么？依据呢？",
+    model: real_model ? process.env.LLM_MODEL : model, session_ref, input_ref: primary.event_ref, reply: primary_reply.text,
+    reads: recalls, source: original_export.evidence, desktop_analysis: result.analysis }, null, 2), { flag: "wx", mode: 0o600 });
+
+  const foreign = await create("Another study Session", randomUUID());
+  answer(await next(cursor++), "这是另一会话。");
+  await wait_for_snapshot(foreign.read, s => s.state === "reply");
+  await check_analysis({}, { view: "recent", runs: [] }, foreign.scope);
+  await check_analysis(exact(final.run_ref), null, foreign.scope);
+  await check_analysis(exact(randomUUID()), null);
   assert.throws(() => db.prepare("DELETE FROM study_analyses WHERE run_ref=?").run(final.run_ref), /cannot delete analysis/);
   assert.throws(() => db.prepare("UPDATE study_analyses SET question='changed' WHERE run_ref=?").run(final.run_ref),
     /immutable analysis identity or outcome/);
@@ -1191,7 +1287,7 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   assert.equal((await app.api(previous + randomUUID())).status, 404);
   const revoke_ref = live ? randomUUID() : updated.run_ref;
   if (live) {
-    const revised = 'import sys,json\nprint(json.dumps({"complete_samples":len(json.load(sys.stdin)["series"][0]["bars"])//3}))\n';
+    const revised = 'import sys,json\nbars=json.load(sys.stdin)["series"][0]["bars"]\nprint(json.dumps({"coverage":"🧪"*6000,"complete_samples":len(bars)//3},ensure_ascii=False))\n';
     answer(await next(cursor++), "```python\n" + revised + "```");
     await wait_for_for_tests(() => status() === "completed", 15000);
     const latest = await (await read()).json();
@@ -1207,7 +1303,23 @@ test("Study analysis binds Session replies, survives Core interruption and fence
     assert.equal(current.input_sha256, original.input_sha256);
     assert.notEqual(current.script_sha256, original.script_sha256);
     assert.notEqual(current.sha256, original.sha256);
-    t.diagnostic("Verified 21 bars and 7 non-overlapping triples with identical evidence and distinct scripts and reports");
+    const paged = await send_recall(session.scope, "按每三根 K 线分组的完整统计是什么？");
+    const first_page = await read_analysis(paged.initial, exact(updated.run_ref));
+    assert.ok(first_page.result?.view === "study");
+    const first_result = first_page.result.analysis?.report?.result_page;
+    assert.ok(first_result?.next_offset && first_result.text.isWellFormed());
+    assert.equal(first_result.end, first_result.next_offset);
+    const last_page = await read_analysis(first_page.following, { ...exact(updated.run_ref), offset: first_result.next_offset });
+    assert.ok(last_page.result?.view === "study");
+    const last_result = last_page.result.analysis?.report?.result_page;
+    assert.ok(last_result?.text.isWellFormed());
+    assert.equal(last_result.start, first_result.end);
+    assert.equal(last_result.end, first_result.total);
+    assert.equal(last_result.next_offset, null);
+    assert.deepEqual(JSON.parse(first_result.text + last_result.text), latest.analysis.result.result);
+    answer(last_page.following, "完整分组为 7 组。");
+    await wait_for_snapshot(paged.read, s => s.state === "reply");
+    t.diagnostic("Verified 21 bars and 7 groups with identical evidence, distinct reports and two contiguous Unicode-safe result pages");
     assert.deepEqual(await (await history(final.run_ref)).json(), result);
     assert.equal((await post({ ...updated, run_ref: revoke_ref, expected_run_ref: updated.run_ref })).status, 200);
   }
@@ -1250,7 +1362,15 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   assert.deepEqual(await (await app.api(export_url(2))).json(), original_export);
   assert.equal((await app.api(export_url(3, final.run_ref))).status, 404);
   assert.equal((await app.api(export_url(3))).status, 409);
+  const in_flight = await send_recall();
+  const stale_analysis = await read_analysis(in_flight.initial, exact(final.run_ref));
+  assert.ok(stale_analysis.result?.view === "study");
+  assert.ok(is_model_session_context_current(db, session_ref, in_flight.event_ref, stale_analysis.request));
   db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), session_ref);
+  assert.ok(!is_model_session_context_current(db, session_ref, in_flight.event_ref, stale_analysis.request));
+  answer(stale_analysis.following, "这条回复引用了已经撤权的报告。");
+  assert.equal(read_session_study_analysis(db, session_ref, exact(final.run_ref)), undefined);
+  assert.partialDeepStrictEqual(read_session_study_analysis(db, session_ref, {}), { runs: [] });
   assert.equal((await app.api(export_url(2))).status, 404);
   assert.equal((await app.api(export_url(2, final.run_ref))).status, 404);
   assert.equal((await delegated_export(source_ref)).status, 404);

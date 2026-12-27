@@ -100,7 +100,9 @@ test("search respects the bound catalog and recovery drops methods no longer off
   assert.throws(() => get_session_tool_args_json("tool_search", { query: " " }));
   assert.throws(() => get_session_tool_args_json("tool_search", { tools }));
   assert.deepEqual(search_research_tools(request, { query: "lookback_days 量价" }), saved);
-  assert.deepEqual(search_research_tools(request, { query: "task_ref" }), { matches: ["read_market_studies"] });
+  assert.deepEqual(search_research_tools(request, { query: "task_ref" }), { matches: ["read_market_studies", "read_study_analysis"] });
+  assert.deepEqual(search_research_tools(request, { query: "Python 统计" }), { matches: ["read_study_analysis"] });
+  assert.deepEqual(search_research_tools(telegram, { query: "Python 统计" }), { matches: [] });
   const all = search_research_tools(request, {});
   assert.ok(all?.matches.includes("get_chart_context") && all.matches.includes("read_market_studies"));
   const ema = build_tool_search_display(search_research_tools(request, { query: "ema20" }), tools);

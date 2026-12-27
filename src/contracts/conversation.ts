@@ -7,7 +7,7 @@ import { evidence } from "./evidence.js";
 import { session_facts } from "./facts.js";
 import { assistant_blocks, standard_completion as completion, general_access_request, general_work, parse_complete_message, response } from "./general.js";
 import { candle_interval, is_market_tool, market_catalog, public_market_result } from "./market.js";
-import { market_study_args, market_study_receipt, market_studies_result } from "./study.js";
+import { market_study_args, market_study_receipt, market_studies_result, read_study_analysis_args, study_analysis_read_result } from "./study.js";
 export { market_study_args, market_study_receipt, market_studies_result } from "./study.js";
 import { session_draft } from "./session.js";
 import { instant, note, observation, price_cross_trigger, sampled_watch_triggers, watch_control_args, watch_control_receipt } from "./watch.js";
@@ -128,11 +128,12 @@ export function is_telegram_session_tool(name: string) {
   return name === "present_session_proposal" || name === "get_session_options" || name === "read_recap";
 }
 export function requires_http_input(name: string) {
-  return name === "read_market_studies" || name === "start_market_study" || name === "record_order_confirmation" || name === "register_watch" || name === "cancel_watch" || name === "pause_watch" || name === "resume_watch" || name === "record_fact_attribution";
+  return name === "read_market_studies" || name === "read_study_analysis" || name === "start_market_study" || name === "record_order_confirmation" || name === "register_watch" || name === "cancel_watch" || name === "pause_watch" || name === "resume_watch" || name === "record_fact_attribution";
 }
 const catalog = {
   ...research_catalog,
   read_market_studies: [z.strictObject({ task_ref: z.uuid().optional() }), "Read recent historical studies in this Session or one by task reference."],
+  read_study_analysis: [read_study_analysis_args, "Read saved Desktop analysis runs and execution receipts in the original Session."],
   get_session_options: [z.strictObject({}), "Read Core health, receipt of the active message, health-pin status, current binding, available account aliases, recent confirmation drafts for edits, deferred proposals and eligible facts in this topic."],
   get_account_facts: [z.strictObject({}), "Read the current binding's authorized stored account observations. Check freshness and source times."],
   read_recap: [z.strictObject({ episode_refs: z.array(z.uuid()).min(1).max(10).refine(ids => new Set(ids).size === ids.length).optional() }),
@@ -232,7 +233,7 @@ export const session_request = z.discriminatedUnion("tool_name", [
   command("compare_perpetuals"), command("get_order_book"), command("get_spot_order_book"), command("get_spot_candles"), command("get_mark_candles"), command("get_bitcoin_blocks"),
   command("web_search"), command("web_fetch"), command("read_web_fetch"), command("load_skill"),
   command("get_candles"), command("get_market_snapshot"),
-  command("start_market_study"), command("read_market_studies"),
+  command("start_market_study"), command("read_market_studies"), command("read_study_analysis"),
   command("get_chart_context"), command("draw_chart"), command("update_drawing"), command("remove_drawing"),
   command("build_session_context"), command("search_context"), command("list_episodes"), command("get_episode"), command("list_watches"),
   command("record_evidence"), command("record_memory"), command("register_watch"),
@@ -250,7 +251,7 @@ const result = z.union([
   tool_search_result, web_result, skill_result,
   z.strictObject({ session_data: z.record(z.string(), z.json()) }),
   proposal_message.extend({ state: z.literal("presented"), view_ref: z.uuid() }),
-  public_market_result, chart_context_result, chart_drawing_result, market_study_receipt, market_studies_result,
+  public_market_result, chart_context_result, chart_drawing_result, market_study_receipt, market_studies_result, study_analysis_read_result,
   z.strictObject({ kind: z.literal("done"), input_ref: z.uuid(), message_refs: z.array(z.uuid()).max(1) }),
   z.strictObject({ kind: z.literal("blocking_clarification"), clarification_ref: z.uuid(), targets, question_message_ref: z.uuid() }),
   z.strictObject({ closures: z.array(z.strictObject({ clarification_ref: z.uuid(), resolved_by_input_ref: z.uuid() })).min(1) }),
@@ -275,6 +276,8 @@ export const session_receipt = z.strictObject({ schema_version: z.literal(1), ki
     if ("research_tool" in value || is_research_tool(tool_name)) return "research_tool" in value && value.research_tool === tool_name;
     if ("matches" in value || tool_name === "tool_search") return "matches" in value && tool_name === "tool_search";
     if ("studies" in value || tool_name === "read_market_studies") return "studies" in value && tool_name === "read_market_studies";
+    const analysis = "kind" in value && value.kind === "study_analysis";
+    if (analysis || tool_name === "read_study_analysis") return analysis && tool_name === "read_study_analysis";
     if ("task_ref" in value) return tool_name === "start_market_study" && value.task_ref === input_ref;
     if (tool_name === "start_market_study") return false;
     if (tool_name === "get_account_facts") return "session_data" in value && session_facts.shape.account.safeParse(value.session_data.account).success;

@@ -4,7 +4,7 @@ import type { study_operations } from "./tasks.js";
 
 type Study = NonNullable<ReturnType<typeof study_operations.read_market_study.run>>;
 
-export function get_study_export_artifact_json({ study, selection, artifact_json }: Study) {
+export function get_study_export_artifact({ study, selection, artifact_json }: Study) {
   if (study.status !== "completed" || !artifact_json) return;
   const spec = z.strictObject({ instrument: z.string(), interval: z.literal(study.interval),
     start_ms: z.literal(study.start_ms), end_ms: z.literal(study.end_ms), as_of_ms: z.literal(selection.as_of_ms),
@@ -33,6 +33,10 @@ export function get_study_export_artifact_json({ study, selection, artifact_json
       && page.as_of_ms === cutoff - j * 100 * step && page.requested_count === Math.min(100, count - j * 100)
       && page.observed_at_ms >= selection.as_of_ms && !page.missing_count && !page.forming_excluded);
   })) return;
+  return saved;
+}
+
+export function get_study_export_artifact_json(source: Study) {
   // Keep the original candle field order for the analysis input digest.
-  return artifact_json;
+  return get_study_export_artifact(source) ? source.artifact_json : undefined;
 }

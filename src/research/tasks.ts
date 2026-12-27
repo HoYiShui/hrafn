@@ -167,8 +167,9 @@ export function study_access_operations(can_delegate: typeof can_delegate_study)
         AND q.task_ref=? AND (? IS NULL OR q.revision=?) ORDER BY q.revision DESC LIMIT 1`)
         .get(principal, input.session_ref, input.task_ref, input.revision ?? null, input.revision ?? null);
       if (!row) return;
-      const { study, selection } = read_task(row);
-      return { study, selection, highlights: read_highlights(study, row.highlights_json), artifact_json: typeof row.artifact_json === "string" ? row.artifact_json : null };
+      const { study, selection, tool_call_id } = read_task(row);
+      return { study, selection, tool_call_id, highlights: read_highlights(study, row.highlights_json),
+        artifact_json: typeof row.artifact_json === "string" ? row.artifact_json : null };
     }),
     change_market_study: define_operation("write", session.extend({ task_ref: z.uuid(), change: study_change }), (db, input) => {
       const { task_ref, session_ref, change } = input;

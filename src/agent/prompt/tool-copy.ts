@@ -107,6 +107,12 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
   read_market_studies: { description: "Read the latest revision of up to three recent historical studies in this Session with {}, or one study by task_ref. original_request is the user's initial research aim. Core supplies the options, status and findings. completed_pages/total_pages count progress steps, including one calculation per instrument. For a completed study, subtract the instrument count from total_pages to count downloaded pages. This tool does not read Python execution reports or establish trading intent.", fields: {
     task_ref: "Optional exact task UUID from a receipt or earlier result, including older studies.",
   } },
+  read_study_analysis: { description: "Read existing Desktop Python statistics and execution provenance in the original Session. Use {} for three recent runs (most recently started first), or pass task_ref to read the latest run on the selected study revision. Completed study sampling and Python execution have separate statuses.", fields: {
+    task_ref: "Exact study task UUID from the study or analysis reader.",
+    revision: "Study revision from the selected run. Omit to read the current revision of task_ref.",
+    run_ref: "Exact analysis run UUID. Supply its task_ref and revision. Omit to read the latest run on that revision.",
+    offset: "For a later result page, copy result_page.next_offset and use the same task_ref, revision and run_ref.",
+  } },
   start_market_study: { description: "Request one background historical study for the active user's explicit request. Each instrument matches its own path over the selected bar times. Outcomes are fixed at 24 hours and 7 days after each match closes. The study ends at the last selected bar close, not the chart snapshot. The receipt confirms acceptance only. Results arrive separately.", fields: {
     annotation_index: "Zero-based index in the active discussion.annotations including non-rectangles. Select a rectangle with closed bars.",
     instruments: "One to three distinct comparison instruments from BTC, ETH and SOL.",

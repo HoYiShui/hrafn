@@ -29,6 +29,7 @@ const when_to_use = {
   get_chart_context: "Verify a chart selection against closed bars at its cutoff. Compare wick touches with closes.",
   start_market_study: "Only for explicit requests to compare an attached rectangle with historical paths. Choose price alone or include volume. Acceptance gives no findings.",
   read_market_studies: "Follow up on a previous study. Match the selected range and instrument, then use completed samples only.",
+  read_study_analysis: "Find the saved Desktop Python run, then read its exact result pages and candle provenance.",
   search_context: "Trace a past claim by literal phrase and verify its source revision before comparing it with new evidence.",
   list_episodes: "Locate an earlier TradingEpisode and its pinned SystemVersion before reviewing the decision.",
   get_episode: "Inspect the evidence for one identified TradingEpisode under its original rules.",

@@ -1,7 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { z } from "zod";
 import type { SessionTool } from "../contracts/conversation.js";
-import { web_fetch_page, web_fetch_page_size, type web_fetch_snapshot } from "../contracts/research.js";
+import { web_fetch_page, type web_fetch_snapshot } from "../contracts/research.js";
+import { build_text_page } from "../contracts/text-page.js";
 import { is_session_batch_revoked } from "../runtime/session-queue.js";
 
 type WebFetchSnapshot = z.infer<typeof web_fetch_snapshot>;
@@ -14,13 +15,10 @@ export function get_visible_web_fetch_result(saved_json: string) {
 
 function build_web_fetch_page(snapshot: WebFetchSnapshot, snapshot_ref: string, start: number, call_ref: string) {
   const { text, ...source } = snapshot;
-  const total = text.length;
-  let end = Math.min(start + web_fetch_page_size, total);
-  const last_unit = text.charCodeAt(end - 1);
-  if (end < total && last_unit >= 0xd800 && last_unit <= 0xdbff) end--;
-  const end_of_body = end === total;
+  const { text: page, ...range } = build_text_page(text, start);
+  const end_of_body = range.end === range.total;
   return web_fetch_page.parse({ ...source, research_tool: start === 0 ? "web_fetch" : "read_web_fetch",
-    text: text.slice(start, end), truncated: !end_of_body, coverage: { snapshot_ref, unit: "utf16_code_units", start, end, total,
+    text: page, truncated: !end_of_body, coverage: { snapshot_ref, ...range,
       end_of_body, next_page_ref: end_of_body ? null : call_ref } });
 }
 

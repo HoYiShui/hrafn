@@ -82,7 +82,8 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     : active_input.channel === "http" && is_fact_attribution_input(active_input.text) ? "attribute" : active_input.channel;
   const has_study_selection = mode === "discussion" && list_market_study_selections(db, watch_input, Date.now()).length > 0;
   const tools = build_session_model_tools(mode, chart_evidence.length > 0, undefined, has_study_selection)
-    .filter(tool => tool.name !== "read_market_studies" || get_owned_study_input(db, watch_input)?.semantic_status === "pending");
+    .filter(tool => !["read_market_studies", "read_study_analysis"].includes(tool.name)
+      || get_owned_study_input(db, watch_input)?.semantic_status === "pending");
   const research_tools = list_research_tools(tools);
   const position_metrics = attachment ? get_discussion_position_metrics(attachment) : [];
   const fibonacci_levels = attachment ? get_discussion_fibonacci_levels(attachment) : [];
@@ -125,7 +126,8 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     // The host completes text-only replies internally. If the input is still active,
     // regenerate from the current snapshot without replaying the rejected draft or receipt.
     if (!content.some(block => block.type === "tool_use")) continue;
-    if (calls.some(call => is_research_tool(call.tool_name) && !tools.some(tool => tool.name === call.tool_name))) continue;
+    if (calls.some(call => (is_research_tool(call.tool_name) || call.tool_name === "read_study_analysis")
+      && !tools.some(tool => tool.name === call.tool_name))) continue;
     const has_memory = calls.some(tool => tool.tool_name === "record_memory");
     const watch_context_current = current || is_model_session_context_current(db, session_ref, active, request_json,
       { model_call_ref, include_watch_cancellations: true, personal });

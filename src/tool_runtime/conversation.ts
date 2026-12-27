@@ -288,7 +288,8 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
       throw new Error("Paired dialogue access changed");
     }
   }
-  if ((is_research_tool(tool_name) || tool_name === "get_account_facts") && (origin?.kind !== "user" || !db.prepare(`SELECT 1 FROM model_calls m,
+  if ((is_research_tool(tool_name) || tool_name === "get_account_facts" || tool_name === "read_study_analysis")
+    && (origin?.kind !== "user" || !db.prepare(`SELECT 1 FROM model_calls m,
     json_each(m.request_json,'$.tools') tool WHERE m.id=? AND json_extract(tool.value,'$.name')=?`)
     .get(host.model_call_ref, tool_name))) {
     throw new Error(is_research_tool(tool_name) ? "Research tool unavailable for this input" : "Tool unavailable for this input");

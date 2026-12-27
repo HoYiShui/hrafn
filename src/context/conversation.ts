@@ -3,6 +3,8 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { is_discussion_input, restore_user_message } from "../adapters/http/protocol.js";
 import { are_study_reads_current, get_market_study_request, study_operations } from "../research/tasks.js";
+import { is_study_analysis_read_current } from "../research/analysis-recall.js";
+import { study_analysis_read_result } from "../contracts/study.js";
 import { get_owned_study_input } from "./market-study.js";
 import { market_studies_result, parse_session_reply, session_assistant_content, session_context_args, watch_registration_receipt } from "../contracts/conversation.js";
 import { episode_evidence_source } from "../contracts/session-history.js";
@@ -411,7 +413,8 @@ function get_tool_context(result: unknown): unknown[] {
   const watch_control = watch_control_receipt.safeParse(result);
   if (watch_control.success) return [{ watch_controls: [watch_control.data] }];
   if (typeof result !== "object" || result === null) return [];
-  return ("kind" in result && result.kind === "chart_context") || "chart_drawings" in result || "session_data" in result || "studies" in result ? [result] : [];
+  return ("kind" in result && (result.kind === "chart_context" || result.kind === "study_analysis"))
+    || "chart_drawings" in result || "session_data" in result || "studies" in result ? [result] : [];
 }
 
 function get_account_read_purpose(tool_name: unknown) {
@@ -801,6 +804,13 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       if ("personal_memory" in snapshot) {
         const saved = personal_memory.safeParse(snapshot.personal_memory);
         if (!saved.success || !is_session_personal_memory_current(db, session, active, saved.data)) return false;
+      }
+      if ("kind" in snapshot && snapshot.kind === "study_analysis") {
+        const saved = study_analysis_read_result.safeParse(snapshot);
+        const scope_ref = db.prepare("SELECT scope_id FROM inbox_events WHERE id=?").get(active)?.scope_id;
+        if (!saved.success || typeof scope_ref !== "string" || !get_owned_study_input(db, { input_ref: active, scope_ref, session_ref: session })
+          || !is_study_analysis_read_current(db, session, saved.data, historical)) return false;
+        continue;
       }
       if ("studies" in snapshot) {
         const saved = market_studies_result.safeParse(snapshot);

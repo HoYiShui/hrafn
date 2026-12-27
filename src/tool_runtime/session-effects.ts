@@ -26,6 +26,7 @@ import { record_fact_attribution } from "../trading/fact-attribution.js";
 import { build_market_watch_close_label } from "../watch/close-display.js";
 import { apply_watch_command } from "../watch/lifecycle.js";
 import { get_market_study_request, list_current_studies, study_operations } from "../research/tasks.js";
+import { read_session_study_analysis } from "../research/analysis-recall.js";
 import { get_owned_study_input, list_market_study_selections } from "../context/market-study.js";
 import { apply_chart_tool, build_watch_chart_drawings } from "./chart.js";
 
@@ -199,6 +200,9 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
       const rows = task_ref ? (task ? [task] : []) : list_current_studies(db, session_ref, 3);
       return { studies: rows.map(({ study }) => ({ ...study, original_request: get_market_study_request(db, study.task_ref) })) };
     }
+    case "read_study_analysis": return kind === "user" && input.channel === "http"
+      && get_owned_study_input(db, input)?.semantic_status === "pending"
+      ? read_session_study_analysis(db, session_ref, request.args) : null;
     case "start_market_study": {
       // Identical retries already resolve to the canonical call. Reject a second effect in the commit transaction.
       if (kind !== "user" || input.channel !== "http" || db.prepare(`SELECT 1 FROM tool_calls WHERE input_id=?

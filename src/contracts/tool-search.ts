@@ -23,6 +23,7 @@ const keywords = {
   get_chart_context: "chart rectangle viewport drawings 图表 标注 矩形 选区",
   start_market_study: "historical study similar patterns price volume 历史研究 相似形态 量价 矩形",
   read_market_studies: "historical study results progress 历史研究 研究结果 进度 样本",
+  read_study_analysis: "Desktop Python statistics run report provenance receipts samples 统计 跑完 样本数 依据 分析结果 执行收据",
   search_context: "evidence discussion hypothesis 历史讨论 证据 观点",
   list_episodes: "episodes history 交易阶段 复盘",
   get_episode: "episode evidence 交易阶段 复盘 证据",

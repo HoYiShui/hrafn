@@ -1,5 +1,6 @@
 import { public_market_catalog, public_market_result } from "./public-market.js";
 import { z } from "zod";
+import { text_page_size } from "./text-page.js";
 
 // The ToolRuntime and Agent budgets also account for this public-source deadline.
 export const public_source_read_timeout_ms = 8000;
@@ -73,7 +74,7 @@ const observation = z.strictObject({ source, feed_url: z.url(), retrieved_at_ms:
 const search_observation = observation.extend({ research_tool: z.literal("web_search"), items: z.array(item).max(10) });
 const source_failure = z.strictObject({ research_tool: z.enum(["web_search", "web_fetch"]),
   error: z.enum(["unsupported_url", "item_unavailable", "source_unavailable"]), attempted_at_ms: time });
-export const web_fetch_page_size = 8000;
+export const web_fetch_page_size = text_page_size;
 // The sources are already byte-bounded. Normalized incident bodies also contain timestamps added by the adapter.
 export const web_fetch_snapshot = observation.omit({ truncated: true }).extend({ research_tool: z.literal("web_fetch"), item,
   text: z.string().min(1).refine(text => text.isWellFormed()) });

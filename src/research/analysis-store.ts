@@ -8,7 +8,7 @@ import { session_stop_operations } from "../runtime/session-stop.js";
 import { define_operation } from "../store/db-operation.js";
 import { can_delegate_study } from "../context/personal.js";
 import { is_session_reply_current } from "../context/conversation.js";
-import { personal_study_source, study_source } from "../contracts/study.js";
+import { analysis_report_receipt, personal_study_source, study_analysis_status, study_source, type StudySource } from "../contracts/study.js";
 import { get_study_export_artifact_json } from "./export.js";
 import { study_operations } from "./tasks.js";
 
@@ -19,7 +19,7 @@ export const analysis_change = z.strictObject({ revision: target.shape.revision,
   expected_run_ref: z.uuid().nullable().optional(),
   personal: personal_study_source.extend({ expected_run_ref: z.uuid().nullable() }).optional(),
   action: z.enum(["start", "cancel"]), question: question.optional() }).refine(c => c.action !== "start" || !!c.question);
-const row = z.object({ ...run.shape, question, status: z.enum(["queued", "generating", "running", "completed", "failed", "cancelled"]),
+const row = z.object({ ...run.shape, question, status: study_analysis_status,
   reply_sha256: z.string().nullable(), code: z.string().nullable(), result_json: z.string().nullable(), error: z.string().nullable(),
   request_id: z.uuid(), event_ref: z.uuid().nullable(), started_at: z.int().nullable(), evidence_sha256: z.string().nullable() });
 type Target = z.infer<typeof target>;
@@ -34,18 +34,46 @@ function get_latest(db: DatabaseSync, { task_ref, revision }: Target) {
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
+export function get_study_analysis_run(db: DatabaseSync, key: StudySource) {
+  if (!key.run_ref) return get_latest(db, key);
+  const current = db.prepare(`${select} WHERE a.task_ref=? AND a.revision=? AND a.run_ref=? AND q.session_id=?`)
+    .get(key.task_ref, key.revision, key.run_ref, key.session_ref);
+  return current ? row.parse(current) : null;
+}
+
+// The caller still checks the study and reply permissions for each candidate.
+export function list_study_analysis_refs(db: DatabaseSync, session_ref: string) {
+  return db.prepare(`SELECT a.task_ref,a.revision,a.run_ref FROM study_analyses a JOIN market_studies q USING(task_ref,revision)
+    WHERE q.session_id=? ORDER BY a.rowid DESC`).iterate(session_ref);
+}
+
+export function is_study_analysis_readable(db: DatabaseSync, current: Analysis) {
+  // A script and any report relying on it can only survive while the original reply is readable.
+  const reply = current.code ? get_reply(db, current) : undefined;
+  return !current.code || (!!reply && typeof reply !== "string");
+}
+
+export function get_previous_study_analysis_ref(db: DatabaseSync, { task_ref, revision, run_ref }: Analysis) {
+  const previous = db.prepare(`SELECT run_ref FROM study_analyses WHERE task_ref=? AND revision=?
+    AND rowid < (SELECT rowid FROM study_analyses WHERE run_ref=?) ORDER BY rowid DESC LIMIT 1`).get(task_ref, revision, run_ref);
+  return typeof previous?.run_ref === "string" ? previous.run_ref : null;
+}
+
+export function get_saved_analysis_report(current: Analysis) {
+  if (current.status !== "completed" || !current.code || !current.result_json || !current.reply_sha256) return;
+  try {
+    const report = analysis_report_receipt.parse(JSON.parse(current.result_json));
+    const { source, script_sha256 } = report;
+    if (source.task_ref === current.task_ref && source.revision === current.revision
+      && source.evidence_sha256 === current.evidence_sha256 && script_sha256 === sha256(current.code)) return report;
+  } catch { return; }
+}
+
 function get_public_analysis(db: DatabaseSync, current: Analysis | null) {
-  if (!current) return null;
-  if (current.code) {
-    const reply = get_reply(db, current);
-    if (!reply || typeof reply === "string") return null;
-  }
+  if (!current || !is_study_analysis_readable(db, current)) return null;
   const { run_ref, revision, question, status, code, result_json, error } = current;
   // Page by immutable run identity. Never load an unbounded set of reports into one response.
-  const previous = db.prepare(`SELECT run_ref FROM study_analyses WHERE task_ref=? AND revision=?
-    AND rowid < (SELECT rowid FROM study_analyses WHERE run_ref=?) ORDER BY rowid DESC LIMIT 1`)
-    .get(current.task_ref, revision, run_ref);
-  return { run_ref, revision, previous_run_ref: previous?.run_ref ?? null, question, status, code,
+  return { run_ref, revision, previous_run_ref: get_previous_study_analysis_ref(db, current), question, status, code,
     result: result_json ? JSON.parse(result_json) : null, error };
 }
 
@@ -98,22 +126,9 @@ export const analysis_operations = {
     if (!source || (personal && !can_delegate_study(db, key, personal))) return;
     let analysis = null;
     if (run_ref) {
-      const selected = db.prepare(`${select} WHERE a.task_ref=? AND a.revision=? AND a.run_ref=?`).get(task_ref, revision, run_ref);
-      if (!selected) return;
-      const current = row.parse(selected);
-      // The same reply and revocation checks used for the analysis card also protect its code here.
-      if (current.code) {
-        const reply = get_reply(db, current);
-        if (!reply || typeof reply === "string") return;
-      }
-      if (current.status !== "completed" || !current.code || !current.result_json) return "incomplete" as const;
-      const report = z.object({ source: z.object({ task_ref: z.literal(task_ref), revision: z.literal(revision),
-        evidence_sha256: z.hash("sha256").refine(hash => hash === current.evidence_sha256) }),
-        script_sha256: z.literal(sha256(current.code)), input_sha256: z.hash("sha256"), worker_sha256: z.hash("sha256"),
-        sha256: z.hash("sha256"), python: z.string().min(1), backend: z.enum(["local/bwrap+seccomp", "omarchy/bwrap+seccomp"]),
-        timeout_seconds: z.literal(10), result: z.record(z.string(), z.unknown()) });
-      try { report.parse(JSON.parse(current.result_json)); } catch { return "incomplete" as const; }
-      if (!current.reply_sha256) return "incomplete" as const;
+      const current = get_study_analysis_run(db, { session_ref, task_ref, revision, run_ref });
+      if (!current || !is_study_analysis_readable(db, current)) return;
+      if (!current.code || !current.result_json || !get_saved_analysis_report(current)) return "incomplete" as const;
       analysis = { run_ref, revision, question: current.question, code: current.code, result_json: current.result_json };
     }
     const artifact_json = get_study_export_artifact_json(source);
@@ -124,9 +139,7 @@ export const analysis_operations = {
   read_study_analysis: define_operation("read", target.extend({ personal: personal_study_source.optional(), run_ref: z.uuid().optional() }), (db, key) => {
     const source = get_study(db, key);
     if (!source || (key.personal && !can_delegate_study(db, key, key.personal))) return;
-    const selected = key.run_ref ? db.prepare(`${select} WHERE a.task_ref=? AND a.revision=? AND a.run_ref=?`)
-      .get(key.task_ref, key.revision, key.run_ref) : get_latest(db, key);
-    const analysis = selected ? get_public_analysis(db, row.parse(selected)) : null;
+    const analysis = get_public_analysis(db, get_study_analysis_run(db, key));
     if (key.run_ref && !analysis) return;
     return { ...(key.personal && { study: source.study }), analysis };
   }),
