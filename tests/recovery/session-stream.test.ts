@@ -1149,7 +1149,7 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   assert.equal(status(), "generating");
   await restart();
   await wait_for_for_tests(() => ["completed", "failed"].includes(String(status())), 15000);
-  const result = await (await read()).json();
+  const result = z.looseObject({ analysis: z.looseObject({ run_ref: z.uuid() }) }).parse(await (await read()).json());
   assert.partialDeepStrictEqual(result, { analysis: { run_ref: final.run_ref, revision: 2, question: final.question } });
   const generated = z.object({ analysis: z.object({ code: z.string().min(1) }) }).parse(result).analysis.code;
   assert.ok(committed.text?.includes(generated.trim()));
@@ -1312,11 +1312,12 @@ test("Study analysis binds Session replies, survives Core interruption and fence
     const last_page = await read_analysis(first_page.following, { ...exact(updated.run_ref), offset: first_result.next_offset });
     assert.ok(last_page.result?.view === "study");
     const last_result = last_page.result.analysis?.report?.result_page;
-    assert.ok(last_result?.text.isWellFormed());
+    assert.ok(last_result && last_result.text.isWellFormed());
     assert.equal(last_result.start, first_result.end);
     assert.equal(last_result.end, first_result.total);
     assert.equal(last_result.next_offset, null);
-    assert.deepEqual(JSON.parse(first_result.text + last_result.text), latest.analysis.result.result);
+    const saved_payload = z.object({ analysis: z.object({ result: z.object({ result: z.record(z.string(), z.unknown()) }) }) });
+    assert.deepEqual(JSON.parse(first_result.text + last_result.text), saved_payload.parse(latest).analysis.result.result);
     answer(last_page.following, "完整分组为 7 组。");
     await wait_for_snapshot(paged.read, s => s.state === "reply");
     t.diagnostic("Verified 21 bars and 7 groups with identical evidence, distinct reports and two contiguous Unicode-safe result pages");
