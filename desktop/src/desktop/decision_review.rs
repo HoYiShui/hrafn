@@ -1,0 +1,499 @@
+use super::{
+    layout::{button, row},
+    *,
+};
+use crate::api::{
+    CandlePage, DialogueSource,
+    decision_review::{Entry, Query, Snapshot},
+};
+use ely_core::primitives::FocusScope;
+use gpui::prelude::FluentBuilder;
+use jiff::Timestamp;
+
+pub(super) struct Review {
+    session: Uuid,
+    access: u64,
+    request: Uuid,
+    query: Query,
+    masked: bool,
+    state: State,
+}
+
+enum State {
+    Loading,
+    Failed,
+    Timeline(Snapshot),
+    Source(Vec<Entry>),
+    Chart(ChartKey, i64, Entity<Chart>),
+    Unavailable,
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Timeline,
+    Source(Uuid),
+    Chart(ChartKey, i64),
+}
+
+fn time(ms: i64) -> String {
+    Timestamp::from_millisecond(ms)
+        .map(|t| t.strftime("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|_| ms.to_string())
+}
+
+impl Review {
+    fn current(&self, session: &Session) -> bool {
+        self.access == session.result_poll.access_generation
+            && session
+                .remote
+                .as_ref()
+                .is_some_and(|(_, id)| *id == self.session)
+            && !session.is_personal()
+    }
+}
+
+impl Desktop {
+    pub(super) fn open_decision_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_chart_interaction(cx);
+        window.focus(&self.focus, cx);
+        self.load_review(
+            Query {
+                cutoff: Timestamp::now().as_millisecond(),
+                episode: None,
+            },
+            false,
+            Target::Timeline,
+            cx,
+        );
+    }
+
+    fn load_review(&mut self, query: Query, masked: bool, target: Target, cx: &mut Context<Self>) {
+        let session = &self.sessions[self.current];
+        let Some((client, id)) = session.remote.clone() else {
+            return;
+        };
+        if session.is_personal() {
+            return;
+        }
+        let request = Uuid::new_v4();
+        // Drop every old row, including derived comparisons and source details, before I/O.
+        self.decision_review = Some(Review {
+            session: id,
+            access: session.result_poll.access_generation,
+            request,
+            query,
+            masked,
+            state: State::Loading,
+        });
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            let bars = if let Target::Chart(key, at) = target {
+                CandlePage::before(key.interval, at)
+                    .filter(|page| page.limit(key.interval) > 0)
+                    .and_then(|page| client.get_candle_page(key, page).ok())
+            } else {
+                None
+            };
+            // Recheck the grant after reading market data. Episode queries omit unlinked dialogue.
+            let scope = if matches!(target, Target::Source(_)) {
+                Query {
+                    episode: None,
+                    ..query
+                }
+            } else {
+                query
+            };
+            (client.get_decision_review(id, scope), bars)
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, bars) = task.await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(review) = &mut app.decision_review else {
+                    return;
+                };
+                if review.request != request || !review.current(&app.sessions[app.current]) {
+                    return;
+                }
+                review.state = match (result, target) {
+                    (Err(_), _) => State::Failed,
+                    (Ok(page), Target::Timeline) => State::Timeline(page),
+                    (Ok(page), Target::Source(event)) => State::Source(
+                        page.timeline
+                            .into_iter()
+                            .filter(|e| e.kind == "discussion" && e.refs.event_ref == Some(event))
+                            .collect(),
+                    ),
+                    (Ok(page), Target::Chart(key, at)) => {
+                        if let Some(bars) = bars.filter(|b| !b.is_empty())
+                            && page
+                                .timeline
+                                .iter()
+                                .any(|e| e.at_ms == at && e.instrument() == Some(key.instrument))
+                        {
+                            let mut chart = Chart::new_market_chart(key, bars, at);
+                            chart.reset();
+                            chart.replaying = true;
+                            State::Chart(key, at, cx.new(|_| chart))
+                        } else {
+                            State::Unavailable
+                        }
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.decision_review = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn render_decision_review(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let review = self.decision_review.as_mut()?;
+        if !review.current(&self.sessions[self.current]) {
+            review.state = State::Failed;
+        }
+        let p = Palette::get(cx);
+        let query = review.query;
+        let masked = review.masked;
+        let header = row()
+            .flex_shrink_0()
+            .h(px(56.))
+            .pl(px(92.))
+            .pr(px(20.))
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("决策时间线"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(if masked { p.accent } else { p.muted }))
+                    .child(format!(
+                        "{} · {} UTC",
+                        if masked { "未来已遮住" } else { "截至" },
+                        time(query.cutoff)
+                    )),
+            )
+            .child(div().flex_1())
+            .when(
+                masked || matches!(review.state, State::Timeline(_) | State::Failed),
+                |bar| {
+                    bar.child(
+                        button(p, "review-reveal", masked)
+                            .child(if masked { "揭晓后续" } else { "刷新" })
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.load_review(
+                                    Query {
+                                        cutoff: Timestamp::now().as_millisecond(),
+                                        ..query
+                                    },
+                                    false,
+                                    Target::Timeline,
+                                    cx,
+                                );
+                            })),
+                    )
+                },
+            )
+            .child(
+                button(p, "review-exit", false)
+                    .child("退出复盘")
+                    .on_click(cx.listener(|app, _, window, cx| app.close_review(window, cx))),
+            );
+        let mut body = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.background))
+            .font_family("Geist")
+            .text_color(rgb(p.text))
+            .text_sm()
+            .child(header);
+        if !matches!(review.state, State::Timeline(_) | State::Loading) {
+            body = body.child(
+                row().px(px(24.)).py(px(8.)).child(
+                    button(p, "review-back", false)
+                        .child("返回时间线")
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.load_review(query, masked, Target::Timeline, cx)
+                        })),
+                ),
+            );
+        }
+        let content = div()
+            .id(format!("review-content-{}", review.request))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(32.))
+            .py(px(16.));
+        body = match &review.state {
+            State::Loading => body.child(content.child("正在读取复盘…")),
+            State::Failed => body.child(content.child("复盘不可用，请检查连接或访问权限。")),
+            State::Unavailable => {
+                body.child(content.child("此时没有可用的已收盘 K 线或来源已失效。"))
+            }
+            State::Source(entries) => body.child(
+                content
+                    .child("原消息 · 截止前的讨论")
+                    .when(entries.is_empty(), |d| d.child("该消息当前不可读取"))
+                    .children(entries.iter().map(|e| {
+                        div()
+                            .py(px(12.))
+                            .child(format!("{} · {}", e.title(), time(e.known_at_ms)))
+                            .child(div().child(e.text.clone()))
+                    })),
+            ),
+            State::Chart(key, at, chart) => body
+                .child(div().px(px(32.)).child(format!(
+                    "Hyperliquid {} 永续 · {} UTC 前已收盘的 {} K 线",
+                    key.instrument.label(),
+                    time(*at),
+                    key.interval.label()
+                )))
+                .child(div().flex_1().min_h_0().child(chart.clone())),
+            State::Timeline(page) => {
+                let filters = row()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .pb(px(12.))
+                    .child(
+                        button(p, "review-all", query.episode.is_none())
+                            .child("全部轮次")
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.load_review(
+                                    Query {
+                                        episode: None,
+                                        ..query
+                                    },
+                                    masked,
+                                    Target::Timeline,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .children(page.episodes.iter().enumerate().map(|(i, round)| {
+                        let id = round.episode_ref;
+                        let version = round
+                            .system_version
+                            .as_ref()
+                            .map(|v| format!(" · 系统 v{}", v.revision))
+                            .unwrap_or_default();
+                        let end = if round.finished_at_ms.is_some() {
+                            "已结束"
+                        } else {
+                            "进行中"
+                        };
+                        button(p, format!("review-round-{i}"), query.episode == Some(id))
+                            .child(format!("{} · {end}{version}", time(round.started_at_ms)))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.load_review(
+                                    Query {
+                                        episode: Some(id),
+                                        ..query
+                                    },
+                                    masked,
+                                    Target::Timeline,
+                                    cx,
+                                )
+                            }))
+                    }));
+                body.child(
+                    content
+                        .child(filters)
+                        .when(page.timeline.is_empty(), |d| {
+                            d.child("此时还没有可见记录。")
+                        })
+                        .children(
+                            page.timeline
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .map(|(i, e)| review_row(page, e, i, query, masked, cx)),
+                        ),
+                )
+            }
+        };
+        Some(
+            div()
+                .size_full()
+                .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        app.close_review(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(FocusScope::new(&self.focus).root().size_full().child(body))
+                .into_any_element(),
+        )
+    }
+}
+
+impl Entry {
+    fn instrument(&self) -> Option<Instrument> {
+        Instrument::parse(
+            self.market
+                .as_deref()
+                .or_else(|| self.plan.as_ref().map(|p| p.market.as_str()))?,
+        )
+    }
+
+    fn title(&self) -> String {
+        match self.kind.as_str() {
+            "discussion" => match self.role.as_deref() {
+                Some("user") => "原始讨论 · 我",
+                Some("assistant") => "原始讨论 · 助手",
+                _ => "原始讨论",
+            },
+            "system_version" => {
+                return self
+                    .revision
+                    .map_or_else(|| "系统版本".into(), |v| format!("系统 v{v}"));
+            }
+            "proposal" => "计划",
+            "decision" => "决策",
+            "fill" => "成交",
+            _ => "依据",
+        }
+        .into()
+    }
+
+    fn description(&self) -> String {
+        let mut text = self.text.clone();
+        if let Some(plan) = &self.plan {
+            match (&*plan.method.kind, &plan.method.price) {
+                ("limit", Some(price)) => text.push_str(&format!(" · 限价 {price}")),
+                ("market", _) => text.push_str(" · 市价"),
+                _ => {}
+            }
+        }
+        if let Some(fee) = &self.fee {
+            text.push_str(&format!(
+                " · 手续费 {fee} {}",
+                self.fee_asset.as_deref().unwrap_or_default()
+            ));
+        }
+        text
+    }
+}
+
+fn review_row(
+    page: &Snapshot,
+    e: &Entry,
+    i: usize,
+    query: Query,
+    masked: bool,
+    cx: &Context<Desktop>,
+) -> Div {
+    let p = Palette::get(cx);
+    let known = e.known_at_ms;
+    let at = e.at_ms;
+    let mut tools = row()
+        .flex_wrap()
+        .gap(px(8.))
+        .child(
+            div()
+                .text_color(rgb(p.accent))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(e.title()),
+        )
+        .child(
+            div()
+                .text_color(rgb(p.muted))
+                .child(format!("{} 可知", time(known))),
+        )
+        .when(at != known, |r| r.child(format!("发生于 {}", time(at))))
+        .child(div().flex_1());
+    if let Some(event) = e.refs.event_ref {
+        let seq = e.seq.or_else(|| {
+            page.timeline.iter().find_map(|row| {
+                (row.refs.event_ref == Some(event))
+                    .then_some(row.seq)
+                    .flatten()
+            })
+        });
+        tools = tools.child(
+            button(p, format!("review-source-{i}"), false)
+                .child("原消息")
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if !masked
+                        && let Some(seq) = seq
+                        && app.sessions[app.current].ready
+                    {
+                        app.close_review(window, cx);
+                        app.open_dialogue_source(
+                            app.current,
+                            DialogueSource {
+                                event_ref: event,
+                                seq,
+                            },
+                            None,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        app.load_review(query, masked, Target::Source(event), cx);
+                    }
+                })),
+        );
+    }
+    if let Some(instrument) = e.instrument() {
+        let key = ChartKey::new(instrument, Interval::H1);
+        tools = tools.child(
+            button(p, format!("review-chart-{i}"), false)
+                .child("当时图表")
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.load_review(query, masked, Target::Chart(key, at), cx)
+                })),
+        );
+    }
+    // An episode cannot be queried before its attribution was known.
+    let episode = query.episode.filter(|id| {
+        page.episodes
+            .iter()
+            .any(|round| round.episode_ref == *id && round.known_at_ms <= known)
+    });
+    tools = tools.child(
+        button(p, format!("review-mask-{i}"), false)
+            .child("遮住此后")
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.load_review(
+                    Query {
+                        cutoff: known,
+                        episode,
+                    },
+                    true,
+                    Target::Timeline,
+                    cx,
+                )
+            })),
+    );
+    let mut card = div()
+        .border_t_1()
+        .border_color(rgb(p.border))
+        .py(px(12.))
+        .line_height(px(23.))
+        .child(tools);
+    if e.kind == "fill" {
+        let plan = page.timeline.iter().find(|row| {
+            row.kind == "proposal"
+                && e.refs.item_ref.is_some()
+                && row.refs.item_ref == e.refs.item_ref
+                && row.refs.view_ref == e.refs.view_ref
+        });
+        let detail = plan
+            .map(Entry::description)
+            .or_else(|| e.limit_price.as_ref().map(|price| format!("限价 {price}")))
+            .unwrap_or_else(|| "没有可核对的计划".into());
+        card = card.child(
+            div()
+                .text_color(rgb(p.muted))
+                .child(format!("计划　{detail}")),
+        );
+    }
+    card.child(div().child(e.description()))
+}

@@ -163,10 +163,14 @@ impl Chart {
         });
         let width = (high - low).max(20. * self.price_resolution((low, high))) / 0.7;
         let mut range = (low - width * 0.1, high + width * 0.2);
-        if self.indicators.sma || self.indicators.boll {
+        if self.indicators.has_overlays() {
             for (bar, reading) in self.bars.iter().zip(self.indicator_series()) {
                 if !(start..=end).contains(&(bar.time.as_millisecond() as f64)) {
                     continue;
+                }
+                for value in [reading.ema, reading.vwap].into_iter().flatten() {
+                    range.0 = range.0.min(value - width * 0.04);
+                    range.1 = range.1.max(value + width * 0.04);
                 }
                 if let Some(mean) = reading.sma {
                     let [lower, upper] = reading.bands.unwrap_or([mean; 2]);
@@ -258,7 +262,9 @@ impl Chart {
         }
         let a = self.axes();
         if x > a.time.range.1 {
-            self.scale_price(a, y, factor);
+            if (a.price.range.1..=a.price.range.0).contains(&y) {
+                self.scale_price(a, y, factor);
+            }
         } else {
             self.scale_time(a, x, factor);
             if self.view.price.is_some() && a.contains((x, y)) {

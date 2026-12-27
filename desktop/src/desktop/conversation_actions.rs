@@ -105,7 +105,7 @@ impl Desktop {
             style
         });
         for (action, key, label) in [
-            (MessageAction::Copy, "copy", "复制"),
+            (MessageAction::Copy, "copy", "复制原文"),
             (MessageAction::Quote, "quote", "引用"),
             (MessageAction::Regenerate, "regenerate", "再生成"),
         ] {
@@ -178,7 +178,7 @@ impl Desktop {
             return;
         };
         if matches!(action, MessageAction::Copy) {
-            copy_text(cx, document.text.to_string());
+            copy_text(cx, document.source.to_string());
             return;
         }
         if !session.continuity.can_edit() || !self.workspace.is_composer_visible() {
@@ -432,7 +432,7 @@ impl Session {
     }
 }
 
-fn compact_button(
+pub(super) fn compact_button(
     p: &'static Palette,
     id: impl Into<ElementId>,
     label: &'static str,

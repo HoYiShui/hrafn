@@ -184,7 +184,7 @@ fn fold_char(ch: char) -> char {
     }
 }
 
-fn fold(text: &str) -> String {
+pub(super) fn fold(text: &str) -> String {
     text.chars()
         .map(fold_char)
         .flat_map(char::to_lowercase)

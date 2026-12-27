@@ -39,6 +39,8 @@ enum Command {
     Attachment,
     Lock,
     Duplicate,
+    Channel,
+    ExtendTrend,
     Delete,
     Apply,
     Close,
@@ -248,7 +250,12 @@ impl Chart {
             self.drawings.update_style(index, style);
         } else {
             match drawing::parse_coordinates(self.drawings.marks[index], &values, self.instrument) {
-                Ok(mark) => self.drawings.replace(index, mark),
+                Ok(mark) => {
+                    if !self.drawings.replace(index, mark, self.instrument) {
+                        properties.error = Some("请检查通道另一侧的锁定状态和价格精度");
+                        return false;
+                    }
+                }
                 Err(error) => {
                     properties.error = Some(error);
                     return false;
@@ -256,6 +263,53 @@ impl Chart {
             }
         }
         true
+    }
+
+    fn parallel_trend(&self, index: usize) -> Option<Annotation> {
+        let mark = self.drawings.marks[index];
+        let (low, high) = mark.price_range();
+        let step = self.instrument.price_step(high.as_f64());
+        let (bottom, top) = self.axes().price.domain;
+        let distance = (((top - bottom) * 0.1 / step).round().max(1.)) * step;
+        let direction = if top - high.as_f64() >= low.as_f64() - bottom {
+            1.
+        } else {
+            -1.
+        };
+        [direction, -direction].into_iter().find_map(|sign| {
+            let shifted = self
+                .instrument
+                .round_price(high.as_f64() + sign * distance)?;
+            let offset = shifted.difference_units(high);
+            let edge = drawing::shift_mark(mark, Grip::Body, 0, offset, self.instrument)?;
+            (offset != 0 && edge.price_range().0.difference_units(low) == offset).then_some(edge)
+        })
+    }
+
+    fn extended_trend(&self, index: usize) -> Option<Annotation> {
+        let Annotation::Trend {
+            start_ms,
+            end_ms,
+            start_price,
+            end_price,
+        } = self.drawings.marks[index]
+        else {
+            return None;
+        };
+        let right = self.axes().time.domain.1.round() as i64;
+        if right <= end_ms {
+            return None;
+        }
+        let slope = end_price.difference(start_price).as_f64() / (end_ms - start_ms) as f64;
+        let end_price = self
+            .instrument
+            .round_price(end_price.as_f64() + slope * (right - end_ms) as f64)?;
+        Some(Annotation::Trend {
+            start_ms,
+            end_ms: right,
+            start_price,
+            end_price,
+        })
     }
 
     fn apply_drawing_command(
@@ -282,9 +336,35 @@ impl Chart {
             Command::Text => self.open_drawing_properties(true, window, cx),
             Command::Close | Command::Apply => self.controls.close(),
             Command::Duplicate => self.duplicate_selected(),
+            Command::Channel => {
+                if let Some(i) = self.drawings.selected
+                    && !self.drawings.is_locked(i)
+                    && self.drawings.channel_partner(i).is_none()
+                    && let Some(edge) = self.parallel_trend(i)
+                {
+                    self.drawings.add_channel(i, edge);
+                }
+            }
+            Command::ExtendTrend => {
+                if let Some(i) = self.drawings.selected
+                    && !self.drawings.is_locked(i)
+                    && let Some(mark) = self.extended_trend(i)
+                {
+                    self.drawings.replace(i, mark, self.instrument);
+                }
+            }
             Command::Delete => self.remove_selected(),
             Command::Lock => self.toggle_lock(),
-            Command::Select(id) => self.drawings.selected = self.drawings.drawing_index(id),
+            Command::Select(id) => {
+                self.drawings.selected = self.drawings.drawing_index(id);
+                if self
+                    .drawings
+                    .selected
+                    .is_some_and(|i| self.drawings.agent_source(i).is_some())
+                {
+                    self.hide_adjusted = false;
+                }
+            }
             _ => {
                 if let Some(i) = self.drawings.selected {
                     let mut style = self.drawings.style(i).cloned().unwrap_or_default();
@@ -434,6 +514,34 @@ impl Chart {
                     }
                     bar = bar.child(item);
                 }
+            }
+            if let Some(i) = selected
+                && matches!(self.drawings.marks[i], Annotation::Trend { .. })
+            {
+                if self.drawings.channel_partner(i).is_none() {
+                    let channel = control(
+                        p,
+                        "parallel-channel",
+                        "平行通道",
+                        false,
+                        !locked && self.parallel_trend(i).is_some(),
+                        Command::Channel,
+                        cx,
+                    );
+                    bar = bar.child(window_button_probe!(div(), "parallel-channel").child(channel));
+                } else {
+                    bar = bar.child("拖动轨道调宽");
+                }
+                let extend = control(
+                    p,
+                    "extend-trend",
+                    "延至右侧",
+                    false,
+                    !locked && self.extended_trend(i).is_some(),
+                    Command::ExtendTrend,
+                    cx,
+                );
+                bar = bar.child(window_button_probe!(div(), "extend-trend").child(extend));
             }
             overlays = overlays.child(
                 bar.child(control(

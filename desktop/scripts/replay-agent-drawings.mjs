@@ -41,7 +41,7 @@ const drawings = [
 function result(row) {
   if (row.seq !== 1) return {state:'reply', text:'收到编辑后的标注。'};
   if (!published) return {state:'pending'};
-  return {state:'reply', text:'已画出支撑线和假设回踩多头。', chart_drawings:drawings};
+  return {state:'reply', text:shapes ? '已画出上升趋势线和回踩区间。' : '已画出支撑线和假设回踩多头。', chart_drawings:drawings};
 }
 
 function candles(url) {
@@ -160,6 +160,15 @@ async function replay(name, work) {
 
 const clean = state => state.chart?.user_marks === 0 && state.chart.attachments === 0;
 const adjust = process.argv.includes('--adjustments');
+const shapes = process.argv.includes('--shapes');
+if (shapes) {
+  drawings[0].annotation = {kind:'trend_line', start_ms:cutoff - 41*hour, end_ms:cutoff - 32*hour,
+    start_price:'49500', end_price:'49869'};
+  drawings[0].label = '上升趋势线';
+  drawings[1].annotation = {kind:'rectangle', start_ms:cutoff - 21*hour, end_ms:cutoff - 6*hour,
+    start_price:'49340', end_price:'49500'};
+  drawings[1].label = '回踩区间';
+}
 const origin = drawings[0].annotation;
 const references = [{annotation_index:0, drawing_ref:support, revision:1}];
 let draft;
@@ -178,6 +187,23 @@ function assertAdjustment(state) {
 }
 
 async function dragSupport(dispatch, inspect, waitFor) {
+  dispatch('down,1220,329', 'drag,1220,294', 'up,1220,294', 'shot,02-direct-position');
+  const positionDraft = (await inspect()).chart.discussion;
+  assert.deepEqual(positionDraft.adjustments, [{annotation_index:0, drawing_ref:position, revision:1}]);
+  const [changed] = positionDraft.annotations;
+  assert.notEqual(changed.take_profit, drawings[1].annotation.take_profit);
+  assert.deepEqual(changed, {...drawings[1].annotation, take_profit:changed.take_profit});
+  dispatch('button,version-mine', 'shot,02-hidden');
+  const hidden = await inspect();
+  assert(hidden.chart.hide_adjusted);
+  assert.deepEqual(hidden.chart.discussion, positionDraft);
+  dispatch('click,1000,410', 'stroke,cmd-z', 'stroke,cmd-shift-z');
+  const restoredHidden = await inspect();
+  assert(restoredHidden.chart.hide_adjusted);
+  assert.equal(restoredHidden.chart.user_selection, null);
+  assert.deepEqual(restoredHidden.chart.discussion, positionDraft);
+  dispatch('button,version-mine', 'click,1000,410', 'stroke,cmd-z');
+  assert(clean(await inspect()));
   // The support spans the plot at y=571. Use the line itself, away from both badges.
   dispatch('click,1010,571', 'shot,02-click');
   const clicked = await inspect();
@@ -225,7 +251,20 @@ async function sendAdjustment({dispatch, inspect, waitFor}) {
   const history = await waitFor(s => s.history && s.chart?.history_mark, 'open original comparison');
   assert.deepEqual(history.chart.history_original, origin);
   assert.deepEqual(history.chart.history_mark, draft.annotations[0]);
-  dispatch('shot,12-history', 'button,restore');
+  dispatch('shot,12-history', 'button,version-agent', 'shot,12-mine');
+  assert((await inspect()).chart.hide_original);
+  dispatch('button,version-agent', 'button,version-mine', 'shot,12-agent');
+  assert((await inspect()).chart.hide_adjusted);
+  dispatch('button,version-chart');
+  await waitFor(s => s.history && s.chart?.history_mark?.price === origin.price && !s.chart.history_original, 'published chart');
+  dispatch('button,focus-chart');
+  assert((await inspect()).workspace.chart_focused);
+  dispatch('button,version-message', 'shot,12-source');
+  const source = await inspect();
+  assert.equal(source.workspace.chart_focused, false);
+  assert.equal(source.workspace.chat_hidden, false);
+  assert.deepEqual(source.chart.history_mark, origin);
+  dispatch('button,restore');
   await waitFor(s => !s.history && s.chart?.agent_marks.length === 2, 'return to live');
   dispatch('click,320,780', 'commit,普通追问', 'key,enter');
   await waitFor(s => posted.length === 3 && s.messages === 3, 'plain follow-up');
@@ -266,6 +305,22 @@ try {
       assert.equal(chart.discussion.annotations[0].kind, 'rectangle');
       dispatch('stroke,cmd-z');
       assert(clean(await inspect()));
+      dispatch('click,906,194', 'down,980,460', 'drag,1130,355', 'up,1130,355', 'shot,trend');
+      const trend = (await inspect()).chart.annotations[0];
+      assert.equal(trend.kind, 'trend_line');
+      dispatch('button,parallel-channel', 'shot,channel');
+      const pair = (await inspect()).chart.discussion.annotations;
+      assert.equal(pair.length, 2);
+      assert.equal(pair[0].start_ms, pair[1].start_ms);
+      assert.notEqual(pair[0].start_price, pair[1].start_price);
+      dispatch('button,extend-trend', 'shot,extended');
+      const extended = (await inspect()).chart.annotations;
+      assert(extended[0].end_ms > trend.end_ms);
+      assert.equal(extended[0].end_ms, extended[1].end_ms);
+      dispatch('stroke,cmd-z');
+      assert.deepEqual((await inspect()).chart.annotations, pair);
+      dispatch('stroke,cmd-z', 'stroke,cmd-z');
+      assert(clean(await inspect()));
     });
     failWarmup = false;
   }
@@ -283,6 +338,28 @@ try {
     dispatch('shot,01-agent-visible');
     await inspect();
     assert.notDeepEqual(await readFile(resolve(frames, '00-empty.png')), await readFile(resolve(frames, '01-agent-visible.png')));
+    if (shapes) {
+      dispatch('down,1003,329', 'drag,1030,300', 'up,1030,300', 'shot,02-trend');
+      const first = (await inspect()).chart.discussion;
+      assert.deepEqual(first.adjustments, references);
+      assert.equal(first.annotations[0].start_price, origin.start_price);
+      assert.notEqual(first.annotations[0].end_price, origin.end_price);
+      dispatch('down,1075,571', 'drag,1050,610', 'up,1050,610', 'shot,03-rectangle');
+      const both = (await inspect()).chart.discussion;
+      assert.deepEqual(both.adjustments, [...references, {annotation_index:1, drawing_ref:position, revision:1}]);
+      assert.equal(both.annotations[1].end_price, drawings[1].annotation.end_price);
+      assert.notEqual(both.annotations[1].start_price, drawings[1].annotation.start_price);
+      dispatch('click,320,780', 'commit,比较趋势和区间', 'key,enter');
+      await waitFor(s => posted.length === 2 && s.chart?.attachments === 0, 'both accepted');
+      assert.deepEqual(posted[1].discussion, both);
+      dispatch('button,snapshot-9');
+      const snapshot = await waitFor(s => s.history && s.chart?.history_mark, 'rectangle history');
+      assert.deepEqual(snapshot.chart.history_original, drawings[1].annotation);
+      assert.deepEqual(snapshot.chart.history_mark, both.annotations[1]);
+      dispatch('shot,04-history');
+      await inspect();
+      return;
+    }
     if (adjust) return dragSupport(dispatch, inspect, waitFor);
     dispatch('button,agent-layer-toggle');
     assert(clean(await waitFor(s => s.chart?.agent_marks.length === 0, 'hide Agent layer')));
@@ -327,13 +404,16 @@ try {
     assert.equal(sent.chart.agent_marks.length, 2);
     assert.equal(posted[1].text, '调整止盈后继续讨论');
     assert.equal(posted[1].discussion.annotations.length, 1);
+    assert.deepEqual(posted[1].discussion.adjustments, [{annotation_index:0, drawing_ref:position, revision:1}]);
     const edited = posted[1].discussion.annotations[0];
     assert.notEqual(edited.take_profit, drawings[1].annotation.take_profit);
     assert.equal(edited.take_profit, '49912');
     assert.deepEqual(edited, {...drawings[1].annotation, take_profit:edited.take_profit});
   });
   archive = true;
-  if (adjust) {
+  if (shapes) {
+    assert.equal(posted.length, 2);
+  } else if (adjust) {
     readingArchivedResults = true;
     await replay('send', sendAdjustment);
     await replay('history', async ({dispatch, inspect, waitFor}) => {
@@ -381,7 +461,7 @@ try {
   });
   assert.equal(unexpectedWrites, 0);
   assert.equal(unauthorized, 0);
-  console.log(adjust
+  console.log(shapes ? 'PASS native trend and rectangle drag, ordered adjustment references, send and history' : adjust
     ? `PASS native drag, cancel, undo/redo, zoom, isolation, reopen, adoption, receipt, resend and history: ${JSON.stringify(posted.map(body => body.discussion ?? null))}`
     : 'PASS native Agent drawings, adoption and editing, reopen, interval and session isolation, and revoked access');
 } finally {

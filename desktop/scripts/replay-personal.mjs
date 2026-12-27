@@ -14,6 +14,8 @@ const session = randomUUID();
 const token = randomUUID();
 const trade = randomUUID();
 const epoch = randomUUID();
+const today = process.env.HRAFN_REPLAY_TODAY === '1'
+  ? (await import('./replay-today.mjs')).createToday(trade) : null;
 let advertised = true;
 const firstNavigation = Promise.withResolvers();
 const firstHistory = Promise.withResolvers();
@@ -55,6 +57,7 @@ const server = createServer(async (req, res) => {
   };
   assert.equal(req.headers.authorization, `Bearer ${token}`);
   assert(!req.url.includes(session), `General UUID used in a trading route ${req.url.replace(session, '<general>')}`);
+  if (req.url === '/v1/personal/today') return today ? today.request(req, send) : send({}, 404);
   if (req.method === 'POST') {
     assert.equal(req.url, '/v1/messages?scope=general');
     let body = '';
@@ -74,7 +77,7 @@ const server = createServer(async (req, res) => {
       holdOverview = false;
       await new Promise(resolve => { releaseOverview = resolve; });
     }
-    return typeof result === 'number' ? send({}, result) : send({ account_risk: result });
+    return typeof result === 'number' ? send({}, result) : send(Array.isArray(result) ? { account_risk: result } : result);
   }
   if (req.url === '/v1/sessions?navigation=1') await firstNavigation.promise;
   if (req.url === '/v1/sessions?navigation=1') return send({
@@ -176,6 +179,23 @@ try {
   await until(s => !s.initial_discovery && s.active_scope === trading && s.ready && s.personal != null, 'navigation');
   await inspect('button,personal-session');
   await until(s => s.active_scope === 'general' && s.ready && s.has_older && s.watch_unread.includes(1), 'General');
+  if (today) {
+    await today.run(inspect, until, trading);
+    assert.equal(sent.length, 0);
+  } else {
+    await replayPersonal(trading);
+  }
+  child.stdin.end();
+  assert.deepEqual(await exit, [0, null]);
+  console.log(JSON.stringify({ olderReads, receipts, results, desktopPosts: sent.length }));
+} finally {
+  child.kill();
+  server.close();
+  server.closeAllConnections();
+  await rm(root, { recursive: true, force: true });
+}
+
+async function replayPersonal(trading) {
   await inspect('shot,personal-overview', 'resize,740,635', 'wait,250', 'shot,personal-narrow');
   const before = watchReads;
   await inspect('button,personal-follow');
@@ -237,6 +257,26 @@ try {
   await refresh([{ session_ref: trade, status: 'unknown' }], /^持仓未确认$/);
   await refresh([risk(0, 'known', [])], /空仓/);
   await inspect('shot,overview-flat');
+  const portfolioSnapshot = age => {
+    const row = risk(age);
+    return { account_risk: [row, { session_ref: randomUUID(), status: 'unknown' }], portfolio: {
+      accounts: 2, current: 1, stale: 0, unknown: 1, duplicates: 0,
+      oldest_source_us: row.source_time_us, latest_observed_ms: row.observed_at_ms,
+      gaps: { positions: 0, margin: 0, pnl: 1, liquidation: 1 },
+      groups: [{ exchange: 'hyperliquid', network: 'replay', asset: 'USDC',
+        net: [{ market: 'SOL', quantity: '-3.15' }, { market: 'ETH', quantity: '0.2' }],
+        margin_used: '52.01', unrealized_pnl: '-1.22',
+        distances: [{ session_ref: trade, market: 'SOL', percent: '12.5' }] }],
+    } };
+  };
+  const portfolio = await refresh(portfolioSnapshot(0), /净敞口/);
+  assert.match(portfolio.overview[0], /SOL 空 · 距强平 12\.5%/);
+  assert.match(portfolio.overview.at(-1), /USDC.*52\.01.*-1\.22.*SOL -3\.15.*盈亏 1 笔/s);
+  await inspect('shot,overview-portfolio', 'resize,740,635', 'wait,250', 'shot,overview-portfolio-narrow', 'resize,1350,860');
+  await refresh(403, /无权读取/);
+  assert.doesNotMatch((await inspect()).overview.join(' '), /52\.01|12\.5%|净敞口/);
+  await refresh(portfolioSnapshot(28000), /净敞口/);
+  assert.doesNotMatch((await shows(/已过期/)).overview.join(' '), /52\.01|12\.5%|净敞口/);
   const stale = risk(35000);
   delete stale.positions;
   stale.status = 'stale';
@@ -303,12 +343,4 @@ try {
   assert.equal((await inspect('wait,400', 'no-button,personal-session')).overview, null);
   assert(overviewReads > 0);
   assert.equal(sent.length, 1);
-  child.stdin.end();
-  assert.deepEqual(await exit, [0, null]);
-  console.log(JSON.stringify({ olderReads, receipts, results, desktopPosts: sent.length }));
-} finally {
-  child.kill();
-  server.close();
-  server.closeAllConnections();
-  await rm(root, { recursive: true, force: true });
 }

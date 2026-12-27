@@ -1,0 +1,855 @@
+use super::*;
+use crate::api::studies::analysis::{Analysis, Command, Phase};
+use crate::api::studies::{StudyLink, analysis::PersonalSource};
+use ely_core::primitives::FocusScope;
+use serde_json::Value;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Preview {
+    Result,
+    Code,
+    Report,
+}
+
+struct PendingStart {
+    run_ref: Uuid,
+    previous: Option<Uuid>,
+    question: String,
+}
+
+struct Delegation {
+    target: usize,
+    generation: u64,
+    personal: Uuid,
+    session: Uuid,
+    citation: Option<(Uuid, StudyLink)>,
+    study: Option<Study>,
+}
+
+pub(super) struct Workspace {
+    delegation: Option<Delegation>,
+    task: Uuid,
+    revision: u64,
+    previous_focus: Option<FocusHandle>,
+    field: Entity<TextInput>,
+    run: Option<Analysis>,
+    preview: Preview,
+    request: Option<Uuid>,
+    writing: bool,
+    pending_start: Option<PendingStart>,
+    feedback: Option<&'static str>,
+    loaded: bool,
+    notice: Option<&'static str>,
+    next: Option<Instant>,
+}
+
+impl Workspace {
+    fn new(task: Uuid, revision: u64, window: &mut Window, cx: &mut Context<Desktop>) -> Self {
+        let field = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .multi_line(2, 5)
+                .placeholder("输入研究问题，例如：按首日涨跌分组，比较七天收益")
+        });
+        Self {
+            delegation: None,
+            task,
+            revision,
+            previous_focus: window.focused(cx),
+            field,
+            run: None,
+            preview: Preview::Result,
+            request: None,
+            writing: false,
+            pending_start: None,
+            feedback: None,
+            loaded: false,
+            notice: None,
+            next: Some(Instant::now()),
+        }
+    }
+
+    pub(super) fn matches(&self, study: &Study) -> bool {
+        study.task_ref == self.task
+            && study.revision == self.revision
+            && study.status == Status::Completed
+    }
+}
+
+impl Phase {
+    fn active(self) -> bool {
+        matches!(self, Self::Queued | Self::Generating | Self::Running)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "等待执行",
+            Self::Generating => "生成代码中",
+            Self::Running => "分析中",
+            Self::Completed => "分析完成",
+            Self::Cancelled => "已取消",
+            Self::Failed => "分析失败",
+        }
+    }
+}
+
+impl Desktop {
+    pub(in crate::desktop) fn open_personal_analysis(
+        &mut self,
+        index: usize,
+        source: PersonalStudy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current != index {
+            return;
+        }
+        let (session, task, revision, citation) = match source {
+            PersonalStudy::Citation { event, link } => (
+                link.session_ref,
+                link.task_ref,
+                link.revision,
+                Some((event, link)),
+            ),
+            PersonalStudy::Today {
+                session,
+                task,
+                revision,
+            } => (session, task, revision, None),
+        };
+        self.sessions[index].studies.link_read = None;
+        cx.notify();
+        let target = match self.personal_study_target(
+            index,
+            session,
+            task,
+            revision,
+            citation.as_ref().map(|(id, l)| (*id, l)),
+        ) {
+            Ok(target) => target,
+            Err(reason) => {
+                self.sessions[index].studies.link_notice = Some(reason);
+                return;
+            }
+        };
+        let mut w = Workspace::new(task, revision, window, cx);
+        w.delegation = Some(Delegation {
+            target,
+            generation: self.sessions[target].result_poll.access_generation,
+            personal: self.sessions[index].remote.as_ref().unwrap().1,
+            session,
+            citation,
+            study: None,
+        });
+        window.focus(&w.field.read(cx).focus().clone(), cx);
+        self.sessions[index].studies.link_notice = None;
+        self.sessions[index].studies.analysis = Some(w);
+        self.poll_study_analysis(index, cx);
+    }
+
+    fn analysis_remote(&self, index: usize) -> Option<&(Client, Uuid)> {
+        let w = self.sessions[index].studies.analysis.as_ref()?;
+        let Some(d) = &w.delegation else {
+            return self.study_remote(index);
+        };
+        let target = self
+            .personal_study_target(
+                index,
+                d.session,
+                w.task,
+                w.revision,
+                d.citation.as_ref().map(|(id, l)| (*id, l)),
+            )
+            .ok()?;
+        if target != d.target
+            || self.sessions[target].result_poll.access_generation != d.generation
+            || self.sessions[index].remote.as_ref()?.1 != d.personal
+        {
+            return None;
+        }
+        self.sessions[target].remote.as_ref()
+    }
+
+    fn discard_personal_analysis(&mut self, index: usize, cx: &mut Context<Self>) {
+        let state = &mut self.sessions[index].studies;
+        state.analysis = None;
+        state.link_notice = Some("研究来源已变化或无权访问，请重新选择");
+        cx.notify();
+    }
+
+    pub(super) fn analysis_button(
+        index: usize,
+        study: &Study,
+        desktop: &Entity<Self>,
+        p: &'static Palette,
+        prefix: &str,
+    ) -> Stateful<Div> {
+        let (task, revision) = (study.task_ref, study.revision);
+        let desktop = desktop.clone();
+        button(p, format!("{prefix}-{task}"), true)
+            .h(px(27.))
+            .child("自定义分析")
+            .on_click(move |_, window, cx| {
+                desktop.update(cx, |app, cx| {
+                    if app.study_remote(index).is_none() {
+                        return;
+                    }
+                    let state = &mut app.sessions[index].studies;
+                    let workspace = Workspace::new(task, revision, window, cx);
+                    let field = workspace.field.clone();
+                    if state.offline
+                        || state.pending.contains_key(&task)
+                        || !state.items.iter().any(|s| workspace.matches(s))
+                    {
+                        return;
+                    }
+                    state.analysis = Some(workspace);
+                    window.focus(&field.read(cx).focus().clone(), cx);
+                    app.poll_study_analysis(index, cx);
+                    cx.notify();
+                })
+            })
+    }
+
+    fn close_study_analysis(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(w) = self.sessions[self.current].studies.analysis.take() {
+            window.focus(w.previous_focus.as_ref().unwrap_or(&self.focus), cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn poll_study_analysis(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.sessions[index]
+            .studies
+            .analysis
+            .as_ref()
+            .is_some_and(|w| w.delegation.is_some())
+            && self.analysis_remote(index).is_none()
+        {
+            self.discard_personal_analysis(index, cx);
+            return;
+        }
+        if self.sessions[index]
+            .studies
+            .analysis
+            .as_ref()
+            .is_some_and(|w| w.next.is_some_and(|t| Instant::now() >= t))
+        {
+            self.request_study_analysis(index, None, cx);
+        }
+    }
+
+    fn request_study_analysis(
+        &mut self,
+        index: usize,
+        mut command: Option<Command>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((client, session)) = self.analysis_remote(index).cloned() else {
+            return;
+        };
+        let state = &mut self.sessions[index].studies;
+        let Some(w) = &mut state.analysis else { return };
+        let writing = command.is_some();
+        // A write supersedes an in-flight poll. Its old token can no longer publish.
+        if state.offline
+            || w.writing
+            || (!writing && w.request.is_some())
+            || (w.delegation.is_none() && !state.items.iter().any(|s| w.matches(s)))
+            || (writing && (!w.loaded || w.notice.is_some()))
+        {
+            return;
+        }
+        // A failed transport may still commit. Reuse the same id when retrying
+        // the same question against the same run, until a read resolves it.
+        if let Some(Command::Start { run_ref, question }) = &mut command {
+            let previous = w.run.as_ref().map(|r| r.run_ref);
+            if let Some(pending) = &w.pending_start
+                && pending.previous == previous
+                && pending.question == *question
+            {
+                *run_ref = pending.run_ref;
+            }
+            w.pending_start = Some(PendingStart {
+                run_ref: *run_ref,
+                previous,
+                question: question.clone(),
+            });
+        }
+        let personal = w.delegation.as_ref().map(|d| PersonalSource {
+            personal_ref: d.personal,
+            source_ref: d
+                .citation
+                .as_ref()
+                .map_or_else(|| "today".into(), |(event, _)| event.to_string()),
+            expected_run_ref: w.run.as_ref().map(|r| r.run_ref),
+        });
+        let (task, revision) = (w.task, w.revision);
+        let token = Uuid::new_v4();
+        w.request = Some(token);
+        w.writing = writing;
+        w.next = None;
+        if writing {
+            w.notice = None;
+            w.feedback = None;
+            cx.notify();
+        }
+        let load = cx.background_spawn(async move {
+            client.request_study_analysis(session, task, revision, command, personal)
+        });
+        cx.spawn(async move |this, cx| {
+            let response = load.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.analysis_remote(index).map(|r| r.1) != Some(session) {
+                    return;
+                }
+                let state = &mut app.sessions[index].studies;
+                let Some(w) = state.analysis.as_mut().filter(|w| w.request == Some(token)) else {
+                    return;
+                };
+                w.request = None;
+                w.writing = false;
+                match response {
+                    Ok((study, run)) => {
+                        if let Some(d) = &mut w.delegation {
+                            if !writing {
+                                let Some(study) = study.filter(|s| {
+                                    d.citation.as_ref().is_none_or(|(_, link)| {
+                                        link.instruments == s.instruments
+                                            && link.interval == s.interval
+                                            && link.start_ms == s.start_ms
+                                            && link.end_ms == s.end_ms
+                                    })
+                                }) else {
+                                    app.discard_personal_analysis(index, cx);
+                                    return;
+                                };
+                                d.study = Some(study);
+                            }
+                            w.next = Some(Instant::now() + Duration::from_secs(3));
+                        }
+                        if run.as_ref().is_some_and(|r| r.status.active()) {
+                            w.next = Some(Instant::now() + Duration::from_millis(500));
+                        }
+                        w.loaded = true;
+                        if let Some(pending) = &w.pending_start {
+                            let latest = run.as_ref().map(|r| r.run_ref);
+                            if latest == Some(pending.run_ref) {
+                                w.pending_start = None;
+                                w.feedback = None;
+                            } else if latest != pending.previous {
+                                w.pending_start = None;
+                                w.feedback = Some("当前分析已变化，请核对问题后再提交");
+                            } else {
+                                w.feedback = Some("尚未查到这次提交，请检查后台分析是否可用后重试");
+                            }
+                        }
+                        w.run = run;
+                        w.notice = None;
+                        if writing {
+                            w.preview = Preview::Result;
+                        }
+                    }
+                    Err(Failure::Denied) if w.delegation.is_some() => {
+                        app.discard_personal_analysis(index, cx)
+                    }
+                    Err(Failure::Denied) => {
+                        *state = Default::default();
+                        app.refresh_study_rows(index, cx);
+                    }
+                    Err(error) => {
+                        if writing && matches!(error, Failure::Conflict) {
+                            w.pending_start = None;
+                            w.feedback = Some("本次更改未确认，请核对当前分析后再操作");
+                        }
+                        w.notice = Some(match error {
+                            Failure::Conflict => "研究版本或分析已更新，正在重新读取…",
+                            _ if writing => "提交尚未确认，正在核对最新状态…",
+                            _ => "暂时无法读取分析，正在重连…",
+                        });
+                        w.next = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn study_snapshot(
+        &self,
+        index: usize,
+        task: Uuid,
+        start: i64,
+        end: i64,
+    ) -> Option<(usize, Discussion, usize)> {
+        let session = &self.sessions[index];
+        let (row, message) = session
+            .conversation
+            .messages
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.id() == task)?;
+        let discussion = message.discussion.as_ref()?;
+        let mark = discussion.annotations.iter().position(|a| {
+            matches!(*a,
+            Annotation::Rectangle { start_ms, end_ms, .. }
+                if start_ms.min(end_ms) == start && start_ms.max(end_ms) == end)
+        })?;
+        Some((row, discussion.clone(), mark))
+    }
+
+    pub(in crate::desktop) fn render_study_analysis(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let index = self.current;
+        let session = &self.sessions[index];
+        let state = &session.studies;
+        let w = state.analysis.as_ref()?;
+        let p = Palette::get(cx);
+        let (owner, study) = if let Some(d) = &w.delegation {
+            self.analysis_remote(index)?;
+            let Some(study) = &d.study else {
+                return Some(
+                    div()
+                        .size_full()
+                        .bg(rgb(p.background))
+                        .text_color(rgb(p.text))
+                        .p(px(60.))
+                        .child(w.notice.unwrap_or("正在核对研究来源…"))
+                        .child(
+                            button(p, "study-analysis-back", false)
+                                .child("返回个人助手")
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.close_study_analysis(window, cx)
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            };
+            (&self.sessions[d.target], study)
+        } else {
+            (session, state.items.iter().find(|s| w.matches(s))?)
+        };
+        let (task, start, end) = (study.task_ref, study.start_ms, study.end_ms);
+        let time = |ms| {
+            jiff::Timestamp::from_millisecond(ms)
+                .map(|v| v.strftime("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|_| format!("{ms} ms"))
+        };
+        let source = format!(
+            "{} · {} · {} · {} 至 {} UTC · 回看 {} 天{} · 第 {} 版",
+            owner.name,
+            study.instruments.join(" / "),
+            study.interval,
+            time(study.start_ms),
+            time(study.end_ms),
+            study.lookback_days,
+            if study.include_volume {
+                " · 含成交量"
+            } else {
+                ""
+            },
+            study.revision
+        );
+        let mut body = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .px(px(28.))
+            .pb(px(20.))
+            .bg(rgb(p.background))
+            .text_color(rgb(p.text))
+            .text_sm()
+            .font_family("Geist")
+            .child(
+                row()
+                    .pl(px(70.))
+                    .h(px(52.))
+                    .flex_shrink_0()
+                    .justify_between()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                        if w.delegation.is_some() {
+                            "个人助手  /  原会话后台分析"
+                        } else {
+                            "选区研究  /  自定义分析"
+                        },
+                    ))
+                    .children(w.delegation.as_ref().map(|d| {
+                        let event = d.citation.as_ref().map(|(event, _)| *event);
+                        let link = StudyLink {
+                            session_ref: d.session,
+                            task_ref: task,
+                            revision: w.revision,
+                            instruments: study.instruments.clone(),
+                            interval: study.interval.clone(),
+                            start_ms: start,
+                            end_ms: end,
+                        };
+                        button(p, "study-analysis-chart", false)
+                            .child("回到原图")
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.close_study_analysis(window, cx);
+                                app.sessions[index].today.open = false;
+                                app.open_study_link(index, event, link.clone(), true, window, cx);
+                            }))
+                    }))
+                    .child(
+                        button(p, "study-analysis-back", false)
+                            .child(if w.delegation.is_some() {
+                                "返回个人助手"
+                            } else if self.study_snapshot(index, task, start, end).is_some() {
+                                "返回原图"
+                            } else {
+                                "返回研究卡"
+                            })
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                let snapshot = app.study_snapshot(index, task, start, end);
+                                app.close_study_analysis(window, cx);
+                                if let Some((row, discussion, mark)) = snapshot {
+                                    app.open_snapshot(
+                                        app.current,
+                                        row,
+                                        discussion,
+                                        mark,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    ),
+            )
+            .child(div().text_color(rgb(p.muted)).child(source))
+            .child(w.field.clone());
+        let mut actions = row().flex_wrap().gap(px(8.));
+        if study.status != Status::Completed {
+            actions = actions.child(study.progress());
+        } else if state.offline || w.notice.is_some() || w.writing || !w.loaded {
+            actions = actions.child(if state.offline {
+                "研究离线 · 正在重连"
+            } else if w.writing {
+                "正在提交…"
+            } else {
+                w.notice.unwrap_or("正在读取分析…")
+            });
+        } else {
+            let field = w.field.clone();
+            actions = actions.child(
+                button(p, "study-analysis-start", true)
+                    .child(if w.run.is_some() {
+                        "提交新分析（替换当前）"
+                    } else {
+                        "开始分析"
+                    })
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if app.current != index
+                            || !app.sessions[index]
+                                .studies
+                                .analysis
+                                .as_ref()
+                                .is_some_and(|w| w.field == field)
+                        {
+                            return;
+                        }
+                        let input = field.read(cx);
+                        let question = input.committed().trim().to_owned();
+                        if input.edits().1 || question.is_empty() {
+                            window.focus(&input.focus().clone(), cx);
+                            return;
+                        }
+                        if question.encode_utf16().count() > 4096 || question.contains('\0') {
+                            window.focus(&input.focus().clone(), cx);
+                            if let Some(w) = &mut app.sessions[index].studies.analysis {
+                                w.feedback = Some("问题最多 4096 个 UTF-16 单元，不能包含空字符");
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        app.request_study_analysis(
+                            index,
+                            Some(Command::Start {
+                                run_ref: Uuid::new_v4(),
+                                question,
+                            }),
+                            cx,
+                        );
+                    })),
+            );
+            if let Some(run) = &w.run {
+                let field = w.field.clone();
+                let question = run.question.clone();
+                actions = actions.child(
+                    button(p, "study-analysis-edit", false)
+                        .child("调整 / 追加问题")
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            field.update(cx, |input, cx| input.set_text(question.clone(), cx));
+                            window.focus(&field.read(cx).focus().clone(), cx);
+                        })),
+                );
+                let run_ref = run.run_ref;
+                if run.status.active() {
+                    actions = actions.child(
+                        button(p, "study-analysis-cancel", false)
+                            .text_color(rgb(p.negative))
+                            .child("取消分析")
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.request_study_analysis(
+                                    index,
+                                    Some(Command::Cancel { run_ref }),
+                                    cx,
+                                )
+                            })),
+                    );
+                } else {
+                    let question = run.question.clone();
+                    actions = actions.child(
+                        button(p, "study-analysis-rerun", false)
+                            .child("重新运行")
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.request_study_analysis(
+                                    index,
+                                    Some(Command::Start {
+                                        run_ref: Uuid::new_v4(),
+                                        question: question.clone(),
+                                    }),
+                                    cx,
+                                )
+                            })),
+                    );
+                }
+            }
+        }
+        body = body.child(actions);
+        if let Some(feedback) = w.feedback {
+            body = body.child(div().text_color(rgb(p.negative)).child(feedback));
+        }
+        let run = w.run.as_ref();
+        if let Some(run) = run {
+            body = body.child(
+                div()
+                    .id("analysis-question")
+                    .max_h(px(76.))
+                    .overflow_y_scroll()
+                    .child(format!("{}  ·  {}", run.status.label(), run.question)),
+            );
+            if let Some(error) = &run.error {
+                body = body.child(div().text_color(rgb(p.negative)).child(error.clone()));
+            }
+        }
+        let mut tabs = row().gap(px(6.));
+        for (tab, id, label) in [
+            (Preview::Result, "study-analysis-result", "结果"),
+            (Preview::Code, "study-analysis-code", "代码"),
+            (Preview::Report, "study-analysis-report", "研究报告"),
+        ] {
+            tabs = tabs.child(
+                button(p, id, w.preview == tab)
+                    .child(label)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if let Some(w) = &mut app.sessions[index].studies.analysis {
+                            w.preview = tab;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let preview = match w.preview {
+            Preview::Code => div().font_family("Menlo").child(
+                run.and_then(|r| r.code.clone())
+                    .unwrap_or_else(|| "暂无代码".into()),
+            ),
+            Preview::Report => div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(study.summary.clone())
+                .children(run.and_then(|r| r.result.as_ref()).map(|report| {
+                    div().child("分析报告 · 原始 JSON").child(
+                        div()
+                            .font_family("Menlo")
+                            .child(serde_json::to_string_pretty(report).unwrap()),
+                    )
+                })),
+            Preview::Result => run
+                .and_then(|r| r.result.as_ref())
+                .map(|v| render_result(analysis_output(v), p))
+                .unwrap_or_else(|| div().text_color(rgb(p.muted)).child("暂无分析结果")),
+        };
+        body = body.child(tabs).child(
+            div()
+                .id(("analysis-preview", w.preview as usize))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(16.))
+                .rounded(px(10.))
+                .bg(rgb(p.subtle))
+                .child(preview),
+        );
+        Some(
+            div()
+                .size_full()
+                .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        app.close_study_analysis(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(FocusScope::new(&self.focus).root().size_full().child(body))
+                .into_any_element(),
+        )
+    }
+}
+
+fn analysis_output(report: &Value) -> &Value {
+    if report.get("source").is_some()
+        && let Some(result) = report.get("result")
+    {
+        return result;
+    }
+    report
+}
+
+fn result_rows_key(result: &Value) -> &str {
+    ["rows", "results", "结果", "统计结果"]
+        .into_iter()
+        .find(|key| result.get(key).is_some_and(Value::is_array))
+        .unwrap_or("rows")
+}
+
+fn render_result(result: &Value, p: &'static Palette) -> Div {
+    let mut view = div().flex().flex_col().gap(px(8.));
+    let key = result_rows_key(result);
+    let rows = result.get(key).unwrap_or(result).as_array();
+    if let Some(rows) = rows.filter(|rows| !rows.is_empty()) {
+        let mut columns = Vec::new();
+        if rows.iter().all(Value::is_object) {
+            for row in rows {
+                for key in row.as_object().unwrap().keys() {
+                    if !columns.contains(key) {
+                        columns.push(key.clone());
+                        if columns.len().saturating_mul(rows.len()) > 4096 {
+                            return view.child(serde_json::to_string_pretty(result).unwrap());
+                        }
+                    }
+                }
+            }
+        } else if let Some(names) = result.get("columns").and_then(Value::as_array)
+            && rows
+                .iter()
+                .all(|r| r.as_array().is_some_and(|a| a.len() == names.len()))
+        {
+            columns = names.iter().map(display_value).collect();
+        }
+        // Sparse objects can otherwise expand into millions of empty cells.
+        // Keep the lossless JSON view for irregular results.
+        if !columns.is_empty() && columns.len().saturating_mul(rows.len()) <= 4096 {
+            if rows[0].is_object() {
+                columns.sort_by_key(|key| column_label(key).0);
+            }
+            let line = |values: Vec<String>| {
+                row()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(rgb(p.border))
+                    .children(
+                        values
+                            .into_iter()
+                            .map(|v| div().flex_1().min_w(px(120.)).p(px(6.)).child(v)),
+                    )
+            };
+            let table = div()
+                .id("analysis-table")
+                .overflow_x_scroll()
+                .child(
+                    line(
+                        columns
+                            .iter()
+                            .map(|k| column_label(k).1.to_owned())
+                            .collect(),
+                    )
+                    .font_weight(FontWeight::SEMIBOLD),
+                )
+                .children(rows.iter().map(|r| {
+                    line(
+                        columns
+                            .iter()
+                            .enumerate()
+                            .map(|(i, key)| {
+                                let cell = if r.is_array() { r.get(i) } else { r.get(key) };
+                                cell.map(display_value).unwrap_or_default()
+                            })
+                            .collect(),
+                    )
+                }));
+            view = view.child(table);
+            if result.is_array() {
+                return view;
+            }
+            let mut rest = result.clone();
+            let fields = rest.as_object_mut().unwrap();
+            fields.remove(key);
+            if rows[0].is_array() {
+                fields.remove("columns");
+            }
+            if fields.is_empty() {
+                return view;
+            }
+            return view.child(serde_json::to_string_pretty(&rest).unwrap());
+        }
+    }
+    view.child(
+        result
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| serde_json::to_string_pretty(result).unwrap()),
+    )
+}
+
+fn column_label(key: &str) -> (u8, &str) {
+    match key {
+        "instrument" => (0, "标的"),
+        "interval" => (1, "周期"),
+        "sample_count" | "样本数" => (2, "样本数"),
+        "up_count" | "上涨次数" => (3, "上涨次数"),
+        "mean_return_pct" | "平均收益百分比" => (4, "平均收益（%）"),
+        "forward_bars" | "后续根数" => (5, "后续 K 线数"),
+        "duration_hours" | "后续时长_小时" => (6, "时长（小时）"),
+        "duration_ms" | "forward_duration_ms" | "后续时长_毫秒" => (7, "时长（毫秒）"),
+        "return_start" | "起算点" => (8, "收益起算点"),
+        "return_end" | "终点" => (9, "收益截止点"),
+        "baseline" => (10, "基准"),
+        "target" => (11, "目标"),
+        "return_unit" => (12, "收益单位"),
+        "allow_overlap" => (13, "允许重叠"),
+        _ => (14, key),
+    }
+}
+
+fn display_value(value: &Value) -> String {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string())
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::{column_label, display_value, result_rows_key};
+
+    #[test]
+    fn study_reports_keep_original_keys_and_normalize_display_labels() {
+        for (key, field) in [
+            ("结果", "后续时长_毫秒"),
+            ("results", "forward_duration_ms"),
+        ] {
+            let report = serde_json::json!({"rows": null, (key): [{(field): 86_400_000}]});
+            let rows = result_rows_key(&report);
+            assert_eq!(rows, key);
+            assert_eq!(column_label(field), (7, "时长（毫秒）"));
+            assert_eq!(display_value(&report[rows][0][field]), "86400000");
+        }
+        assert_eq!(column_label("unknown_metric").1, "unknown_metric");
+    }
+}

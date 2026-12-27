@@ -395,7 +395,8 @@ impl Desktop {
                 entity
                     .clone()
                     .cached(StyleRefinement::default().size_full()),
-            );
+            )
+            .children(self.drawing_versions(cx));
         let d = &c.drawings;
         let mut foot = row()
             .min_h(px(38.))

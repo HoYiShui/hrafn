@@ -28,8 +28,10 @@ impl ResultPoll {
         self.waiting_since = None;
     }
 
-    fn schedule_read(&mut self, now: Instant, waiting_for_admission: bool) {
-        let waiting = if waiting_for_admission {
+    fn schedule_read(&mut self, now: Instant, pending_unchanged: bool) {
+        // A stalled model or an expired worker lease can keep the same two
+        // pending messages visible for minutes. Resume full speed on any delta.
+        let waiting = if pending_unchanged {
             now.duration_since(*self.waiting_since.get_or_insert(now))
         } else {
             self.waiting_since = None;
@@ -40,6 +42,8 @@ impl ResultPoll {
             Some(now + LEGACY_INTERVAL)
         } else if self.disconnected {
             Some(now + Duration::from_secs(1))
+        } else if waiting >= Duration::from_secs(15) {
+            Some(now + Duration::from_millis(750))
         } else if waiting >= Duration::from_secs(5) {
             Some(now + Duration::from_millis(300))
         } else {
@@ -62,6 +66,8 @@ impl Session {
         self.watch.revoke_access();
         self.studies = Default::default();
         self.overview = None;
+        self.memory = None;
+        self.today = Default::default();
         self.history_chart = None;
         self.chart = None;
         self.market = Default::default();
@@ -185,15 +191,15 @@ impl Desktop {
                         s.conversation
                             .update_result(&request, event, read, protocol, observation);
                 }
-                let mut pending = s
+                let pending = s
                     .conversation
                     .messages
                     .iter()
-                    .filter(|m| m.http_identity().is_some() && m.state.is_pending())
-                    .peekable();
-                let waiting = pending.peek().is_some()
-                    && pending.all(|m| m.state == crate::api::MessageState::Received);
-                poll.schedule_read(Instant::now(), waiting);
+                    .any(|m| m.http_identity().is_some() && m.state.is_pending());
+                poll.schedule_read(
+                    Instant::now(),
+                    pending && !content_changed && !connection_changed,
+                );
                 if disconnected && connection_changed {
                     s.invalidate_history_sources();
                     cx.notify();
@@ -225,8 +231,12 @@ mod tests {
         let later = start + Duration::from_secs(6);
         poll.schedule_read(later, true);
         assert_eq!(poll.next_read, Some(later + Duration::from_millis(300)));
-        poll.schedule_read(later, false);
+        let stalled = start + Duration::from_secs(16);
+        poll.schedule_read(stalled, true);
+        assert_eq!(poll.next_read, Some(stalled + Duration::from_millis(750)));
+        poll.schedule_read(stalled, false);
         assert!(poll.next_read.is_none());
+        assert!(poll.waiting_since.is_none());
         poll.disconnected = true;
         poll.schedule_read(later, false);
         assert_eq!(poll.next_read, Some(later + Duration::from_secs(1)));

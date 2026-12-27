@@ -54,10 +54,39 @@ function candles(params) {
     status:'current',source_time_ms:end,forming_excluded:false,missing_count:0,candles:bars};
 }
 
+const delegated = [];
+let unconfirmed, personalReads=0;
+let analysis = null, wrongRevision = false, holdAnalysis = false, releaseAnalysis;
 const server = createServer(async (req,res) => {
   const {pathname, searchParams} = new URL(req.url, 'http://127.0.0.1');
   assert.equal(req.headers.authorization, `Bearer ${token}`);
   const send = (body, code=200) => res.writeHead(code, {'Content-Type':'application/json'}).end(JSON.stringify(body));
+  if (reply && pathname.endsWith('/analysis')) {
+    const source = pathname === `/v1/sessions/${session}/studies/${newer.task_ref}/analysis` ? newer : study;
+    assert.equal(pathname,`/v1/sessions/${session}/studies/${source.task_ref}/analysis`);
+    const revision = source===study ? study.revision-1 : newer.revision;
+    if (req.method==='GET') {
+      assert.equal(searchParams.get('personal_ref'),personal.session_ref);
+      assert.equal(searchParams.get('source_ref'),reply.event_ref);
+      assert.equal(searchParams.get('revision'),String(revision));
+      if (denied) return send({},403);
+      const result = {study:{...source,revision:wrongRevision?revision+1:revision},analysis:source===study?analysis:null};
+      if (holdAnalysis) { holdAnalysis=false; releaseAnalysis=()=>send(result); return; }
+      return send(result);
+    }
+    let data='';
+    for await (const part of req) data+=part;
+    const body=JSON.parse(data);
+    assert.equal(source,study);
+    assert.equal(body.action,'start');
+    assert.equal(body.revision,revision);
+    assert.deepEqual(body.personal,{personal_ref:personal.session_ref,source_ref:reply.event_ref,expected_run_ref:analysis?.run_ref??null});
+    if (!unconfirmed) { unconfirmed=body; return send({},503); }
+    if (!delegated.length) assert.deepEqual(body,unconfirmed);
+    delegated.push(body);
+    analysis={run_ref:body.run_ref,revision,question:body.question,status:'generating'};
+    return send({analysis});
+  }
   if (req.method === 'POST') {
     let data = '';
     for await (const part of req) data += part;
@@ -104,6 +133,7 @@ const server = createServer(async (req,res) => {
     return send({schema_version:1,sessions,personal,market_studies:legacy?undefined:true});
   }
   if (pathname==='/v1/personal/messages') {
+    personalReads++;
     return send({schema_version:1,...personal,binding_epoch:epoch,messages:[reply],next_before:null});
   }
   if (reply && pathname===`/v1/results/${reply.request_id}`) {
@@ -146,10 +176,12 @@ server.listen(0,'127.0.0.1');
 await once(server,'listening');
 console.log(root);
 async function replay(name, scenario) {
+  // The links scenario starts cold on the other Session, without a restored selection.
+  const state = name==='links' ? await mkdtemp(resolve(root,'links-state-')) : root;
   const child = spawn('target/debug/examples/window',['--watch','--gpu',resolve(root,name),'--stdin'],{
     stdio:['pipe','pipe','inherit'],timeout:90000,env:{...process.env,API_AUTH_TOKEN:token,
       API_PORT:String(server.address().port),HRAFN_DESKTOP_SESSIONS:personal?`${other},${session}`:`${session},${other}`,
-      HRAFN_DESKTOP_BACKGROUND:'1',HRAFN_DESKTOP_STATE_DIR:root}});
+      HRAFN_DESKTOP_BACKGROUND:'1',HRAFN_DESKTOP_STATE_DIR:state}});
   console.log(name,child.pid);
   const exit = once(child,'exit');
   const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]();
@@ -310,6 +342,56 @@ try {
     reply.study_links=links;
     await until(s=>s.study_controls.includes(id(3)));
     await inspect('shot,personal');
+    const delegate=n=>`button,study-delegate-${reply.event_ref}-${n}`;
+    const action=name=>`button,study-analysis-${name}`;
+    const visible=name=>s=>s.active_scope==='general' && s.study_controls.includes(`study-analysis-${name}`);
+    const returned=s=>s.study_controls.includes(id(1));
+    wrongRevision=true;
+    await until(s=>returned(s) && s.study_link_notice?.includes('来源'),delegate(1));
+    wrongRevision=false;
+    holdAnalysis=true;
+    await until(s=>releaseAnalysis && visible('back')(s),delegate(0));
+    await until(returned,action('back'));
+    await until(visible('start'),delegate(1));
+    releaseAnalysis();
+    const question='分组统计样本数。';
+    await until(s=>unconfirmed && visible('start')(s),`commit,${question}`,action('start'));
+    assert.equal(delegated.length,0);
+    await until(visible('cancel'),action('start'));
+    assert.equal(delegated[0].question,question);
+    await until(returned,action('back'));
+    analysis.status='failed';
+    await until(visible('rerun'),delegate(1));
+    await until(visible('cancel'),action('rerun'));
+    assert.notEqual(delegated[1].run_ref,delegated[0].run_ref);
+    assert.equal(delegated[1].question,question);
+    await until(s=>visible('cancel')(s) && delegated.length===3,action('edit'),'commit,再比较中位数。',action('start'));
+    assert.equal(delegated[2].question,question+'再比较中位数。');
+    Object.assign(analysis,{status:'completed',result:{result:{samples:19,median:'0.123400'}}});
+    await until(visible('rerun'));
+    const chart=await until(s=>s.history && s.chart?.history_mark,action('report'),'shot,delegated-report',action('chart'));
+    assert.deepEqual(chart.chart.history_mark,rows[0].discussion.annotations[0]);
+    await until(returned,'button,restore','button,personal-session');
+    await until(visible('rerun'),delegate(1));
+    denied=true;
+    await until(s=>returned(s) && s.study_link_notice?.includes('无权'));
+    denied=false;
+    await until(visible('start'),delegate(0));
+    const removed = sessions.shift();
+    await until(s=>returned(s) && s.study_link_notice?.includes('来源'));
+    sessions.unshift(removed);
+    const beforeRestore=navigation;
+    await until(()=>navigation>beforeRestore);
+    await inspect('wait,300');
+    await until(visible('start'),delegate(0));
+    delete reply.study_links;
+    await until(s=>!visible('start')(s) && !returned(s) && s.study_link_notice?.includes('来源'));
+    assert.equal(delegated.length,3);
+    const withdrawnAt=personalReads;
+    reply.study_links=links;
+    await until(()=>personalReads>withdrawnAt);
+    await until(returned,'wait,250','shot,restored-links');
+    console.log('PASS Personal delegation, pinned version, late read, retry, append, report, original rectangle and revocation');
     const error=async (n,reason)=>until(s=>s.active_scope==='general' && s.study_link_notice?.includes(reason),open(n));
     holdNext=true;
     heldRead=undefined;

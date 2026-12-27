@@ -4,6 +4,8 @@ use crate::chart::indicators::Readings;
 #[derive(Clone, Copy)]
 struct Sample {
     x: f32,
+    volume: f64,
+    restart_vwap: bool,
     values: Readings,
 }
 
@@ -32,6 +34,13 @@ impl IndicatorPlot {
             for i in start..end {
                 samples.push(Sample {
                     x: a.time.at(c.bars[i].time.as_millisecond() as f64),
+                    restart_vwap: c.indicators.vwap
+                        && i > 0
+                        && (c.bars[i].time.as_millisecond() - c.bars[i - 1].time.as_millisecond()
+                            != c.interval_ms
+                            || c.indicators.anchor(&c.bars[i - 1])
+                                != c.indicators.anchor(&c.bars[i])),
+                    volume: c.bars[i].volume,
                     values: values[i],
                 });
             }
@@ -46,16 +55,121 @@ impl IndicatorPlot {
         Self { samples, current }
     }
 
+    pub(super) fn volume_axis(&self, c: &Chart, a: Axes) -> Option<Linear> {
+        if !c.show_volume {
+            return None;
+        }
+        let pad = a.spacing() * 0.5;
+        let visible = -pad..=a.time.range.1 + pad;
+        let maximum = self
+            .samples
+            .iter()
+            .filter(|s| visible.contains(&s.x))
+            .flat_map(|s| [s.volume, s.values.volume_ma.unwrap_or_default()])
+            .chain(
+                c.forming
+                    .filter(|b| visible.contains(&a.time.at(b.time.as_millisecond() as f64)))
+                    .map(|b| b.volume),
+            )
+            .fold(0., f64::max);
+        let (bottom, top) = a.price.range;
+        (maximum > 0.)
+            .then(|| Linear::new((0., maximum), (bottom, bottom - (bottom - top) * 0.125)))
+    }
+
+    pub(super) fn volume_average(&self, p: &Palette, axis: Linear, content: Div) -> Div {
+        content.child(plot_series(
+            self.samples.clone(),
+            axis,
+            vec![(|v| v.volume_ma, p.chart.rsi)],
+            None,
+        ))
+    }
+
     pub(super) fn overlays(&self, p: &Palette, c: &Chart, a: Axes, content: Div) -> Div {
         let mut lines: Vec<Line> = vec![(|v| v.sma, p.chart.bollinger_mid)];
         if c.indicators.boll {
             lines.push((|v| v.bands.map(|b| b[0]), p.chart.bollinger_band));
             lines.push((|v| v.bands.map(|b| b[1]), p.chart.bollinger_band));
         }
-        content.child(plot_series(self.samples.clone(), a.price, lines, None))
+        if c.indicators.ema {
+            lines.push((|v| v.ema, p.chart.macd));
+        }
+        let mut content = content.child(plot_series(self.samples.clone(), a.price, lines, None));
+        if c.indicators.vwap {
+            // Break the line at the UTC session boundary without dropping its first bar.
+            let mut samples = Vec::new();
+            for s in &self.samples {
+                if s.restart_vwap {
+                    samples.push(Sample {
+                        values: Readings::default(),
+                        ..*s
+                    });
+                }
+                samples.push(*s);
+            }
+            content = content.child(plot_series(
+                samples,
+                a.price,
+                vec![(|v| v.vwap, p.positive)],
+                None,
+            ));
+        }
+        content
     }
 
-    pub(super) fn legend(&self, p: &Palette, c: &Chart, width: f32) -> Div {
+    pub(super) fn legends(
+        &self,
+        p: &Palette,
+        c: &Chart,
+        width: f32,
+        bar: Option<Candle>,
+        mut root: Div,
+    ) -> Div {
+        let i = c.indicators;
+        let mut y = c.overlay_top() + 9.;
+        if i.sma || i.boll {
+            root = root.child(self.legend(p, c, width));
+            y += 21.;
+        }
+        if i.ema || i.vwap {
+            let mut line = label(p, 6., y, String::new())
+                .flex()
+                .gap(px(12.))
+                .text_size(px(12.));
+            let quote =
+                |v: Option<f64>| v.map_or_else(|| "—".into(), |n| c.instrument.format_price(n));
+            if i.ema {
+                line = line.child(div().text_color(rgb(p.chart.macd)).child(format!(
+                    "EMA {}  {}",
+                    i.ema_length(),
+                    quote(self.current.ema)
+                )));
+            }
+            if i.vwap {
+                line = line.child(div().text_color(rgb(p.positive)).child(format!(
+                    "VWAP · {} UTC  {}",
+                    i.anchor_label(),
+                    quote(self.current.vwap)
+                )));
+            }
+            root = root.child(line);
+            y += 21.;
+        }
+        if c.show_volume {
+            let amount = |v: Option<f64>| v.map_or_else(|| "—".into(), |n| format!("{n:.4}"));
+            let text = format!(
+                "VOL  {}     MA {}  {}",
+                amount(bar.map(|b| b.volume)),
+                i.volume_length(),
+                amount(self.current.volume_ma)
+            );
+            root = root.child(label(p, 6., y, text).text_size(px(12.)));
+        }
+        root
+    }
+
+    fn legend(&self, p: &Palette, c: &Chart, width: f32) -> Div {
         let quote = |v: Option<f64>| v.map_or_else(|| "—".into(), |p| c.instrument.format_price(p));
         let mean = quote(self.current.sma);
         let length = c.indicators.length();
@@ -97,12 +211,17 @@ impl IndicatorPlot {
         let right = a.time.range.1;
         let price = c.bars.last().map_or(0., |b| b.close);
         let digits = (c.instrument.decimals(price) + 1).min(5);
-        for rsi in [true, false] {
-            if !(if rsi {
-                c.indicators.rsi
-            } else {
-                c.indicators.macd
-            }) {
+        enum Pane {
+            Rsi,
+            Macd,
+            Atr,
+        }
+        for (kind, enabled) in [
+            (Pane::Rsi, c.indicators.rsi),
+            (Pane::Macd, c.indicators.macd),
+            (Pane::Atr, c.indicators.atr),
+        ] {
+            if !enabled {
                 continue;
             }
             let mut pane = rect(0., top, right + PRICE_GUTTER, height)
@@ -110,7 +229,40 @@ impl IndicatorPlot {
                 .bg(rgb(p.chart.background));
             let mut body = rect(0., 0., right, height).overflow_hidden();
             let range = ((height - 5.).max(24.), 22.);
-            if rsi {
+            if matches!(kind, Pane::Atr) {
+                let max = self
+                    .samples
+                    .iter()
+                    .filter(|s| (0. ..=right).contains(&s.x))
+                    .filter_map(|s| s.values.atr)
+                    .fold(0., f64::max);
+                let y = Linear::new((0., (max * 1.08).max(f64::EPSILON)), range);
+                let value = self
+                    .current
+                    .atr
+                    .map_or_else(|| "—".to_owned(), |n| format!("{n:.digits$}"));
+                body = body.child(plot_series(
+                    self.samples.clone(),
+                    y,
+                    vec![(|v| v.atr, p.chart.signal)],
+                    None,
+                ));
+                pane = pane.child(
+                    label(
+                        p,
+                        6.,
+                        12.,
+                        format!("ATR  {}     {value}", c.indicators.atr_length()),
+                    )
+                    .text_color(rgb(p.chart.signal)),
+                );
+                if height >= 60. && max > 0. {
+                    pane = pane.child(
+                        price_label(p, right, y.at(max), format!("{max:.digits$}"))
+                            .text_size(px(11.)),
+                    );
+                }
+            } else if matches!(kind, Pane::Rsi) {
                 let y = Linear::new((0., 100.), range);
                 let high = y.at(70.);
                 let low = y.at(30.);
@@ -189,7 +341,8 @@ impl IndicatorPlot {
                 ));
             }
             if let Some(x) = cursor {
-                body = body.child(rect(x, 21., 1., height - 21.).bg(rgba(p.muted << 8 | 0x66)));
+                body = body
+                    .child(rect(x, 21., 1., (height - 21.).max(0.)).bg(rgba(p.muted << 8 | 0x66)));
             }
             root = root.child(
                 pane.child(body)
@@ -233,11 +386,22 @@ fn plot_series(
                 let mut path = PathBuilder::stroke(px(1.35));
                 let mut open = false;
                 let mut segments = false;
-                for sample in &samples {
+                for (i, sample) in samples.iter().enumerate() {
                     let Some(value) = get(sample.values) else {
                         open = false;
                         continue;
                     };
+                    // A daily VWAP on daily bars has just one sample per session.
+                    if !open && samples.get(i + 1).and_then(|s| get(s.values)).is_none() {
+                        let marker = Rect {
+                            x: sample.x - 1.5,
+                            y: axis.at(value) - 1.5,
+                            w: 3.,
+                            h: 3.,
+                        };
+                        window.paint_quad(fill(place(bounds.origin, marker), rgb(color)));
+                        continue;
+                    }
                     let pt = bounds.origin + point(px(sample.x), px(axis.at(value)));
                     if open {
                         path.line_to(pt);

@@ -64,7 +64,7 @@ impl Desktop {
                 snapshot.watches.iter().find(|w| {
                     w.watch_ref == watch
                         && w.origin == Some(source)
-                        && w.trigger.as_deref() == Some("price_cross")
+                        && matches!(w.trigger.as_deref(), Some("price_cross" | "chart_retest"))
                 })
             })
             .and_then(|w| w.chart_line.as_ref())

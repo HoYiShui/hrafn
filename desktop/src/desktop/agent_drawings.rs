@@ -172,6 +172,13 @@ impl Desktop {
             s.agent_layer.selected = None;
             s.agent_layer.cancel_reveal();
         }
+        if let Some(snapshot) = &s.history_chart
+            && let Some(key) = snapshot.source_chart
+            && let Some((id, revision)) = snapshot.source
+            && (!s.ready || s.conversation.drawing_revision(key, id, revision).is_none())
+        {
+            s.history_chart = None;
+        }
         let Some(chart) = s.visible_chart().cloned() else {
             return;
         };
@@ -179,6 +186,25 @@ impl Desktop {
         let Some(chart_key) = c.market_key() else {
             return;
         };
+        if let Some((id, revision)) = s.history_chart.as_ref().and_then(|h| h.source) {
+            let original = s
+                .conversation
+                .drawing_revision(chart_key, id, revision)
+                .map(|(_, draw)| draw.annotation)
+                .filter(|mark| Some(*mark) != c.history);
+            if c.history_original != original {
+                chart.update(cx, |c, cx| {
+                    c.history_original = original;
+                    c.hide_adjusted = false;
+                    c.hide_original = false;
+                    if let Some(mark) = c.history {
+                        c.reveal_annotation(mark);
+                    }
+                    cx.notify();
+                });
+            }
+            return;
+        }
         let active = s.agent_chart().is_some();
         let pending_reveal = s
             .agent_layer
@@ -322,8 +348,18 @@ impl Desktop {
         else {
             return;
         };
+        self.reveal_drawing_message(index, row, window, cx);
+    }
+
+    fn reveal_drawing_message(
+        &mut self,
+        index: usize,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.workspace.return_to_chat(window.viewport_size().width);
-        let scroll = &s.conversation.scroll;
+        let scroll = &self.sessions[index].conversation.scroll;
         scroll.set_follow_mode(FollowMode::Normal);
         scroll.scroll_to(ListOffset {
             item_ix: row,
@@ -350,15 +386,14 @@ impl Desktop {
         let mark = draw.snapshot.annotation;
         chart.clone().update(cx, |c, cx| {
             c.reveal_annotation(mark);
-            if key.source == DrawingSource::Dialogue
-                && matches!(mark, Annotation::Horizontal { .. })
-            {
+            if key.source == DrawingSource::Dialogue {
                 let source = crate::annotation::AgentSource {
                     drawing_ref: key.id,
                     revision: key.revision,
                     original: mark,
                 };
-                c.drawings.apply_agent_line(source, mark);
+                c.hide_adjusted = false;
+                c.drawings.apply_agent_drawing(source, mark, c.instrument);
             } else {
                 c.drawings.add(mark);
             }
@@ -454,6 +489,126 @@ impl Desktop {
                     });
                 })
         })
+    }
+
+    pub(super) fn drawing_versions(&self, cx: &Context<Self>) -> Option<Div> {
+        let p = Palette::get(cx);
+        let index = self.current;
+        let session = &self.sessions[index];
+        let entity = session.visible_chart()?;
+        let chart = entity.read(cx);
+        let key = chart.market_key()?;
+        let history = session.history_chart.is_some();
+        let source = if let Some(snapshot) = &session.history_chart {
+            snapshot.source
+        } else {
+            chart
+                .drawings
+                .selected
+                .and_then(|i| chart.drawings.agent_source(i))
+                .map(|s| (s.drawing_ref, s.revision))
+        };
+        let has_versions = if history {
+            chart.history_original.is_some()
+        } else {
+            (0..chart.drawings.marks.len()).any(|i| chart.drawings.agent_source(i).is_some())
+        };
+        if !has_versions && source.is_none() {
+            return None;
+        }
+        let mut bar = row()
+            .absolute()
+            .right(px(6.))
+            .bottom(px(32.))
+            .max_w_full()
+            .flex_wrap()
+            .occlude()
+            .rounded(px(6.))
+            .bg(rgb(p.surface))
+            .p(px(3.))
+            .gap(px(3.));
+        if has_versions {
+            for (id, label, original, shown) in [
+                ("version-agent", "Agent 原版", true, !chart.hide_original),
+                ("version-mine", "我的版本", false, !chart.hide_adjusted),
+            ] {
+                if original && !history {
+                    continue;
+                }
+                let target = entity.clone();
+                bar = bar.child(button(p, id, shown).h(px(24.)).child(label).on_click(
+                    cx.listener(move |app, _, _, cx| {
+                        if app.current != index
+                            || app.sessions[index].visible_chart() != Some(&target)
+                        {
+                            return;
+                        }
+                        target.update(cx, |c, cx| {
+                            c.cancel();
+                            if original {
+                                c.hide_original = shown;
+                            } else {
+                                c.hide_adjusted = shown;
+                                c.clear_hidden_selection();
+                            }
+                            cx.notify();
+                        });
+                        cx.notify();
+                    }),
+                ));
+            }
+        }
+        if let Some((id, revision)) = source {
+            if session
+                .conversation
+                .drawing_revision(key, id, revision)
+                .is_none()
+            {
+                return Some(bar.child("原版暂不可用"));
+            }
+            for (name, label, open_chart) in [
+                ("version-chart", "回原图", true),
+                ("version-message", "原消息", false),
+            ] {
+                if open_chart
+                    && session
+                        .history_chart
+                        .as_ref()
+                        .is_some_and(|h| h.source_chart.is_some())
+                {
+                    bar = bar.child(format!("Agent 原图 · v{revision}"));
+                    continue;
+                }
+                let target = entity.clone();
+                bar = bar.child(button(p, name, false).h(px(24.)).child(label).on_click(
+                    cx.listener(move |app, _, window, cx| {
+                        if app.current != index
+                            || app.sessions[index].visible_chart() != Some(&target)
+                        {
+                            return;
+                        }
+                        let Some((row, snapshot)) = app.sessions[index]
+                            .conversation
+                            .drawing_revision(key, id, revision)
+                        else {
+                            return;
+                        };
+                        if open_chart {
+                            let original =
+                                Discussion::new(key, snapshot.as_of_ms, vec![snapshot.annotation]);
+                            app.open_snapshot(index, row, original, 0, window, cx);
+                            if let Some(snapshot) = &mut app.sessions[index].history_chart {
+                                snapshot.source = Some((id, revision));
+                                snapshot.source_chart = Some(key);
+                            }
+                        } else {
+                            app.reveal_drawing_message(index, row, window, cx);
+                        }
+                    }),
+                ));
+            }
+        }
+        Some(bar)
     }
 
     pub(super) fn agent_layer_panel(&self, cx: &Context<Self>) -> Option<Div> {

@@ -31,7 +31,10 @@ const prior = {
 };
 const origin = {event_ref:randomUUID(), seq:4};
 const submitted = {...line, price:'49365', start_ms:cutoff-3*hour};
+const retest = process.argv.includes('--retest');
 const linked = {watch_ref:randomUUID(), revision:3, kind:'observation', status:'active', trigger:'price_cross',
+  ...(retest && {trigger:'chart_retest',status:'completed',stage:'retested',record_ref:randomUUID(),
+    touch_ref:randomUUID(),close_ref:randomUUID(),detail:'模拟行情 · 已确认后回踩'}),
   origin, purpose:'确认新的支撑位置', chart_line:{instrument:'BTC', interval:'1h', direction:'down',
     price:submitted.price, annotation_index:1, as_of_ms:cutoff-2*hour, start_ms:submitted.start_ms}};
 const linkedInput = {...origin, session_ref:session, request_id:randomUUID(), received_at_ms:cutoff-2*hour,
@@ -39,9 +42,10 @@ const linkedInput = {...origin, session_ref:session, request_id:randomUUID(), re
     network:'MAINNET', instrument_type:'perpetual', venue:'hyperliquid', annotations:[{...submitted,price:'49260'},submitted]},
   result:{state:'reply', text:'已提交观察。'}};
 const linkedAlert = {...follow, input_ref:randomUUID(), message_ref:randomUUID(), seq:9,
-  text:'买一价下穿支撑。', chart_drawings:[], event:{...follow.event,sources:[origin],checks:[{
-    watch_ref:linked.watch_ref,disposition:'triggered',sample:{kind:'best_bid',status:'current',instrument:'BTC',
-      price:'49340',source_time_ms:cutoff,observed_at_ms:cutoff}}]}};
+  text:retest?'模拟行情 · 收盘确认后买一价回踩原线。':'买一价下穿支撑。', chart_drawings:[], event:{...follow.event,sources:[origin],checks:[{
+    watch_ref:linked.watch_ref,disposition:'triggered',...(retest && {stage:'retested',record_ref:linked.record_ref}),
+    sample:{kind:'best_bid',status:'current',instrument:'BTC',price:retest?submitted.price:'49340',
+      source_time_ms:cutoff,observed_at_ms:cutoff}}]}};
 let phase = 'empty';
 let reads = 0;
 let writes = 0;

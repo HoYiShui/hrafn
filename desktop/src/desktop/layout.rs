@@ -95,16 +95,12 @@ fn adjustment_label(
     original: Option<Annotation>,
     pending: bool,
 ) -> Div {
-    let Annotation::Horizontal { price, .. } = mark else {
+    let Some(original) = original else {
         return levels(p, mark);
     };
     let status = if pending { "待发送 · " } else { "" };
-    let text = match original {
-        Some(Annotation::Horizontal { price: old, .. }) => {
-            format!("{status}Agent {old} → 我 {price}")
-        }
-        _ => format!("{status}我调整至 {price}"),
-    };
+    let changes = crate::chart::adjustment_changes(original, mark).join(" · ");
+    let text = format!("{status}Agent → 我 · {changes}");
     div()
         .text_size(px(12.))
         .text_color(rgb(p.accent))
@@ -433,6 +429,9 @@ impl Desktop {
             );
         }
         if s.conversation.messages.is_empty() {
+            if s.memory.is_some() {
+                return chat.into_any_element();
+            }
             if let Some(card) = self.watch_standalone(cx) {
                 return chat.child(card).into_any_element();
             }
@@ -848,7 +847,10 @@ impl Desktop {
             && s.continuity.can_edit()
             && state.is_none_or(|state| !state.data.has_pending_draft())
             && !field.edits().1
-            && (discussion.is_some() || !field.committed().trim().is_empty());
+            && s.attachment.can_send(field.committed())
+            && (discussion.is_some()
+                || !field.committed().trim().is_empty()
+                || !matches!(s.attachment, attachment::Attachment::Empty));
         let view = cx.entity().downgrade();
         let send_button = SendButton::new("send", ready, move |window, cx| {
             let _ = view.update(cx, |app, cx| app.send(window, cx));
@@ -874,6 +876,7 @@ impl Desktop {
             .or(limit_error.as_ref())
             .or(s.error.as_ref().filter(|e| e.as_str() != ATTACHMENT_LIMIT));
         composer
+            .children(self.attachment_preview(cx))
             .children(self.message_action_notice().map(|notice| {
                 div()
                     .text_size(px(12.))
@@ -903,6 +906,7 @@ impl Desktop {
                     .text_size(px(12.))
                     .line_height(px(18.))
                     .text_color(rgb(p.muted))
+                    .child(self.attachment_button(cx))
                     .child(
                         div()
                             .id("draft-hint")
@@ -1074,6 +1078,15 @@ impl Render for Desktop {
                 .child(raven(p, 32.))
                 .child(loading_label("session-startup", "正在连接会话…", p))
                 .into_any_element();
+        }
+        if let Some(view) = self.render_plans(cx) {
+            return view;
+        }
+        if let Some(view) = self.render_decision_review(cx) {
+            return view;
+        }
+        if let Some(view) = self.render_study_analysis(cx) {
+            return view;
         }
         if let Some(view) = self.render_sample_replay(cx) {
             return view;

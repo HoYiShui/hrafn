@@ -16,6 +16,8 @@ macro_rules! window_replay_fixture {
     ($($unused:tt)*) => {};
 }
 
+const PREDICTION_SOURCE: &str = "desktop_manual";
+
 mod annotation;
 mod api;
 mod chart;

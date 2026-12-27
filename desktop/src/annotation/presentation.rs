@@ -42,6 +42,8 @@ pub(crate) struct DrawingPresentation {
     styles: BTreeMap<Uuid, DrawingStyle>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     sources: BTreeMap<Uuid, AgentSource>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    channels: BTreeMap<Uuid, Uuid>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +68,10 @@ impl DrawingPresentation {
             seen.contains(id) && source.revision > 0 && !source.drawing_ref.is_nil()
         });
         self.styles.retain(|id, _| seen.contains(id));
+        let mut paired = HashSet::new();
+        self.channels.retain(|a, b| {
+            a != b && seen.contains(a) && seen.contains(b) && paired.insert(*a) && paired.insert(*b)
+        });
     }
 
     pub(crate) fn is_text(&self, index: usize) -> bool {
@@ -79,6 +85,7 @@ impl DrawingPresentation {
         let id = self.ids.remove(index);
         self.styles.remove(&id);
         self.sources.remove(&id);
+        self.channels.retain(|a, b| *a != id && *b != id);
     }
 
     pub(super) fn move_to(&mut self, from: usize, to: usize) {
@@ -88,6 +95,37 @@ impl DrawingPresentation {
 }
 
 impl Drawings {
+    pub(crate) fn channel_partner(&self, index: usize) -> Option<usize> {
+        let id = self.drawing_id(index)?;
+        let other = self.presentation.channels.iter().find_map(|(&a, &b)| {
+            if id == a {
+                Some(b)
+            } else if id == b {
+                Some(a)
+            } else {
+                None
+            }
+        })?;
+        self.drawing_index(other)
+    }
+
+    pub(crate) fn add_channel(&mut self, base: usize, parallel: Annotation) {
+        let id = self.presentation.ids[base];
+        let style = self.style(base).cloned().unwrap_or_default();
+        self.add_with_style(
+            parallel,
+            DrawingStyle {
+                text: String::new(),
+                ..style
+            },
+        );
+        let edge = self.presentation.ids[self.marks.len() - 1];
+        self.presentation.channels.insert(id, edge);
+        if !self.attached.contains(&base) {
+            self.attached.push(base);
+        }
+    }
+
     pub(crate) fn agent_source(&self, index: usize) -> Option<AgentSource> {
         self.presentation
             .sources
@@ -101,7 +139,12 @@ impl Drawings {
             .find(|&i| self.agent_source(i) == Some(source))
     }
 
-    pub(crate) fn apply_agent_line(&mut self, source: AgentSource, mark: Annotation) {
+    pub(crate) fn apply_agent_drawing(
+        &mut self,
+        source: AgentSource,
+        mark: Annotation,
+        instrument: Instrument,
+    ) {
         if let Some(index) = self.agent_copy(source) {
             if self.is_locked(index) {
                 return;
@@ -109,7 +152,7 @@ impl Drawings {
             if self.marks[index] == mark {
                 self.attach(index);
             } else {
-                self.replace(index, mark);
+                self.replace(index, mark, instrument);
             }
             self.selected = Some(index);
         } else {

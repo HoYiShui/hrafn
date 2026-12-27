@@ -143,6 +143,50 @@ impl RenderOnce for MarkdownText {
             .children(self.document.blocks.iter().enumerate().map(|(i, block)| {
                 let inner = match &block.kind {
                     BlockKind::Paragraph(line) => renderer.line(line),
+                    BlockKind::Formula(line, fraction) => {
+                        let panel = div()
+                            .w_full()
+                            .min_w_0()
+                            .rounded(px(6.))
+                            .bg(rgb(p.subtle))
+                            .px(px(10.))
+                            .py(px(5.))
+                            .text_size(px(17.))
+                            .line_height(px(23.));
+                        if let Some(fraction) = fraction {
+                            // Keep the same byte coordinates for selection and search as in the linear form.
+                            let start = line.spans[0].bytes.start;
+                            let top = &fraction.numerator;
+                            let bottom = &fraction.denominator;
+                            let part = |range| renderer.formula_part(line, range);
+                            panel
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(4.))
+                                .when(start + top.start - 1 > line.bytes.start, |row| {
+                                    row.child(part(line.bytes.start..start + top.start - 1))
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .text_align(TextAlign::Center)
+                                        .child(
+                                            part(start + top.start..start + top.end)
+                                                .border_b_1()
+                                                .border_color(rgb(p.text)),
+                                        )
+                                        .child(part(start + bottom.start..start + bottom.end)),
+                                )
+                                .when(start + bottom.end + 1 < line.bytes.end, |row| {
+                                    row.child(part(start + bottom.end + 1..line.bytes.end))
+                                })
+                        } else {
+                            panel.child(renderer.line(line))
+                        }
+                    }
                     BlockKind::Heading(level, line) => renderer
                         .line(line)
                         .text_size(px(match level {
@@ -162,14 +206,35 @@ impl RenderOnce for MarkdownText {
                         .border_color(rgb(p.border))
                         .px(px(11.))
                         .py(px(8.))
-                        .when(!language.is_empty(), |block| {
-                            block.child(
-                                div()
-                                    .text_color(rgb(p.muted))
-                                    .text_size(px(11.))
-                                    .line_height(px(18.))
-                                    .child(language.clone()),
-                            )
+                        .child({
+                            let text = self.document.text.clone();
+                            let bytes = line.bytes.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_color(rgb(p.muted))
+                                .text_size(px(11.))
+                                .child(language.clone())
+                                .child(
+                                    super::conversation_actions::compact_button(
+                                        p,
+                                        ("copy-code", i),
+                                        "复制代码",
+                                    )
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            super::conversation_actions::copy_text(
+                                                cx,
+                                                text[bytes.clone()].to_owned(),
+                                            );
+                                            cx.stop_propagation();
+                                        },
+                                    ),
+                                )
                         })
                         .child(
                             renderer
@@ -190,48 +255,49 @@ impl RenderOnce for MarkdownText {
                             .child(
                                 div()
                                     .w_full()
-                                    .min_w(px(alignment.len() as f32 * 82.))
+                                    .min_w(px(alignment.len() as f32 * 96.))
                                     .children(rows.iter().enumerate().map(|(index, cells)| {
                                         div()
-                                            .flex()
-                                            .w_full()
-                                            .when(index > 0, |row| {
-                                                row.border_t_1().border_color(rgb(p.border))
-                                            })
-                                            .when(index == 0, |row| {
-                                                row.bg(rgb(p.subtle))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                            })
-                                            .children(cells.iter().enumerate().map(
-                                                |(column, line)| {
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .px(px(9.))
-                                                        .py(px(5.))
-                                                        .when(column > 0, |cell| {
-                                                            cell.border_l_1()
-                                                                .border_color(rgb(p.border))
-                                                        })
-                                                        .child(
-                                                            renderer
-                                                                .line(line)
-                                                                .text_size(px(13.))
-                                                                .line_height(px(20.))
-                                                                .text_align(
-                                                                    match alignment.get(column) {
-                                                                        Some(Alignment::Right) => {
-                                                                            TextAlign::Right
-                                                                        }
-                                                                        Some(Alignment::Center) => {
-                                                                            TextAlign::Center
-                                                                        }
-                                                                        _ => TextAlign::Left,
-                                                                    },
-                                                                ),
-                                                        )
-                                                },
-                                            ))
+                                        .flex()
+                                        .w_full()
+                                        .when(index > 0, |row| {
+                                            row.border_t_1().border_color(rgb(p.border))
+                                        })
+                                        .when(index == 0, |row| {
+                                            row.bg(rgb(p.subtle)).font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .children(cells.iter().enumerate().map(|(column, line)| {
+                                            let cell = div().relative();
+                                            progress_replay!({
+                                                let cell = cell.child(super::replay::paint_probe(
+                                                    super::replay::PaintedKind::TableCell,
+                                                    self.document.text[line.bytes.clone()]
+                                                        .to_owned(),
+                                                ));
+                                            });
+                                            cell.flex_1()
+                                                .min_w_0()
+                                                .px(px(7.))
+                                                .py(px(3.))
+                                                .when(column > 0, |cell| {
+                                                    cell.border_l_1().border_color(rgb(p.border))
+                                                })
+                                                .child(
+                                                    renderer
+                                                        .line(line)
+                                                        .text_size(px(13.))
+                                                        .line_height(px(20.))
+                                                        .text_align(match alignment.get(column) {
+                                                            Some(Alignment::Right) => {
+                                                                TextAlign::Right
+                                                            }
+                                                            Some(Alignment::Center) => {
+                                                                TextAlign::Center
+                                                            }
+                                                            _ => TextAlign::Left,
+                                                        }),
+                                                )
+                                        }))
                                     })),
                             ),
                     ),
@@ -401,8 +467,57 @@ struct Lines<'a> {
 
 impl Lines<'_> {
     fn line(&self, line: &Line) -> Div {
+        self.line_range(line, line.bytes.clone())
+    }
+
+    // Unicode lacks many script glyphs (notably the f in the risk-free rate).
+    // Set the remaining simple scripts on a smaller, shifted baseline.
+    fn formula_part(&self, line: &Line, bytes: Range<usize>) -> Div {
+        let part = |range| self.line_range(line, range).w_auto();
+        let mut row = div().flex().items_center().justify_center().min_w_0();
+        let mut cursor = bytes.start;
+        for (offset, op) in self.text[bytes.clone()].match_indices(['_', '^']) {
+            let marker = bytes.start + offset;
+            if marker < cursor {
+                continue;
+            }
+            let tail = &self.text[marker + 1..bytes.end];
+            let (script, end) = if let Some(inner) = tail.strip_prefix('(') {
+                let Some(close) = inner.find(')') else {
+                    continue;
+                };
+                if inner[..close].contains('(') || close == 0 {
+                    continue;
+                }
+                (marker + 2..marker + 2 + close, marker + 3 + close)
+            } else if let Some(ch) = tail.chars().next().filter(|ch| ch.is_alphabetic()) {
+                let end = marker + 1 + ch.len_utf8();
+                (marker + 1..end, end)
+            } else {
+                continue;
+            };
+            if cursor < marker {
+                row = row.child(part(cursor..marker));
+            }
+            row = row.child(
+                part(script)
+                    .text_size(px(12.))
+                    .line_height(px(15.))
+                    .top(px(if op == "_" { 4. } else { -4. })),
+            );
+            cursor = end;
+        }
+        if cursor == bytes.start {
+            return part(bytes);
+        }
+        if cursor < bytes.end {
+            row = row.child(part(cursor..bytes.end));
+        }
+        row
+    }
+
+    fn line_range(&self, line: &Line, bytes: Range<usize>) -> Div {
         let p = self.palette;
-        let bytes = line.bytes.clone();
         let mut edges = vec![bytes.start, bytes.end];
         let matches = self.find.ranges.as_slice();
         let relevant = &matches[matches.partition_point(|range| range.end <= bytes.start)
@@ -459,6 +574,8 @@ impl Lines<'_> {
             };
             if code {
                 fonts.push((range.clone(), "Menlo".into()));
+            } else if style.is_some_and(|s| s.math) {
+                fonts.push((range.clone(), "Times New Roman".into()));
             }
             if style.is_some() || background.is_some() {
                 highlights.push((

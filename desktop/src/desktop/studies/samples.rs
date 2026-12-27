@@ -1,9 +1,13 @@
+mod predictions;
 use super::*;
 use crate::api::studies::samples::Series;
 use ely_core::primitives::FocusScope;
 use jiff::Timestamp;
 
 pub(super) struct Replay {
+    predictions: predictions::Predictions,
+    port: u16,
+    session: Uuid,
     task: Uuid,
     revision: u64,
     request: Uuid,
@@ -23,6 +27,9 @@ impl Replay {
     }
 
     fn show_sample(&mut self, coin: usize, rank: usize, reveal: bool, cx: &mut Context<Desktop>) {
+        if !self.can_leave() {
+            return;
+        }
         let Some(series) = self.series.get(coin) else {
             return;
         };
@@ -42,6 +49,12 @@ impl Replay {
         chart.sample_window = Some((sample.start_ms, sample.end_ms));
         self.coin = coin;
         self.rank = rank;
+        if self.load_predictions().is_err() {
+            self.chart = None;
+            self.message = "无法读取本地预判记录，请返回后重试。";
+            cx.notify();
+            return;
+        }
         self.chart = Some(cx.new(|_| chart));
         cx.notify();
     }
@@ -62,6 +75,9 @@ impl Desktop {
         let state = &mut self.sessions[index].studies;
         let request = Uuid::new_v4();
         let replay = Replay {
+            predictions: Default::default(),
+            port: client.port,
+            session,
             task,
             revision,
             request,
@@ -217,18 +233,10 @@ impl Desktop {
             } else {
                 info = info.child(div().text_color(rgb(p.muted)).child("后续 7 天已隐藏"));
             }
-            let (id, label) = if revealed {
-                ("study-hide", "重新遮住")
-            } else {
-                ("study-reveal", "揭晓后续")
-            };
             body = body
                 .child(choices)
-                .child(info.child(button(p, id, true).child(label).on_click(select(
-                    replay.coin,
-                    replay.rank,
-                    !revealed,
-                ))))
+                .child(info)
+                .child(self.prediction_row(replay, revealed, cx))
                 .child(div().flex_1().min_h_0().child(chart.clone()));
         } else {
             body = body.child(div().m(px(24.)).child(replay.message));

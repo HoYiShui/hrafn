@@ -835,10 +835,19 @@ fn render_record(
                             }),
                     ),
             ),
-            panel
-                .expanded
-                .contains(&id)
-                .then(|| vec![format!("Watch {}", watch.watch_ref)]),
+            panel.expanded.contains(&id).then(|| {
+                let mut ids = vec![format!("Watch {}", watch.watch_ref)];
+                for (label, id) in [
+                    ("触碰", watch.touch_ref),
+                    ("收盘", watch.close_ref),
+                    ("检查", watch.record_ref),
+                ] {
+                    if let Some(id) = id {
+                        ids.push(format!("{label} {id}"));
+                    }
+                }
+                ids
+            }),
         )
     };
     let expanded = details.is_some();
@@ -963,7 +972,7 @@ fn watch_source(watch: &Watch) -> String {
         ("discussion_timer", _) => "定时复议",
         (_, Some("review")) => "计划复查",
         (_, Some("mark_replay")) => "Backpack 合成回放",
-        (_, Some("candle_close" | "price_cross")) => "Hyperliquid MAINNET",
+        (_, Some("candle_close" | "price_cross" | "chart_retest")) => "Hyperliquid MAINNET",
         _ => "Watch",
     }
     .into()
@@ -979,7 +988,10 @@ fn group_market_checks(
         if check.sample.source_time_ms.is_some()
             && check.sample.status == "current"
             && let Some((_, count)) = rows.iter_mut().find(|(prior, _)| {
-                prior.sample == check.sample && prior.disposition == check.disposition
+                prior.stage.is_none()
+                    && check.stage.is_none()
+                    && prior.sample == check.sample
+                    && prior.disposition == check.disposition
             })
         {
             *count += 1;
@@ -1041,13 +1053,20 @@ fn render_follow_up(
                 .into_iter()
                 .filter_map(|(check, count)| {
                     let sample = &check.sample;
-                    let disposition = match check.disposition.as_deref()? {
-                        "triggered" => "触发",
-                        "baseline" => "建立基线",
-                        "no_crossing" => "未穿越",
-                        "cooldown" => "冷却中",
-                        _ => "结果未知",
-                    };
+                    let disposition =
+                        match check.stage.as_deref().or(check.disposition.as_deref())? {
+                            "waiting" => "等待触碰",
+                            "touched" => "已触碰，待收盘",
+                            "confirmed" => "收盘确认，待回踩",
+                            "interrupted" => "采样中断，条件未知",
+                            "invalidated" => "已失效",
+                            "retested" => "回踩触发",
+                            "triggered" => "触发",
+                            "baseline" => "建立基线",
+                            "no_crossing" => "未穿越",
+                            "cooldown" => "冷却中",
+                            _ => "结果未知",
+                        };
                     let evidence =
                         if let (Some(interval), Some(close)) = (&sample.interval, &sample.close) {
                             format!("{interval} 收盘 {close}")
@@ -1144,12 +1163,21 @@ fn follow_up_details(item: &FollowUp) -> Vec<String> {
             .filter(|check| Some(check.watch_ref) != item.event.watch_ref)
             .map(|check| format!("Watch {}", check.watch_ref)),
     );
+    ids.extend(
+        item.event
+            .checks
+            .iter()
+            .filter_map(|check| check.record_ref.map(|id| format!("检查 {id}"))),
+    );
     ids
 }
 
 fn render_watch(p: &'static Palette, watch: &Watch) -> Div {
     let source = watch_source(watch);
     let status = match watch.status.as_str() {
+        _ if watch.stage.as_deref() == Some("paused") => "已暂停",
+        _ if watch.stage.as_deref() == Some("expired") => "已到期",
+        "active" if watch.stage.as_deref() == Some("unsampled") => "暂无采样",
         "active" if watch.capability_status.as_deref() == Some("available") => "监测中",
         "active" => "已登记 · 监测受限",
         "pending" => "等待注册",

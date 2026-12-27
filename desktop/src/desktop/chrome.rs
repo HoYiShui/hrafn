@@ -97,7 +97,21 @@ impl Desktop {
                     }),
             )
             .when(!self.sessions[self.current].is_personal(), |bar| {
-                bar.child(self.layout_controls(width, layout, cx))
+                bar.when(self.sessions[self.current].remote.is_some(), |bar| {
+                    bar.child(
+                        titlebar_button("session-plans", "交易系统与计划", false, cx)
+                            .child("交易计划")
+                            .on_click(cx.listener(|app, _, window, cx| app.open_plans(window, cx))),
+                    )
+                    .child(
+                        titlebar_button("decision-review", "决策时间线", false, cx)
+                            .child("决策复盘")
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_decision_review(window, cx)
+                            })),
+                    )
+                })
+                .child(self.layout_controls(width, layout, cx))
             })
     }
 

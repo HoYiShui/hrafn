@@ -8,13 +8,17 @@ use ureq::http::{HeaderValue, Response, StatusCode, header};
 use uuid::Uuid;
 
 mod candles;
+pub(crate) mod decision_review;
 mod dialogue;
 pub(crate) mod fills;
 mod generation_stop;
+pub(crate) mod memory;
 pub(crate) mod overview;
+pub(crate) mod plans;
 mod progress;
 pub(crate) mod studies;
 mod text_recovery;
+pub(crate) mod today;
 pub(crate) mod watch;
 pub use candles::{CandleHistory, Interval};
 pub(crate) use candles::{CandlePage, ChartKey, LiveCandle, LiveCandleStatus};

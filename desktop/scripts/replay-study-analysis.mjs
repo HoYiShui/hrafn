@@ -1,0 +1,203 @@
+// From desktop: mise exec -- node scripts/replay-study-analysis.mjs
+// Real GPUI window, AppKit text input and Metal frames. Only synthetic loopback HTTP data.
+import assert from 'node:assert/strict';
+import {execFileSync, spawn} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {once} from 'node:events';
+import {copyFile, mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {resolve} from 'node:path';
+import {createInterface} from 'node:readline';
+
+execFileSync('cargo',['build','--locked','--offline','--features','replay-gpu,progress-replay','--example','window'],{stdio:'inherit'});
+await mkdir('target',{recursive:true});
+const root = await mkdtemp(resolve('target/study-analysis-'));
+const state = await mkdtemp(resolve('target/analysis-state-'));
+const [token, session, other] = Array.from({length:3},()=>randomUUID());
+const sessions = [{session_ref:session,name:'选区研究'}, {session_ref:other,name:'另一会话'}];
+const hour = 3600000, cutoff = 499000 * hour;
+const writes = [], reads = [], processes = [];
+let message, study, analysis = null, denied = false, hold = false, release;
+function candles(params) {
+  const requested_count = Number(params.get('limit'));
+  const end = Number(params.get('as_of_ms') ?? cutoff);
+  const candles = Array.from({length:requested_count},(_,i)=>{
+    const open_time_ms = end - (requested_count-i)*hour;
+    const price = 49420 + (open_time_ms/hour%18)*44;
+    return {open_time_ms,close_time_ms:open_time_ms+hour,open:String(price-35),high:String(price+190),
+      low:String(price-300),close:String(price),volume:'12'};
+  });
+  return {kind:'candles',venue:'hyperliquid',network:'MAINNET',instrument:'BTC',instrument_type:'perpetual',
+    basis:'perpetual_trade_ohlcv',interval:'1h',as_of_ms:end,observed_at_ms:cutoff+1000,requested_count,
+    status:'current',source_time_ms:end,forming_excluded:false,missing_count:0,candles};
+}
+const server = createServer(async (req,res)=>{
+  assert.equal(req.headers.authorization,`Bearer ${token}`);
+  const {pathname,search,searchParams} = new URL(req.url,'http://127.0.0.1');
+  const send = (data,status=200)=>res.writeHead(status,{'content-type':'application/json'}).end(JSON.stringify(data));
+  const core = data=>send({schema_version:1,...data});
+  const path = `/v1/sessions/${session}`;
+  if (req.method==='POST') {
+    let data = '';
+    for await (const chunk of req) data += chunk;
+    const body = JSON.parse(data);
+    if (pathname==='/v1/messages') {
+      assert.equal(searchParams.get('scope'),`session:${session}`);
+      assert(!message);
+      const event_ref = randomUUID();
+      message = {...body,event_ref,session_ref:session,seq:1,received_at_ms:cutoff+1000,
+        request_id:req.headers['idempotency-key'],result:{state:'reply',text:'研究完成。'}};
+      const mark = body.discussion.annotations[0];
+      assert.equal(mark.kind,'rectangle');
+      study = {task_ref:event_ref,revision:3,status:'completed',instruments:['BTC'],interval:'1h',
+        start_ms:mark.start_ms,end_ms:mark.end_ms,lookback_days:365,include_volume:true,
+        completed_pages:12,total_pages:12,summary:'BTC · 过去一年共 19 个相似样本，未扣费用和资金费。',created_at_ms:cutoff,updated_at_ms:cutoff};
+      return send({schema_version:1,kind:'accepted',event_ref,seq:1,scope_ref:`session:${session}`},201);
+    }
+    assert.equal(pathname,`${path}/studies/${study.task_ref}/analysis`);
+    assert.equal(search,'');
+    assert.equal(body.revision,study.revision);
+    assert.match(body.run_ref,/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/);
+    if (body.action==='cancel') {
+      assert.deepEqual(body,{action:'cancel',run_ref:analysis.run_ref,revision:study.revision});
+      analysis.status='cancelled';
+    } else {
+      assert.equal(body.action,'start');
+      assert.deepEqual(Object.keys(body).sort(),['action','question','revision','run_ref']);
+      assert(!writes.some(w=>w.run_ref===body.run_ref));
+      analysis = {run_ref:body.run_ref,revision:body.revision,question:body.question,status:'queued',code:null,result:null,error:null};
+    }
+    writes.push(body);
+    return send({analysis});
+  }
+  assert.equal(req.method,'GET');
+  if (pathname==='/v1/sessions') return core({sessions,market_studies:true});
+  if (pathname==='/v1/market/candles') return core(candles(searchParams));
+  if (message && pathname===`/v1/results/${message.request_id}`) return core({kind:'result',event_ref:message.event_ref,...message.result});
+  for (const s of sessions) {
+    const base = `/v1/sessions/${s.session_ref}`;
+    const own = s.session_ref===session;
+    if (pathname===base+'/messages') return core({...s,messages:own && message?[message]:[],next_before:null});
+    if (pathname===base+'/studies') return denied && own ? send({},403) : core({studies:own && study?[study]:[]});
+  }
+  if (pathname.endsWith('/analysis')) {
+    assert.equal(pathname,`${path}/studies/${study.task_ref}/analysis`);
+    assert.equal(search,`?revision=${study.revision}`);
+    reads.push({revision:study.revision,status:analysis?.status,run_ref:analysis?.run_ref});
+    if (denied) return send({},403);
+    if (hold) {
+      hold=false;
+      const old = structuredClone(analysis);
+      release = ()=>send({analysis:old});
+      return;
+    }
+    return send({analysis});
+  }
+  send({},404);
+});
+server.listen(0,'127.0.0.1');
+await once(server,'listening');
+console.log(root);
+const button = id=>`button,study-analysis-${id}`;
+const visible = id=>s=>s.study_controls.includes(`study-analysis-${id}`);
+async function replay(name,scenario) {
+  const child = spawn(resolve(state,'window'),['--watch','--gpu',resolve(root,name),'--stdin'],{
+    stdio:['pipe','pipe','inherit'],timeout:90000,env:{...process.env,API_AUTH_TOKEN:token,
+      API_PORT:String(server.address().port),HRAFN_DESKTOP_SESSIONS:`${session},${other}`,
+      HRAFN_DESKTOP_BACKGROUND:'1',HRAFN_DESKTOP_STATE_DIR:state}});
+  processes.push(child.pid);
+  const exit = once(child,'exit');
+  const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]();
+  async function inspect(...steps) {
+    child.stdin.write([...steps,'inspect-chart',''].join('\n'));
+    for (;;) {
+      const {value,done} = await lines.next();
+      assert(!done,`window closed during ${steps.join(' ')}`);
+      if (value.startsWith('CHART ')) return JSON.parse(value.slice(6));
+    }
+  }
+  async function until(test,...steps) {
+    const deadline = Date.now()+14000;
+    let s = await inspect(...steps);
+    while (!test(s)) {
+      assert(Date.now()<deadline,`${test} after ${steps} index=${s.index} controls=${s.study_controls} writes=${writes.length}`);
+      s = await inspect('wait,120');
+    }
+    return s;
+  }
+  try {
+    await until(s=>s.ready && s.market_studies && s.chart?.bars>=100,'resize,1350,860');
+    await scenario(inspect,until);
+    child.stdin.end();
+    assert.deepEqual(await exit,[0,null]);
+  } finally {child.kill();}
+}
+const question = '按首日涨跌分组，比较七天收益。';
+const extra = '追加样本数。';
+try {
+  // Both launches must use the same build even when another replay relinks window.
+  await copyFile(resolve(process.env.CARGO_TARGET_DIR ?? 'target','debug/examples/window'),resolve(state,'window'));
+  await replay('first',async(inspect,until)=>{
+    await inspect('button,矩形 · 拖动标记区间','down,1122,472','drag,1202,639','up,1202,639');
+    await until(s=>study && s.study_controls.includes(`study-replay-${study.task_ref}`),'click,320,780','commit,研究矩形内的走势','key,enter');
+    assert(visible(study.task_ref)(await inspect('shot,01-card')));
+    await until(visible('start'),button(study.task_ref));
+    await until(visible('cancel'),`commit,${question}`,button('start'));
+    assert.equal(writes[0].question,question);
+    analysis.status='generating';
+    hold=true;
+    await until(()=>release);
+    await until(visible('rerun'),button('cancel'));
+    release();
+    assert(visible('rerun')(await inspect('wait,700','shot,02-cancelled')));
+    await until(visible('cancel'),button('rerun'));
+    assert.equal(writes[2].question,question);
+    await until(s=>writes.length===4 && visible('cancel')(s),button('edit'),`commit,${extra}`,button('start'));
+    assert.equal(writes[3].question,question+extra);
+    analysis.status='running';
+    analysis.code='groups = group_by_day_one(samples)\nreturn summarize(groups)';
+    await until(()=>reads.at(-1)?.status==='running');
+    await inspect(button('code'),'shot,03-running');
+  });
+  const count = reads.length;
+  await replay('restart',async(inspect,until)=>{
+    await until(visible(study.task_ref));
+    await until(visible('cancel'),button(study.task_ref));
+    assert(reads.length>count);
+    assert.equal(reads.at(-1).run_ref,writes[3].run_ref);
+    assert.equal(writes.length,4);
+    await inspect('shot,04-restored');
+    analysis.status='completed';
+    analysis.result={source:{task_ref:study.task_ref,revision:study.revision},
+      result:{columns:['首日方向','样本数','七天中位数'],rows:[['上涨',11,'1.24%'],['下跌',8,'-0.67%']]}};
+    await until(visible('rerun'));
+    await inspect('shot,05-table',button('code'),'shot,06-code',button('report'),'shot,07-report',button('result'));
+    const snapshot = await until(s=>s.history && s.chart?.history_mark,button('back'));
+    assert.deepEqual(snapshot.chart.history_mark,message.discussion.annotations[0]);
+    await inspect('shot,08-original');
+    await until(s=>s.index===1 && s.ready && !s.studies.length,'click,61,159');
+    assert(!(await inspect('shot,09-other')).study_controls.some(id=>id.startsWith('study-analysis-')));
+    await until(visible(study.task_ref),'click,62,115');
+    await until(visible('rerun'),button(study.task_ref));
+    study.revision++;
+    analysis=null;
+    await until(s=>s.studies[0]?.revision===4 && visible(study.task_ref)(s));
+    const fresh = await until(visible('start'),button(study.task_ref));
+    assert(!visible('rerun')(fresh));
+    assert.equal(reads.at(-1).revision,4);
+    await inspect('shot,10-new-version');
+    await until(visible('cancel'),'commit,统计样本数',button('start'));
+    analysis.status='failed';
+    analysis.error='本次分析执行失败';
+    await until(visible('rerun'));
+    await inspect('shot,11-failed');
+    denied=true;
+    await until(s=>!s.studies.length && !s.study_controls.some(id=>id.startsWith('study-analysis-')));
+    await inspect('shot,12-denied');
+  });
+  await writeFile(resolve(root,'passed.json'),JSON.stringify({processes,reads,writes},null,2));
+  console.log('PASS Metal study analysis, stale poll, cancel, rerun, replace, restart, previews, original selection, switch, revision, failure, denial');
+} finally {
+  server.close();
+  await rm(state,{recursive:true,force:true});
+}

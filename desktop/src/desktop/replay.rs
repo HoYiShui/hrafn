@@ -37,6 +37,7 @@ const FINAL: &str = "约 **712 美元**，已核对公开 BTC K 线。`**保留�
 pub(super) enum PaintedKind {
     Tool,
     Detail,
+    TableCell,
     Reply,
     Selection,
     Follow,

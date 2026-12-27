@@ -12,13 +12,33 @@ actions!(
         SearchSessions,
         ReturnToConversation,
         CloseNavigation,
+        LocateSession,
+        SwitchRecentSession,
+        NavigationHelp,
+        FirstResult,
+        LastResult,
+        PreviousPage,
+        NextPage,
         PreviousSession,
-        NextSession
+        NextSession,
+        ToggleFavorite,
+        TogglePin,
+        RenameSession
     ]
 );
 
 pub(crate) fn bind_navigation_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("cmd-j", LocateSession, Some("HrafnDesktop")),
+        KeyBinding::new("ctrl-tab", SwitchRecentSession, Some("HrafnDesktop")),
+        KeyBinding::new("cmd-/", NavigationHelp, Some("HrafnDesktop")),
+        KeyBinding::new("cmd-up", FirstResult, Some("SessionSearch > ElyInput")),
+        KeyBinding::new("cmd-down", LastResult, Some("SessionSearch > ElyInput")),
+        KeyBinding::new("pageup", PreviousPage, Some("SessionSearch > ElyInput")),
+        KeyBinding::new("pagedown", NextPage, Some("SessionSearch > ElyInput")),
+        KeyBinding::new("cmd-d", ToggleFavorite, Some("HrafnDesktop")),
+        KeyBinding::new("cmd-shift-p", TogglePin, Some("HrafnDesktop")),
+        KeyBinding::new("cmd-shift-r", RenameSession, Some("HrafnDesktop")),
         KeyBinding::new("cmd-k", SearchSessions, Some("HrafnDesktop")),
         KeyBinding::new("cmd-l", ReturnToConversation, Some("HrafnDesktop")),
         KeyBinding::new("escape", CloseNavigation, Some("SessionNavigation")),
@@ -32,7 +52,36 @@ pub(crate) fn bind_navigation_keys(cx: &mut App) {
     ]);
 }
 
+#[derive(Default, PartialEq, Clone)]
+enum Filter {
+    #[default]
+    All,
+    Favorites,
+    Unread,
+    Running,
+    Awaiting,
+    Pinned,
+    Group(String),
+}
+
+impl Filter {
+    fn label(&self) -> &str {
+        match self {
+            Self::All => "全部",
+            Self::Favorites => "收藏",
+            Self::Unread => "未读",
+            Self::Running => "运行中",
+            Self::Awaiting => "待确认",
+            Self::Pinned => "置顶",
+            Self::Group(name) => name,
+        }
+    }
+}
+
 pub(super) struct Navigation {
+    filter: Filter,
+    editing_group: bool,
+    pending_personal: Option<uuid::Uuid>,
     store: Option<NavigationStore>,
     data: NavigationState,
     error: Option<&'static str>,
@@ -42,6 +91,9 @@ pub(super) struct Navigation {
     searching: bool,
     archived: bool,
     cursor: Option<usize>,
+    recent: Vec<usize>,
+    reveal_current: std::cell::Cell<bool>,
+    show_help: bool,
     scroll: ScrollHandle,
     return_focus: Option<FocusHandle>,
     renaming: Option<usize>,
@@ -66,15 +118,17 @@ impl Navigation {
         });
         let rename_field = cx.new(|cx| {
             TextInput::new(window, cx)
-                .label("会话名称")
-                .placeholder("会话名称")
+                .label("名称")
+                .placeholder("输入名称")
         });
         cx.observe(&query, |app, query, cx| {
             let query = query.read(cx).text();
             if query != app.navigation.observed_query {
                 app.navigation.observed_query = query.to_owned();
-                app.navigation.cursor = None;
-                app.navigation.scroll.set_offset(point(px(0.), px(0.)));
+                if app.navigation.searching {
+                    app.navigation.cursor = None;
+                    app.navigation.scroll.set_offset(point(px(0.), px(0.)));
+                }
                 cx.notify();
             }
         })
@@ -100,16 +154,28 @@ impl Navigation {
             data,
             error,
             query,
+            filter: Filter::All,
+            editing_group: false,
+            pending_personal: None,
             observed_query: String::new(),
             rename_field,
             searching: false,
             archived: false,
             cursor: None,
+            recent: Vec::new(),
+            reveal_current: std::cell::Cell::new(true),
+            show_help: false,
             scroll: ScrollHandle::new(),
             return_focus: None,
             renaming: None,
             rename_focus: None,
         }
+    }
+
+    pub(super) fn record_session_switch(&mut self, previous: usize) {
+        self.recent.retain(|&i| i != previous);
+        self.recent.push(previous);
+        self.reveal_current.set(true);
     }
 
     pub(super) fn was_focused(&self, focus: &FocusHandle) -> bool {
@@ -140,14 +206,80 @@ impl Navigation {
 
 impl Desktop {
     pub(super) fn record_active_session(&mut self) {
-        if self.discovery.is_some()
-            && let Some((client, id)) = &self.sessions[self.current].remote
-            && !self.is_session_archived(self.current)
-            && self.navigation.data.last_open.get(&client.port) != Some(id)
+        self.navigation.pending_personal = None;
+        if self.is_session_archived(self.current) {
+            return;
+        }
+        let session = &self.sessions[self.current];
+        if let Some((client, id)) = &session.remote {
+            let discovery = self.discovery.is_some();
+            let saved = if discovery {
+                &self.navigation.data.last_open
+            } else {
+                &self.navigation.data.configured_open
+            };
+            if saved.get(&client.port) != Some(id) {
+                self.navigation.update(|data| {
+                    let saved = if discovery {
+                        &mut data.last_open
+                    } else {
+                        &mut data.configured_open
+                    };
+                    saved.insert(client.port, *id);
+                });
+            }
+        } else if self.discovery.is_none() && self.sessions.iter().all(|s| s.remote.is_none()) {
+            self.navigation
+                .update(|data| data.offline_open = Some(session.navigation_id.clone()));
+        }
+    }
+
+    pub(super) fn get_initial_session(&mut self) -> usize {
+        let mut visible = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.is_session_archived(*i));
+        let fallback = visible.clone().next().map_or(0, |(i, _)| i);
+        if self.discovery.is_some() {
+            return fallback;
+        }
+        if let Some((client, _)) = &self.sessions[0].remote {
+            if let Some(&saved) = self.navigation.data.configured_open.get(&client.port) {
+                if let Some((index, _)) =
+                    visible.find(|(_, s)| s.remote.as_ref().is_some_and(|(_, id)| *id == saved))
+                {
+                    return index;
+                }
+                // Personal is advertised asynchronously, even with a configured trading list.
+                self.navigation.pending_personal = Some(saved);
+            }
+            return fallback;
+        }
+        visible
+            .find(|(_, s)| Some(&s.navigation_id) == self.navigation.data.offline_open.as_ref())
+            .map_or(fallback, |(i, _)| i)
+    }
+
+    pub(super) fn restore_configured_personal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(saved) = self.navigation.pending_personal.take()
+            && let Some(index) = self.personal
+            && self.sessions[index]
+                .remote
+                .as_ref()
+                .is_some_and(|(_, id)| *id == saved)
+            && !self.is_session_navigation_open()
+            && !self.sessions[self.current]
+                .field
+                .read(cx)
+                .focus()
+                .is_focused(window)
         {
-            self.navigation.update(|data| {
-                data.last_open.insert(client.port, *id);
-            });
+            self.select_session(index, window, cx);
         }
     }
 
@@ -169,10 +301,18 @@ impl Desktop {
         fallback
     }
 
+    fn navigation_key(&self, index: usize) -> std::borrow::Cow<'_, str> {
+        let session = &self.sessions[index];
+        if let Some((client, id)) = &session.remote
+            && client.personal
+        {
+            return format!("general:{}:{id}", client.port).into();
+        }
+        session.navigation_id.as_str().into()
+    }
+
     fn navigation_metadata(&self, index: usize) -> Option<&SessionMetadata> {
-        self.navigation
-            .data
-            .get(&self.sessions[index].navigation_id)
+        self.navigation.data.get(&self.navigation_key(index))
     }
 
     pub(super) fn navigation_title(&self, index: usize) -> &str {
@@ -191,14 +331,16 @@ impl Desktop {
     }
 
     pub(super) fn list_navigation_sessions(&self, archived: bool, query: &str) -> Vec<usize> {
-        let query = query.to_lowercase();
+        let query = find::fold(query);
         let terms: Vec<_> = query.split_whitespace().collect();
         let mut ordered: Vec<_> = self
             .sessions
             .iter()
             .enumerate()
             .filter_map(|(index, session)| {
-                if session.is_personal() {
+                if session.is_personal()
+                    && (self.personal != Some(index) || archived || terms.is_empty())
+                {
                     return None;
                 }
                 let entry = self.navigation_metadata(index);
@@ -206,12 +348,15 @@ impl Desktop {
                     return None;
                 }
                 if !terms.is_empty() {
-                    let title = self.navigation_title(index).to_lowercase();
-                    let original = session.name.to_lowercase();
+                    let title = find::fold(self.navigation_title(index));
+                    let original = find::fold(&session.name);
+                    let group = entry.and_then(|e| e.group.as_deref()).map(find::fold);
                     if !terms.iter().all(|term| {
                         title.contains(term)
                             || original.contains(term)
                             || session.navigation_id.contains(term)
+                            || (session.is_personal() && "personal 个人助手".contains(term))
+                            || group.as_ref().is_some_and(|g| g.contains(term))
                     }) {
                         return None;
                     }
@@ -234,23 +379,48 @@ impl Desktop {
     }
 
     pub(super) fn record_navigation_activity(&mut self, index: usize, now: i64) {
-        let session = &mut self.sessions[index];
-        session.navigation_activity.latest_activity_ms = Some(now);
+        self.sessions[index].navigation_activity.latest_activity_ms = Some(now);
+        let key = self.navigation_key(index).into_owned();
         self.navigation
-            .update_session(&session.navigation_id, |entry| {
-                entry.latest_activity_ms = Some(now)
-            });
+            .update_session(&key, |entry| entry.latest_activity_ms = Some(now));
     }
 
     fn visible_navigation_sessions(&self, cx: &App) -> Vec<usize> {
-        self.list_navigation_sessions(
-            self.navigation.archived,
-            self.navigation.query.read(cx).text(),
-        )
+        let query = self.navigation.query.read(cx).text();
+        let mut rows = self.list_navigation_sessions(self.navigation.archived, query);
+        if self.navigation.filter != Filter::All
+            && query.trim().is_empty()
+            && !self.navigation.archived
+            && let Some(index) = self.personal
+        {
+            rows.insert(0, index);
+        }
+        rows.retain(|&index| {
+            let entry = self.navigation_metadata(index);
+            let session = &self.sessions[index];
+            match &self.navigation.filter {
+                Filter::All => true,
+                Filter::Favorites => entry.is_some_and(|e| e.favorite),
+                Filter::Pinned => entry.is_some_and(|e| e.pinned),
+                Filter::Unread => session.watch.current_unread_count() > 0,
+                Filter::Running => session.navigation_activity.running,
+                Filter::Awaiting => session.navigation_activity.awaiting_confirmation,
+                Filter::Group(group) => entry.and_then(|e| e.group.as_ref()) == Some(group),
+            }
+        });
+        rows
+    }
+
+    fn apply_session_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.navigation.filter = filter;
+        self.navigation.cursor = None;
+        self.navigation.scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
     }
 
     fn toggle_archive_list(&mut self, cx: &mut Context<Self>) {
         self.navigation.archived = !self.navigation.archived;
+        self.navigation.filter = Filter::All;
         self.navigation.cursor = None;
         self.navigation.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
@@ -274,6 +444,8 @@ impl Desktop {
             return;
         }
         self.navigation.searching = false;
+        self.navigation.show_help = false;
+        self.navigation.reveal_current.set(true);
         self.navigation.cursor = None;
         self.navigation
             .query
@@ -285,7 +457,67 @@ impl Desktop {
         cx.notify();
     }
 
+    fn can_navigate_sessions(&self, cx: &App) -> bool {
+        self.navigation.renaming.is_none()
+            && !self.navigation.query.read(cx).edits().1
+            && !self.sessions[self.current].field.read(cx).edits().1
+    }
+
+    fn locate_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_navigate_sessions(cx) {
+            return;
+        }
+        self.open_session_search(window, cx);
+        self.navigation.archived = self.is_session_archived(self.current);
+        if !self.visible_navigation_sessions(cx).contains(&self.current) {
+            self.navigation
+                .query
+                .update(cx, |input, cx| input.set_text("", cx));
+            self.navigation.observed_query.clear();
+            if !self.visible_navigation_sessions(cx).contains(&self.current) {
+                self.navigation.filter = Filter::All;
+            }
+        }
+        self.navigation.cursor = Some(self.current);
+        self.navigation.reveal_current.set(true);
+    }
+
+    fn switch_recent_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_navigate_sessions(cx) {
+            return;
+        }
+        if let Some(&index) = self.navigation.recent.iter().rev().find(|&&i| {
+            i != self.current
+                && !self.is_session_archived(i)
+                && (!self.sessions[i].is_personal() || self.personal == Some(i))
+        }) {
+            self.open_navigation_session(index, window, cx);
+        }
+    }
+
+    fn toggle_navigation_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_navigate_sessions(cx) {
+            self.navigation.show_help = !self.navigation.show_help;
+            if let Some(index) = self.navigation.cursor {
+                self.reveal_navigation_row(index, cx);
+            }
+            self.open_session_search(window, cx);
+        }
+    }
+
+    fn move_search_page(&mut self, direction: isize, cx: &mut Context<Self>) {
+        let scroll = &self.navigation.scroll;
+        let page = scroll
+            .bottom_item()
+            .saturating_sub(scroll.top_item())
+            .max(1);
+        self.move_search_cursor(direction * page as isize, cx);
+    }
+
     fn move_search_cursor(&mut self, direction: isize, cx: &mut Context<Self>) {
+        if self.navigation.query.read(cx).edits().1 {
+            return;
+        }
         let visible = self.visible_navigation_sessions(cx);
         if visible.is_empty() {
             return;
@@ -294,7 +526,11 @@ impl Desktop {
             .navigation
             .cursor
             .and_then(|index| visible.iter().position(|&row| row == index));
-        let next = if let Some(cursor) = cursor {
+        let next = if direction == isize::MIN {
+            0
+        } else if direction == isize::MAX {
+            visible.len() - 1
+        } else if let Some(cursor) = cursor {
             cursor
                 .saturating_add_signed(direction)
                 .min(visible.len() - 1)
@@ -309,13 +545,7 @@ impl Desktop {
     }
 
     fn open_search_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let visible = self.visible_navigation_sessions(cx);
-        let selected = self
-            .navigation
-            .cursor
-            .filter(|index| visible.contains(index))
-            .or(visible.first().copied());
-        if let Some(index) = selected {
+        if let Some(index) = self.navigation_target(cx) {
             self.open_navigation_session(index, window, cx);
         }
     }
@@ -329,7 +559,16 @@ impl Desktop {
         let keep_collapsed = self.navigation.searching
             && !self.workspace.sidebar_visible()
             && !self.workspace.is_chart_focused();
+        let keyboard = self.navigation.query.read(cx).focus().is_focused(window)
+            || self.sessions[self.current]
+                .field
+                .read(cx)
+                .focus()
+                .is_focused(window);
         self.select_session(index, window, cx);
+        if keyboard && self.focus.is_focused(window) && self.workspace.is_composer_visible() {
+            window.focus(&self.sessions[index].field.read(cx).focus().clone(), cx);
+        }
         if keep_collapsed && self.workspace.sidebar_visible() {
             self.workspace.toggle_sidebar();
         }
@@ -349,7 +588,13 @@ impl Desktop {
             .update_session(id, |entry| entry.archived = archived)
         {
             if archived && index == self.current {
-                if let Some(next) = self.list_navigation_sessions(false, "").first().copied() {
+                if let Some(next) = self
+                    .visible_navigation_sessions(cx)
+                    .first()
+                    .copied()
+                    .or_else(|| self.list_navigation_sessions(false, "").first().copied())
+                    .or(self.personal)
+                {
                     self.open_navigation_session(next, window, cx);
                 }
             } else if !archived && self.list_navigation_sessions(true, "").is_empty() {
@@ -359,10 +604,23 @@ impl Desktop {
         cx.notify();
     }
 
-    fn start_session_rename(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_session_rename(
+        &mut self,
+        index: usize,
+        editing_group: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.navigation.renaming = Some(index);
         self.navigation.rename_focus = window.focused(cx);
-        let title = self.navigation_title(index).to_owned();
+        self.navigation.editing_group = editing_group;
+        let title = if editing_group {
+            self.navigation_metadata(index)
+                .and_then(|e| e.group.clone())
+                .unwrap_or_default()
+        } else {
+            self.navigation_title(index).to_owned()
+        };
         let focus = self.navigation.rename_field.update(cx, |input, cx| {
             input.set_text(&title, cx);
             input.select(0..title.len(), cx);
@@ -392,13 +650,17 @@ impl Desktop {
             return;
         }
         let name = input.committed().trim();
-        let name = (!name.is_empty() && name != self.sessions[index].name).then(|| name.to_owned());
-        if self
-            .navigation
-            .update_session(&self.sessions[index].navigation_id, |entry| {
+        let group = self.navigation.editing_group;
+        let name = (!name.is_empty() && (group || name != self.sessions[index].name))
+            .then(|| name.to_owned());
+        let id = self.navigation_key(index).into_owned();
+        if self.navigation.update_session(&id, |entry| {
+            if group {
+                entry.group = name
+            } else {
                 entry.name = name
-            })
-        {
+            }
+        }) {
             self.close_session_rename(window, cx);
         } else {
             cx.notify();
@@ -413,8 +675,84 @@ impl Desktop {
         self.return_to_chat(window, cx);
     }
 
+    fn navigation_target(&self, cx: &App) -> Option<usize> {
+        if self.navigation.renaming.is_some() {
+            return None;
+        }
+        if !self.navigation.searching {
+            return Some(self.current);
+        }
+        if self.navigation.cursor.is_some()
+            && self.navigation.cursor == self.personal
+            && self.navigation.filter == Filter::All
+            && !self.navigation.archived
+            && self.navigation.query.read(cx).text().trim().is_empty()
+        {
+            return self.personal;
+        }
+        let visible = self.visible_navigation_sessions(cx);
+        self.navigation
+            .cursor
+            .filter(|i| visible.contains(i))
+            .or(visible.first().copied())
+    }
+
+    fn toggle_favorite(&mut self, index: usize, cx: &mut Context<Self>) {
+        let id = self.navigation_key(index).into_owned();
+        self.navigation
+            .update_session(&id, |entry| entry.favorite = !entry.favorite);
+        cx.notify();
+    }
+
+    fn reveal_navigation_row(&self, index: usize, cx: &App) {
+        if let Some(row) = self
+            .visible_navigation_sessions(cx)
+            .iter()
+            .position(|&i| i == index)
+        {
+            self.navigation.scroll.scroll_to_item(row);
+        }
+    }
+
+    fn toggle_pin(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.sessions[index].is_personal() {
+            self.navigation
+                .update_session(&self.sessions[index].navigation_id, |entry| {
+                    entry.pinned = !entry.pinned
+                });
+            if self.navigation.cursor.unwrap_or(self.current) == index {
+                self.reveal_navigation_row(index, cx);
+            }
+            cx.notify();
+        }
+    }
+
     pub(super) fn navigation_actions(&self, root: Div, cx: &Context<Self>) -> Div {
         root.key_context("HrafnDesktop")
+            .on_action(
+                cx.listener(|app, _: &LocateSession, window, cx| app.locate_session(window, cx)),
+            )
+            .on_action(cx.listener(|app, _: &SwitchRecentSession, window, cx| {
+                app.switch_recent_session(window, cx)
+            }))
+            .on_action(cx.listener(|app, _: &NavigationHelp, window, cx| {
+                app.toggle_navigation_help(window, cx)
+            }))
+            .on_action(cx.listener(|app, _: &ToggleFavorite, _, cx| {
+                if let Some(index) = app.navigation_target(cx) {
+                    app.toggle_favorite(index, cx);
+                }
+            }))
+            .on_action(cx.listener(|app, _: &TogglePin, _, cx| {
+                if let Some(index) = app.navigation_target(cx) {
+                    app.toggle_pin(index, cx);
+                }
+            }))
+            .on_action(cx.listener(|app, _: &RenameSession, window, cx| {
+                if let Some(index) = app.navigation_target(cx) {
+                    app.start_session_rename(index, false, window, cx);
+                }
+            }))
             .on_action(cx.listener(|app, _: &SearchSessions, window, cx| {
                 app.open_session_search(window, cx)
             }))

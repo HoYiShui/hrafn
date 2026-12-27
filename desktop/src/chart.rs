@@ -15,6 +15,15 @@ pub(crate) use persistence::ChartPreferences;
 mod plot;
 mod viewport;
 use drawing::{Edit, Measurement};
+
+pub(crate) fn adjustment_changes(original: Annotation, adjusted: Annotation) -> Vec<String> {
+    drawing::coordinate_fields(original)
+        .into_iter()
+        .zip(drawing::coordinate_fields(adjusted))
+        .filter(|((_, before), (_, after))| before != after)
+        .map(|((name, before), (_, after))| format!("{name} {before} → {after}"))
+        .collect()
+}
 pub use viewport::Settings;
 use viewport::{Axes, View};
 
@@ -51,6 +60,8 @@ pub struct Chart {
     pub tool: Option<Tool>,
     pub history: Option<Annotation>,
     pub(crate) history_original: Option<Annotation>,
+    pub(crate) hide_original: bool,
+    pub(crate) hide_adjusted: bool,
     pub(crate) agent_marks: Vec<AgentMark>,
     pub(crate) fills: fill_layer::FillLayer,
     pub(crate) replaying: bool,
@@ -86,6 +97,8 @@ impl Chart {
             tool: None,
             history: None,
             history_original: None,
+            hide_original: false,
+            hide_adjusted: false,
             agent_marks: Vec::new(),
             fills: fill_layer::FillLayer::default(),
             replaying: false,
@@ -154,7 +167,9 @@ impl Chart {
 
     pub(crate) fn reveal_annotation(&mut self, mark: Annotation) {
         self.cancel();
-        let (start, end) = (mark.start_ms() as f64, mark.end_ms() as f64);
+        let original = self.history_original.unwrap_or(mark);
+        let start = mark.start_ms().min(original.start_ms()) as f64;
+        let end = mark.end_ms().max(original.end_ms()) as f64;
         let center = (start + end) / 2.;
         let half = ((end - start) * 1.125).max(12. * self.interval_ms.max(1) as f64);
         let time = (center - half, center + half);
@@ -216,6 +231,7 @@ impl Chart {
         if self.can_undo() {
             self.cancel();
             self.drawings.undo();
+            self.clear_hidden_selection();
         }
     }
 
@@ -223,6 +239,18 @@ impl Chart {
         if self.can_redo() {
             self.cancel();
             self.drawings.redo();
+            self.clear_hidden_selection();
+        }
+    }
+
+    pub(crate) fn clear_hidden_selection(&mut self) {
+        if self.hide_adjusted
+            && self
+                .drawings
+                .selected
+                .is_some_and(|i| self.drawings.agent_source(i).is_some())
+        {
+            self.drawings.selected = None;
         }
     }
 
@@ -307,6 +335,9 @@ impl Chart {
     fn hit_drawing(&self, axes: Axes, pos: (f32, f32)) -> Option<(usize, Grip)> {
         let d = &self.drawings;
         let hit = |id: usize| {
+            if self.hide_adjusted && d.agent_source(id).is_some() {
+                return None;
+            }
             let mark = d.marks[id];
             if d.is_text(id) {
                 return drawing::text_hit_box(axes, mark, d.style(id)?)
@@ -327,7 +358,7 @@ impl Chart {
             .or_else(|| (0..d.marks.len()).rev().find_map(hit))
     }
 
-    fn hit_agent_line(
+    fn hit_agent_drawing(
         &self,
         axes: Axes,
         pos: (f32, f32),
@@ -335,12 +366,20 @@ impl Chart {
         self.agent_marks
             .iter()
             .filter_map(|mark| {
-                let Annotation::Horizontal { price, .. } = mark.annotation else {
-                    return None;
-                };
-                if !mark.dialogue || axes.hit_mark(mark.annotation, pos, false).is_none() {
+                if !mark.dialogue {
                     return None;
                 }
+                let grip = axes
+                    .hit_grip(mark.annotation, pos)
+                    .or_else(|| axes.hit_mark(mark.annotation, pos, mark.selected))?;
+                let distance = match (mark.annotation, grip) {
+                    (_, Grip::Corner { .. } | Grip::Start | Grip::End) => -1.,
+                    (Annotation::Horizontal { price, .. }, _) => {
+                        (axes.price.at(price.as_f64()) - pos.1).abs()
+                    }
+                    (_, Grip::Body) => 6.,
+                    _ => 0.,
+                };
                 let source = crate::annotation::AgentSource {
                     drawing_ref: mark.drawing_ref,
                     revision: mark.revision,
@@ -353,11 +392,7 @@ impl Chart {
                 {
                     return None;
                 }
-                Some((
-                    source,
-                    (axes.price.at(price.as_f64()) - pos.1).abs(),
-                    mark.selected,
-                ))
+                Some((source, distance, mark.selected))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1).then(b.2.cmp(&a.2)))
             .map(|hit| hit.0)
@@ -365,13 +400,13 @@ impl Chart {
 
     fn begin(&mut self, pos: (f32, f32)) {
         let axes = self.axes();
-        let drag = if pos.1 > axes.price.range.0 && pos.1 < self.time_axis_y() {
-            if pos.0 > axes.time.range.1 {
+        let drag = if pos.0 > axes.time.range.1 {
+            if !(axes.price.range.1..=axes.price.range.0).contains(&pos.1) {
                 return;
             }
-            Drag::Pan
-        } else if pos.0 > axes.time.range.1 {
             Drag::Price
+        } else if pos.1 > axes.price.range.0 && pos.1 < self.time_axis_y() {
+            Drag::Pan
         } else if pos.1 > axes.price.range.0 {
             Drag::Time
         } else if !axes.contains(pos) {
@@ -383,7 +418,7 @@ impl Chart {
         } else {
             let hit = self.hit_drawing(axes, pos);
             if hit.is_none()
-                && let Some(source) = self.hit_agent_line(axes, pos)
+                && let Some(source) = self.hit_agent_drawing(axes, pos)
             {
                 self.drag = Some((Drag::Adjust(source), pos, axes));
                 return;
@@ -404,7 +439,7 @@ impl Chart {
     fn preview(&self, pos: (f32, f32)) -> Option<Annotation> {
         match self.drag {
             Some((Drag::Adjust(source), from, axes)) => {
-                self.preview_agent_line(source, axes, from, pos)
+                self.preview_agent_drawing(source, axes, from, pos)
             }
             Some((Drag::Draw(tool), from, axes)) if tool != Tool::Text => {
                 self.preview_drawing(tool, axes, from, pos)
@@ -424,6 +459,11 @@ impl Chart {
     fn displayed_mark(&self, id: usize) -> Annotation {
         match self.drag {
             Some((Drag::Edit(edit), ..)) if edit.id == id => edit.preview,
+            Some((Drag::Edit(edit), ..)) => self
+                .drawings
+                .channel_preview(edit.id, edit.preview, self.instrument)
+                .filter(|(i, _)| *i == id)
+                .map_or(self.drawings.marks[id], |(_, mark)| mark),
             _ => self.drawings.marks[id],
         }
     }
@@ -482,14 +522,17 @@ impl Chart {
         };
         match drag {
             Drag::Adjust(source) if self.can_edit_drawings && self.history.is_none() => {
-                if self.hit_agent_line(axes, from) == Some(source)
-                    && let Some(mark) = self.preview_agent_line(source, axes, from, pos)
+                if self.hit_agent_drawing(axes, from) == Some(source)
+                    && let Some(mark) = self.preview_agent_drawing(source, axes, from, pos)
                 {
-                    self.drawings.apply_agent_line(source, mark);
+                    self.hide_adjusted = false;
+                    self.drawings
+                        .apply_agent_drawing(source, mark, self.instrument);
                 }
             }
             Drag::Edit(edit) if self.drawings.marks.get(edit.id) == Some(&edit.base) => {
-                self.drawings.replace(edit.id, edit.preview);
+                self.drawings
+                    .replace(edit.id, edit.preview, self.instrument);
             }
             Drag::Draw(Tool::Measure) => {
                 self.measurement = self.measure(axes, from, pos);
@@ -560,15 +603,15 @@ impl Chart {
                 }) => CursorStyle::Crosshair,
             };
         }
-        if pos.1 > axes.price.range.0 && pos.1 < self.time_axis_y() {
-            return if pos.0 <= axes.time.range.1 {
-                CursorStyle::Crosshair
+        if pos.0 > axes.time.range.1 {
+            return if (axes.price.range.1..=axes.price.range.0).contains(&pos.1) {
+                CursorStyle::ResizeUpDown
             } else {
                 CursorStyle::Arrow
             };
         }
-        if pos.0 > axes.time.range.1 {
-            return CursorStyle::ResizeUpDown;
+        if pos.1 > axes.price.range.0 && pos.1 < self.time_axis_y() {
+            return CursorStyle::Crosshair;
         }
         if pos.1 > axes.price.range.0 {
             return CursorStyle::ResizeLeftRight;
@@ -592,7 +635,7 @@ impl Chart {
             && self.history.is_none()
             && self.tool.is_none()
             && axes.contains(pos)
-            && self.hit_agent_line(axes, pos).is_some()
+            && self.hit_agent_drawing(axes, pos).is_some()
         {
             return CursorStyle::ResizeUpDown;
         }
@@ -632,9 +675,20 @@ impl Render for Chart {
                     chart.controls.close();
                     let pos = chart.local(e.position);
                     let axes = chart.axes();
-                    if e.click_count == 2 && pos.0 > axes.time.range.1 && chart.history.is_none() {
-                        chart.view.price = None;
-                        chart.settings.auto_scale = true;
+                    if e.click_count == 2
+                        && chart.history.is_none()
+                        && pos.1 >= chart.time_axis_y()
+                        && pos.0 <= axes.time.range.1
+                    {
+                        chart.view.time = None;
+                    } else if e.click_count == 2
+                        && pos.0 > axes.time.range.1
+                        && chart.history.is_none()
+                    {
+                        if (axes.price.range.1..=axes.price.range.0).contains(&pos.1) {
+                            chart.view.price = None;
+                            chart.settings.auto_scale = true;
+                        }
                     } else if e.click_count == 2 && chart.tool.is_none() {
                         if chart.can_edit_drawings
                             && chart.history.is_none()
@@ -811,6 +865,27 @@ mod tests {
         c.begin((320., 320.));
         c.finish((170., 320.));
         assert!((c.axes().time.at(mark.end_ms() as f64) - 750.).abs() < 0.01);
+    }
+
+    #[test]
+    fn oscillator_gutters_and_utc_corner_do_not_scale_price_or_move_drawings() {
+        let mut c = chart_for_tests();
+        c.indicators.atr = true;
+        c.indicators.macd = true;
+        c.indicators.rsi = true;
+        let axes = c.axes();
+        let right = axes.time.range.1 + 15.;
+        let before = c.preferences();
+        for y in [axes.price.range.0 + 15., c.time_axis_y() + 10.] {
+            c.begin((right, y));
+            c.finish((right, y - 40.));
+            c.zoom((right, y), 0.75);
+            assert_eq!(c.preferences(), before);
+        }
+        c.begin((300., axes.price.range.0 + 10.));
+        c.finish((350., axes.price.range.0 + 20.));
+        assert!(c.visible_range_ms().0 < axes.time.domain.0 as i64);
+        assert!(c.view.price.is_none() && c.drawings.marks.is_empty());
     }
 
     #[test]
@@ -1176,6 +1251,68 @@ mod tests {
                 .preview_drawing(tool, axes, (x, 210.), (x + 1., 230.))
                 .unwrap();
             assert_eq!(mark.end_ms() - mark.start_ms(), chart.interval_ms);
+        }
+    }
+
+    #[test]
+    fn direct_adjustments_preserve_each_published_geometry_and_attachment_index() {
+        for tool in [
+            Tool::Trend,
+            Tool::Rectangle,
+            Tool::Position(Direction::Short),
+        ] {
+            let mut chart = chart_for_tests();
+            chart.settings.magnet = false;
+            let axes = chart.axes();
+            let original = chart
+                .preview_drawing(tool, axes, (140., 270.), (360., 140.))
+                .unwrap();
+            let id = uuid::Uuid::new_v4();
+            chart.agent_marks.push(super::AgentMark {
+                dialogue: true,
+                drawing_ref: id,
+                revision: 9,
+                annotation: original,
+                selected: false,
+            });
+            let grip = if matches!(tool, Tool::Position(_)) {
+                super::Grip::Stop
+            } else {
+                super::Grip::Corner {
+                    time: true,
+                    price: true,
+                }
+            };
+            let from = super::drawing::grip_point(axes, original, grip);
+            chart.begin(from);
+            chart.finish((from.0 + 24., from.1 - 20.));
+            let adjusted = chart.drawings.marks[0];
+            assert_ne!(adjusted, original);
+            assert_eq!(chart.agent_marks[0].annotation, original);
+            assert_eq!(adjusted.start_ms(), original.start_ms());
+            let changes = super::adjustment_changes(original, adjusted);
+            if matches!(tool, Tool::Position(_)) {
+                assert_eq!(changes.len(), 1);
+                assert!(changes[0].starts_with("止损"));
+            } else {
+                assert_eq!(changes.len(), 2);
+            }
+            chart.undo();
+            assert!(chart.drawings.snapshot().is_empty());
+            chart.redo();
+            let mut discussion =
+                crate::api::Discussion::btc(chart.as_of_ms, chart.drawings.snapshot());
+            discussion.record_adjustments(&chart.drawings);
+            assert_eq!(discussion.annotations, [adjusted]);
+            let reference = &discussion.adjustments[0];
+            assert_eq!(
+                (
+                    reference.annotation_index,
+                    reference.drawing_ref,
+                    reference.revision
+                ),
+                (0, id, 9)
+            );
         }
     }
 

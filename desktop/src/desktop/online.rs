@@ -145,6 +145,8 @@ const SWITCH_WITH_ATTACHMENTS: &str = "请先发送含标注的草稿或移除�
 impl Session {
     pub(super) fn invalidate_history_sources(&mut self) {
         self.overview = None;
+        self.memory = None;
+        self.today = Default::default();
         self.history_generation += 1;
         self.history_loading = false;
         let conversation = &mut self.conversation;
@@ -221,7 +223,9 @@ impl Desktop {
                         sessions
                     }
                     Err(error) => {
+                        app.sessions[app.current].memory = None;
                         app.sessions[app.current].overview = None;
+                        app.sessions[app.current].today = Default::default();
                         if discovers {
                             app.discovery_error = Some(error);
                         }
@@ -237,7 +241,9 @@ impl Desktop {
                 // navigation loses a source, even if Personal itself remains available.
                 let visible = sessions.sessions.iter().map(|s| s.session_ref).collect();
                 if !app.overview_sessions.is_subset(&visible) {
+                    app.sessions[app.current].memory = None;
                     app.sessions[app.current].overview = None;
+                    app.sessions[app.current].today = Default::default();
                 }
                 app.overview_sessions = visible;
                 let first = app.sessions.len();
@@ -317,6 +323,9 @@ impl Desktop {
                         app.select_session(fallback, window, cx);
                     }
                 }
+                app.restore_configured_personal(window, cx);
+                app.poll_memory(window, cx);
+                app.poll_today(window, cx);
                 let current = &app.sessions[app.current];
                 if discovers
                     && app.current == 0
@@ -633,6 +642,10 @@ impl Desktop {
                     Ok(pages) => {
                         let was_ready = s.ready;
                         let latest = &pages[0];
+                        if s.memory_binding_epoch != latest.binding_epoch {
+                            s.memory = None;
+                            s.memory_binding_epoch = latest.binding_epoch;
+                        }
                         s.name.clone_from(&latest.name);
                         let reconnecting = s.history_error.take().is_some();
                         let refreshed_cursor = pages.last().and_then(|page| page.next_before);

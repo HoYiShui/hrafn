@@ -1,24 +1,27 @@
+mod math;
+
 use gpui::SharedString;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 #[derive(Default)]
-pub(super) struct DocumentCache(RefCell<Option<(SharedString, Rc<Document>)>>);
+pub(super) struct DocumentCache(RefCell<Option<Rc<Document>>>);
 
 impl DocumentCache {
     pub fn get(&self, source: &str) -> Rc<Document> {
         let mut cache = self.0.borrow_mut();
-        if let Some((_, document)) = cache.as_ref().filter(|(text, _)| text.as_ref() == source) {
+        if let Some(document) = cache.as_ref().filter(|doc| doc.source.as_ref() == source) {
             return document.clone();
         }
         let document = Rc::new(Document::parse(source));
-        *cache = Some((source.to_owned().into(), document.clone()));
+        *cache = Some(document.clone());
         document
     }
 }
 
 #[derive(Default)]
 pub(super) struct Document {
+    pub source: SharedString,
     pub text: SharedString,
     pub blocks: Vec<Block>,
 }
@@ -31,6 +34,7 @@ pub(super) struct Block {
 
 pub(super) enum BlockKind {
     Paragraph(Line),
+    Formula(Line, Option<math::Fraction>),
     Heading(u8, Line),
     Code(String, Line),
     Table(Vec<Alignment>, Vec<Vec<Line>>),
@@ -49,6 +53,7 @@ pub(super) struct Inline {
     pub italic: u32,
     pub strike: u32,
     pub code: bool,
+    pub math: bool,
     pub link: Option<SharedString>,
 }
 
@@ -72,10 +77,17 @@ struct Builder {
 
 impl Document {
     pub fn parse(source: &str) -> Self {
-        let options =
-            Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+        let options = Options::ENABLE_TABLES
+            | Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_MATH;
         let mut doc = Builder::default();
-        for event in Parser::new_ext(source, options) {
+        let escaped = math::escape_prices(source, options);
+        let markdown = math::normalize_delimiters(&escaped, options);
+        let mut events = Parser::new_ext(&markdown, options)
+            .into_offset_iter()
+            .peekable();
+        while let Some((event, range)) = events.next() {
             match event {
                 Event::Start(Tag::BlockQuote(_)) => doc.quote += 1,
                 Event::End(TagEnd::BlockQuote(_)) => doc.quote -= 1,
@@ -103,7 +115,9 @@ impl Document {
                         doc.finish(BlockKind::Paragraph);
                     }
                 }
-                Event::End(TagEnd::Paragraph) => doc.finish(BlockKind::Paragraph),
+                Event::End(TagEnd::Paragraph) if doc.line.is_some() => {
+                    doc.finish(BlockKind::Paragraph)
+                }
                 Event::End(TagEnd::Heading(level)) => {
                     doc.finish(|line| BlockKind::Heading(level as u8, line))
                 }
@@ -160,6 +174,20 @@ impl Document {
                     doc.inline.link = Some(dest_url.to_string().into())
                 }
                 Event::End(TagEnd::Link) => doc.inline.link = None,
+                Event::InlineMath(ref text) | Event::DisplayMath(ref text) => {
+                    let display = matches!(event, Event::DisplayMath(_)) && doc.table.is_none();
+                    if display && doc.line.is_some() {
+                        doc.finish(BlockKind::Paragraph);
+                    }
+                    let (rendered, fraction) = math::format_formula(text)
+                        .unwrap_or_else(|| (escaped[range].to_owned(), None));
+                    doc.inline.math = true;
+                    doc.append(&rendered);
+                    doc.inline.math = false;
+                    if display {
+                        doc.finish(|line| BlockKind::Formula(line, fraction));
+                    }
+                }
                 Event::Code(text) => {
                     doc.inline.code = true;
                     doc.append(&text);
@@ -169,7 +197,14 @@ impl Document {
                     doc.append(&text)
                 }
                 Event::End(TagEnd::HtmlBlock) => doc.finish(BlockKind::Paragraph),
-                Event::SoftBreak | Event::HardBreak => doc.append("\n"),
+                Event::SoftBreak | Event::HardBreak => {
+                    if doc.table.is_some()
+                        || (doc.line.is_some()
+                            && !matches!(events.peek(), Some((Event::DisplayMath(_), _))))
+                    {
+                        doc.append("\n");
+                    }
+                }
                 Event::Rule => {
                     doc.append("────────");
                     doc.finish(|_| BlockKind::Rule);
@@ -189,6 +224,7 @@ impl Document {
             doc.finish(BlockKind::Paragraph);
         }
         Self {
+            source: source.to_owned().into(),
             text: doc.text.into(),
             blocks: doc.blocks,
         }
@@ -279,6 +315,52 @@ mod tests {
         assert_eq!(
             rows[1][0].spans[0].style.link.as_deref(),
             Some("https://example.com/")
+        );
+    }
+
+    #[test]
+    fn separates_display_formulas_and_keeps_source_for_copy() {
+        let source = r"收益 $r_t = 12.5\%$ 与 \(\sigma^2\)
+$$
+\text{Sharpe} = \frac{\bar{r}-r_f}{\sigma_r}\sqrt{252}
+$$
+\[D_t = 1 - \frac{P_t}{\max_{s\le t} P_s}\]
+结束";
+        let doc = Document::parse(source);
+        assert_eq!(doc.source.as_ref(), source);
+        assert_eq!(doc.blocks.len(), 4, "{}", doc.text);
+        assert!(
+            doc.text.starts_with("收益 rₜ = 12.5% 与 σ²\n\nSharpe"),
+            "{}",
+            doc.text
+        );
+        for (block, top, bottom) in [(1, "r̄-r_f", "σᵣ"), (2, "Pₜ", "max_(s≤ t) Pₛ")] {
+            let BlockKind::Formula(line, Some(fraction)) = &doc.blocks[block].kind else {
+                panic!("{}", doc.text)
+            };
+            let text = &doc.text[line.bytes.clone()];
+            assert_eq!(&text[fraction.numerator.clone()], top);
+            assert_eq!(&text[fraction.denominator.clone()], bottom);
+        }
+    }
+
+    #[test]
+    fn preserves_money_code_and_unsupported_math() {
+        let source = r"$10–$20 和 $1,200 到 $2,000，`$x^2$` 与 `\(r_t\)`
+
+```
+\[x^2\]
+```
+
+$\unknown{r_t}$ 和 \(\bad{x}\) 与 $\frac{1}$";
+        let doc = Document::parse(source);
+        assert_eq!(
+            doc.text.as_ref(),
+            source.replace('`', "").replace("\n\n\n", "\n\n")
+        );
+        assert_eq!(
+            Document::parse(r"尚未写完 $\sqrt{252").text.as_ref(),
+            r"尚未写完 $\sqrt{252"
         );
     }
 

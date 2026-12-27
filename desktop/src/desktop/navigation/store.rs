@@ -12,6 +12,10 @@ use std::{
 pub(super) struct SessionMetadata {
     pub name: Option<String>,
     pub pinned: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub archived: bool,
     pub latest_activity_ms: Option<i64>,
 }
@@ -22,6 +26,10 @@ pub(super) struct NavigationState {
     pub sessions: BTreeMap<String, SessionMetadata>,
     #[serde(default)]
     pub last_open: BTreeMap<u16, uuid::Uuid>,
+    #[serde(default)]
+    pub configured_open: BTreeMap<u16, uuid::Uuid>,
+    #[serde(default)]
+    pub offline_open: Option<String>,
 }
 
 impl Default for NavigationState {
@@ -30,6 +38,8 @@ impl Default for NavigationState {
             version: 1,
             sessions: BTreeMap::new(),
             last_open: BTreeMap::new(),
+            configured_open: BTreeMap::new(),
+            offline_open: None,
         }
     }
 }

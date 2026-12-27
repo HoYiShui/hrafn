@@ -1,5 +1,6 @@
 use super::*;
 
+pub(crate) mod analysis;
 pub(crate) mod samples;
 use serde::Serialize;
 use std::collections::HashSet;

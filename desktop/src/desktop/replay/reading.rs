@@ -5,11 +5,29 @@ const REPLY: &str = "# 风险复盘\n\n约 **712 美元**，见 *图表标注* �
 const QUESTION: &str = "按原图表语境复核这笔虚构交易的计划风险。";
 const LATE_MATCH: &str = "深处目标";
 const SOURCE: Uuid = Uuid::from_u128(90);
+const RESEARCH: &str = r#"**收益率** $r_t = P_t / P_{t-1} - 1$，方差 $\sigma^2$，年化 12.50%。
+
+$$\text{Sharpe} = \frac{\bar{r} - r_f}{\sigma_r} \times \sqrt{252}$$
+
+$$\text{回撤} = 1 - \frac{P_t}{\max_{s \le t} P_s}$$
+
+| 策略 | 年化收益 | 最大回撤 | 波动率 | Sharpe | 胜率 | 盈亏比 | 样本数 | 成本 | 尾部风险 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 合成 A | +12.50% | −10.20% | 11.10% | 1.05 | 54.00% | 1.25 | 252 | 5 bp | −2.14% |
+
+```python
+r = price.pct_change()
+if ready:
+    print(r.mean())
+```
+
+源码回退 $\unknown{r_t}$"#;
 
 pub(crate) fn run_reading() {
     let output = PathBuf::from(std::env::args().nth(2).expect("new screenshot directory"));
     std::fs::create_dir(&output).unwrap();
     let narrow = std::env::args().any(|arg| arg == "--narrow");
+    let research = std::env::args().any(|arg| arg == "--research");
     let viewport = if narrow {
         size(px(912.), px(624.))
     } else {
@@ -35,7 +53,7 @@ pub(crate) fn run_reading() {
             let session = &mut app.sessions[0];
             session.conversation.merge(history_message(30, json!({"state":"no_reply"})));
             let long = format!("{REPLY}\n\n{}\n\n{LATE_MATCH}，仍属同一条回答。\n\n再次核对{LATE_MATCH}。", "\n\n这里是早期的分析记录，足够长才能验证段落的滚动定位。".repeat(26));
-            let result = json!({"state":"reply", "text":long});
+            let result = json!({"state":"reply", "text":if research { RESEARCH } else { &long }});
             let cutoff = 1_720_000_000_000;
             let mark = Annotation::Position(crate::annotation::Position {
                 direction: crate::annotation::Direction::Long,
@@ -63,7 +81,11 @@ pub(crate) fn run_reading() {
             app
         })).unwrap();
         cx.spawn(async move |cx| {
-            replay_reading(handle, cx, &output, viewport).await;
+            if research {
+                replay_research(handle.into(), cx, &output, viewport).await;
+            } else {
+                replay_reading(handle, cx, &output, viewport).await;
+            }
             std::process::exit(0);
         }).detach();
     });
@@ -231,6 +253,71 @@ fn shot(
     save_frame(window, cx, &output.join(format!("{name}.png")));
 }
 
+async fn replay_research(
+    window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    output: &Path,
+    viewport: Size<Pixels>,
+) {
+    let body = wait_for_paint(window, cx, PaintedKind::Reply, "收益率").await;
+    hover(window, cx, body.bounds.origin + point(px(10.), px(8.)));
+    shot(window, cx, output, "01-research", viewport);
+    for fragment in ["Pₜ₋₁", "σ²", "√(252)", "回撤", r"$\unknown{r_t}$"] {
+        assert!(body.text.contains(fragment), "{}", body.text);
+    }
+    let copy = wait_for_paint(window, cx, PaintedKind::ChatControl, "复制原文").await;
+    click(window, cx, copy.bounds.center());
+    cx.update(|cx| assert_eq!(cx.global::<ReplayClipboard>().0, RESEARCH));
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: body.bounds.origin + point(px(20.), px(15.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-260.))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+    draw(window, cx);
+    let first = wait_for_paint(window, cx, PaintedKind::TableCell, "策略").await;
+    shot(window, cx, output, "02-table", viewport);
+    assert!(
+        !draw(window, cx)
+            .iter()
+            .any(|p| p.kind == PaintedKind::TableCell && p.text.contains("尾部风险"))
+    );
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: first.bounds.center(),
+                    delta: ScrollDelta::Pixels(point(px(-1000.), px(0.))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+    draw(window, cx);
+    shot(window, cx, output, "03-scroll", viewport);
+    let last = wait_for_paint(window, cx, PaintedKind::TableCell, "尾部风险").await;
+    assert_eq!(last.bounds.top(), first.bounds.top());
+    assert!(last.bounds.right() <= body.bounds.right() + px(1.));
+    let code = wait_for_paint(window, cx, PaintedKind::ChatControl, "复制代码").await;
+    click(window, cx, code.bounds.center());
+    cx.update(|cx| {
+        assert_eq!(
+            cx.global::<ReplayClipboard>().0,
+            "r = price.pct_change()\nif ready:\n    print(r.mean())"
+        )
+    });
+    println!(
+        "research: raw Markdown, code indentation, math, fallback and horizontal scroll passed"
+    );
+}
+
 async fn replay_reading(
     handle: WindowHandle<Desktop>,
     cx: &mut AsyncApp,
@@ -271,15 +358,9 @@ async fn replay_reading(
     shot(window, cx, output, "03-selection", viewport);
 
     hover(window, cx, body.bounds.origin + point(px(10.), px(8.)));
-    let copy = wait_for_paint(window, cx, PaintedKind::ChatControl, "复制").await;
+    let copy = wait_for_paint(window, cx, PaintedKind::ChatControl, "复制原文").await;
     click(window, cx, copy.bounds.center());
-    cx.update(|cx| {
-        assert!(
-            cx.global::<ReplayClipboard>()
-                .0
-                .contains("风险\t仅供讨论\t712")
-        )
-    });
+    cx.update(|cx| assert!(cx.global::<ReplayClipboard>().0.starts_with(REPLY)));
     key(window, cx, "cmd-l");
     draw(window, cx);
     handle

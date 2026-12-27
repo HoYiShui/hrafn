@@ -240,14 +240,14 @@ mod tests {
         };
         let d = &mut chart.drawings;
         d.add(mark(51050));
-        d.apply_agent_line(source, source.original);
+        d.apply_agent_drawing(source, source.original, chart.instrument);
         let legacy = serde_json::to_value(draft(d)).unwrap();
         assert!(legacy.get("adjustments").is_none());
         assert_eq!(
             serde_json::from_value::<Discussion>(legacy).unwrap(),
             draft(d)
         );
-        d.replace(1, mark(51050));
+        d.replace(1, mark(51050), chart.instrument);
         d.move_to_layer(1, 0);
         let mut pending = draft(d);
         assert_eq!(
@@ -271,7 +271,7 @@ mod tests {
         assert!(chart.drawings.snapshot().is_empty());
         chart.redo();
         assert!(chart.drawings.snapshot().is_empty());
-        chart.drawings.replace(0, mark(51070));
+        chart.drawings.replace(0, mark(51070), chart.instrument);
         assert_eq!(draft(&chart.drawings).adjustments, pending.adjustments);
         chart.undo();
         assert!(chart.drawings.snapshot().is_empty());

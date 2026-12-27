@@ -319,6 +319,7 @@ impl Chart {
         reading: Option<Reading>,
         last_y: Option<f32>,
         extrema: Vec<f32>,
+        volume_axis: Option<Linear>,
     ) -> impl IntoElement + use<> {
         let right = a.time.range.1;
         let (bottom, top) = a.price.range;
@@ -336,13 +337,7 @@ impl Chart {
             .collect();
         let hollow = self.settings.hollow_up;
         let mono = self.settings.monochrome;
-        let volume = self.show_volume;
         let sample_window = self.sample_window;
-        let volume_max = if volume {
-            bars.iter().map(|(_, b)| b.volume).fold(0.0, f64::max)
-        } else {
-            0.
-        };
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
@@ -382,8 +377,8 @@ impl Chart {
                         ChartPalette::DOWN
                     };
                     let left = snap(x - body / 2.);
-                    if volume_max > 0. {
-                        let h = snap((b.volume / volume_max) as f32 * (bottom - top) * 0.125);
+                    if let Some(axis) = volume_axis {
+                        let h = snap(bottom - axis.at(b.volume));
                         paint(
                             left,
                             bottom - h,
@@ -577,13 +572,25 @@ impl Chart {
                 self.time_axis_y() + 16.,
                 "UTC".into(),
             ));
-        let bar = reading.map_or(Some(last), |r| r.bar);
-        if self.indicators.active() {
+        let bar = reading.map_or_else(
+            || {
+                self.forming
+                    .filter(|b| (left..=right).contains(&a.time.at(b.time.as_millisecond() as f64)))
+                    .or_else(|| self.visible_bars(a.time.domain).last().copied())
+            },
+            |r| r.bar,
+        );
+        let mut volume_axis = None;
+        if self.indicators.active() || self.show_volume {
             let studies = IndicatorPlot::new(self, a, bar);
-            if self.indicators.sma || self.indicators.boll {
-                content = studies.overlays(p, self, a, content);
-                root = root.child(studies.legend(p, self, right + PRICE_GUTTER));
+            volume_axis = studies.volume_axis(self, a);
+            if let Some(axis) = volume_axis {
+                content = studies.volume_average(p, axis, content);
             }
+            if self.indicators.has_overlays() {
+                content = studies.overlays(p, self, a, content);
+            }
+            root = studies.legends(p, self, right + PRICE_GUTTER, bar, root);
             root = studies.panes(p, self, a, root, reading.map(|r| r.x));
         }
         if let Some(b) = bar {
@@ -615,7 +622,14 @@ impl Chart {
                 );
             }
         }
-        content = content.child(self.candles(p, a, reading, show_last.then_some(last_y), ranges));
+        content = content.child(self.candles(
+            p,
+            a,
+            reading,
+            show_last.then_some(last_y),
+            ranges,
+            volume_axis,
+        ));
         if show_tag {
             root = root.child(
                 price_label(p, right, last_tag_y, price(self.instrument, last.close))
@@ -660,15 +674,25 @@ impl Chart {
             _ => None,
         };
         if let Some(mark) = self.history {
-            if let Some(original) = self.history_original {
-                content =
-                    plot_mark_with_tone(p, content, a, original, false, false, Some(p.chart.agent));
+            if let Some(original) = self.history_original.filter(|_| !self.hide_original) {
+                content = plot_mark_with_tone(
+                    p,
+                    content,
+                    a,
+                    original,
+                    self.hide_adjusted,
+                    false,
+                    Some(p.chart.agent),
+                );
             }
-            content = plot_mark(p, content, a, mark, true, false);
+            if !self.hide_adjusted {
+                content = plot_mark(p, content, a, mark, true, false);
+            }
         } else {
             let moving = adjustment.and_then(|(source, _)| self.drawings.agent_copy(source));
+            let visible = |i| !self.hide_adjusted || self.drawings.agent_source(i).is_none();
             for i in 0..self.drawings.marks.len() {
-                if self.drawings.selected != Some(i) && moving != Some(i) {
+                if visible(i) && self.drawings.selected != Some(i) && moving != Some(i) {
                     content = plot_mark_with_style(
                         p,
                         content,
@@ -683,7 +707,11 @@ impl Chart {
             content = agent_layer::plot_geometry(p, content, a, &self.agent_marks, false);
             content = agent_layer::plot_geometry(p, content, a, &self.agent_marks, true);
             // Keep the selected position's price labels above same-price support lines.
-            if let Some(i) = self.drawings.selected.filter(|&i| moving != Some(i)) {
+            if let Some(i) = self
+                .drawings
+                .selected
+                .filter(|&i| visible(i) && moving != Some(i))
+            {
                 content = plot_mark_with_style(
                     p,
                     content,
@@ -706,30 +734,39 @@ impl Chart {
             .or(self.history_original.zip(self.history))
             .or_else(|| {
                 let index = self.drawings.selected?;
-                Some((
-                    self.drawings.agent_source(index)?.original,
-                    self.displayed_mark(index),
-                ))
+                let source = self.drawings.agent_source(index)?;
+                self.agent_marks
+                    .iter()
+                    .any(|m| {
+                        m.dialogue
+                            && m.drawing_ref == source.drawing_ref
+                            && m.revision == source.revision
+                            && m.annotation == source.original
+                    })
+                    .then(|| (source.original, self.displayed_mark(index)))
             });
-        if let Some((
-            Annotation::Horizontal { price: old, .. },
-            Annotation::Horizontal { price, .. },
-        )) = comparison
-            && old != price
+        if let Some((original, adjusted)) = comparison
+            && original != adjusted
+            && !self.hide_original
+            && !self.hide_adjusted
         {
-            let y = a.price.at(price.as_f64());
-            let center = if y < a.price.range.1 + 32. {
-                y + 16.
-            } else {
-                y - 16.
-            };
-            content = content.child(
-                label(p, 8., center, format!("Agent {old} → 我 {price}"))
-                    .px(px(6.))
-                    .rounded(px(4.))
-                    .bg(rgb(p.surface))
-                    .text_color(rgb(p.accent)),
-            );
+            let changes = adjustment_changes(original, adjusted);
+            let mut summary = div()
+                .absolute()
+                .left(px(6.))
+                .bottom(px(40.))
+                .max_w(px((a.time.range.1 - 12.).max(1.)))
+                .px(px(6.))
+                .py(px(3.))
+                .rounded(px(4.))
+                .bg(rgb(p.surface))
+                .text_size(px(11.))
+                .text_color(rgb(p.accent))
+                .child("Agent 虚线 → 我的调整");
+            for change in changes {
+                summary = summary.child(div().child(change));
+            }
+            content = content.child(summary);
         }
         layer = layer.child(content);
         if self.history.is_none()
@@ -948,7 +985,15 @@ fn plot_mark_with_style(
         MarkAppearance::Drawing(style) => (None, style),
         MarkAppearance::Overlay(tone) => (tone, None),
     };
-    let default = DrawingStyle::default();
+    let default = DrawingStyle {
+        color: tone,
+        pattern: if tone.is_some() {
+            StrokePattern::Dashed
+        } else {
+            StrokePattern::Solid
+        },
+        ..Default::default()
+    };
     let style = style.unwrap_or(&default);
     let color = style.color.or(tone).unwrap_or(p.chart.drawing);
     let width = f32::from(style.width.clamp(1, 4));
@@ -1146,7 +1191,15 @@ fn plot_position(
                 let text = if level == m.entry {
                     format!("{name}  {price} · R:R {:.2}", m.reward_risk())
                 } else {
-                    format!("{name}  {price}")
+                    let delta = level.difference(m.entry);
+                    let percent = 100. * delta.as_f64().abs() / m.entry.as_f64();
+                    let amount = level.max(m.entry).difference(level.min(m.entry));
+                    let kind = if level == m.stop_loss {
+                        "风险"
+                    } else {
+                        "收益"
+                    };
+                    format!("{name} {price} · {kind} {amount} ({percent:.2}%)")
                 };
                 let width = (12. + 7.5 * text.chars().count() as f32).min(edge - 8.);
                 layer = layer.child(

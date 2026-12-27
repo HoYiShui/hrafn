@@ -96,6 +96,8 @@ impl Desktop {
                 link.instruments.join("/"),
                 link.interval
             );
+            let delegate = desktop.clone();
+            let cited = link.clone();
             links = links.child(
                 row()
                     .gap(px(8.))
@@ -108,7 +110,32 @@ impl Desktop {
                             .child("回到原研究")
                             .on_click(move |_, window, cx| {
                                 desktop.update(cx, |app, cx| {
-                                    app.open_study_link(index, event, link.clone(), window, cx)
+                                    app.open_study_link(
+                                        index,
+                                        Some(event),
+                                        link.clone(),
+                                        false,
+                                        window,
+                                        cx,
+                                    )
+                                })
+                            }),
+                    )
+                    .child(
+                        button(p, format!("study-delegate-{event}-{n}"), false)
+                            .h(px(28.))
+                            .child(format!("追加 / 查看分析 · 第 {} 版", cited.revision))
+                            .on_click(move |_, window, cx| {
+                                delegate.update(cx, |app, cx| {
+                                    app.open_personal_analysis(
+                                        index,
+                                        PersonalStudy::Citation {
+                                            event,
+                                            link: cited.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
                                 })
                             }),
                     )
@@ -118,34 +145,39 @@ impl Desktop {
         Some(links)
     }
 
-    fn study_destination(
+    pub(super) fn personal_study_target(
         &self,
         index: usize,
-        event: Uuid,
-        link: &StudyLink,
+        session: Uuid,
+        task: Uuid,
+        revision: u64,
+        citation: Option<(Uuid, &StudyLink)>,
     ) -> Result<usize, &'static str> {
         let source = &self.sessions[index];
         let (client, _) = source.remote.as_ref().ok_or(MISSING)?;
-        if self.personal != Some(index)
+        if self.current != index
+            || self.personal != Some(index)
             || !client.personal
             || !source.ready
             || self.study_port != Some(client.port)
-            || !source.conversation.messages.iter().any(|m| {
-                m.id() == event
-                    && matches!(m.state, MessageState::Reply { .. })
-                    && m.study_links.contains(link)
-            })
+            || source.history_error.is_some()
         {
             return Err(MISSING);
         }
+        let available = match citation {
+            Some((event, link)) => source.conversation.messages.iter().any(|m| {
+                m.id() == event
+                    && matches!(m.state, MessageState::Reply { .. })
+                    && m.study_links.contains(link)
+            }),
+            None => self.has_today_study(session, task, revision),
+        };
+        if !available {
+            return Err(MISSING);
+        }
+        // Remote slots survive navigation removal. Require a currently listed Session.
         let target = self
-            .sessions
-            .iter()
-            .position(|s| {
-                s.remote.as_ref().is_some_and(|(other, id)| {
-                    *id == link.session_ref && !other.personal && client.shares_connection(other)
-                })
-            })
+            .overview_source(session)
             .ok_or("原交易会话未连接或无权访问")?;
         if self.is_session_archived(target) {
             return Err("原交易会话已归档，请先在侧栏恢复会话");
@@ -153,18 +185,25 @@ impl Desktop {
         Ok(target)
     }
 
-    fn open_study_link(
+    pub(super) fn open_study_link(
         &mut self,
         index: usize,
-        event: Uuid,
+        event: Option<Uuid>,
         link: StudyLink,
+        chart: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.current != index {
             return;
         }
-        let target = self.study_destination(index, event, &link);
+        let target = self.personal_study_target(
+            index,
+            link.session_ref,
+            link.task_ref,
+            link.revision,
+            event.map(|id| (id, &link)),
+        );
         let state = &mut self.sessions[index].studies;
         state.link_read = None;
         cx.notify();
@@ -193,7 +232,13 @@ impl Desktop {
                 }
                 app.sessions[index].studies.link_read = None;
                 let result = app
-                    .study_destination(index, event, &link)
+                    .personal_study_target(
+                        index,
+                        link.session_ref,
+                        link.task_ref,
+                        link.revision,
+                        event.map(|id| (id, &link)),
+                    )
                     .and_then(|current| {
                         if current != target
                             || app.sessions[target].result_poll.access_generation != generation
@@ -238,6 +283,12 @@ impl Desktop {
                 app.workspace.return_to_chat(window.viewport_size().width);
                 app.refresh_study_rows(target, cx);
                 app.reveal_study(target, cx);
+                if chart
+                    && let Some((row, discussion, mark)) =
+                        app.study_snapshot(target, id, link.start_ms, link.end_ms)
+                {
+                    app.open_snapshot(target, row, discussion, mark, window, cx);
+                }
             });
         })
         .detach();

@@ -2,7 +2,7 @@ use super::{
     layout::{button, row},
     *,
 };
-use crate::api::overview::{AccountRisk, Positions, Side};
+use crate::api::overview::{AccountRisk, Portfolio, Positions, Side};
 use gpui::prelude::FluentBuilder;
 use jiff::Timestamp;
 use std::time::Duration;
@@ -10,6 +10,7 @@ use std::time::Duration;
 pub(super) struct Overview {
     token: Uuid,
     rows: Vec<AccountRisk>,
+    portfolio: Option<Portfolio>,
     notice: Option<&'static str>,
 }
 
@@ -20,7 +21,51 @@ impl Overview {
         for item in &mut self.rows {
             changed |= item.risk.expire(now);
         }
+        if self.portfolio.as_ref().is_some_and(|p| !p.is_current(now)) {
+            self.portfolio = None;
+            self.notice = Some("汇总已过期，等待读取");
+            changed = true;
+        }
         changed
+    }
+
+    fn summary(&self, now: i64) -> Option<String> {
+        let p = self
+            .portfolio
+            .as_ref()
+            .filter(|p| p.accounts > 0 && p.is_current(now))?;
+        let mut lines = vec![format!(
+            "{} 个账户 · 当前 {} · 过期 {} · 未知 {} · 去重 {}",
+            p.accounts, p.current, p.stale, p.unknown, p.duplicates
+        )];
+        for g in &p.groups {
+            lines.push(format!(
+                "{} · {} · {}    保证金占用 {}    未实现盈亏 {}",
+                g.exchange,
+                g.network,
+                g.asset.as_deref().unwrap_or("币种未知"),
+                g.margin_used.as_deref().unwrap_or("—"),
+                g.unrealized_pnl.as_deref().unwrap_or("—")
+            ));
+            if !g.net.is_empty() {
+                lines.push(format!(
+                    "可见净敞口（数量）  {}",
+                    g.net
+                        .iter()
+                        .map(|n| format!("{} {}", n.market, n.quantity))
+                        .collect::<Vec<_>>()
+                        .join("  ·  ")
+                ));
+            }
+        }
+        let gaps = &p.gaps;
+        if p.current > 0 {
+            lines.push(format!(
+                "仅计已知值 · 当前缺口  持仓 {} 户 / 保证金 {} 户 / 盈亏 {} 笔 / 距强平 {} 笔",
+                gaps.positions, gaps.margin, gaps.pnl, gaps.liquidation
+            ));
+        }
+        Some(lines.join("\n"))
     }
 
     pub(super) fn lines(&self) -> Vec<String> {
@@ -28,9 +73,11 @@ impl Overview {
             return vec![self.notice.unwrap_or("暂无已授权的账户来源").into()];
         }
         let now = Timestamp::now().as_millisecond();
+        let portfolio = self.portfolio.as_ref().filter(|p| p.is_current(now));
         self.rows
             .iter()
             .map(|item| {
+                let session_ref = item.session_ref;
                 let (observation, positions) = item.risk.visible(now);
                 let Some(obs) = observation else {
                     return "持仓未确认".into();
@@ -55,7 +102,20 @@ impl Overview {
                                     Side::Long => "多",
                                     Side::Short => "空",
                                 };
-                                format!("{} {direction}", item.market)
+                                let distance = portfolio
+                                    .into_iter()
+                                    .flat_map(|p| &p.groups)
+                                    .flat_map(|g| &g.distances)
+                                    .find(|d| {
+                                        d.session_ref == session_ref && d.market == item.market
+                                    });
+                                match distance {
+                                    Some(d) => format!(
+                                        "{} {direction} · 距强平 {}%",
+                                        item.market, d.percent
+                                    ),
+                                    None => format!("{} {direction}", item.market),
+                                }
                             })
                             .collect::<Vec<_>>()
                             .join("  ·  ");
@@ -67,12 +127,13 @@ impl Overview {
                     obs.exchange, obs.network
                 )
             })
+            .chain(self.summary(now))
             .collect()
     }
 }
 
 impl Desktop {
-    fn overview_source(&self, id: Uuid) -> Option<usize> {
+    pub(super) fn overview_source(&self, id: Uuid) -> Option<usize> {
         if !self.overview_sessions.contains(&id) {
             return None;
         }
@@ -106,6 +167,7 @@ impl Desktop {
             s.overview = Some(Overview {
                 token,
                 rows: vec![],
+                portfolio: None,
                 notice: Some("正在读取账户概况…"),
             });
             cx.notify();
@@ -129,6 +191,7 @@ impl Desktop {
                     match result {
                         Err(reason) => {
                             panel.rows.clear();
+                            panel.portfolio = None;
                             use crate::api::overview::OverviewError::*;
                             panel.notice = Some(match reason {
                                 Unavailable => "暂时无法读取账户概况，5 秒后重试",
@@ -139,7 +202,8 @@ impl Desktop {
                             // Recheck facts only. A delayed retry must never navigate on its own.
                             return matches!(reason, Unavailable);
                         }
-                        Ok(rows) => {
+                        Ok((rows, portfolio)) => {
+                            panel.portfolio = portfolio;
                             panel.rows = rows;
                             panel.notice = None;
                             panel.expire();
@@ -193,10 +257,21 @@ impl Desktop {
             .rounded(px(9.))
             .text_size(px(13.))
             .line_height(px(19.));
+        if let Some(panel) = &s.memory {
+            return Some(self.memory_panel(body, panel, cx));
+        }
+        if s.today.open {
+            return Some(self.today_panel(body, cx));
+        }
         let Some(panel) = &s.overview else {
+            let controls = row()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(self.today_button(cx))
+                .child(self.memory_button(cx));
             return Some(
                 body.child(
-                    row().child(
+                    controls.child(
                         button(p, "personal-overview", true)
                             .h(px(28.))
                             .child("账户概况  ›")
@@ -236,14 +311,27 @@ impl Desktop {
         );
         let mut list = div()
             .id("overview-rows")
-            .max_h(px(190.))
+            .max_h(px(214.))
             .overflow_y_scroll();
         if !panel.rows.is_empty()
             && let Some(notice) = panel.notice
         {
             list = list.child(notice);
         }
-        for (i, line) in panel.lines().into_iter().enumerate() {
+        let mut lines = panel.lines();
+        if !panel.rows.is_empty()
+            && lines.len() > panel.rows.len()
+            && let Some(summary) = lines.pop()
+        {
+            list = list.child(
+                div()
+                    .w_full()
+                    .pb(px(6.))
+                    .text_color(rgb(p.text))
+                    .child(summary),
+            );
+        }
+        for (i, line) in lines.into_iter().enumerate() {
             let mut card = div().py(px(5.)).w_full();
             if let Some(item) = panel.rows.get(i) {
                 let id = item.session_ref;

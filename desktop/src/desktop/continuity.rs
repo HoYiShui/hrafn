@@ -395,6 +395,7 @@ impl Desktop {
             return;
         };
         state.generation += 1;
+        s.attachment = Default::default();
         s.error = None;
         s.conversation.scroll.set_follow_mode(FollowMode::Tail);
         self.workspace.select_pane(Pane::Chat);

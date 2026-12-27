@@ -312,9 +312,66 @@ impl Drawings {
         self.attached.iter().map(|&i| self.marks[i]).collect()
     }
 
-    pub(crate) fn replace(&mut self, id: usize, mark: Annotation) {
+    pub(crate) fn channel_preview(
+        &self,
+        id: usize,
+        mark: Annotation,
+        instrument: Instrument,
+    ) -> Option<(usize, Annotation)> {
+        let partner = self.channel_partner(id)?;
+        let Annotation::Trend {
+            start_price: base,
+            end_price: end,
+            ..
+        } = self.marks[id]
+        else {
+            return None;
+        };
+        let Annotation::Trend {
+            start_price: other, ..
+        } = self.marks[partner]
+        else {
+            return None;
+        };
+        let Annotation::Trend {
+            start_ms,
+            end_ms,
+            start_price,
+            end_price,
+        } = mark
+        else {
+            return None;
+        };
+        // Translating a rail vertically changes width. Editing its slope moves both endpoints of the other rail.
+        let offset = if start_price.difference_units(base) == end_price.difference_units(end) {
+            other.difference_units(start_price)
+        } else {
+            other.difference_units(base)
+        };
+        let parallel = Annotation::Trend {
+            start_ms,
+            end_ms,
+            start_price: start_price.checked_shift(offset)?,
+            end_price: end_price.checked_shift(offset)?,
+        };
+        (parallel.is_valid_for(instrument)
+            && (!self.is_locked(partner) || parallel == self.marks[partner]))
+            .then_some((partner, parallel))
+    }
+
+    pub(crate) fn replace(&mut self, id: usize, mark: Annotation, instrument: Instrument) -> bool {
         if self.marks.get(id).is_some_and(|&old| old != mark) {
+            let parallel = self.channel_preview(id, mark, instrument);
+            if self.channel_partner(id).is_some() && parallel.is_none() {
+                return false;
+            }
             self.record_change();
+            if let Some((partner, edge)) = parallel {
+                self.marks[partner] = edge;
+                if self.attached.contains(&partner) {
+                    self.draft_as_of_ms = None;
+                }
+            }
             self.marks[id] = mark;
             // Re-editing a sent copy is one undoable change, including attachment.
             if self.agent_source(id).is_some() && !self.attached.contains(&id) {
@@ -324,6 +381,7 @@ impl Drawings {
                 self.draft_as_of_ms = None;
             }
         }
+        true
     }
 
     pub(crate) fn locked_ids(&self) -> &[usize] {
@@ -429,6 +487,36 @@ impl Drawings {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn channel_preserves_width_on_endpoint_edit_and_survives_reorder_and_undo() {
+        let rail = |start, end| Annotation::Trend {
+            start_ms: 100,
+            end_ms: 200,
+            start_price: Price::from_dollars(start),
+            end_price: Price::from_dollars(end),
+        };
+        let mut d = Drawings::default();
+        d.add(rail(100, 110));
+        d.add_channel(0, rail(115, 125));
+        d.move_to_layer(0, 1);
+        d.presentation =
+            serde_json::from_str(&serde_json::to_string(&d.presentation).unwrap()).unwrap();
+        assert_eq!(d.channel_partner(0), Some(1));
+        assert!(d.replace(1, rail(100, 120), Instrument::Btc));
+        assert_eq!(d.snapshot(), [rail(100, 120), rail(115, 135)]);
+        d.undo();
+        assert_eq!(d.snapshot(), [rail(100, 110), rail(115, 125)]);
+        d.redo();
+        d.toggle_lock(0);
+        assert!(!d.replace(1, rail(100, 150), Instrument::Btc));
+        assert!(d.replace(1, rail(105, 125), Instrument::Btc));
+        assert_eq!(d.snapshot(), [rail(105, 125), rail(115, 135)]);
+        d.remove(1);
+        assert_eq!(d.channel_partner(0), None);
+        d.undo();
+        assert_eq!(d.channel_partner(0), Some(1));
+    }
 
     #[test]
     fn mixed_wire_round_trip_preserves_flat_shapes_and_legacy_positions() {

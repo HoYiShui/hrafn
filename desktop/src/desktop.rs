@@ -13,21 +13,25 @@ use uuid::Uuid;
 mod activity;
 mod agent_drawings;
 pub(crate) mod appearance;
+mod attachment;
 mod chart_fills;
 mod chart_state;
 mod chrome;
 mod continuity;
 mod conversation;
 mod conversation_actions;
+mod decision_review;
 mod evidence;
 mod find;
 mod generation_stop;
 mod layout;
 mod markdown;
 mod markdown_view;
+mod memory;
 mod navigation;
 mod online;
 mod overview;
+mod plans;
 mod progress;
 // rustfmt cannot discover modules declared inside macros.
 #[cfg(rustfmt)]
@@ -42,6 +46,7 @@ mod strong_text;
 mod studies;
 mod text_recovery;
 mod timeline;
+mod today;
 mod trade_replay;
 mod watch;
 mod workspace;
@@ -52,6 +57,8 @@ pub(crate) use navigation::bind_navigation_keys;
 use workspace::{Layout, Pane, Workspace};
 
 struct HistoryChart {
+    source: Option<(Uuid, u64)>,
+    source_chart: Option<ChartKey>,
     telegram: bool,
     live_key: Option<ChartKey>,
     request: Uuid,
@@ -75,7 +82,11 @@ struct Session {
     watch: watch::WatchPanel,
     studies: studies::Studies,
     overview: Option<overview::Overview>,
+    memory: Option<memory::Panel>,
+    memory_binding_epoch: Option<Uuid>,
+    today: today::Today,
     field: Entity<TextInput>,
+    attachment: attachment::Attachment,
     find: find::ConversationFind,
     message_actions: conversation_actions::ConversationActions,
     chart: Option<Entity<Chart>>,
@@ -107,6 +118,8 @@ pub struct Desktop {
     focus: FocusHandle,
     appearance_open: bool,
     workspace: Workspace,
+    decision_review: Option<decision_review::Review>,
+    plans: Option<plans::Panel>,
     trade_replay: Option<trade_replay::TradeReplay>,
     fill_reads: chart_fills::FillReads,
     discovery: Option<Client>,
@@ -126,7 +139,7 @@ fn build_request(
     discussion: Option<&Discussion>,
     chart_context: Option<&ChartContext>,
 ) -> Result<serde_json::Value, String> {
-    if text.encode_utf16().count() > 4096 || text.contains('\0') {
+    if text.encode_utf16().count() > attachment::LIMIT || text.contains('\0') {
         return Err("消息不能超过 4096 个 UTF-16 单元或含空字符".into());
     }
     let mut value = json!({"text":text});
@@ -152,6 +165,8 @@ impl Desktop {
             focus: cx.focus_handle(),
             appearance_open: false,
             workspace: Workspace::default(),
+            decision_review: None,
+            plans: None,
             trade_replay: None,
             fill_reads: chart_fills::FillReads::default(),
             discovery: None,
@@ -201,12 +216,7 @@ impl Desktop {
             window,
             cx,
         );
-        app.current = app
-            .sessions
-            .iter()
-            .enumerate()
-            .find(|(i, _)| !app.is_session_archived(*i))
-            .map_or(0, |(i, _)| i);
+        app.current = app.get_initial_session();
         window.focus(&app.focus, cx);
         app.sessions[app.current].error = config_error;
         app.refresh_navigation_sessions(window, cx);
@@ -275,7 +285,11 @@ impl Desktop {
             watch: watch::WatchPanel::default(),
             studies: Default::default(),
             overview: None,
+            memory: None,
+            memory_binding_epoch: None,
+            today: Default::default(),
             field,
+            attachment: Default::default(),
             find,
             message_actions: conversation_actions::ConversationActions::default(),
             chart,
@@ -348,6 +362,8 @@ impl Desktop {
         self.sync_workspace(cx);
         let previous = &mut self.sessions[self.current];
         previous.watch.deactivate();
+        self.decision_review = None;
+        self.plans = None;
         previous.studies = Default::default();
         if previous.remote.is_some() {
             previous.invalidate_history_sources();
@@ -359,14 +375,16 @@ impl Desktop {
             || self
                 .navigation
                 .was_focused(previous.find.field.read(cx).focus());
-        previous.message_actions.resume_draft_focus = previous
-            .message_actions
-            .draft_field()
-            .is_some_and(|field| field.read(cx).focus().is_focused(window));
+        previous.message_actions.resume_draft_focus =
+            previous.message_actions.draft_field().is_some_and(|field| {
+                let focus = field.read(cx).focus();
+                focus.is_focused(window) || self.navigation.was_focused(focus)
+            });
         previous.result_poll.cancel();
         previous.text_recovery.clear_confirmation();
         previous.agent_layer.cancel_reveal();
         self.remeasure_text_recovery(self.current, cx);
+        self.navigation.record_session_switch(self.current);
         self.current = index;
         self.record_active_session();
         self.sessions[index].watch.activate();
@@ -442,6 +460,12 @@ impl Desktop {
             .map(|snapshot| snapshot.live_key)
             .unwrap_or_else(|| session.chart.as_ref().and_then(|c| c.read(cx).market_key()));
         session.history_chart = Some(HistoryChart {
+            source: discussion
+                .adjustments
+                .iter()
+                .find(|a| a.annotation_index == annotation_index)
+                .map(|a| (a.drawing_ref, a.revision)),
+            source_chart: None,
             telegram: session
                 .conversation
                 .messages
@@ -544,6 +568,9 @@ impl Desktop {
         }
         let discussion = s.draft_discussion(cx);
         let mut text = s.field.read(cx).committed().trim().to_owned();
+        if !s.attachment.append_confirmed(&mut text) {
+            return;
+        }
         if text.is_empty() {
             if discussion.is_none() {
                 return;
@@ -569,6 +596,7 @@ impl Desktop {
         if s.remote.is_some() {
             self.queue_submission(index, body.to_string(), cx);
         } else {
+            s.attachment = Default::default();
             s.clear_local_draft(cx);
             s.conversation
                 .insert_local(Message::local(text, discussion));

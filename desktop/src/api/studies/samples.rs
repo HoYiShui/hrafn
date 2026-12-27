@@ -1,5 +1,62 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Direction {
+    Up,
+    Flat,
+    Down,
+}
+
+impl Direction {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Up => "涨",
+            Self::Flat => "平",
+            Self::Down => "跌",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Forecast {
+    pub request_id: Uuid,
+    pub model: String,
+    pub predicted_at_ms: i64,
+    pub directions: [Direction; 2],
+}
+
+impl Client {
+    pub(crate) fn request_forecast(
+        &self,
+        session: Uuid,
+        task: Uuid,
+        input: serde_json::Value,
+    ) -> Result<Forecast, Failure> {
+        let response = self
+            .agent
+            .post(format!(
+                "{}/v1/sessions/{session}/studies/{task}/forecast",
+                self.base
+            ))
+            .header(header::AUTHORIZATION, self.authorization.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .config()
+            .timeout_global(Some(Duration::from_secs(305)))
+            .build()
+            .send(serde_json::to_vec(&input).map_err(|_| Failure::Unavailable)?)
+            .map_err(|_| Failure::Unavailable)?;
+        let forecast: Forecast = read(response)?;
+        if input["request_id"] != forecast.request_id.to_string()
+            || forecast.model.is_empty()
+            || forecast.predicted_at_ms <= 0
+        {
+            return Err(Failure::Conflict);
+        }
+        Ok(forecast)
+    }
+}
+
 #[derive(Deserialize)]
 struct Detail {
     schema_version: u64,

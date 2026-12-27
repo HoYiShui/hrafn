@@ -507,25 +507,36 @@ impl Conversation {
             .iter()
             .find(|item| item.annotation_index == index)?;
         let key = discussion.supported_key()?;
-        let current = self
-            .drawings
-            .get(&(key, adjustment.drawing_ref))?
-            .drawing
-            .as_ref()?;
-        if current.snapshot.revision == adjustment.revision {
-            return Some(current.snapshot.annotation);
+        self.drawing_revision(key, adjustment.drawing_ref, adjustment.revision)
+            .map(|(_, snapshot)| snapshot.annotation)
+    }
+
+    pub(super) fn drawing_revision(
+        &self,
+        key: ChartKey,
+        id: Uuid,
+        revision: u64,
+    ) -> Option<(usize, &ChartDrawing)> {
+        let current = self.drawings.get(&(key, id))?.drawing.as_ref()?;
+        if current.snapshot.revision == revision {
+            return Some((self.source_row(current)?, &current.snapshot));
         }
         self.messages
             .iter()
-            .filter(|message| matches!(message.state, MessageState::Reply { .. }))
-            .flat_map(|message| &message.history_drawings)
-            .find(|snapshot| {
-                !snapshot.removed
-                    && snapshot.chart_key() == key
-                    && snapshot.drawing_ref == adjustment.drawing_ref
-                    && snapshot.revision == adjustment.revision
+            .enumerate()
+            .filter(|(_, message)| matches!(message.state, MessageState::Reply { .. }))
+            .find_map(|(row, message)| {
+                message
+                    .history_drawings
+                    .iter()
+                    .find(|snapshot| {
+                        !snapshot.removed
+                            && snapshot.chart_key() == key
+                            && snapshot.drawing_ref == id
+                            && snapshot.revision == revision
+                    })
+                    .map(|snapshot| (row, snapshot))
             })
-            .map(|snapshot| snapshot.annotation)
     }
 
     pub(super) fn chart_drawings(&self) -> impl Iterator<Item = &SourcedDrawing> {

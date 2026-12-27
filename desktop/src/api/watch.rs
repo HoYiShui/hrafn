@@ -14,6 +14,10 @@ pub(crate) struct Watch {
     pub revision: u64,
     pub kind: String,
     pub trigger: Option<String>,
+    pub stage: Option<String>,
+    pub record_ref: Option<Uuid>,
+    pub touch_ref: Option<Uuid>,
+    pub close_ref: Option<Uuid>,
     pub status: String,
     pub purpose: Option<String>,
     pub detail: Option<String>,
@@ -111,6 +115,8 @@ pub(crate) struct MarketCheck {
     pub watch_ref: Uuid,
     pub sample: MarketSample,
     pub disposition: Option<String>,
+    pub stage: Option<String>,
+    pub record_ref: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]

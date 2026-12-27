@@ -79,6 +79,8 @@ macro_rules! window_replay_fixture {
                         "last_close": c.bars.last().map(|bar| c.instrument.format_price(bar.close)),
                         "annotations": c.drawings.marks,
                         "history_original": c.history_original,
+                        "hide_original": c.hide_original,
+                        "hide_adjusted": c.hide_adjusted,
                         "history_mark": c.history,
                         "discussion": s.draft_discussion(cx),
                         "agent_annotations": c.agent_marks.iter().map(|mark| mark.annotation).collect::<Vec<_>>(),
@@ -475,6 +477,8 @@ macro_rules! window_replay_fixture {
     };
 }
 
+const PREDICTION_SOURCE: &str = "gpui_replay";
+
 mod annotation;
 mod api;
 mod chart;
@@ -552,6 +556,7 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
                 "enter" => Keystroke::parse("enter").unwrap(),
                 "shift-enter" => Keystroke::parse("shift-enter").unwrap(),
                 "tab" => Keystroke::parse("tab").unwrap(),
+                "cmd-a" => Keystroke::parse("cmd-a").unwrap(),
                 "cmd-k" => Keystroke::parse("cmd-k").unwrap(),
                 "cmd-f" => Keystroke::parse("cmd-f").unwrap(),
                 "cmd-l" => Keystroke::parse("cmd-l").unwrap(),

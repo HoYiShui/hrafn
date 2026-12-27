@@ -75,16 +75,20 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
     let p = Palette::get(cx);
     let chart = entity.clone();
     let opening = entity.clone();
-    let trigger = button(p, "indicator-trigger", c.indicators.active())
-        .role(Role::Button)
-        .aria_label("技术指标")
-        .tab_index(0)
-        .focus_ring(cx)
-        .h(px(28.))
-        .rounded(px(5.))
-        .px(px(if compact { 5. } else { 9. }))
-        .child("指标")
-        .tooltip(Tooltip::text("技术指标 · 按已收盘 K 线计算"));
+    let trigger = button(
+        p,
+        "indicator-trigger",
+        c.indicators.active() || c.show_ema || c.show_volume,
+    )
+    .role(Role::Button)
+    .aria_label("技术指标")
+    .tab_index(0)
+    .focus_ring(cx)
+    .h(px(28.))
+    .rounded(px(5.))
+    .px(px(if compact { 5. } else { 9. }))
+    .child("指标")
+    .tooltip(Tooltip::text("技术指标 · 按已收盘 K 线计算"));
     Popover::with_opener(
         ("chart-indicators", entity.entity_id()),
         move |toggle| {
@@ -143,17 +147,46 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                 )
             };
             div()
-                .w(px(252.))
+                .w(px(280.))
                 .flex()
                 .flex_col()
                 .gap(px(3.))
                 .child(heading(p, "主图 · 已收盘 K 线"))
                 .child(
-                    option("study-ema", "EMA  指数均线", c.show_ema, |c, v| {
+                    option("study-ema", "EMA  均线组", c.show_ema, |c, v| {
                         c.show_ema = v
                     })
                     .child(div().flex_1())
                     .child(div().text_size(px(11.)).child("9 / 26 / 52 / 104")),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(option("study-ema-single", "EMA  单线", i.ema, |c, v| {
+                            c.indicators.ema = v
+                        }))
+                        .child(preset(
+                            "ema-length",
+                            i.ema_length().to_string(),
+                            "指数均线周期 · 20 / 9 / 50",
+                            |c| c.indicators.ema_period.next(),
+                        )),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(option(
+                            "study-vwap",
+                            "VWAP  成交量加权均价",
+                            i.vwap,
+                            |c, v| c.indicators.vwap = v,
+                        ))
+                        .child(preset(
+                            "vwap-anchor",
+                            format!("{} UTC", i.anchor_label()),
+                            "按 UTC 日 / 周一 / 月初重算 · 缺口后重新累计",
+                            |c| c.indicators.vwap_anchor.next(),
+                        )),
                 )
                 .child(
                     row()
@@ -177,12 +210,22 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                             |c| c.indicators.band_width.next(),
                         )),
                 )
-                .child(option(
-                    "study-vol",
-                    "VOL  成交量",
-                    c.show_volume,
-                    |c, v| c.show_volume = v,
-                ))
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(option(
+                            "study-vol",
+                            "VOL  成交量",
+                            c.show_volume,
+                            |c, v| c.show_volume = v,
+                        ))
+                        .child(preset(
+                            "vol-length",
+                            format!("MA {}", i.volume_length()),
+                            "平均成交量周期 · 20 / 5 / 10",
+                            |c| c.indicators.volume_period.next(),
+                        )),
+                )
                 .child(div().h(px(1.)).bg(rgb(p.border)).my(px(5.)))
                 .child(heading(p, "副图 · 共用时间轴"))
                 .child(
@@ -211,7 +254,23 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                             |c| c.indicators.macd_periods.next(),
                         )),
                 )
-                .child(heading(p, "点击数字切换预设，SMA 和布林带共用周期"))
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(option(
+                            "study-atr",
+                            "ATR  平均真实波幅",
+                            i.atr,
+                            |c, v| c.indicators.atr = v,
+                        ))
+                        .child(preset(
+                            "atr-length",
+                            i.atr_length().to_string(),
+                            "Wilder 平滑周期 · 14 / 7 / 21",
+                            |c| c.indicators.atr_period.next(),
+                        )),
+                )
+                .child(heading(p, "点击参数切换预设，SMA 和布林带共用周期"))
         },
     )
 }

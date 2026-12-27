@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct IndicatorSettings {
+    pub ema: bool,
+    pub ema_period: Preset,
+    pub atr: bool,
+    pub atr_period: Preset,
+    pub vwap: bool,
+    pub vwap_anchor: Preset,
+    pub volume_period: Preset,
     pub sma: bool,
     pub boll: bool,
     pub rsi: bool,
@@ -42,6 +49,30 @@ impl Preset {
 }
 
 impl IndicatorSettings {
+    pub fn ema_length(self) -> usize {
+        self.ema_period.pick(20, 9, 50)
+    }
+    pub fn atr_length(self) -> usize {
+        self.atr_period.pick(14, 7, 21)
+    }
+    pub fn volume_length(self) -> usize {
+        self.volume_period.pick(20, 5, 10)
+    }
+    pub fn anchor_label(self) -> &'static str {
+        self.vwap_anchor.pick("日", "周", "月")
+    }
+    pub(super) fn anchor(self, bar: &Candle) -> i64 {
+        let day = bar.time.as_millisecond().div_euclid(86_400_000);
+        match self.vwap_anchor {
+            Preset::Standard => day,
+            // The Unix epoch was a Thursday. UTC weeks start on Monday.
+            Preset::Short => (day + 3).div_euclid(7),
+            Preset::Long => {
+                let date = bar.time.to_zoned(jiff::tz::TimeZone::UTC).date();
+                i64::from(date.year()) * 12 + i64::from(date.month())
+            }
+        }
+    }
     pub fn length(self) -> usize {
         self.average_period.pick(20, 10, 50)
     }
@@ -56,16 +87,24 @@ impl IndicatorSettings {
     }
 
     pub fn active(self) -> bool {
-        self.sma || self.boll || self.rsi || self.macd
+        self.has_overlays() || self.rsi || self.macd || self.atr
+    }
+
+    pub(super) fn has_overlays(self) -> bool {
+        self.sma || self.boll || self.ema || self.vwap
     }
 
     pub(super) fn pane_count(self) -> usize {
-        self.rsi as usize + self.macd as usize
+        self.rsi as usize + self.macd as usize + self.atr as usize
     }
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Serialize)]
 pub(crate) struct Readings {
+    pub ema: Option<f64>,
+    pub atr: Option<f64>,
+    pub vwap: Option<f64>,
+    pub volume_ma: Option<f64>,
     pub sma: Option<f64>,
     pub bands: Option<[f64; 2]>,
     pub rsi: Option<f64>,
@@ -99,6 +138,11 @@ impl Average {
 
 #[derive(Default)]
 struct Segment {
+    ema: f64,
+    atr: Average,
+    anchor: Option<i64>,
+    turnover: f64,
+    volume: f64,
     gain: Average,
     loss: Average,
     fast: Average,
@@ -107,10 +151,45 @@ struct Segment {
 }
 
 impl Segment {
-    fn next(&mut self, bars: &[Candle], enabled: IndicatorSettings) -> Readings {
+    fn next(&mut self, bars: &[Candle], enabled: IndicatorSettings, volume: bool) -> Readings {
         let mut value = Readings::default();
         let n = bars.len();
-        let close = bars[n - 1].close;
+        let bar = &bars[n - 1];
+        let close = bar.close;
+        if enabled.ema {
+            // Match the existing four EMA lines, seeded with the first close.
+            let period = enabled.ema_length();
+            self.ema = if n == 1 {
+                close
+            } else {
+                self.ema + 2. * (close - self.ema) / (period + 1) as f64
+            };
+            value.ema = (n >= period).then_some(self.ema);
+        }
+        if enabled.atr {
+            let previous = if n > 1 { bars[n - 2].close } else { close };
+            let tr = bar.high.max(previous) - bar.low.min(previous);
+            let period = enabled.atr_length();
+            value.atr = self.atr.push(tr, period, 1. / period as f64);
+        }
+        if enabled.vwap {
+            let anchor = enabled.anchor(bar);
+            if self.anchor != Some(anchor) {
+                self.anchor = Some(anchor);
+                self.turnover = 0.;
+                self.volume = 0.;
+            }
+            self.turnover += (bar.high + bar.low + close) / 3. * bar.volume;
+            self.volume += bar.volume;
+            if self.volume > 0. {
+                value.vwap = Some(self.turnover / self.volume);
+            }
+        }
+        let period = enabled.volume_length();
+        if volume && n >= period {
+            value.volume_ma =
+                Some(bars[n - period..].iter().map(|b| b.volume).sum::<f64>() / period as f64);
+        }
         let length = enabled.length();
         if (enabled.sma || enabled.boll) && n >= length {
             let window = &bars[n - length..];
@@ -167,8 +246,11 @@ impl Chart {
     }
 
     pub(super) fn price_panel(&self) -> (f32, f32) {
-        let top = if self.indicators.sma || self.indicators.boll {
-            self.overlay_top() + 21.
+        let rows = usize::from(self.indicators.sma || self.indicators.boll)
+            + usize::from(self.indicators.vwap || self.indicators.ema)
+            + usize::from(self.show_volume);
+        let top = if rows > 0 {
+            self.overlay_top() + 21. * rows as f32
         } else if self.settings.ohlc {
             48.
         } else {
@@ -176,12 +258,14 @@ impl Chart {
         };
         let height = (self.time_axis_y() - top).max(4.);
         let panes = self.indicators.pane_count() as f32;
-        let each = (height * 0.22).clamp(68., 150.).min(height * 0.31);
+        let each = (height * 0.22)
+            .clamp(68., 150.)
+            .min(height * 0.60 / panes.max(1.));
         (top + height - panes * each, top)
     }
 
     pub(crate) fn indicator_series(&self) -> Vec<Readings> {
-        if !self.indicators.active() {
+        if !self.indicators.active() && !self.show_volume {
             return Vec::new();
         }
         let mut segment = Segment::default();
@@ -195,7 +279,7 @@ impl Chart {
                 segment = Segment::default();
                 start = i;
             }
-            values.push(segment.next(&self.bars[start..=i], self.indicators));
+            values.push(segment.next(&self.bars[start..=i], self.indicators, self.show_volume));
         }
         values
     }
@@ -218,6 +302,96 @@ mod tests {
             b.close = (i + 1) as f64;
         }
         c
+    }
+
+    #[test]
+    fn ema_atr_and_volume_use_independent_windows_and_the_previous_close() {
+        let mut c = Chart::example();
+        c.indicators.ema = true;
+        c.indicators.atr = true;
+        c.show_volume = true;
+        for (i, bar) in c.bars.iter_mut().enumerate() {
+            bar.close = if i < 14 { 100. } else { 110. };
+            bar.high = bar.close + 1.;
+            bar.low = bar.close - 1.;
+            bar.volume = (i + 1) as f64;
+        }
+        let values = c.indicator_series();
+        assert_eq!(values[12].atr, None);
+        assert_eq!(values[13].atr, Some(2.));
+        assert_eq!(values[14].atr, Some(2. + 9. / 14.));
+        assert_eq!(values[18].ema, None);
+        assert_eq!(values[18].volume_ma, None);
+        assert_eq!(values[19].volume_ma, Some(10.5));
+        let expected = 110. - 10. * (19_f64 / 21.).powi(6);
+        assert!((values[19].ema.unwrap() - expected).abs() < 1e-10);
+        c.indicators.ema_period.next();
+        c.indicators.atr_period.next();
+        c.indicators.volume_period.next();
+        let short = c.indicator_series();
+        assert_eq!(short[4].volume_ma, Some(3.));
+        assert_eq!(short[6].atr, Some(2.));
+        assert_eq!(short[8].ema, Some(100.));
+        assert_eq!(short[14].ema, Some(102.));
+    }
+
+    #[test]
+    fn vwap_weights_typical_price_and_restarts_at_utc_boundaries_and_gaps() {
+        let mut c = Chart::example();
+        c.indicators.vwap = true;
+        c.bars.truncate(6);
+        // Monday 2024-04-01 is also the first day of the month.
+        let midnight = "2024-04-01T00:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        for (i, bar) in c.bars.iter_mut().enumerate() {
+            bar.time = jiff::Timestamp::from_millisecond(midnight + (i as i64 - 3) * c.interval_ms)
+                .unwrap();
+            bar.volume = [0., 1., 3., 2., 0., 1.][i];
+            bar.close = 100. + i as f64;
+            bar.high = bar.close + 4.;
+            bar.low = bar.close - 1.;
+        }
+        for _ in 0..3 {
+            let series = c.indicator_series();
+            assert_eq!(series[0].vwap, None);
+            assert_eq!(series[1].vwap, Some(102.));
+            assert_eq!(series[2].vwap, Some(102.75));
+            assert_eq!(series[3].vwap, Some(104.));
+            assert_eq!(series[4].vwap, Some(104.));
+            c.indicators.vwap_anchor.next();
+        }
+        c.bars.remove(4);
+        assert_eq!(c.indicator_series()[4].vwap, Some(106.));
+    }
+
+    #[test]
+    fn closed_readings_match_each_replay_prefix_and_ignore_the_forming_bar() {
+        let mut c = ramp_for_tests();
+        c.indicators.ema = true;
+        c.indicators.atr = true;
+        c.indicators.vwap = true;
+        c.indicators.vwap_anchor.next();
+        c.show_volume = true;
+        let values = c.indicator_series();
+        let mut replay = Chart::example();
+        replay.restore_preferences(
+            serde_json::from_value(serde_json::to_value(c.preferences()).unwrap()).unwrap(),
+        );
+        replay.replaying = true;
+        for n in [1, 14, 20, 35, 100] {
+            replay.bars = c.bars[..n].to_vec();
+            replay.follow_replay_cursor(replay.last_closed_ms());
+            assert_eq!(replay.indicator_series(), values[..n]);
+            assert!(replay.visible_range_ms().1 <= replay.as_of_ms);
+        }
+        let mut forming = *c.bars.last().unwrap();
+        forming.time = jiff::Timestamp::from_millisecond(c.last_closed_ms()).unwrap();
+        forming.close = 999999.;
+        forming.volume = 999999.;
+        assert!(c.update_forming_candle(Some(forming), false));
+        assert_eq!(c.indicator_series(), values);
     }
 
     #[test]

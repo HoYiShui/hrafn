@@ -1,3 +1,4 @@
+mod analysis;
 mod links;
 mod samples;
 
@@ -7,6 +8,18 @@ use super::{
 };
 use crate::api::studies::{Change, Failure, Status, Study};
 use std::time::{Duration, Instant};
+
+pub(super) enum PersonalStudy {
+    Citation {
+        event: Uuid,
+        link: crate::api::studies::StudyLink,
+    },
+    Today {
+        session: Uuid,
+        task: Uuid,
+        revision: u64,
+    },
+}
 
 #[derive(Default)]
 pub(super) struct Studies {
@@ -19,6 +32,7 @@ pub(super) struct Studies {
     pub selected: Option<Uuid>,
     pub cited: Option<(Uuid, u64)>,
     pub link_notice: Option<&'static str>,
+    analysis: Option<analysis::Workspace>,
     replay: Option<samples::Replay>,
     link_read: Option<Uuid>,
     read: Option<Uuid>,
@@ -80,6 +94,7 @@ impl Desktop {
     }
 
     pub(super) fn poll_studies(&mut self, index: usize, immediate: bool, cx: &mut Context<Self>) {
+        self.poll_study_analysis(index, cx);
         let Some(remote) = self.study_remote(index) else {
             return;
         };
@@ -119,6 +134,13 @@ impl Desktop {
                                 .is_some_and(|r| !items.iter().any(|item| r.matches(item)))
                             {
                                 state.replay = None;
+                            }
+                            if state
+                                .analysis
+                                .as_ref()
+                                .is_some_and(|w| !items.iter().any(|s| w.matches(s)))
+                            {
+                                state.analysis = None;
                             }
                             state.items = items;
                         }
@@ -300,6 +322,22 @@ impl Desktop {
                         cx.notify();
                     })),
             );
+        }
+        if study.status == Status::Completed
+            && !state.pending.contains_key(&id)
+            && self.sessions[index]
+                .conversation
+                .messages
+                .iter()
+                .any(|m| m.id() == id)
+        {
+            bar = bar.child(Self::analysis_button(
+                index,
+                study,
+                &cx.entity(),
+                p,
+                "study-open",
+            ));
         }
         let missing = state.notice == Some((id, "暂时找不到原问题"));
         Some(
@@ -564,6 +602,13 @@ impl Desktop {
         };
         let mut actions = row().flex_wrap().gap(px(5.));
         if study.status == Status::Completed {
+            actions = actions.child(Self::analysis_button(
+                index,
+                study,
+                desktop,
+                p,
+                "study-analysis",
+            ));
             let desktop = desktop.clone();
             actions = actions.child(
                 button(p, format!("study-replay-{id}"), true)

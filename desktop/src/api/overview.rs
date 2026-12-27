@@ -4,6 +4,65 @@ use super::*;
 struct ResponseBody {
     schema_version: u64,
     account_risk: Vec<AccountRisk>,
+    portfolio: Option<Portfolio>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Portfolio {
+    pub accounts: usize,
+    pub current: usize,
+    pub stale: usize,
+    pub unknown: usize,
+    pub duplicates: usize,
+    pub gaps: Gaps,
+    pub groups: Vec<Group>,
+    oldest_source_us: Option<String>,
+    latest_observed_ms: Option<i64>,
+}
+
+impl Portfolio {
+    pub fn is_current(&self, now: i64) -> bool {
+        if self.current == 0 {
+            return self.groups.is_empty();
+        }
+        let (Some(source), Some(observed)) = (&self.oldest_source_us, self.latest_observed_ms)
+        else {
+            return false;
+        };
+        is_current(source, observed, now) == Some(true)
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Gaps {
+    pub positions: usize,
+    pub margin: usize,
+    pub pnl: usize,
+    pub liquidation: usize,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Group {
+    pub exchange: String,
+    pub network: String,
+    pub asset: Option<String>,
+    pub net: Vec<Net>,
+    pub margin_used: Option<String>,
+    pub unrealized_pnl: Option<String>,
+    pub distances: Vec<Distance>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Net {
+    pub market: String,
+    pub quantity: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Distance {
+    pub session_ref: Uuid,
+    pub market: String,
+    pub percent: String,
 }
 
 #[derive(Deserialize)]
@@ -56,16 +115,20 @@ pub(crate) enum Side {
 impl Observation {
     // Mirror get_freshness in contracts/facts.ts, including the exact microsecond boundary.
     fn is_current(&self, now_ms: i64) -> Option<bool> {
-        let source = self.source_time_us.parse::<i64>().ok()?;
-        if self.source_time_us.len() != 16
-            || source < 1_000_000_000_000_000
-            || now_ms < self.observed_at_ms
-            || source > self.observed_at_ms.checked_mul(1000)?
-        {
-            return None;
-        }
-        Some(now_ms.checked_mul(1000)? - source <= 30_000_000)
+        is_current(&self.source_time_us, self.observed_at_ms, now_ms)
     }
+}
+
+fn is_current(time: &str, observed: i64, now_ms: i64) -> Option<bool> {
+    let source = time.parse::<i64>().ok()?;
+    if time.len() != 16
+        || source < 1_000_000_000_000_000
+        || now_ms < observed
+        || source > observed.checked_mul(1000)?
+    {
+        return None;
+    }
+    Some(now_ms.checked_mul(1000)? - source <= 30_000_000)
 }
 
 impl Risk {
@@ -110,7 +173,9 @@ pub(crate) enum OverviewError {
 }
 
 impl Client {
-    pub(crate) fn get_personal_overview(&self) -> Result<Vec<AccountRisk>, OverviewError> {
+    pub(crate) fn get_personal_overview(
+        &self,
+    ) -> Result<(Vec<AccountRisk>, Option<Portfolio>), OverviewError> {
         use OverviewError::*;
         let response = self.get("/v1/personal/overview").map_err(|_| Unavailable)?;
         match response.status() {
@@ -131,7 +196,7 @@ impl Client {
         {
             return Err(Invalid);
         }
-        Ok(body.account_risk)
+        Ok((body.account_risk, body.portfolio))
     }
 }
 
