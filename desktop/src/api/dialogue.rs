@@ -252,10 +252,31 @@ pub(crate) enum MessageOrigin {
     Telegram,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DialoguePart {
+    Question,
+    Reply,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct DialogueReference {
+    pub event_ref: Uuid,
+    pub part: DialoguePart,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DialogueAudience {
+    Forum,
+}
+
 #[derive(Deserialize)]
 pub struct DialogueMessage {
     #[serde(default)]
     pub(crate) origin: MessageOrigin,
+    pub(crate) reply_to: Option<DialogueReference>,
+    pub(crate) audience: Option<DialogueAudience>,
     session_ref: Uuid,
     pub event_ref: Uuid,
     pub seq: i64,
@@ -327,6 +348,11 @@ pub enum MessageState {
 }
 
 impl MessageState {
+    pub(crate) fn is_hidden_reply(&self) -> bool {
+        // Older Core versions return the redacted body without a reason code.
+        matches!(self, Self::Reply { text } if text == "当前无法查看这条回复。请重新查询。")
+    }
+
     pub fn is_pending(&self) -> bool {
         matches!(self, Self::Received | Self::Pending)
     }
@@ -397,7 +423,8 @@ impl Client {
         let mut page: SessionPage = read_json(response, StatusCode::OK)?;
         for message in &mut page.messages {
             if !self.personal
-                || !matches!(&message.result.state, MessageState::Reply { text } if text != "当前无法查看这条回复。请重新查询。")
+                || !matches!(&message.result.state, MessageState::Reply { .. })
+                || message.result.state.is_hidden_reply()
             {
                 message.study_links.clear();
             }

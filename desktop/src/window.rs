@@ -140,7 +140,15 @@ macro_rules! window_replay_fixture {
                         "fills_unavailable": c.fills.unavailable,
                     })
                 });
-                println!("CHART {}", serde_json::json!({
+                let reference = serde_json::json!({
+                    "reference_notice": s.conversation.reference.notice(),
+                    "reference_controls": crate::window_replay::visible_controls("dialogue-reference-"),
+                    "reference_targets": crate::window_replay::visible_controls("reference-target-"),
+                    "forum_audience": crate::window_replay::visible_controls("forum-audience-"),
+                    "chat_top": s.conversation.scroll.logical_scroll_top().item_ix,
+                    "chat_offset": f32::from(s.conversation.scroll.logical_scroll_top().offset_in_item),
+                });
+                let mut state = serde_json::json!({
                     "initial_discovery": self.initial_discovery, "copied": copied,
                     "index": self.current, "ready": s.ready, "loading": s.market_loading,
                     "personal": self.personal, "active_scope": s.navigation_id,
@@ -174,7 +182,9 @@ macro_rules! window_replay_fixture {
                     "trade_replay": self.trade_replay.is_some(),
                     "workspace": self.workspace.preferences(),
                     "draft": s.field.read(cx).committed(),
-                }));
+                });
+                state["reference"] = reference;
+                println!("CHART {state}");
             }
 
             pub(crate) fn seed_snapshot_for_replay(&mut self, cx: &mut Context<Self>) {

@@ -21,6 +21,7 @@ mod continuity;
 mod conversation;
 mod conversation_actions;
 mod decision_review;
+mod dialogue_reference;
 mod evidence;
 mod find;
 mod generation_stop;
@@ -371,6 +372,7 @@ impl Desktop {
         self.sync_workspace(cx);
         let previous = &mut self.sessions[self.current];
         previous.watch.deactivate();
+        previous.conversation.reference = Default::default();
         self.decision_review = None;
         self.plans = None;
         previous.studies = Default::default();

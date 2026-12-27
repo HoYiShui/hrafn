@@ -195,6 +195,14 @@ impl Desktop {
                 )
                 .child(self.message_actions(index, message, find::Part::Reply, desktop, p)),
         );
+        result = result.children(self.render_reference_target(
+            index,
+            row_index,
+            message,
+            crate::api::DialoguePart::Reply,
+            desktop,
+            p,
+        ));
         let status = match &message.state {
             MessageState::Received => Some("已收件 · 等待处理"),
             MessageState::Pending => Some("处理中"),

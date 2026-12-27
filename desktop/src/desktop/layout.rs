@@ -461,7 +461,22 @@ impl Desktop {
                         cx.listener(|app, _, _, cx| app.load_history(app.current, None, cx)),
                     ))
             });
-        chat = chat.children(history_error);
+        chat = chat
+            .children(history_error)
+            .children(s.conversation.reference.notice().map(|text| {
+                window_button_probe!(div(), "dialogue-reference-notice")
+                    .id("dialogue-reference-notice")
+                    .role(Role::Status)
+                    .flex_shrink_0()
+                    .mx(px(8.))
+                    .my(px(4.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .bg(rgb(p.subtle))
+                    .text_size(px(13.))
+                    .text_color(rgb(p.text))
+                    .child(text)
+            }));
         if let Some(before) = s.conversation.next_before {
             chat = chat.child(
                 row().justify_center().flex_shrink_0().child(
@@ -593,6 +608,21 @@ impl Desktop {
                     .child(author)
                     .child(self.message_actions(index, m, find::Part::Question, desktop, p)),
             );
+        message = message
+            .children(self.render_dialogue_reference(index, m, desktop, p))
+            .children(dialogue_reference::render_forum_audience(
+                m,
+                self.personal == Some(index),
+                p,
+            ))
+            .children(self.render_reference_target(
+                index,
+                n,
+                m,
+                crate::api::DialoguePart::Question,
+                desktop,
+                p,
+            ));
         if let Some(document) = m.question_document() {
             message = message.child(markdown_view::MarkdownText {
                 id: format!("question-{}", m.id()).into(),

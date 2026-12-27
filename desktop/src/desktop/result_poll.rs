@@ -59,7 +59,13 @@ impl Session {
         self.result_poll.disconnected = false;
         self.generation_stop = Default::default();
         self.text_recovery = Default::default();
+        let reading_reference = self.conversation.reference.is_loading();
         self.conversation.clear();
+        if reading_reference {
+            self.conversation.reference = dialogue_reference::ReferenceNavigation::Notice(
+                dialogue_reference::REFERENCE_ACCESS_LOST,
+            );
+        }
         self.find.revoke_access();
         self.message_actions = Default::default();
         self.agent_layer.clear_source();

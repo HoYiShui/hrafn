@@ -151,6 +151,13 @@ impl Session {
         self.history_loading = false;
         let conversation = &mut self.conversation;
         conversation.source_jump = None;
+        conversation.reference = if conversation.reference.is_loading() {
+            dialogue_reference::ReferenceNavigation::Notice(
+                dialogue_reference::REFERENCE_READ_FAILED,
+            )
+        } else {
+            dialogue_reference::ReferenceNavigation::Idle
+        };
         // Keep a numeric boundary so reconnect can refill previously loaded pages.
         if let Some(seq) = conversation.oldest_source_seq() {
             conversation.newest_history_seq = Some(
@@ -674,6 +681,7 @@ impl Desktop {
                         }
                         s.name.clone_from(&latest.name);
                         let reconnecting = s.history_error.take().is_some();
+                        let reference_read = s.conversation.reference.get_target_in_history(&pages);
                         let refreshed_cursor = pages.last().and_then(|page| page.next_before);
                         if before.is_some() || known.is_none() {
                             s.conversation.next_before = latest.next_before;
@@ -710,6 +718,7 @@ impl Desktop {
                             app.load_market(index, cx);
                         }
                         app.poll_results(index, cx);
+                        app.reveal_dialogue_reference(index, reference_read, cx);
                         app.reveal_dialogue_source(index, cx);
                         app.reveal_study(index, cx);
                         if !was_ready || reconnecting {
@@ -717,10 +726,17 @@ impl Desktop {
                         }
                     }
                     Err(error) => {
+                        let reading_reference = s.conversation.reference.is_loading();
                         s.invalidate_history_sources();
                         s.history_error = Some(error.message);
                         if error.inaccessible {
                             s.revoke_conversation_access();
+                            if reading_reference {
+                                s.conversation.reference =
+                                    dialogue_reference::ReferenceNavigation::Notice(
+                                        dialogue_reference::REFERENCE_ACCESS_LOST,
+                                    );
+                            }
                         }
                     }
                 }

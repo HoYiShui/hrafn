@@ -1,11 +1,13 @@
 use super::{
     agent_drawings::SourcedDrawing,
+    dialogue_reference::ReferenceNavigation,
     markdown::{Document, DocumentCache},
     progress::MessageProgress,
 };
 use crate::api::{
-    ChartDrawing, ChartKey, DialogueEvidence, DialogueMessage, Discussion, MessageOrigin,
-    MessageResult, MessageState, ProgressStage, Receipt, ResultProtocol, ResultRead,
+    ChartDrawing, ChartKey, DialogueAudience, DialogueEvidence, DialogueMessage, DialogueReference,
+    Discussion, MessageOrigin, MessageResult, MessageState, ProgressStage, Receipt, ResultProtocol,
+    ResultRead,
 };
 use gpui::{FollowMode, ListAlignment, ListState, px};
 use std::collections::{HashMap, HashSet};
@@ -25,6 +27,8 @@ pub(super) struct Message {
     question_document: DocumentCache,
     reply_document: DocumentCache,
     pub text: Option<String>,
+    pub reply_to: Option<DialogueReference>,
+    pub audience: Option<DialogueAudience>,
     pub discussion: Option<Discussion>,
     pub discussion_only: bool,
     pub attachment_unavailable: bool,
@@ -88,8 +92,7 @@ impl Message {
     }
 
     pub fn has_hidden_reply(&self) -> bool {
-        // Older Core versions return the same redacted body without a reason code.
-        matches!(&self.state, MessageState::Reply { text } if text == "当前无法查看这条回复。请重新查询。")
+        self.state.is_hidden_reply()
     }
 
     pub fn reply_document(&self) -> Option<std::rc::Rc<Document>> {
@@ -114,6 +117,8 @@ impl Message {
             question_document: DocumentCache::default(),
             reply_document: DocumentCache::default(),
             text: Some(text),
+            reply_to: None,
+            audience: None,
             discussion,
             discussion_only: false,
             attachment_unavailable: false,
@@ -194,6 +199,8 @@ impl Message {
             question_document: DocumentCache::default(),
             reply_document: DocumentCache::default(),
             text: message.text,
+            reply_to: message.reply_to,
+            audience: message.audience,
             attachment_unavailable,
             discussion,
             discussion_only: message.discussion_only,
@@ -316,6 +323,7 @@ pub(super) struct Conversation {
     pub next_before: Option<i64>,
     pub memory_source: Option<Uuid>,
     pub source_jump: Option<super::evidence::SourceJump>,
+    pub reference: ReferenceNavigation,
     pub content_revision: u64,
     drawings: HashMap<(ChartKey, Uuid), DrawingRevision>,
     observation: u64,
@@ -331,6 +339,7 @@ impl Default for Conversation {
             newest_history_seq: None,
             next_before: None,
             source_jump: None,
+            reference: ReferenceNavigation::default(),
             memory_source: None,
             content_revision: 0,
             drawings: HashMap::new(),
@@ -372,6 +381,7 @@ impl Conversation {
         self.next_before = None;
         self.memory_source = None;
         self.source_jump = None;
+        self.reference = ReferenceNavigation::default();
     }
 
     // The newest page alone says nothing about access to an older Topic or
@@ -380,6 +390,7 @@ impl Conversation {
         self.messages.iter().find_map(|m| {
             (self.memory_source == Some(m.id())
                 || m.is_telegram()
+                || m.reply_to.is_some()
                 || !m.study_links.is_empty()
                 || !m.evidence.memories.is_empty()
                 || !m.evidence.web_sources.is_empty()
@@ -475,6 +486,8 @@ impl Conversation {
                 incoming.clear_web_sources();
             }
             let content_changed = message.text != incoming.text
+                || message.reply_to != incoming.reply_to
+                || message.audience != incoming.audience
                 || message.discussion != incoming.discussion
                 || message.discussion_only != incoming.discussion_only
                 || message.attachment_unavailable != incoming.attachment_unavailable
@@ -482,6 +495,8 @@ impl Conversation {
                 || message.evidence != incoming.evidence;
             if content_changed {
                 message.text = incoming.text;
+                message.reply_to = incoming.reply_to;
+                message.audience = incoming.audience;
                 message.discussion = incoming.discussion;
                 message.discussion_only = incoming.discussion_only;
                 message.attachment_unavailable = incoming.attachment_unavailable;
