@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, realpathSync, statSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -29,7 +29,13 @@ function core_instance_path(path: string, instance: string) {
   return `${path}.core-${instance}`;
 }
 
-export function start_core_instance(path: string, shutdown: AbortSignal) {
+function get_instance_fingerprint(stat: { dev: bigint; ino: bigint; birthtimeNs: bigint }) {
+  return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+}
+
+export type CoreInstance = { id: string; fingerprint: string };
+
+export function start_core_instance(path: string, shutdown: AbortSignal): CoreInstance {
   shutdown.throwIfAborted();
   const instance = randomUUID();
   const file = core_instance_path(path, instance);
@@ -48,10 +54,27 @@ export function start_core_instance(path: string, shutdown: AbortSignal) {
     // Keep the OS lock without committing a header or leaving a transaction open.
     lock.exec("PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE; ROLLBACK;");
     shutdown.addEventListener("abort", stop, { once: true });
-    return instance;
+    return { id: instance, fingerprint: get_instance_fingerprint(created) };
   } catch (error) {
     stop();
     throw error;
+  }
+}
+
+// The successor holds the database-wide Core lock. Require a successful read
+// of the same private file, so missing files and probe failures prove nothing.
+export function is_core_instance_unlocked(path: string, { id, fingerprint }: CoreInstance): boolean {
+  const file = core_instance_path(path, id);
+  const matches = (stat: BigIntStats | undefined) => stat !== undefined && stat.isFile() && stat.nlink === 1n
+    && stat.size === 0n && get_instance_fingerprint(stat) === fingerprint;
+  try {
+    if (!matches(lstatSync(file, { bigint: true, throwIfNoEntry: false }))) return false;
+    using probe = new DatabaseSync(file, { readOnly: true, timeout: 0 });
+    probe.exec("BEGIN");
+    const version = probe.prepare("PRAGMA schema_version").get();
+    return version?.schema_version === 0 && matches(lstatSync(file, { bigint: true, throwIfNoEntry: false }));
+  } catch {
+    return false;
   }
 }
 

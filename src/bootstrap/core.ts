@@ -36,6 +36,7 @@ import { create_fact_sources, get_hyperliquid_target, type FactSources } from ".
 import type { RoleConfig } from "./config.js";
 import { start_session_runtime, type RecapBuilder } from "./session-runtime.js";
 import { resolve_core_database, start_core_instance } from "./core-lock.js";
+import { release_model_claims_from_stopped_cores } from "./model-recovery.js";
 
 export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, sources: FactSources = create_fact_sources(config),
   build_recap?: RecapBuilder, read_signer_permissions?: TestnetSignerPermissionsReader): Promise<void> {
@@ -118,12 +119,13 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       try {
         if (model_db && config.TOOL_RUNTIME_PORT && config.TOOL_RUNTIME_TOKEN) {
           const instance = start_core_instance(path, shutdown.signal);
+          release_model_claims_from_stopped_cores(model_db, instance);
           stop_tools = await start_http({ kind: "enabled", host: loopback,
             port: config.TOOL_RUNTIME_PORT, auth_token: config.TOOL_RUNTIME_TOKEN },
             request => request.pathname === "/v1/model/invoke"
               ? route_model_invocation(model_db, config.HRAFN_CONFIG_DIR, request, instance, !!api_auth, generations, telegram.access, previews,
                 config.HRAFN_PERSONAL_TELEGRAM)
-              : route_tool_request(db, sessions, request, instance, !!api_auth, market, telegram.access, config.HRAFN_PERSONAL_TELEGRAM,
+              : route_tool_request(db, sessions, request, instance.id, !!api_auth, market, telegram.access, config.HRAFN_PERSONAL_TELEGRAM,
                 studies.wake, config.HRAFN_PERSONAL_EMBEDDING_SOCKET), shutdown.signal);
         }
         if (!shutdown.signal.aborted) {

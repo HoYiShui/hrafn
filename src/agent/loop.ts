@@ -72,7 +72,7 @@ function parse_run_input(claim: RunClaim, state: unknown): RunInput {
   return input.extend({ visible_input_refs: z.array(ref), active_input_ref: ref.nullable() }).parse(state);
 }
 
-function append_checkpoint(db: DatabaseSync, run: RunRef, step: StepRef, state: object, now: number): CheckpointRef {
+export function append_checkpoint(db: DatabaseSync, run: RunRef, step: StepRef, state: object, now: number): CheckpointRef {
   const id = checkpoint_ref.parse(randomUUID());
   db.prepare(`INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at)
     VALUES (?,?,?,(SELECT coalesce(max(sequence),0)+1 FROM checkpoints WHERE run_id=?),1,?,?)`)

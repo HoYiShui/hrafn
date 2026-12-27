@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { linkSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -8,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { read_messages_stream } from "../../src/adapters/llm/messages-stream.js";
 import { step_operations } from "../../src/agent/loop.js";
+import { is_core_instance_unlocked } from "../../src/bootstrap/core-lock.js";
 import { is_model_session_context_current } from "../../src/context/conversation.js";
 import { personal_context_current } from "../../src/context/personal.js";
 import { chart_context_result, chart_drawing, chart_drawing_result } from "../../src/contracts/chart.js";
@@ -1611,8 +1613,11 @@ test("a running preview becomes unreadable when Session authorization is removed
   response.end(block_stop(0) + stop());
 });
 
-test("a Core restart during streaming exposes failure without redispatching or repeating a tool", async t => {
-  const { create, next, db, restart, requests } = await setup(t);
+const direct_role_entry = "src/bootstrap/role-process.ts";
+const long_model_timeout_ms = 180_000;
+
+test("a Core restart during streaming exposes failure without redispatching or repeating a tool", { timeout: 30_000 }, async t => {
+  const { create, next, db, restart, requests } = await setup(t, true, direct_role_entry, {}, long_model_timeout_ms);
   const input = await create("Streaming interrupted Core", "stream-restart");
   const response = await next(0);
   begin(response);
@@ -1624,7 +1629,45 @@ test("a Core restart during streaming exposes failure without redispatching or r
   assert.equal(failed.progress.preview, undefined);
   assert.equal(requests.length, 1);
   assert.equal(db.prepare("SELECT count(*) n FROM tool_calls WHERE input_id=?").get(input.event_ref)?.n, 0);
+  assert.equal(db.prepare(`SELECT claim_generation FROM agent_runs WHERE id=(SELECT run_id FROM inbox_events WHERE id=?)`)
+    .get(input.event_ref)?.claim_generation, 2);
 });
+
+for (const fence of ["ambiguous instance file", "new trading proposal"] as const) {
+  test(`Core SIGKILL keeps the original model lease with ${fence}`, { timeout: 30_000 }, async t => {
+    const { app, agent, create, next, db, restart, requests } = await setup(t, false, direct_role_entry, {}, long_model_timeout_ms);
+    const input = await create("Model wait outside early takeover", "crash-fence-fallback");
+    await next(0);
+    const lease = db.prepare(`SELECT r.id,r.status,r.claim_generation,r.lease_owner,r.lease_expires_at
+      FROM agent_runs r JOIN inbox_events e ON e.run_id=r.id WHERE e.id=?`);
+    const old = lease.get(input.event_ref);
+    assert.ok(old && Number(old.lease_expires_at) > Date.now() + 170_000);
+    const dispatch = db.prepare(`SELECT state_json->>'$.instance.id' id,state_json->>'$.instance.fingerprint' fingerprint
+      FROM checkpoints WHERE run_id=? AND state_json->>'$.kind'='model_core_dispatch'`).all(old.id ?? null);
+    assert.equal(dispatch.length, 1);
+    const instance = z.object({ id: z.uuid(), fingerprint: z.string() }).parse(dispatch[0]);
+    assert.equal(is_core_instance_unlocked(app.db, instance), false);
+    if (fence === "ambiguous instance file") {
+      const file = `${app.db}.core-${instance.id}`;
+      linkSync(file, `${file}.linked`);
+    } else {
+      const proposal = await app.api(`/v1/sessions/${input.session_ref}`, { method: "POST", id: "system-draft", body: {
+        kind: "system_version", content: { trading_logic: "synthetic", entry_exit_conditions: "synthetic", position_management: "synthetic" },
+      } });
+      assert.equal(proposal.status, 200);
+      await proposal.json();
+      assert.equal(db.prepare("SELECT count(*) n FROM proposals WHERE session_id=?").get(input.session_ref)?.n, 1);
+    }
+    assert.ok(agent.child.kill("SIGKILL"));
+    assert.equal((await agent.finished).signal, "SIGKILL");
+    await restart();
+    assert.equal(is_core_instance_unlocked(app.db, instance), fence === "new trading proposal");
+    assert.deepEqual(lease.get(input.event_ref), old);
+    assert.equal(requests.length, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+    t.diagnostic(JSON.stringify({ fence, claim_generation: old.claim_generation, lease_retained: true, order_attempts: 0 }));
+  });
+}
 
 test("30-round desktop progress replay", { skip: process.env.HRAFN_PROGRESS_REPLAY !== "1" }, async t => {
   const baseline = process.env.HRAFN_PROGRESS_BASELINE_ENTRY;

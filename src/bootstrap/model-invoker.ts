@@ -18,7 +18,8 @@ import { is_database_busy } from "../store/db-protocol.js";
 import { get_effective_model_config } from "../store/model-config.js";
 import { conversation_operations } from "../tool_runtime/conversation.js";
 import { general_operations } from "../tool_runtime/general.js";
-import { is_core_instance_live } from "./core-lock.js";
+import { is_core_instance_live, type CoreInstance } from "./core-lock.js";
+import { record_model_core_dispatch_if_non_trading } from "./model-recovery.js";
 
 const invocation = z.strictObject({ claim: run_claim, model_call_ref: z.uuid(), core_instance: z.uuid() });
 const unavailable = { kind: "unavailable" } as const;
@@ -47,12 +48,13 @@ export async function test_provider_model(directory: string, selection: ModelSel
 }
 
 export async function route_model_invocation(db: DatabaseSync, directory: string, http: ApiRequest,
-  core_instance: string, api_enabled: boolean, generations: SessionGenerations, telegram?: TelegramAccess, previews?: SessionPreviews,
+  instance: CoreInstance, api_enabled: boolean, generations: SessionGenerations, telegram?: TelegramAccess, previews?: SessionPreviews,
   paired?: [string, string, string]) {
   if (http.method !== "POST" || http.has_query) reject_http(404, "NOT_FOUND");
   const parsed = invocation.safeParse(await http.read_json());
   if (!parsed.success) reject_http(400, "INVALID_MODEL_CALL");
   const { claim, model_call_ref } = parsed.data;
+  const core_instance = instance.id;
   if (parsed.data.core_instance !== core_instance || !is_core_instance_live(db.location()!, core_instance)) {
     reject_http(403, "MODEL_DENIED");
   }
@@ -60,7 +62,7 @@ export async function route_model_invocation(db: DatabaseSync, directory: string
   const channels = { api_enabled, telegram: telegram
     ? { source: telegram.source, users: [...telegram.users], chats: [...telegram.chats] } : null };
   try {
-    // Validate and reserve the streamed call in the same transaction. Send it only after COMMIT.
+    // Validate and record dispatch for recoverable calls in the same transaction. Send those only after COMMIT.
     const result = run_transaction(db, "write", 1, undefined, () => {
       const call = get_pending_model_call(db, claim, model_call_ref);
       const work = { scope, run_ref, claim_generation };
@@ -105,6 +107,7 @@ export async function route_model_invocation(db: DatabaseSync, directory: string
         if (!target) return unavailable;
         if (previews) http.signal.throwIfAborted();
         if (previews) record_model_stream_dispatch(db, run_ref, call.step_ref, model_call_ref, now);
+        record_model_core_dispatch_if_non_trading(db, claim, call.step_ref, model_call_ref, input_ref, instance, now);
         return () => generations.run(input_ref, async stop => {
           const preview = previews?.start(input_ref, { claim: { ...claim, scope }, model_call_ref });
           const signal = AbortSignal.any([http.signal, stop]);
