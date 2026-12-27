@@ -68,6 +68,7 @@ pub(crate) struct Memory {
     pub text: String,
     pub sources: Vec<Record>,
     pub counterexamples: Vec<Record>,
+    pub correction: Option<Record>,
     #[serde(default)]
     pub matches: Vec<Match>,
 }

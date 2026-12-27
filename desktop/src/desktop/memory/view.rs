@@ -354,8 +354,9 @@ impl Desktop {
                     })
                     .child(item.text.clone());
                 for (counter, role, items) in [
-                    (false, "来源", &item.sources),
-                    (true, "反例", &item.counterexamples),
+                    ("correction", "纠正原话", item.correction.as_slice()),
+                    ("false", "来源", item.sources.as_slice()),
+                    ("true", "反例", item.counterexamples.as_slice()),
                 ] {
                     for record in items {
                         let event = record.event_ref;

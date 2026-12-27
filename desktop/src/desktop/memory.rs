@@ -106,11 +106,12 @@ impl Panel {
         let record = page
             .records
             .iter()
-            .chain(
-                page.memories
+            .chain(page.memories.iter().flat_map(|item| {
+                item.sources
                     .iter()
-                    .flat_map(|item| item.sources.iter().chain(&item.counterexamples)),
-            )
+                    .chain(&item.counterexamples)
+                    .chain(&item.correction)
+            }))
             .find(|r| r.event_ref == event && r.has_source_link(page.retrieval))?;
         Some(Source {
             event,
