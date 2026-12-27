@@ -7,7 +7,17 @@
 - `facts-process` 通过本地回放行情和独立 Core 子进程核对交易所来源时间、Core 观察时间、SOL 空头方向及 12.5% 强平距离。过期行保留时间，移除持仓和强平距离。撤回账户读授权后移除来源，读取 Today 未触发账户刷新。
 - `watch` 在相同的独立 SQLite 文件上重启 Core。依据复议原始 `due_at_ms`，同一提案展示从即将到期转为已到期，各出现一条重要变化。旧摘要失效、到期确认被拒绝，创建的 Watch 和订单尝试均为 0。
 - `watch-market` 用同一生产 Core 和本地市场夹具核对两条触发的 Watch。普通变化延迟到跨夜静默结束再合并，待办和采样时间可按 Watch ID 对照原会话历史。账户撤权测试同时核对重新授权不会恢复旧摘要或旧反馈。
-- `tests/recovery/today.test.ts` 验证显式允许时，重要变化可在静默期出现在应用内。重启后普通变化只释放一次，恢复补报和当批独立的重要变化具有不同来源。系统通知依旧受桌面静默约束。
+- `tests/recovery/today.test.ts` 验证开启进展提醒并显式允许时，重要变化可在静默期出现在应用内。重启后普通变化只释放一次，恢复补报和当批独立的重要变化具有不同来源。系统通知依旧受桌面静默约束。
+- 定向 Node 测试通过 15 项，包括 Chart Retest、复议来源退役和授权变化。定向 TypeScript 严格检查、3 项 Today Rust 单测及 Rust 格式检查通过。按集成要求停止本工作树的 `pnpm check`，全检由集成分支负责。
+- Computer Use 对照 Alma 和 Hrafn 时，`CGSSessionScreenIsLocked=Yes`，两者的窗口截图均不可用。GPUI Metal 的 740 × 635 回放验证了静默开关、保存请求、简报反馈和原会话返回，回环服务记录 20 次读取、4 次配置、1 次已读、1 次反馈、0 次桌面聊天提交。设置帧 `today-quiet-importance.png` 为 1480 × 1270，SHA-256 `2d5e43abd3773b0f5f08f74b46f5363f508dbd129ac8c1d572febd3502bb3e73`。
+- 回放使用合成来源，真实 Core 使用隔离 SQLite 单独验证。未验证解锁桌面、签名应用、系统通知权限或送达、Testnet 签名授权到期、正式群和实盘。
+
+```sh
+mise exec -- node --import tsx --test --test-reporter=tap --test-name-pattern='briefing|matching authorized|frequency feedback|quiet hours|revoked deferred|Core Today|core isolates accounts|running core retires|timer needs|HTTP chart retest with simulated market data' tests/recovery/today.test.ts tests/scenarios/watch-market.test.ts tests/scenarios/watch.test.ts tests/contracts/facts-process.test.ts
+cd desktop
+cargo build --locked --offline --features replay-gpu,progress-replay --example window
+HRAFN_REPLAY_TODAY=1 mise exec -- node scripts/replay-personal.mjs target/today-frames
+```
 
 ## feat/day-briefing 从 90a8986 起的 Core 验证
 
