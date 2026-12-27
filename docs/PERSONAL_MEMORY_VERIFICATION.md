@@ -30,16 +30,20 @@ mise exec -- node --import tsx --test --test-concurrency=1 \
 mise exec -- pnpm typecheck
 ```
 
+上面的 15 项定向测试和类型检查通过。单独筛选的 8 项会话修订、授权、历史取文和压缩回归也通过。另测既有 `Session Memory reads respect the depth limit in either cache order` 时，当前提交与基线 `cb6b77a` 均达到相同的 52 秒时限，未获得测试结论。
+
 | 场景 | 隔离进程实际观测 |
 | --- | --- |
-| 第 1 版 | `system` 要求将 inference 视作暂定判断，将 preference 限于用户明确表达的长期偏好。首轮 `messages[0].context.personal_memory` 与后续 `build_session_context` 的 `context_json` 都包含一条 inference、一个支持原话与两个独立反例。无关查询的两处投影均为空。原始行为输入没有创建 Personal Memory。 |
+| 第 1 版 | `system` 要求将 inference 视作暂定判断，将 preference 限于用户明确表达的长期偏好。解析首轮 `messages[0].content` 和后续 `build_session_context` 的 `context_json`，两处 `personal_memory` 都包含一条 inference、一条支持原话与两个独立反例。无关查询的两处投影均为空。原始行为输入没有创建 Personal Memory。 |
 | 并发自然语言纠正 | General 的真实工具写入第 2 版 judgment。旧 `expected_revision=1` 的 API 写入返回 409。第 1 版已经发到 loopback，此后返回的旧 `build_session_context` 只得到 `item_not_applicable`。重新生成和新提问的具体请求包含第 2 版，保留原话、反例和纠正引文。旧推断、旧助手回复及派生副本均未重放。 |
 | 压缩与撤权 | 测试夹具先写入依赖第 1 版的 Session Memory，再用 `/v1/sessions/<session_ref>` 的 `discuss` 生成真实 `context_compaction` 及成功回执。修订后整个派生链从模型请求消失。在临时库归档一个反例的源 TradingSession 并重启 Core 后，该原话入口返回 404，仍授权的另一条返回 200。新请求和工具刷新均省去第 2 版及撤权原话。工具按原引用重读压缩产物失败，SQLite 仍保留压缩成功行。 |
 | 显式删除 | 通过原 Memory API 写入删除标记后，初始请求与工具刷新均省去该笔记。仍有权限的来源返回 200。SQLite 中 `order_attempts` 与 `fills` 均为零。 |
 
 本次 TradingSession 投影覆盖私有 Desktop 输入，只携带词面相关且所有来源当前可读的 Personal Memory。配对 Telegram 来源继续由 General 的配对授权处理。笔记正文放在用户消息的上下文结构，System Prompt 提供使用约束。Core 复查已保存模型请求和工具结果中的版本与来源，历史回复和派生 Memory 也沿同一链校验。
 
-验证使用临时 SQLite、隔离配置和独立端口下的真实 Core、Agent、HTTP 和 `/v1/tools` 路径。Loopback Messages 夹具捕获实际序列化请求，并按脚本选择工具和回复。实模的自然语言工具选择与回答质量仍需单独验证，下节为实模复现方式。
+验证使用临时 SQLite、隔离配置和独立端口下的真实 Core、Agent、HTTP 和 `/v1/tools` 路径。Loopback Messages 夹具捕获实际序列化请求，并按脚本选择工具和回复。实模的自然语言工具选择与回答质量仍需单独验证。
+
+若在另外获准的隔离环境跑下节 Astra 试验，每个 General 阶段后可向第三个私有 TradingSession 发带相同检索词的新问题。按该输入的 `event_ref` 对照 `model_calls.request_json` 中的 System Prompt 与 `messages[0].content`。模型选择刷新时，再对照该输入的 `build_session_context` 调用、`result_json.context_json` 与下一轮 `request_json.messages`。先确认两边的修订号、反例和纠正引文，再判断模型是否准确解释范围。并发请求和压缩产物重读仍用上面的受控场景复现。
 
 ## 隔离 Omarchy 上请求 Astra
 
