@@ -173,7 +173,8 @@ export const get_today = define_operation("read", session_navigation_request, (d
     add({ kind: "study", session_ref, task_ref, revision, stage: s.status, incomplete: s.status === "failed",
       ...(next && { research_todo: next }),
       title: `${s.instruments.join(" / ")} · ${s.interval} · ${status[s.status]}`,
-      detail: [next, names.get(session_ref), `第 ${revision} 版 · ${s.completed_pages}/${s.total_pages} 页`,
+      detail: [next, names.get(session_ref), `第 ${revision} 版`,
+        s.total_pages > 0 && `${s.completed_pages}/${s.total_pages} 步`,
         `图表截至 ${new Date(s.as_of_ms).toISOString()}`].filter(Boolean).join(" · ") },
     s.status === "completed" || s.status === "failed" ? `study:${task_ref}:${revision}:${s.status}` : undefined);
     if (s.status !== "completed") continue;
