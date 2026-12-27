@@ -5,7 +5,7 @@ import { lookup } from "node:dns/promises";
 import { isIPv4 } from "node:net";
 import { z } from "zod";
 import { type publication_claim, type web_fetch_args, type web_search_args, public_research_observation,
-  public_source_read_timeout_ms } from "../contracts/research.js";
+  is_public_source_tool, public_source_read_timeout_ms } from "../contracts/research.js";
 
 const feeds = {
   fed: "https://www.federalreserve.gov/feeds/press_monetary.xml",
@@ -71,6 +71,7 @@ function request_public_document(url: string, signal: AbortSignal) {
     : url === feeds.kraken || url === feeds.coinbase || coinbase_incident_api.test(url)
       || url === public_market_feeds.blocks || url.startsWith("https://api.bybit.com/v5/market/")
       || url === public_market_feeds.binance_spot_tickers || url.startsWith(`${public_market_feeds.binance_spot_depth}?`)
+      || url.startsWith(`${public_market_feeds.binance_spot_klines}?`)
       ? ["application/json"] : ["text/html"];
   return request_document(url, signal, allowed, 2_000_000);
 }
@@ -304,7 +305,13 @@ function get_search_match(row: ResearchRow, terms: string[]) {
 
 type WebRequest = { tool_name: "web_search", args: z.infer<typeof web_search_args> }
   | { tool_name: "web_fetch", args: z.infer<typeof web_fetch_args> };
-export async function read_public_research(request: WebRequest | PublicMarketRequest, signal: AbortSignal, read = read_public_document): Promise<z.infer<typeof public_research_observation>> {
+type PublicResearchRequest = WebRequest | PublicMarketRequest;
+
+export function is_public_research_request(request: { tool_name: string }): request is PublicResearchRequest {
+  return is_public_source_tool(request.tool_name);
+}
+
+export async function read_public_research(request: PublicResearchRequest, signal: AbortSignal, read = read_public_document): Promise<z.infer<typeof public_research_observation>> {
   if (request.tool_name !== "web_search" && request.tool_name !== "web_fetch") return read_public_market(request, signal, read);
   const { tool_name: research_tool, args } = request;
   const attempted_at_ms = Date.now();

@@ -1,12 +1,15 @@
 import { Decimal } from "decimal.js";
 import { public_source_read_timeout_ms } from "../contracts/research.js";
 import { z } from "zod";
-import { order_book_levels, public_market_result, ticker, type PublicMarketRequest } from "../contracts/public-market.js";
+import { market_candle, market_timestamp } from "../contracts/market.js";
+import { get_missing_spot_candle_opens, get_spot_candle_page, order_book_levels, public_market_result, ticker,
+  type PublicMarketRequest, type spot_candle_failure } from "../contracts/public-market.js";
 
 export const public_market_feeds = {
   tickers: "https://api.bybit.com/v5/market/tickers?category=linear",
   binance_spot_tickers: "https://data-api.binance.vision/api/v3/ticker/price",
   binance_spot_depth: "https://data-api.binance.vision/api/v3/depth",
+  binance_spot_klines: "https://data-api.binance.vision/api/v3/klines",
   blocks: "https://blockstream.info/api/blocks",
 };
 const time = z.int().positive();
@@ -16,6 +19,23 @@ const book = envelope.extend({ result: z.object({ s: z.string(), ts: time, cts: 
 const spot_tickers = z.array(z.object({ symbol: z.string() })).min(1);
 const spot_book = z.object({ lastUpdateId: z.int().nonnegative(), bids: order_book_levels, asks: order_book_levels });
 const blocks = z.array(z.object({ id: z.string(), height: z.int(), timestamp: time, tx_count: z.int(), size: z.int(), weight: z.int() }));
+const fields = market_candle.shape;
+const spot_klines = z.array(z.tuple([fields.open_time_ms, fields.open, fields.high, fields.low,
+  fields.close, fields.volume, fields.close_time_ms, z.unknown(), z.unknown(), z.unknown(), z.unknown(), z.unknown()]));
+
+function parse_spot_candles(value: unknown) {
+  return spot_klines.parse(value).map(([open_time_ms, open, high, low, close, volume, inclusive_end]) => {
+    const floor = new Decimal(low);
+    const ceiling = new Decimal(high);
+    if (floor.gt(open) || floor.gt(close) || ceiling.lt(open) || ceiling.lt(close)) throw new Error("Invalid spot candle prices");
+    return { open_time_ms, open, high, low, close, volume, close_time_ms: market_timestamp.parse(inclusive_end + 1) };
+  });
+}
+
+function get_spot_candle_identity(args: Extract<PublicMarketRequest, { tool_name: "get_spot_candles" }>["args"]) {
+  return { ...args, end_time_ms: args.end_time_ms ?? args.known_at_ms, research_tool: "get_spot_candles",
+    source: "binance_spot", basis: "spot_trade_ohlcv" } as const;
+}
 
 function get_ticker(row: z.infer<typeof tickers>["result"]["list"][number]) {
   const next = row.nextFundingTime;
@@ -46,6 +66,7 @@ export async function read_public_market(request: PublicMarketRequest, signal: A
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(public_source_read_timeout_ms)]);
   const known_at_ms = args.known_at_ms ?? null;
   let url = research_tool === "get_bitcoin_blocks" ? public_market_feeds.blocks
+    : research_tool === "get_spot_candles" ? public_market_feeds.binance_spot_klines
     : research_tool === "get_spot_order_book" ? public_market_feeds.binance_spot_tickers : public_market_feeds.tickers;
   let retrieved_at_ms = attempted_at_ms;
   let reading = false;
@@ -63,7 +84,29 @@ export async function read_public_market(request: PublicMarketRequest, signal: A
       observed_after_cutoff: known_at_ms !== null && retrieved_at_ms > known_at_ms,
       source_after_cutoff: known_at_ms === null || source_time_ms === undefined ? null : source_time_ms > known_at_ms };
   }
+  function spot_failure(args: Extract<PublicMarketRequest, { tool_name: "get_spot_candles" }>["args"],
+    error: z.infer<typeof spot_candle_failure>["error"]) {
+    return { ...get_spot_candle_identity(args), url, attempted_at_ms, error };
+  }
   try {
+    if (request.tool_name === "get_spot_candles") {
+      const args = request.args;
+      signal.throwIfAborted();
+      if (args.known_at_ms > attempted_at_ms) return spot_failure(args, "future_cutoff");
+      const page = get_spot_candle_page(args);
+      if (page.page_end <= page.start) return spot_failure(args, "no_closed_bars");
+      url = public_market_feeds.binance_spot_tickers;
+      const listed = spot_tickers.parse(await read_json());
+      const symbol = listed.find(row => row.symbol === args.symbol)?.symbol;
+      if (!symbol) return spot_failure(args, "symbol_unavailable");
+      const query = new URLSearchParams({ symbol, interval: args.interval, startTime: String(page.start),
+        endTime: String(page.page_end - 1), limit: String((page.page_end - page.start) / page.duration) });
+      url = `${public_market_feeds.binance_spot_klines}?${query}`;
+      const candles = parse_spot_candles(await read_json());
+      return public_market_result.parse({ ...observation(), ...get_spot_candle_identity(args), source_after_cutoff: false, candles,
+        coverage: { start_time_ms: page.start, end_time_ms: page.page_end, next_start_time_ms: page.next_start_time_ms,
+          missing_open_times_ms: get_missing_spot_candle_opens(page, candles) } });
+    }
     if (research_tool === "get_bitcoin_blocks") {
       const rows = blocks.parse(await read_json());
       return public_market_result.parse({ ...observation(), source: "blockstream_bitcoin_mainnet",
@@ -74,7 +117,7 @@ export async function read_public_market(request: PublicMarketRequest, signal: A
       const listed = spot_tickers.parse(await read_json());
       // Only a symbol that the public feed listed can select the depth request.
       const symbol = listed.find(row => row.symbol === request.args.symbol)?.symbol;
-      if (!symbol) return { research_tool, url, attempted_at_ms, error: "symbol_unavailable" };
+      if (!symbol) return { research_tool: request.tool_name, url, attempted_at_ms, error: "symbol_unavailable" };
       url = `${public_market_feeds.binance_spot_depth}?symbol=${encodeURIComponent(symbol)}&limit=5`;
       const result = spot_book.parse(await read_json());
       return public_market_result.parse({ ...observation(), source: "binance_spot", symbol, generated_at_ms: null,
@@ -98,7 +141,7 @@ export async function read_public_market(request: PublicMarketRequest, signal: A
     }
     // Only exchange-listed public identifiers may leave the host. Never interpolate free-form model input.
     const symbol = listed.get(args.symbol)?.symbol;
-    if (!symbol) return { research_tool, url, attempted_at_ms, error: "symbol_unavailable" };
+    if (!symbol) return { research_tool: request.tool_name, url, attempted_at_ms, error: "symbol_unavailable" };
     url = `https://api.bybit.com/v5/market/orderbook?category=linear&symbol=${symbol}&limit=5`;
     const { result } = book.parse(await read_json());
     if (result.s !== symbol) throw new Error("Unexpected symbol");
@@ -106,6 +149,8 @@ export async function read_public_market(request: PublicMarketRequest, signal: A
       matching_engine_at_ms: result.cts ?? null, bids: result.b, asks: result.a });
   } catch {
     signal.throwIfAborted();
-    return { research_tool, url, attempted_at_ms, error: deadline.aborted ? "timeout" : reading ? "source_unavailable" : "invalid_response" };
+    const error = deadline.aborted ? "timeout" : reading ? "source_unavailable" : "invalid_response";
+    if (request.tool_name === "get_spot_candles") return spot_failure(request.args, error);
+    return { research_tool: request.tool_name, url, attempted_at_ms, error };
   }
 }

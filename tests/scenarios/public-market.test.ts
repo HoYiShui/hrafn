@@ -12,7 +12,7 @@ const known_at_ms = Date.UTC(2026, 1, 6, 1);
 const spot_tool = "get_spot_order_book";
 const binance_depth = "https://data-api.binance.vision/api/v3/depth";
 const results = z.array(z.object({ tool_use_id: z.string(), content: z.string().transform(text => JSON.parse(text)) }));
-const discovered_methods = z.object({ matches: z.array(z.object({ name: z.string(), input_schema: z.object({}), when_to_use: z.string().min(1) })) });
+const discovered_methods = z.object({ matches: z.array(z.object({ name: z.string(), input_schema: z.looseObject({}), when_to_use: z.string().min(1) })) });
 
 async function start_market_session_for_tests(t: TestContext, core_env: NodeJS.ProcessEnv = {}) {
   const app = await create_core_fixture_for_tests(t);
@@ -62,7 +62,7 @@ test("Session retains spot successes and failures as research receipts and recal
   assert.match(first.body.system, /use get_order_book when offered/);
   assert.match(first.body.system, /Binance provides an update ID and leaves snapshot time unknown/);
   assert.match(first.body.system, /user report when the available book was retrieved later/);
-  first.send([tool("find", "tool_search", { query: "Binance 现货" })]);
+  first.send([tool("find", "tool_search", { query: "Binance 现货 盘口深度" })]);
   const found = await llm.next(1);
   const { matches } = discovered_methods.parse(results.parse(found.body.messages.at(-1)?.content)[0]?.content);
   assert.deepEqual(matches.map(method => method.name), [spot_tool]);
@@ -99,6 +99,73 @@ test("Session retains spot successes and failures as research receipts and recal
   const recalled = context.records.find((entry: { record_ref: string }) => entry.record_ref === memory.record_ref);
   assert.ok(recalled);
   assert.ok(JSON.stringify(recalled).includes(content));
+  follow_up.send([{ type: "text", text: content }], "end_turn");
+});
+
+test("Session Agent receives live Binance closed candles and recalls the user's historical order claim", {
+  skip: process.env.HRAFN_TEST_BINANCE_SPOT_CANDLES !== "1", timeout: 35_000,
+}, async t => {
+  const { app, llm, post, session_ref } = await start_market_session_for_tests(t);
+  const candle_tool = "get_spot_candles";
+  const quote = "倒是Binance的spot收在了60000整数价位，有人在六万挂了现货大单，然后没有击穿";
+  const mark_reference = "Backpack BTC_USDC_PERP Mark 在 00:00–01:00 UTC 的低点是 59,917.3，小时收盘是 63,358.3。";
+  const input_ref = await post(`${quote}。以 2026-02-06 01:00 UTC 为决策截止，查前一小时 Binance BTCUSDT 现货 5 分钟成交 K 线。另用以下独立 Mark 记录对照。${mark_reference}`);
+  const first = await llm.next(0);
+  assert.ok(first.body.tools.some(tool => tool.name === candle_tool));
+  assert.match(first.body.system, /same decision cutoff/);
+  assert.match(first.body.system, /Trade candles cannot establish a resting order/);
+  assert.match(first.body.system, /quote and attribute it to the originating message/);
+  first.send([tool("find", "tool_search", { query: "Binance 现货 历史 K线" })]);
+  const found = await llm.next(1);
+  const { matches } = discovered_methods.parse(results.parse(found.body.messages.at(-1)?.content)[0]?.content);
+  assert.deepEqual(matches.map(method => method.name), [candle_tool]);
+  assert.partialDeepStrictEqual(matches[0]?.input_schema, { required: ["interval", "start_time_ms", "known_at_ms", "symbol"] });
+  const start_time_ms = known_at_ms - 3_600_000;
+  const args = { interval: "5m", start_time_ms, end_time_ms: known_at_ms + 300_000, known_at_ms };
+  found.send([tool("closed", candle_tool, { ...args, symbol: "BTCUSDT" }),
+    tool("missing", candle_tool, { ...args, symbol: "UNLISTEDTESTUSDT" })]);
+  await wait_for_for_tests(() => llm.requests.length >= 3, 18_000);
+  const received = await llm.next(2);
+  assert.ok(JSON.stringify(received.body.messages).includes(mark_reference));
+  const receipts = results.parse(received.body.messages.at(-1)?.content);
+  assert.deepEqual(receipts.map(receipt => receipt.tool_use_id), ["closed", "missing"]);
+  const [spot, missing] = receipts.map(receipt => public_market_result.parse(receipt.content));
+  assert.ok(spot && "candles" in spot, JSON.stringify(spot));
+  assert.partialDeepStrictEqual(spot, { research_tool: candle_tool, source: "binance_spot", basis: "spot_trade_ohlcv",
+    known_at_ms, observed_after_cutoff: true, source_after_cutoff: false,
+    url: `https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=5m&startTime=${start_time_ms}&endTime=${known_at_ms - 1}&limit=12`,
+    coverage: { start_time_ms, end_time_ms: known_at_ms, missing_open_times_ms: [], next_start_time_ms: null } });
+  assert.ok(spot.retrieved_at_ms > known_at_ms);
+  assert.deepEqual(spot.candles.map(bar => bar.close_time_ms), Array.from({ length: 12 }, (_, i) => start_time_ms + (i + 1) * 300_000));
+  const touch = spot.candles.reduce((lowest, bar) => new Decimal(bar.low).lt(lowest.low) ? bar : lowest);
+  assert.partialDeepStrictEqual(touch, { close_time_ms: start_time_ms + 1_200_000, low: "60000.00000000", close: "60081.74000000" });
+  assert.equal(spot.candles.at(-1)?.close, "63509.39000000");
+  assert.partialDeepStrictEqual(missing, { research_tool: candle_tool, source: "binance_spot", error: "symbol_unavailable",
+    known_at_ms, url: "https://data-api.binance.vision/api/v3/ticker/price" });
+  using db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+  const rows = db.prepare("SELECT result_json FROM tool_calls WHERE input_id=? AND tool_name=? ORDER BY rowid").all(input_ref, candle_tool);
+  assert.deepEqual(rows.map(row => JSON.parse(String(row.result_json))), [spot, missing]);
+  t.diagnostic(`Binance spot cutoff ${new Date(known_at_ms).toISOString()} retrieved ${new Date(spot.retrieved_at_ms).toISOString()}`);
+  t.diagnostic(`12 closes delivered and saved; 00:20 UTC low ${touch.low}, close ${touch.close}; 01:00 UTC close ${spot.candles.at(-1)?.close}`);
+
+  const content = "截至 2026-02-06 01:00 UTC，用户称 Binance BTCUSDT 现货在六万美元整价收盘且有历史大买单。历史挂单仍为用户报告。原话见关联消息；价格核对见现货成交 K 线回执。";
+  received.send([tool("memory", "record_memory", { target: { kind: "create" }, sources: [{ kind: "current_input" }], quote, content })]);
+  const saved_turn = await llm.next(3);
+  const memory = z.object({ record_ref: z.uuid() }).parse(results.parse(saved_turn.body.messages.at(-1)?.content)[0]?.content);
+  const stored = db.prepare("SELECT content_json FROM context_records WHERE id=? AND session_id=?").get(memory.record_ref, session_ref);
+  const value = JSON.parse(String(stored?.content_json));
+  assert.partialDeepStrictEqual(value, { quote, input_ref, content });
+  const excerpt = db.prepare("SELECT source,content_json FROM context_records WHERE id=? AND revision=?")
+    .get(value.sources[0].record_ref, value.sources[0].revision);
+  assert.equal(excerpt?.source, "user");
+  assert.partialDeepStrictEqual(JSON.parse(String(excerpt?.content_json)), { kind: "user_quote", input_ref, original: quote });
+  saved_turn.send([{ type: "text", text: "已核对现货成交价格。历史挂单仍是用户报告。" }], "end_turn");
+  await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(input_ref)?.semantic_status === "processed");
+  await post("刚才六万美元的说法哪些核实了？");
+  const follow_up = await llm.next(4);
+  const { context } = JSON.parse(z.string().parse(follow_up.body.messages[0]?.content));
+  const recalled = context.records.find((entry: { record_ref: string }) => entry.record_ref === memory.record_ref);
+  assert.ok(JSON.stringify(recalled)?.includes(content));
   follow_up.send([{ type: "text", text: content }], "end_turn");
 });
 

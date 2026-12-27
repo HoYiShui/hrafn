@@ -1,4 +1,4 @@
-import { read_public_research } from "../adapters/public-research.js";
+import { is_public_research_request, read_public_research } from "../adapters/public-research.js";
 import { run_testnet_execution, type TestnetExecution } from "./testnet-execution.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
@@ -255,9 +255,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
       const market_request = registration?.market_request
         ?? (is_market_tool(args.request.tool_name) ? market_tool.parse(args.request) : undefined);
       const market_result = market_request && await public_market.read_market(market_request, signal);
-      const research_result = args.request.tool_name === "web_search" || args.request.tool_name === "web_fetch"
-        || args.request.tool_name === "compare_perpetuals" || args.request.tool_name === "get_bitcoin_blocks"
-        || args.request.tool_name === "get_order_book" || args.request.tool_name === "get_spot_order_book"
+      const research_result = is_public_research_request(args.request)
         ? await read_public_research(args.request, signal) : undefined;
       return with_session_entry(args.request.host.scope.session_ref,
         () => db.execute("commit_session_tool", { ...args, ...order_mode, market_result, research_result }, signal));

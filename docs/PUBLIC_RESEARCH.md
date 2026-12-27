@@ -22,6 +22,31 @@ Coinbase Status 使用[官方公开事件列表](https://status.coinbase.com/api
 
 Core 仅向固定 HTTPS 来源发送公开读取请求，无需付费凭据。禁用重定向，对实际连接的 IPv4 地址做公网检查。若系统 DNS 为上述域名返回 `198.18.0.0/15` 合成地址，改用 Cloudflare DNS over HTTPS 查询该固定公开域名的 A 记录，仍校验目标地址及原站 TLS 证书。用户问题、搜索词、账户和授权信息均不进入 DNS 请求。其他私网地址直接拒绝。
 
+## Binance 现货历史成交 K 线
+
+在 Session 中用 `tool_search` 搜「Binance 现货 历史 K线」，或直接调用 `get_spot_candles`。传 `symbol`、`interval`、`start_time_ms` 和决策截止 `known_at_ms`，可另传更早的 `end_time_ms`。Core 从 Binance 官方 `data-api.binance.vision` 读取，复用现货公开交易对列表校验标的。成交量单位为交易对基础资产，BTCUSDT 的价格以 USDT 计、成交量以 BTC 计。回执中的 `source=binance_spot`、`basis=spot_trade_ohlcv` 和 `url` 是本次成交数据的来源。
+
+- 只返回 UTC 半开窗口内的完整蜡烛。开盘须不早于 `start_time_ms`，收盘边界须不晚于 `min(end_time_ms, known_at_ms)`。缺省 `end_time_ms` 取截止。Binance 原始闭区间结束时间加 1 毫秒后成为回执的 `close_time_ms`，可与同一边界收盘的永续 K 线对齐。
+- 每页最多检查 100 个时间槽。`coverage` 给出该页实际检查的半开窗口和 `missing_open_times_ms`。若 `next_start_time_ms` 有值，将它用于下一次的 `start_time_ms`，保留原结束时间和决策截止。空页同样列出缺槽。未来截止、无完整 K 线、未列出交易对、请求失败、超时、响应异常各有回执。超出本页窗口的源响应会被判为异常。
+- `retrieved_at_ms` 是这次真实抓取完成时刻。`observed_after_cutoff=true` 和 `source_after_cutoff=false` 同时出现，表示事后取回截止前已收盘的交易聚合。与永续截面对照时，分别引用交易所、市场、交易对、价格口径及时间。用户对大单或连续承接的说法在 Session Memory 中保留原话和归因。成交 K 线能核对触价、收盘及成交量，历史挂单的量、持续性和交易意图仍待独立证据。
+
+[Usage Scenario U10](UsageScenario.md#story-two) 的对照截止为 `2026-02-06T01:00:00Z`（北京时间 09:00，`1770339600000`）。取 `[00:00,01:00)` 的 12 根 5 分钟 K 线，独立复查 Binance 现货成交和 Backpack 永续 Mark。各自小时低点出现于不同的 5 分钟桶。
+
+| UTC 时段 | Binance BTCUSDT 现货成交（USDT） | Backpack BTC_USDC_PERP Mark（USDC） |
+| --- | --- | --- |
+| 00:15–00:20 | 低 `60000.00000000`，收 `60081.74000000`，成交量 `2446.93338000` BTC | 低 `59965.2`，收 `60029.2` |
+| 00:20–00:25 | 低 `60057.51000000`，收 `61060.22000000` | 低 `59917.3`，收 `60870.5` |
+| 00:00–01:00 | 小时低 `60000.00000000`，小时收 `63509.39000000` | 小时低 `59917.3`，小时收 `63358.3` |
+
+同窗的 5 分钟和小时成交样本支持「现货触及六万美元后收在上方」。测试把 U10 的原话与独立 Backpack Mark 参考作为输入，核对真实 Binance 回执与下一轮模型输入及隔离 SQLite 中留存的回执一致，并检查未知交易对回执和后续引用的用户原话。一次通过的 Core 抓取发生于 `2026-12-27T16:36:12.551Z`。模型由本地替身按步骤驱动。
+
+```sh
+HRAFN_TEST_BINANCE_SPOT_CANDLES=1 mise exec -- node --import tsx --test --test-name-pattern='live Binance closed candles' tests/scenarios/public-market.test.ts
+mise exec -- node --import tsx --test tests/contracts/public-market.test.ts tests/contracts/public-research.test.ts tests/contracts/conversation.test.ts
+curl -fsS 'https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=5m&startTime=1770336000000&endTime=1770339599999&limit=12'
+curl -fsS 'https://api.backpack.exchange/api/v1/klines?symbol=BTC_USDC_PERP&interval=5m&startTime=1770336000&endTime=1770339600&priceType=Mark'
+```
+
 ## 验证记录
 
 2026-12-27 在 Omarchy 的 Node 24.13.1 上，旧快照的两个域名均解析到合成地址，连接前返回 `source_unavailable`。同机通过标准输入运行修正后的适配器，实测获得以下结果。订阅内容随时间变化。

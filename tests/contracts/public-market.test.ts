@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { read_public_research } from "../../src/adapters/public-research.js";
 import { build_session_model_tools } from "../../src/agent/prompt/session-tools.js";
 import { get_session_tool_args_json } from "../../src/contracts/conversation.js";
+import { public_market_catalog } from "../../src/contracts/public-market.js";
 import { search_research_tools } from "../../src/contracts/tool-search.js";
 
 const spot_tickers_url = "https://data-api.binance.vision/api/v3/ticker/price";
@@ -36,8 +37,18 @@ test("discovery exposes market schemas only on offered turns and rejects free-fo
   for (const mode of ["attribute", "http_watch", "telegram_watch", "fixed_watch"] as const) {
     assert.ok(!build_session_model_tools(mode, true).some(tool => tool.name === spot_tool));
   }
-  assert.deepEqual(search_research_tools(JSON.stringify({ tools: tools.filter(tool => tool.name !== spot_tool) }),
-    { query: "Binance 现货" }), { matches: [] });
+  const candle_tool = "get_spot_candles";
+  const query = "Binance 现货 历史 K线";
+  assert.deepEqual(search_research_tools(JSON.stringify({ tools }), { query }), { matches: [candle_tool] });
+  assert.deepEqual(search_research_tools(JSON.stringify({ tools: tools.filter(tool => tool.name !== candle_tool) }),
+    { query }), { matches: [] });
+  assert.ok(!build_session_model_tools("http_watch", true).some(tool => tool.name === candle_tool));
+  const candle_args = { symbol: "BTCUSDT", start_time_ms: 0, known_at_ms, interval: "5m" };
+  assert.doesNotThrow(() => get_session_tool_args_json(candle_tool, candle_args));
+  for (const override of [{ known_at_ms: undefined }, { start_time_ms: 0.5 }, { interval: "other" },
+    { symbol: "BTCUSDT&private=true" }, { url: "https://localhost/" }]) {
+    assert.throws(() => get_session_tool_args_json(candle_tool, { ...candle_args, ...override }));
+  }
   assert.throws(() => get_session_tool_args_json("get_order_book", { symbol: "BTCUSDT&private=true" }));
   for (const args of [{ symbol: "BTCUSDT&private=true" }, { symbol: "BTCUSDT", url: "https://localhost/" },
     { symbol: "BTCUSDT", source: "bybit_linear" }, { symbol: "BTCUSDT", known_at_ms: 0.5 }]) {
@@ -153,6 +164,80 @@ test("Binance spot failures are typed and no unknown symbol or fallback venue re
   t.mock.method(AbortSignal, "timeout", () => AbortSignal.abort(new DOMException("Timed out", "TimeoutError")));
   const timeout = await read_public_research(request, signal, async () => assert.fail("expired before source read"));
   assert.ok("error" in timeout && timeout.error === "timeout");
+});
+
+const kline_url = "https://data-api.binance.vision/api/v3/klines";
+const spot_cutoff_ms = Date.UTC(2026, 1, 6, 1);
+const bar_ms = 300_000;
+const spot_args = { interval: "5m", symbol: "BTCUSDT", start_time_ms: spot_cutoff_ms - 4 * bar_ms + 1,
+  known_at_ms: spot_cutoff_ms } as const;
+
+function build_spot_bar_for_tests(open_time_ms: number) {
+  return [open_time_ms, "60111.00000000000001", "60997.00000000", "60000.00000000", "60081.74000000", "596.65816000",
+    open_time_ms + bar_ms - 1, "0", 0, "0", "0", "0"];
+}
+
+async function read_spot_candles_for_tests(args: object, read_candles: (url: string) => unknown) {
+  const tool_name = "get_spot_candles";
+  const request = { tool_name, args: public_market_catalog[tool_name][0].parse(args) } as const;
+  return read_public_research(request, signal, async url => url === spot_tickers_url ? JSON.stringify([{ symbol: "BTCUSDT" }])
+    : JSON.stringify(read_candles(url)));
+}
+
+test("Binance closed spot candles clamp both window edges, preserve decimals and expose gaps and continuation", async () => {
+  const aligned_start = spot_cutoff_ms - 3 * bar_ms;
+  const partial = await read_spot_candles_for_tests({ ...spot_args, end_time_ms: spot_cutoff_ms + bar_ms }, url => {
+    assert.equal(url, `${kline_url}?symbol=BTCUSDT&interval=5m&startTime=${aligned_start}&endTime=${spot_cutoff_ms - 1}&limit=3`);
+    return [build_spot_bar_for_tests(aligned_start), build_spot_bar_for_tests(spot_cutoff_ms - bar_ms)];
+  });
+  assert.ok("candles" in partial);
+  assert.partialDeepStrictEqual(partial, { known_at_ms: spot_cutoff_ms, source_after_cutoff: false, observed_after_cutoff: true,
+    coverage: { start_time_ms: aligned_start, end_time_ms: spot_cutoff_ms, next_start_time_ms: null,
+      missing_open_times_ms: [aligned_start + bar_ms] } });
+  assert.deepEqual(partial.candles.at(-1), { open_time_ms: spot_cutoff_ms - bar_ms, close_time_ms: spot_cutoff_ms,
+    open: "60111.00000000000001", high: "60997.00000000", low: "60000.00000000", close: "60081.74000000", volume: "596.65816000" });
+
+  const start_time_ms = spot_cutoff_ms - 101 * bar_ms;
+  const page = await read_spot_candles_for_tests({ ...spot_args, start_time_ms, known_at_ms: spot_cutoff_ms + 1 }, url => {
+    assert.equal(url, `${kline_url}?symbol=BTCUSDT&interval=5m&startTime=${start_time_ms}&endTime=${spot_cutoff_ms - bar_ms - 1}&limit=100`);
+    return [];
+  });
+  assert.ok("candles" in page && page.coverage.next_start_time_ms === spot_cutoff_ms - bar_ms);
+  assert.deepEqual(page.candles, []);
+  assert.equal(page.coverage.missing_open_times_ms.length, 100);
+  const next = await read_spot_candles_for_tests({ ...spot_args, start_time_ms: page.coverage.next_start_time_ms,
+    known_at_ms: spot_cutoff_ms + 1 }, url => {
+    assert.equal(url, `${kline_url}?symbol=BTCUSDT&interval=5m&startTime=${spot_cutoff_ms - bar_ms}&endTime=${spot_cutoff_ms - 1}&limit=1`);
+    return [build_spot_bar_for_tests(spot_cutoff_ms - bar_ms)];
+  });
+  assert.ok("candles" in next && next.coverage.next_start_time_ms === null && next.candles.length === 1);
+  assert.deepEqual(next.coverage.missing_open_times_ms, []);
+});
+
+test("Binance closed spot candles reject future, malformed and unavailable evidence without a fallback", async t => {
+  const bar = build_spot_bar_for_tests(spot_cutoff_ms - bar_ms);
+  for (const rows of [[build_spot_bar_for_tests(spot_cutoff_ms)], [bar, bar], [[...bar.slice(0, 6), spot_cutoff_ms, ...bar.slice(7)]],
+    [[bar[0], "59000.0", ...bar.slice(2)]]]) {
+    const invalid = await read_spot_candles_for_tests(spot_args, () => rows);
+    assert.ok("error" in invalid && invalid.error === "invalid_response" && invalid.url.startsWith(kline_url));
+    assert.ok(!("candles" in invalid));
+  }
+  const failure = await read_spot_candles_for_tests(spot_args, () => { throw new Error("private diagnostic"); });
+  assert.partialDeepStrictEqual(failure, { source: "binance_spot", basis: "spot_trade_ohlcv", symbol: "BTCUSDT", error: "source_unavailable" });
+  assert.doesNotMatch(JSON.stringify(failure), /private diagnostic/);
+  t.mock.method(Date, "now", () => spot_cutoff_ms);
+  const tool_name = "get_spot_candles";
+  for (const [override, error] of [[{ known_at_ms: spot_cutoff_ms + 1 }, "future_cutoff"],
+    [{ start_time_ms: spot_cutoff_ms - 1 }, "no_closed_bars"]] as const) {
+    const args = public_market_catalog[tool_name][0].parse({ ...spot_args, ...override });
+    let reads = 0;
+    const unavailable = await read_public_research({ tool_name, args }, signal, async () => {
+      reads++;
+      return "[]";
+    });
+    assert.equal(reads, 0);
+    assert.partialDeepStrictEqual(unavailable, { error, url: kline_url });
+  }
 });
 
 test("Bitcoin header seconds do not imply the snapshot was available at cutoff", async () => {

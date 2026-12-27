@@ -37,7 +37,7 @@ test("Session evidence exposes bounded sources and record assessments without de
 test("Session tool batches preserve signatures, reject truncated prefixes and expose no order dispatch", () => {
   assert.deepEqual(session_tools.map(t => t.name).sort(), ["build_session_context", "cancel_watch", "compare_perpetuals", "create_proposal",
     "draw_chart", "get_account_facts", "get_bitcoin_blocks", "get_candles", "get_chart_context", "get_episode", "get_market_snapshot",
-    "get_order_book", "get_proposal_view", "get_session_options", "get_spot_order_book", "list_episodes", "list_watches", "load_skill",
+    "get_order_book", "get_proposal_view", "get_session_options", "get_spot_candles", "get_spot_order_book", "list_episodes", "list_watches", "load_skill",
     "pause_watch", "present_session_proposal", "read_market_studies", "read_recap", "read_web_fetch",
     "record_clarification_resolution", "record_evidence", "record_fact_attribution",
     "record_input_processing", "record_memory", "record_order_confirmation", "register_watch", "remove_drawing",

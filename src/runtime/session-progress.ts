@@ -18,6 +18,7 @@ const visible_tools = {
   compare_perpetuals: "比较公开永续合约行情",
   get_order_book: "查询 Bybit 永续盘口深度",
   get_spot_order_book: "查询 Binance 现货盘口深度",
+  get_spot_candles: "查询 Binance 现货历史成交 K 线",
   get_bitcoin_blocks: "查询比特币区块统计",
   ...web_source_labels,
   load_skill: "加载交易研究方法",
