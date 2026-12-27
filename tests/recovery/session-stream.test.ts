@@ -22,6 +22,7 @@ import { open_database } from "../../src/store/db.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 
 const model = "synthetic-messages-sse";
+const direct_role_entry = "src/bootstrap/role-process.ts";
 const reply = z.object({ state: z.string(), event_ref: z.uuid(), text: z.string().optional(), chart_drawings: z.array(chart_drawing).optional(),
   progress: z.object({ stage: z.string(), tools: z.array(z.unknown()), can_stop: z.boolean().optional(), preview: z.strictObject({
     attempt: z.uuid(), revision: z.int().positive(), text: z.string(),
@@ -215,7 +216,7 @@ async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.
     await core.finished;
     core = await app.start(core_env, entry);
   }
-  return { app, db, key, create, next, requests, restart, agent, start_agent, get core() { return core; } };
+  return { app, db, key, create, next, requests, restart, agent, start_agent, server, get core() { return core; } };
 }
 
 async function wait_for_snapshot(read: () => Promise<Snapshot>, accept: (snapshot: Snapshot) => boolean, interval = 20) {
@@ -715,7 +716,31 @@ test("Agent SIGTERM releases a long Personal lease without replaying the interru
 
 for (const interrupt of [false, true]) {
   test(`Personal HTTP progress binds live text to its receipt and clears previews (interrupt=${interrupt})`, { timeout: 35_000 }, async t => {
-    const { app, next, restart, requests, db } = await setup(t);
+    const started = performance.now();
+    function trace(stage: string) {
+      if (interrupt) t.diagnostic(`${Math.round(performance.now() - started)}ms ${stage}`);
+    }
+    let teardown_complete = false;
+    t.signal.addEventListener("abort", () => {
+      if (!teardown_complete) trace("test aborted before teardown completed");
+    }, { once: true });
+    t.after(() => trace("teardown started"));
+    trace("starting fixture");
+    // Killing the launcher asks Core to shut down via IPC disconnect. Kill the serving process here.
+    const fixture = await setup(t, true, interrupt ? direct_role_entry : undefined);
+    const { app, next, restart, requests, db } = fixture;
+    function watch_process(label: string, proc: typeof fixture.core) {
+      const { child } = proc;
+      child.once("exit", (code, signal) => trace(`${label} PID ${child.pid} exited (${signal ?? code})`));
+      child.once("close", () => trace(`${label} PID ${child.pid} stdio closed`));
+    }
+    if (interrupt) {
+      watch_process("original Core", fixture.core);
+      watch_process("Agent", fixture.agent);
+      fixture.server.once("close", () => trace("provider listener closed"));
+    }
+    t.after(() => { teardown_complete = true; trace("teardown completed"); });
+    trace("fixture ready, submitting receipt");
     const id = randomUUID();
     const base = `/v1/results/${id}?scope=general`;
     const body = { text: "检查服务状态，回复当前情况。" };
@@ -731,14 +756,18 @@ for (const interrupt of [false, true]) {
       assert.equal(snapshot.progress.can_stop, undefined);
       return snapshot;
     }
+    trace("receipt accepted, waiting for tool invocation");
     const tool = await next(0);
     begin(tool);
     tool.end(message_start() + block_start(0, { type: "tool_use", id: "health", name: "get_health_status", input: {} })
       + block_delta(0, { type: "input_json_delta", partial_json: "{}" }) + block_stop(0) + stop("tool_use"));
+    trace("tool response sent, waiting for text invocation");
     const response = await next(1);
     begin(response);
     response.write(start_text() + text_delta(0, "服务状态"));
+    trace("provider wrote partial text, polling for preview");
     const first = await wait_for_snapshot(read, s => s.progress.preview?.text === "服务状态");
+    trace("preview observed, checking receipt access");
     assert.equal(first.progress.tools.length, 1);
     assert.partialDeepStrictEqual(first.progress.tools[0], { label: "检查服务状态", tool_name: "get_health_status", status: "succeeded" });
     for (const { request } of requests) {
@@ -755,11 +784,31 @@ for (const interrupt of [false, true]) {
     assert.equal((await app.api(base.replace("general", `session:${randomUUID()}`) + "&progress=1")).status, 404);
     assert.equal((await (await app.api(base)).json() as Record<string, unknown>).progress, undefined);
     if (interrupt) {
-      await restart();
-      const lost = await wait_for_snapshot(read, s => s.state !== "pending");
+      assert.equal(response.destroyed, false, "Provider stream must be live before SIGKILL");
+      assert.equal(response.writableEnded, false);
+      const disconnected = once(response, "close", { signal: t.signal }).then(() => {
+        trace(`provider stream closed (writableFinished=${response.writableFinished})`);
+        assert.equal(response.writableFinished, false);
+      });
+      const original = fixture.core;
+      trace(`sending SIGKILL to Core PID ${original.child.pid}`);
+      const restarted = restart().then(() => {
+        assert.equal(original.child.signalCode, "SIGKILL");
+        watch_process("restarted Core", fixture.core);
+        trace(`restarted Core PID ${fixture.core.child.pid} ready`);
+      });
+      await Promise.all([restarted, disconnected]);
+      trace("polling for interrupted receipt");
+      const lost = await wait_for_snapshot(async () => {
+        const snapshot = await read();
+        assert.equal(snapshot.progress.preview, undefined);
+        return snapshot;
+      }, s => s.state !== "pending");
       assert.equal(lost.state, "failed");
-      assert.equal(lost.progress.preview, undefined);
       assert.equal(lost.text, undefined);
+      const run = db.prepare(`SELECT r.status,r.error_json->>'$.kind' AS reason,r.claim_generation
+        FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id WHERE e.id=?`).get(accepted.event_ref);
+      trace(`receipt failed without preview ${JSON.stringify(run)}`);
     } else {
       const connection = new AbortController();
       const poll = fetch(`http://127.0.0.1:${app.port}${base}&progress=1`, { headers: { Authorization: `Bearer ${app.token}` }, signal: connection.signal });
@@ -778,9 +827,11 @@ for (const interrupt of [false, true]) {
       await restart("SIGTERM");
       assert.deepEqual(await read(), final);
     }
+    trace("replaying the same idempotency key");
     assert.equal((await (await send()).json() as { event_ref: string }).event_ref, accepted.event_ref);
     assert.equal(requests.length, 2);
     assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+    trace("same receipt returned with two total provider requests");
   });
 }
 
@@ -1727,7 +1778,6 @@ test("a running preview becomes unreadable when Session authorization is removed
   response.end(block_stop(0) + stop());
 });
 
-const direct_role_entry = "src/bootstrap/role-process.ts";
 const long_model_timeout_ms = 180_000;
 
 test("a Core restart during streaming exposes failure without redispatching or repeating a tool", { timeout: 30_000 }, async t => {
