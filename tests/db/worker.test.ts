@@ -140,7 +140,8 @@ test("independent processes converge on one initialized file and enforce connect
     assert.deepEqual(await proc.exit, [0, null]);
   }
   using db = new DatabaseSync(path);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 48);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 49);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM personal_main_conversation").get()?.n, 0);
 });
 
 const pre_config_schema = build_pre_exchange_schema_for_tests(build_pre_telegram_config_schema_for_tests(pre_provider_schema));
@@ -274,7 +275,8 @@ test("upgrades 9a707ce and preserves exchange and Telegram receipts", async () =
   using sql = new DatabaseSync(path);
   const objects = sql.prepare(catalog_query).all();
   assert.equal(fingerprint(objects.filter(({ tbl_name }) => !["model_providers", "model_provider_requests", "provider_test_requests", "market_studies", "study_analyses", "research_skill_versions"].includes(String(tbl_name)))),
-    "e685039f8069803cc8906094fa803c62fb5e11a32dca3fd141fbdfb03642e354"); // Run and driver uniqueness now includes research.
+    "9c281d4fc0fe3501b69ea07a23512503648f9cad65e0ce0be55e6ee102325375"); // Personal main replaces the single General index.
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM personal_main_conversation").get()?.count, 0);
   assert.equal(sql.prepare("SELECT request_id FROM exchange_connection_changes WHERE apply_state='applied'").get()?.request_id, "exchange-receipt");
   assert.equal(sql.prepare("SELECT request_id FROM telegram_config_changes WHERE apply_state='applied'").get()?.request_id, "telegram-receipt");
   assert.equal(sql.prepare("SELECT count(*) AS count FROM model_providers").get()?.count, 0);
