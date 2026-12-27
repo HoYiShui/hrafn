@@ -96,7 +96,7 @@ impl Message {
     }
 
     pub fn reply_document(&self) -> Option<std::rc::Rc<Document>> {
-        if let MessageState::Reply { text } = &self.state {
+        if let MessageState::Reply { text, .. } = &self.state {
             let visible = if self.has_hidden_reply() {
                 "原回复的依据已变化或无法核实，内容已隐藏。你可以重新查询。"
             } else {
@@ -1069,7 +1069,8 @@ mod tests {
         assert_eq!(
             c.messages[0].state,
             MessageState::Reply {
-                text: "断线后查回的完整正式正文".into()
+                text: "断线后查回的完整正式正文".into(),
+                order_view_ref: None,
             }
         );
         assert!(c.messages[0].progress.preview().is_none());
@@ -1185,7 +1186,8 @@ mod tests {
         assert_eq!(
             c.messages[1].state,
             MessageState::Reply {
-                text: "first".into()
+                text: "first".into(),
+                order_view_ref: None,
             }
         );
         c.update_result(
@@ -1198,7 +1200,8 @@ mod tests {
         assert_eq!(
             c.messages[1].state,
             MessageState::Reply {
-                text: "rechecked".into()
+                text: "rechecked".into(),
+                order_view_ref: None,
             }
         );
     }

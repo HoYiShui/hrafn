@@ -717,7 +717,12 @@ impl Desktop {
             .pb(px(16.))
             .gap(px(14.))
             .children(self.watch_before_history(index, n, desktop, p))
-            .child(message)
+            .when(
+                m.text.is_some()
+                    || m.discussion.is_some()
+                    || order_proposals::order_view_ref(m).is_none(),
+                |item| item.child(message),
+            )
             .when_some(m.identity.as_ref(), |item, id| {
                 let result = self
                     .render_result(index, n, m, desktop, p)
@@ -1167,6 +1172,9 @@ impl Render for Desktop {
                 .child(raven(p, 32.))
                 .child(loading_label("session-startup", "正在连接会话…", p))
                 .into_any_element();
+        }
+        if let Some(view) = self.render_order_proposal(cx) {
+            return view;
         }
         if let Some(view) = self.render_plans(cx) {
             return view;

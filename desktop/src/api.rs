@@ -13,6 +13,7 @@ mod dialogue;
 pub(crate) mod fills;
 mod generation_stop;
 pub(crate) mod memory;
+pub(crate) mod order_proposals;
 pub(crate) mod overview;
 pub(crate) mod plans;
 mod progress;

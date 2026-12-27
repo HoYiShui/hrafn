@@ -32,6 +32,7 @@ mod memory;
 mod memory_source;
 mod navigation;
 mod online;
+mod order_proposals;
 mod overview;
 mod plans;
 mod progress;
@@ -123,6 +124,7 @@ pub struct Desktop {
     workspace: Workspace,
     decision_review: Option<decision_review::Review>,
     plans: Option<plans::Panel>,
+    order_proposal: Option<order_proposals::Panel>,
     trade_replay: Option<trade_replay::TradeReplay>,
     fill_reads: chart_fills::FillReads,
     discovery: Option<Client>,
@@ -171,6 +173,7 @@ impl Desktop {
             workspace: Workspace::default(),
             decision_review: None,
             plans: None,
+            order_proposal: None,
             trade_replay: None,
             fill_reads: chart_fills::FillReads::default(),
             discovery: None,
@@ -375,6 +378,7 @@ impl Desktop {
         previous.conversation.reference = Default::default();
         self.decision_review = None;
         self.plans = None;
+        self.order_proposal = None;
         previous.studies = Default::default();
         if previous.remote.is_some() {
             previous.invalidate_history_sources();

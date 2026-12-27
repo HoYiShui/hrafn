@@ -251,6 +251,8 @@ impl Desktop {
                     .then(|| (desktop.downgrade(), message.id())),
             });
         }
-        result.children(self.render_web_sources(index, message, desktop, p))
+        result
+            .children(self.render_order_proposal_entry(index, message, desktop, p))
+            .children(self.render_web_sources(index, message, desktop, p))
     }
 }

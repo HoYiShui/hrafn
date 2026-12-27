@@ -58,7 +58,7 @@ fn has_original_part(part: DialoguePart, text: Option<&str>, state: &MessageStat
     match part {
         DialoguePart::Question => text.is_some_and(|text| !text.is_empty()),
         DialoguePart::Reply => {
-            matches!(state, MessageState::Reply { text } if !text.is_empty())
+            matches!(state, MessageState::Reply { text, .. } if !text.is_empty())
                 && !state.is_hidden_reply()
         }
     }

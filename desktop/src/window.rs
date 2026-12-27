@@ -786,7 +786,11 @@ fn main() {
                     window_replay::prepare_frame(handle, cx, gpu).await;
                 }
                 if let Some(id) = command.strip_prefix("button,") {
-                    handle.update(cx, |_, w, cx| window_replay::click_button(id, w, cx)).unwrap();
+                    handle.update(cx, |_, w, cx| window_replay::click_button(id, 1, w, cx)).unwrap();
+                    continue;
+                }
+                if let Some(id) = command.strip_prefix("repeat-button,") {
+                    handle.update(cx, |_, w, cx| window_replay::click_button(id, 2, w, cx)).unwrap();
                     continue;
                 }
                 if let Some(id) = command.strip_prefix("no-button,") {

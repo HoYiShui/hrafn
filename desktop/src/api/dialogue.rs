@@ -334,6 +334,11 @@ pub enum MessageState {
     Pending,
     Reply {
         text: String,
+        #[serde(
+            default,
+            deserialize_with = "super::order_proposals::read_order_view_ref"
+        )]
+        order_view_ref: Option<Uuid>,
     },
     Failed {
         notice: Option<String>,
@@ -350,7 +355,7 @@ pub enum MessageState {
 impl MessageState {
     pub(crate) fn is_hidden_reply(&self) -> bool {
         // Older Core versions return the redacted body without a reason code.
-        matches!(self, Self::Reply { text } if text == "当前无法查看这条回复。请重新查询。")
+        matches!(self, Self::Reply { text, .. } if text == "当前无法查看这条回复。请重新查询。")
     }
 
     pub fn is_pending(&self) -> bool {
@@ -845,7 +850,8 @@ mod tests {
             assert_eq!(
                 result.state,
                 MessageState::Reply {
-                    text: "已归档的正式正文".into()
+                    text: "已归档的正式正文".into(),
+                    order_view_ref: None,
                 }
             );
             assert_eq!(protocol, expected);
@@ -940,7 +946,8 @@ mod tests {
         assert_eq!(
             result.state,
             MessageState::Reply {
-                text: "先核对成交量。".into()
+                text: "先核对成交量。".into(),
+                order_view_ref: None,
             }
         );
         let discussion: Discussion =
