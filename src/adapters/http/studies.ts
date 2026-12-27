@@ -7,7 +7,7 @@ import type { StudyRunner } from "../../research/runner.js";
 import type { Database } from "../../store/db.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
 
-const path = /^\/v1\/sessions\/([^/]+)\/studies(?:\/([^/]+)(\/analysis)?)?$/;
+const path = /^\/v1\/sessions\/([^/]+)\/studies(?:\/([^/]+)(\/(?:analysis|export))?)?$/;
 const integer = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.int().positive());
 
 export async function route_studies(db: Database, request: ApiRequest, runner: StudyRunner, analyses: AnalysisRunner): Promise<ApiResponse> {
@@ -23,7 +23,18 @@ export async function route_studies(db: Database, request: ApiRequest, runner: S
   const task_ref = z.uuid().safeParse(match?.[2]).data;
   if (!task_ref) reject_http(404, "NOT_FOUND");
   const personal = personal_study_source.safeParse({ personal_ref: search_params.get("personal_ref"), source_ref: search_params.get("source_ref") }).data;
-  if (match?.[3]) {
+  if (match?.[3] === "/export") {
+    if (method !== "GET") reject_http(404, "NOT_FOUND");
+    const revision = integer.safeParse(search_params.get("revision")).data;
+    const run_ref = z.uuid().safeParse(search_params.get("run_ref")).data;
+    if (!revision || search_params.size !== (personal ? 3 : 1) + Number(!!run_ref)) reject_http(400, "INVALID_QUERY");
+    const result = await db.execute("read_study_export", { session_ref, task_ref, revision, personal, run_ref }, signal);
+    if (!result) reject_http(404, "NOT_FOUND");
+    if (result === "incomplete") reject_http(409, "STUDY_EXPORT_INCOMPLETE");
+    const { study, selection, artifact_json, analysis } = result;
+    return { status: 200, body: { session_ref, evidence: { schema_version: 1, study, selection, artifact: JSON.parse(artifact_json) }, analysis } };
+  }
+  if (match?.[3] === "/analysis") {
     if (method === "GET") {
       const revision = integer.safeParse(search_params.get("revision")).data;
       const run_ref = z.uuid().safeParse(search_params.get("run_ref")).data;

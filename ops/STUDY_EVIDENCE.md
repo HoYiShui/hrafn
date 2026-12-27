@@ -43,6 +43,24 @@ python3 -B ops/study_evidence.py verify "$OUT/evidence.json" --sha256 "$EXPECTED
 - 从每个候选的形态末收计算 24 小时和 7 天终点收益。全体候选构成可重叠基准，含入选近邻。分别按未舍入值统计正、平、均值、极值、按 `(n−1)q` 线性插值的分位数和跌平涨 3×3 联合计数。逐项核对整个报告、每个近邻、单段或多行摘要，以及存在时的 `study.highlights`。收益保留 6 位小数，距离和参考特征保留 8 位。
 - 证据摘要取去掉顶层 `sha256` 的 JSON，按键排序、无额外空格、中文不转义，以 UTF-8 计算 SHA-256。内嵌摘要可以发现未同步改写的字段，包括不影响收益的有效高低价。若证据和摘要一起被替换，需要独立保存的摘要才能识别自洽替换。复算验证证据内部一致性，无法证明原始行情来自交易所，无法独立确认服务端会话归属。基准只存统计量，逐窗收益在复算时生成，原报告没有逐窗基准明细可供逐行比对。
 
+## 导出指定版本的原始行情与分析代码
+
+对连接到本机 Core 的终端设置 `API_PORT` 和 `API_AUTH_TOKEN`。研究详情的 URL 提供 `SESSION_REF` 和 `TASK_REF`。从研究卡读出版本号。从该版本的分析记录读出要导出的 `run_ref`，用 `GET /v1/sessions/{session}/studies/{task}/analysis?revision=N` 查看运行和 `previous_run_ref`，再用 `run_ref` 查询历史运行。
+
+```sh
+python3 -B ops/study_files.py export --session "$SESSION_REF" --task "$TASK_REF" \
+  --revision "$REVISION" --run "$RUN_REF" --out "$OUT"
+python3 -B ops/study_files.py verify "$OUT" --sha256 "$SOURCE_SHA256"
+```
+
+省略 `--run` 时只导出原始行情和研究证据。通过 Personal 引用访问时可传 `--personal-ref` 和 `--source-ref`，后者接受引用 UUID 或 `today`。导出使用一次带原会话权限的 `GET /v1/sessions/{session}/studies/{task}/export?revision=N&run_ref=UUID`。版本必填，运行必须属于该版本。如果会话、引用或代码回复已失去访问权限，或运行不属于该版本，接口返回 404。能读到但尚无完整证据的版本或运行返回 409。
+
+- `candles.csv` 按品种和开盘时间排序，保存该版本所有已收盘 K 线的 Unix 毫秒时间和原始 OHLCV 十进制字符串。`evidence.json` 保留分页、每页观察时间、选区及原报告。
+- 指定运行后，`analysis.py` 保留实际执行的 UTF-8 代码，`analysis-input.json` 保留实际输入字节，`analysis-result.json` 保留 Core 记录的运行报告。导出和复验均核对输入与脚本摘要，并复算原研究报告。
+- `source.json` 记录会话、任务、版本、行情来源、行数、区间、所选运行及各文件摘要。`SOURCE_SHA256` 是导出命令打印的清单摘要，可独立保存。清单记录的 `execution_report_sha256` 来自 Linux 执行收据，Core 已对原始封包核验；本地报告文件另有自己的字节摘要。
+
+导出命令只读回已保存的资料，输出目录必须是新路径。`verify` 可离线执行，无需 API 凭据。已经保存的本地文件仍由本机文件权限控制。
+
 ## 自定义 Python 研究
 
 以下两个命令都会运行提供的 Python。默认通过 SSH 调用 `omarchy` 上的 Bubblewrap、seccomp 和系统 Python 3。脚本只收到各品种完整历史窗口的已收盘 OHLCV，按时间从早到晚排列。输入不含会话标识、聊天、令牌或账户。运行环境禁用网络、创建子进程和宿主资料目录访问，限制输出为 1 MiB、地址空间为 512 MiB、执行时间默认为 10 秒。没有隔离工具时停止，不回退到宿主执行。

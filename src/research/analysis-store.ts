@@ -9,6 +9,7 @@ import { define_operation } from "../store/db-operation.js";
 import { can_delegate_study } from "../context/personal.js";
 import { is_session_reply_current } from "../context/conversation.js";
 import { personal_study_source, study_source } from "../contracts/study.js";
+import { get_study_export_artifact_json } from "./export.js";
 import { study_operations } from "./tasks.js";
 
 const target = study_source.omit({ run_ref: true });
@@ -31,7 +32,7 @@ function get_latest(db: DatabaseSync, { task_ref, revision }: Target) {
   return current ? row.parse(current) : null;
 }
 
-const reply_hash = (text: string) => createHash("sha256").update(text).digest("hex");
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
 function get_public_analysis(db: DatabaseSync, current: Analysis | null) {
   if (!current) return null;
@@ -86,11 +87,40 @@ function get_reply(db: DatabaseSync, current: Analysis) {
   if (!result || result.state === "pending") return result ? "pending" as const : null;
   if (result.state === "failed" || result.state === "stopped" || result.state === "no_reply") return result.state;
   if (result.state !== "reply" || result.progress.stage !== "completed" || !is_session_reply_current(db, event_ref)) return null;
-  if (current.reply_sha256 && current.reply_sha256 !== reply_hash(result.text)) return null;
+  if (current.reply_sha256 && current.reply_sha256 !== sha256(result.text)) return null;
   return { event_ref, state: result.state, text: result.text };
 }
 
 export const analysis_operations = {
+  read_study_export: define_operation("read", target.extend({ run_ref: z.uuid().optional(), personal: personal_study_source.optional() }), (db, key) => {
+    const { session_ref, task_ref, revision, run_ref, personal } = key;
+    const source = study_operations.read_market_study.run(db, { session_ref, task_ref, revision, include_artifact: true });
+    if (!source || (personal && !can_delegate_study(db, key, personal))) return;
+    let analysis = null;
+    if (run_ref) {
+      const selected = db.prepare(`${select} WHERE a.task_ref=? AND a.revision=? AND a.run_ref=?`).get(task_ref, revision, run_ref);
+      if (!selected) return;
+      const current = row.parse(selected);
+      // The same reply and revocation checks used for the analysis card also protect its code here.
+      if (current.code) {
+        const reply = get_reply(db, current);
+        if (!reply || typeof reply === "string") return;
+      }
+      if (current.status !== "completed" || !current.code || !current.result_json) return "incomplete" as const;
+      const report = z.object({ source: z.object({ task_ref: z.literal(task_ref), revision: z.literal(revision),
+        evidence_sha256: z.hash("sha256").refine(hash => hash === current.evidence_sha256) }),
+        script_sha256: z.literal(sha256(current.code)), input_sha256: z.hash("sha256"), worker_sha256: z.hash("sha256"),
+        sha256: z.hash("sha256"), python: z.string().min(1), backend: z.enum(["local/bwrap+seccomp", "omarchy/bwrap+seccomp"]),
+        timeout_seconds: z.literal(10), result: z.record(z.string(), z.unknown()) });
+      try { report.parse(JSON.parse(current.result_json)); } catch { return "incomplete" as const; }
+      if (!current.reply_sha256) return "incomplete" as const;
+      analysis = { run_ref, revision, question: current.question, code: current.code, result_json: current.result_json };
+    }
+    const artifact_json = get_study_export_artifact_json(source);
+    if (!artifact_json) return "incomplete" as const;
+    const { study, highlights, selection } = source;
+    return { session_ref, study: { ...study, highlights }, selection, artifact_json, analysis };
+  }),
   read_study_analysis: define_operation("read", target.extend({ personal: personal_study_source.optional(), run_ref: z.uuid().optional() }), (db, key) => {
     const source = get_study(db, key);
     if (!source || (key.personal && !can_delegate_study(db, key, key.personal))) return;
@@ -180,7 +210,7 @@ export const analysis_operations = {
     if (!reply || typeof reply === "string" || reply.text !== update.text) return false;
     if (update.status === "running") {
       return !!db.prepare(`UPDATE study_analyses SET status='running',code=?,reply_sha256=? WHERE run_ref=? AND status='generating'`)
-        .run(update.code, reply_hash(reply.text), run_ref).changes;
+        .run(update.code, sha256(reply.text), run_ref).changes;
     }
     return !!db.prepare(`UPDATE study_analyses SET status='completed',result_json=? WHERE run_ref=? AND status='running'`)
       .run(update.result_json, run_ref).changes;

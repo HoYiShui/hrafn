@@ -869,12 +869,33 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   const path = `/v1/sessions/${session_ref}/studies/${task_ref}/analysis`;
   const post = (body: object) => app.api(path, { method: "POST", body });
   const read = () => app.api(`${path}?revision=2`);
+  const export_path = path.replace(/\/analysis$/, "/export");
+  const export_url = (revision: number, run_ref?: string) => `${export_path}?revision=${revision}${run_ref ? `&run_ref=${run_ref}` : ""}`;
   const start = { revision: 2, run_ref: randomUUID(), action: "start", question: "统计样本数" };
   assert.equal((await post({ ...start, revision: 1 })).status, 409);
   study_operations.change_market_study.run(db, { session_ref, task_ref, change: { action: "retry", expected_revision: 1 } });
   assert.equal(study_operations.next_market_study.run(db, undefined)?.study.revision, 2);
   assert.ok(study_operations.advance_market_study.run(db, { task_ref, revision: 2, status: "completed", completed_pages: 2,
     total_pages: 2, summary: fixture.study.summary, artifact_json: JSON.stringify({ ...fixture.artifact, task_ref }) }));
+  assert.equal((await app.api(export_path)).status, 400);
+  assert.equal((await app.api(`${export_url(2)}&revision=2`)).status, 400);
+  assert.equal((await app.api(`${export_url(2)}&run_ref=invalid`)).status, 400);
+  assert.equal((await app.api(export_url(2), { authorized: false })).status, 401);
+  assert.equal((await app.api(export_url(2).replace(session_ref, randomUUID()))).status, 404);
+  assert.equal((await app.api(export_url(1))).status, 409);
+  const export_response = z.looseObject({ evidence: z.unknown(), analysis: z.unknown() });
+  const original_export = export_response.parse(await (await app.api(export_url(2))).json());
+  assert.partialDeepStrictEqual(original_export, { session_ref, analysis: null, evidence: { study: { task_ref, revision: 2 },
+    artifact: { ...fixture.artifact, task_ref } } });
+  const directory = `${app.db}.study-export`;
+  const command = ["-SB", "study_files.py"];
+  const cwd = new URL("../../ops/", import.meta.url);
+  const exported = execFileSync("/usr/bin/python3", [...command, "export", "--session", session_ref, "--task", task_ref,
+    "--revision", "2", "--out", directory], { cwd, env: { API_PORT: String(app.port), API_AUTH_TOKEN: app.token }, encoding: "utf8" });
+  const manifest_sha = z.hash("sha256").parse(exported.trim().split(" ").at(-1));
+  const verified = execFileSync("/usr/bin/python3", [...command, "verify", directory, "--sha256", manifest_sha],
+    { cwd, env: {}, encoding: "utf8" });
+  assert.ok(verified.includes(manifest_sha));
   assert.equal((await app.api(path)).status, 400);
   assert.equal((await app.api(`${path}?revision=2&revision=2`)).status, 400);
   assert.equal((await app.api(`${path}?revision=2`, { authorized: false })).status, 401);
@@ -893,6 +914,9 @@ test("Study analysis binds Session replies, survives Core interruption and fence
     assert.partialDeepStrictEqual(await (await delegated(source)).json(), { study: { task_ref, revision: 2 }, analysis: null });
   }
   assert.equal((await delegated(randomUUID())).status, 404);
+  const delegated_export = (source: string) => app.api(`${export_url(2)}&personal_ref=${personal_ref}&source_ref=${source}`);
+  assert.deepEqual(await (await delegated_export(source_ref)).json(), original_export);
+  assert.equal((await delegated_export(randomUUID())).status, 404);
   assert.equal((await post({ ...start, personal, revision: 1 })).status, 404);
   assert.equal((await post({ ...start, personal: { ...personal, personal_ref: randomUUID() } })).status, 404);
   assert.equal((await post({ ...start, personal: { ...personal, source_ref: randomUUID() } })).status, 404);
@@ -955,6 +979,10 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   assert.equal((await history("bad")).status, 400);
   assert.equal((await history(start.run_ref, 1)).status, 404);
   assert.equal((await history(randomUUID())).status, 404);
+  assert.equal((await app.api(export_url(1, retry.run_ref))).status, 404);
+  assert.equal((await app.api(export_url(2, randomUUID()))).status, 404);
+  assert.equal((await app.api(export_url(2, retry.run_ref))).status, 409);
+  assert.equal((await app.api(export_url(2, start.run_ref))).status, 409);
   assert.partialDeepStrictEqual(await (await history(start.run_ref)).json(), { analysis: {
     question: start.question, status: "cancelled", previous_run_ref: null } });
   const failed = await (await history(retry.run_ref)).json();
@@ -1022,7 +1050,13 @@ test("Study analysis binds Session replies, survives Core interruption and fence
       script_sha256: digest, input_sha256: digest, worker_sha256: digest, sha256: digest,
     }) }) }).parse(result);
     t.diagnostic(`Verified 21 bars in Bubblewrap with seccomp. ${JSON.stringify(report)}`);
+    const saved_export = export_response.extend({ analysis: z.looseObject({ result_json: z.string() }) })
+      .parse(await (await app.api(export_url(2, final.run_ref))).json());
+    assert.partialDeepStrictEqual(saved_export, { evidence: original_export.evidence,
+      analysis: { run_ref: final.run_ref, revision: 2, code: generated } });
+    assert.partialDeepStrictEqual(result, { analysis: { result: JSON.parse(saved_export.analysis.result_json) } });
     await restart("SIGTERM");
+    assert.deepEqual(await (await app.api(export_url(2, final.run_ref))).json(), saved_export);
     assert.deepEqual(await (await read()).json(), result);
   } else {
     assert.partialDeepStrictEqual(result, { analysis: { status: "failed", result: null } });
@@ -1137,7 +1171,13 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   assert.partialDeepStrictEqual(await (await history(revoke_ref)).json(), { analysis: { status: "cancelled", code: null, result: null } });
   assert.deepEqual(await (await history(final.run_ref)).json(), result);
   assert.equal((await post({ ...start, run_ref: randomUUID() })).status, 409);
+  assert.deepEqual(await (await app.api(export_url(2))).json(), original_export);
+  assert.equal((await app.api(export_url(3, final.run_ref))).status, 404);
+  assert.equal((await app.api(export_url(3))).status, 409);
   db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), session_ref);
+  assert.equal((await app.api(export_url(2))).status, 404);
+  assert.equal((await app.api(export_url(2, final.run_ref))).status, 404);
+  assert.equal((await delegated_export(source_ref)).status, 404);
   assert.equal((await read()).status, 404);
   assert.equal((await post(final)).status, 404);
   assert.equal((await delegated()).status, 404);
