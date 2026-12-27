@@ -87,7 +87,10 @@ export async function replay_decision_chart_for_tests(app: Awaited<ReturnType<ty
       const state = await inspect("wait,250");
       if (predicate(state)) return state;
     }
-    assert.fail("expected decision chart did not paint");
+    const state = await inspect(`shot,timeout-${phase}`);
+    const evidence = { phase, reads, writes, state };
+    await writeFile(join(out, `timeout-${phase}.json`), JSON.stringify(evidence, null, 2));
+    assert.fail(`expected decision chart did not paint during ${phase}, statuses ${reads.map(r => r.status).join(",")}`);
   }
   try {
     await until(state => state.ready && state.personal !== null);
