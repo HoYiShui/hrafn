@@ -4,7 +4,7 @@ import { get } from "node:https";
 import { lookup } from "node:dns/promises";
 import { isIPv4 } from "node:net";
 import { z } from "zod";
-import { type web_fetch_args, type web_search_args, web_result } from "../contracts/research.js";
+import { type publication_claim, type web_fetch_args, type web_search_args, web_result } from "../contracts/research.js";
 
 const feeds = {
   fed: "https://www.federalreserve.gov/feeds/press_monetary.xml",
@@ -86,31 +86,132 @@ function get_plain_text(html: string) {
     .replace(/[\u0000-\u001f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim();
 }
 
-function get_time(value?: string) {
-  const ms = Date.parse(value ?? "");
-  return Number.isFinite(ms) && /(?:GMT|Z|[+-]\d\d:?\d\d)$/i.test(value ?? "") ? ms : null;
+const iso_time = z.iso.datetime({ offset: true });
+const iso_date = z.iso.date();
+const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+function get_time(value?: string | null) {
+  const parsed = iso_time.safeParse(value);
+  if (!parsed.success || !/T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-])/.test(parsed.data)) return null;
+  const ms = Date.parse(parsed.data);
+  return Number.isFinite(ms) && ms >= 0 ? ms : null;
 }
+
+function get_calendar_day(year: string, month: number, day: string) {
+  const date = `${year}-${String(month + 1).padStart(2, "0")}-${day.padStart(2, "0")}`;
+  return iso_date.safeParse(date).success ? date : null;
+}
+
+function get_rss_time(value: string) {
+  const match = /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat), (\d{1,2}) ([A-Za-z]{3}) (\d{4}) (\d{2}:\d{2}:\d{2}) (GMT|[+-]\d{4})$/.exec(value);
+  if (!match) return null;
+  const [, weekday, day, month, year, clock, zone] = match as RegExpExecArray & [string, string, string, string, string, string, string];
+  const on = get_calendar_day(year, months.findIndex(name => name.startsWith(month)), day);
+  if (!on || !new Date(`${on}T00:00:00Z`).toUTCString().startsWith(weekday)) return null;
+  const offset = zone === "GMT" ? "Z" : `${zone.slice(0, 3)}:${zone.slice(3)}`;
+  return get_time(`${on}T${clock}${offset}`);
+}
+
+function get_fed_day(value: string) {
+  const match = /^(\w+) (\d{1,2}), (\d{4})$/.exec(value);
+  return match ? get_calendar_day(match[3]!, months.indexOf(match[1]!), match[2]!) : null;
+}
+
+function read_fed_release(html: string) {
+  const article = html.match(/<div\b[^>]*\bid=["']article["'][^>]*>([\s\S]*?)(?=<div\b[^>]*\bid=["']lastUpdate["']|<footer\b|<\/html>)/i)?.[1];
+  if (!article) throw new Error("Missing release");
+  const on = get_fed_day(get_plain_text(article.match(/<p\b[^>]*\bclass=["']article__time["'][^>]*>([^<]*)/i)?.[1] ?? ""));
+  const release_time = get_plain_text(article.match(/<p\b[^>]*\bclass=["']releaseTime["'][^>]*>([^<]*)/i)?.[1] ?? "");
+  const clock = /^For release at (1[0-2]|[1-9]):([0-5]\d) ([ap])\.m\. (EST|EDT)$/i.exec(release_time);
+  const hour = clock ? Number(clock[1]) % 12 + (clock[3]?.toLowerCase() === "p" ? 12 : 0) : null;
+  const at_ms = on && clock ? get_time(`${on}T${String(hour).padStart(2, "0")}:${clock[2]}:00-${clock[4]?.toUpperCase() === "EST" ? "05" : "04"}:00`) : null;
+  const last_update = get_plain_text(html.match(/<div\b[^>]*\bid=["']lastUpdate["'][^>]*>([\s\S]*?)<\/div>/i)?.[1] ?? "");
+  const updated_on = get_fed_day(last_update.replace(/^Last Update:\s*/i, ""));
+  return { text: get_plain_text(article), updated_on, claim: { field: "fed_release_header", at_ms, on } as const };
+}
+
+type PublicationClaim = z.infer<typeof publication_claim>;
 
 function list_releases(xml: string) {
   if (!xml.includes("</rss>")) throw new Error("Incomplete feed");
-  return Array.from(xml.matchAll(/<item>([\s\S]*?)<\/item>/g), ([body]) => {
+  const rows = new Map<string, { title: string; url: string; publication_claims: PublicationClaim[] }>();
+  for (const [body] of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
     const field = (name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(body)?.[1]?.trim()
       .replace(/^<!\[CDATA\[([\s\S]*)\]\]>$/, "$1") ?? "";
     const url = field("link");
     const title = get_plain_text(field("title"));
     if (!release.test(url) || !title) throw new Error("Unexpected release");
-    return { title, url, published_at_ms: get_time(field("pubDate")), updated_at_ms: null, text: "" };
-  });
+    const claim = { field: "fed_rss_pub_date", at_ms: get_rss_time(field("pubDate")), on: null } as const;
+    const row = rows.get(url);
+    if (!row) rows.set(url, { title, url, publication_claims: [claim] });
+    else if (claim.at_ms !== null && !row.publication_claims.some(previous => previous.at_ms === claim.at_ms)) {
+      // Two distinct feed timestamps are enough to establish a conflict.
+      row.publication_claims = [...row.publication_claims.filter(previous => previous.at_ms !== null), claim].slice(0, 2);
+    }
+  }
+  return [...rows.values()].map(row => ({ ...row, updated_at_ms: null, event_at_ms: null, updates: [] }));
 }
 
 function list_incidents(json: string) {
-  const update = z.object({ created_at: z.string(), body: z.string() });
+  const date = z.string().nullish();
+  const update = z.object({ created_at: date, updated_at: date, body: z.string() });
   const feed = z.object({ incidents: z.array(z.object({ id: z.string().regex(/^[a-z0-9]{12}$/), name: z.string(),
-    created_at: z.string(), updated_at: z.string(), incident_updates: z.array(update) })) });
-  return feed.parse(JSON.parse(json)).incidents.map(row => ({ title: get_plain_text(row.name),
-    url: `https://status.kraken.com/incidents/${row.id}`, published_at_ms: get_time(row.created_at), updated_at_ms: get_time(row.updated_at),
-    text: row.incident_updates.map(entry => `${get_time(entry.created_at) ?? "unknown"} ms: ${get_plain_text(entry.body)}`).join("\n"),
+    started_at: date, created_at: date, updated_at: date, incident_updates: z.array(update) })) });
+  const { incidents } = feed.parse(JSON.parse(json));
+  if (new Set(incidents.map(row => row.id)).size !== incidents.length) throw new Error("Duplicate incident");
+  return incidents.map(row => ({ title: get_plain_text(row.name), url: `https://status.kraken.com/incidents/${row.id}`,
+    publication_claims: [{ field: "kraken_incident_created_at", at_ms: get_time(row.created_at), on: null } as const],
+    updated_at_ms: get_time(row.updated_at), event_at_ms: get_time(row.started_at),
+    updates: row.incident_updates.map(entry => ({ published_at_ms: get_time(entry.created_at),
+      updated_at_ms: get_time(entry.updated_at), text: get_plain_text(entry.body) })),
   }));
+}
+
+type ResearchRow = ReturnType<typeof list_releases>[number] | ReturnType<typeof list_incidents>[number];
+type FedRelease = ReturnType<typeof read_fed_release>;
+
+function get_publication(row: ResearchRow, page?: FedRelease) {
+  const publication_claims = page ? [...row.publication_claims, page.claim] : row.publication_claims;
+  const [feed_time, conflicting_time] = row.publication_claims.flatMap(claim => claim.at_ms === null ? [] : [claim.at_ms]);
+  const page_time = page?.claim.at_ms ?? null;
+  const page_day = page?.claim.on;
+  const page_day_start = page_day ? Date.parse(`${page_day}T00:00:00Z`) : null;
+  // Compare a date-only claim only if the feed timestamp is outside any possible local day.
+  const publication_conflict = conflicting_time !== undefined || (feed_time !== undefined && (page_time !== null
+    ? Math.floor(feed_time / 60_000) !== Math.floor(page_time / 60_000)
+    : page_day_start !== null && (feed_time < page_day_start - 14 * 3_600_000 || feed_time >= page_day_start + 36 * 3_600_000)));
+  // The Fed header states a release schedule. Only the RSS item reports publication.
+  return { publication_claims, publication_conflict, published_at_ms: publication_conflict ? null : feed_time ?? null };
+}
+
+function get_cutoff_timing(ms: number | null, cutoff: number | null) {
+  return cutoff === null ? "no_cutoff" : ms === null ? "unknown" : ms > cutoff ? "after_cutoff" : "by_cutoff";
+}
+
+function describe_item(row: ResearchRow, known_at_ms: number | null, retrieved_at_ms: number, page?: FedRelease) {
+  const { title, url, updated_at_ms, event_at_ms } = row;
+  const { publication_claims, publication_conflict, published_at_ms } = get_publication(row, page);
+  const updated_on = page?.updated_on ?? null;
+  const release_day = page?.claim.on;
+  const update_conflict = (updated_on !== null && !!release_day && updated_on < release_day)
+    || (updated_at_ms !== null && published_at_ms !== null && updated_at_ms < published_at_ms)
+    || row.updates.some(update => (update.updated_at_ms !== null && update.published_at_ms !== null && update.updated_at_ms < update.published_at_ms)
+      || (updated_at_ms !== null && [update.published_at_ms, update.updated_at_ms].some(ms => ms !== null && ms > updated_at_ms)));
+  const publication = get_cutoff_timing(published_at_ms, known_at_ms);
+  const availability = known_at_ms === null ? "no_cutoff" : retrieved_at_ms <= known_at_ms ? "observed_by_cutoff"
+    : publication === "after_cutoff" ? "publication_after_cutoff" : "unverified";
+  return { title, url, published_at_ms, updated_at_ms, publication,
+    latest_update: get_cutoff_timing(update_conflict ? null : updated_at_ms, known_at_ms),
+    freshness: { event_at_ms, updated_on, publication_claims, publication_conflict, update_conflict, availability } };
+}
+
+function get_search_match(row: ResearchRow, terms: string[]) {
+  if (!terms.length) return undefined;
+  const title = row.title.toLowerCase();
+  const updates = row.updates.map(update => update.text).join(" ").toLowerCase();
+  if (terms.every(term => title.includes(term))) return "title";
+  if (terms.every(term => updates.includes(term))) return "current_updates";
+  return terms.every(term => title.includes(term) || updates.includes(term)) ? "title_and_current_updates" : undefined;
 }
 
 type WebRequest = { tool_name: "web_search", args: z.infer<typeof web_search_args> }
@@ -124,38 +225,38 @@ export async function read_public_research(request: WebRequest | PublicMarketReq
   const feed_url = feeds[source];
   const known_at_ms = args.known_at_ms ?? null;
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
-  function observation(truncated: boolean) {
-    const retrieved_at_ms = Date.now();
+  function observation(retrieved_at_ms: number, truncated: boolean) {
     return { research_tool, source, feed_url, known_at_ms, retrieved_at_ms, untrusted: true, truncated,
       observed_after_cutoff: known_at_ms !== null && retrieved_at_ms > known_at_ms };
   }
   try {
     deadline.throwIfAborted();
     const body = await read(feed_url, deadline);
+    let retrieved_at_ms = Date.now();
     const rows = source === "fed" ? list_releases(body) : list_incidents(body);
     if (!rows.length && source === "fed") throw new Error("Missing feed items");
-    function get_timing(ms: number | null) {
-      return known_at_ms === null ? "no_cutoff" : ms === null ? "unknown" : ms > known_at_ms ? "after_cutoff" : "by_cutoff";
-    }
-    function describe_item({ text: _, ...item }: typeof rows[number]) {
-      return { ...item, publication: get_timing(item.published_at_ms), latest_update: get_timing(item.updated_at_ms) };
-    }
     if ("source" in args) {
       const terms = args.query?.trim().toLowerCase().split(/\s+/) ?? [];
-      const hits = rows.filter(row => terms.every(term => `${row.title} ${row.text}`.toLowerCase().includes(term)));
-      return web_result.parse({ ...observation(hits.length > 10), items: hits.slice(0, 10).map(describe_item) });
+      const hits = rows.flatMap(row => {
+        const matched_in = get_search_match(row, terms);
+        return !terms.length || matched_in ? [{ row, matched_in }] : [];
+      });
+      const items = hits.slice(0, 10).map(({ row, matched_in }) => ({ ...describe_item(row, known_at_ms, retrieved_at_ms), matched_in }));
+      return web_result.parse({ ...observation(retrieved_at_ms, hits.length > 10), items });
     }
     const row = rows.find(item => item.url === args.url);
     if (!row) return { research_tool, attempted_at_ms, error: "item_unavailable" };
     // Only a verified feed entry can select a second request. Kraken embeds the updates in its public feed.
-    let text = row.text;
+    let page: FedRelease | undefined;
     if (source === "fed") {
       const html = await read(row.url, deadline);
-      const article = html.match(/<div id="article">([\s\S]*?)<div id="lastUpdate"/i)?.[1];
-      if (!article) throw new Error("Missing release");
-      text = get_plain_text(article);
+      retrieved_at_ms = Date.now();
+      page = read_fed_release(html);
     }
-    return web_result.parse({ ...observation(text.length > 8000), item: describe_item(row), text: text.slice(0, 8000) });
+    const text = page?.text ?? row.updates.map(update =>
+      `published_at_ms=${update.published_at_ms ?? "unknown"} updated_at_ms=${update.updated_at_ms ?? "unknown"}: ${update.text}`).join("\n");
+    return web_result.parse({ ...observation(retrieved_at_ms, text.length > 8000),
+      item: describe_item(row, known_at_ms, retrieved_at_ms, page), text: text.slice(0, 8000) });
   } catch {
     signal.throwIfAborted();
     return { research_tool, attempted_at_ms, error: "source_unavailable" };

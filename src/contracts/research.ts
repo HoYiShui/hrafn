@@ -3,7 +3,7 @@ import { z } from "zod";
 
 const source = z.enum(["fed", "kraken"]);
 const time = z.int().nonnegative();
-const cutoff = time.optional().describe("Decision cutoff in Unix milliseconds. Later observations are hindsight even for older releases.");
+const cutoff = time.optional().describe("Decision cutoff in UTC Unix milliseconds, separate from the event time. Results describe timing relative to this cutoff and do not reconstruct past content.");
 export const web_search_args = z.strictObject({
   source: source.describe("fed for monetary releases or kraken for exchange incidents."),
   query: z.string().min(1).max(160).regex(/\S/).optional().describe("Public English keywords such as FOMC or funding, matched locally. Omit to browse recent items."),
@@ -37,8 +37,25 @@ export function is_research_tool(name: string): name is keyof typeof research_ca
 }
 
 const timing = z.enum(["after_cutoff", "by_cutoff", "unknown", "no_cutoff"]);
+export const publication_claim = z.strictObject({
+  field: z.enum(["fed_rss_pub_date", "fed_release_header", "kraken_incident_created_at"]),
+  at_ms: time.nullable(),
+  on: z.iso.date().nullable(),
+});
+const freshness = z.strictObject({
+  event_at_ms: time.nullable(),
+  updated_on: z.iso.date().nullable(),
+  publication_claims: z.array(publication_claim).max(3),
+  publication_conflict: z.boolean(),
+  update_conflict: z.boolean(),
+  availability: z.enum(["observed_by_cutoff", "publication_after_cutoff", "unverified", "no_cutoff"]),
+});
 const item = z.strictObject({ url: z.url(), title: z.string().min(1).max(512), published_at_ms: time.nullable(),
-  updated_at_ms: time.nullable(), publication: timing, latest_update: timing });
+  updated_at_ms: time.nullable(), publication: timing, latest_update: timing,
+  // Read receipts saved before freshness was recorded.
+  freshness: freshness.optional(),
+  matched_in: z.enum(["title", "current_updates", "title_and_current_updates"]).optional(),
+});
 const observation = z.strictObject({ source, feed_url: z.url(), retrieved_at_ms: time, known_at_ms: time.nullable(),
   observed_after_cutoff: z.boolean(), untrusted: z.literal(true), truncated: z.boolean() });
 export const web_result = z.union([
