@@ -905,11 +905,13 @@ fn render_result(result: &Value, p: &'static Palette) -> Div {
                     .flex_shrink_0()
                     .border_b_1()
                     .border_color(rgb(p.border))
-                    .children(
-                        values
-                            .into_iter()
-                            .map(|v| div().flex_1().min_w(px(120.)).p(px(6.)).child(v)),
-                    )
+                    .children(values.into_iter().zip(&columns).map(|(v, key)| {
+                        div()
+                            .flex_1()
+                            .min_w(px(column_width(key)))
+                            .p(px(6.))
+                            .child(v)
+                    }))
             };
             let table = div()
                 .id("analysis-table")
@@ -930,7 +932,8 @@ fn render_result(result: &Value, p: &'static Palette) -> Div {
                             .enumerate()
                             .map(|(i, key)| {
                                 let cell = if r.is_array() { r.get(i) } else { r.get(key) };
-                                cell.map(display_value).unwrap_or_default()
+                                cell.map(|value| display_cell(key, value))
+                                    .unwrap_or_default()
                             })
                             .collect(),
                     )
@@ -966,6 +969,17 @@ fn column_label(key: &str) -> (u8, &str) {
         "完整样本数_组" => (3, "完整样本（组）"),
         "尾部丢弃根数" => (4, "尾部丢弃（根）"),
         "interval" => (1, "周期"),
+        "sample_bars" => (2, "样本根数"),
+        "complete_groups" => (3, "完整组数"),
+        "unused_tail_bars" => (4, "尾部余量（根）"),
+        "group_size_bars" => (5, "每组根数"),
+        "used_bars" => (6, "已用根数"),
+        "group_horizon_hours" => (7, "每组时长（小时）"),
+        "interval_discontinuities" => (8, "时间缺口数"),
+        "excluded_discontinuous_bars" => (9, "不连续剔除（根）"),
+        "excluded_discontinuous_groups" => (10, "不连续剔除（组）"),
+        "start_open_time_ms_utc" => (11, "首根开盘（UTC）"),
+        "end_close_time_ms_utc" => (12, "末根收盘（UTC）"),
         "sample_count" | "样本数" => (2, "样本数"),
         "up_count" | "上涨次数" => (3, "上涨次数"),
         "mean_return_pct" | "平均收益百分比" => (4, "平均收益（%）"),
@@ -982,6 +996,29 @@ fn column_label(key: &str) -> (u8, &str) {
     }
 }
 
+fn column_width(key: &str) -> f32 {
+    match key {
+        "instrument" | "标的" => 84.,
+        "interval" => 60.,
+        "sample_bars" | "complete_groups" | "group_size_bars" | "used_bars" => 88.,
+        "start_open_time_ms_utc" | "end_close_time_ms_utc" => 220.,
+        "group_horizon_hours" | "excluded_discontinuous_bars" | "excluded_discontinuous_groups" => {
+            158.
+        }
+        _ => 120.,
+    }
+}
+
+fn display_cell(key: &str, value: &Value) -> String {
+    if matches!(key, "start_open_time_ms_utc" | "end_close_time_ms_utc")
+        && let Some(ms) = value.as_i64()
+        && let Ok(time) = jiff::Timestamp::from_millisecond(ms)
+    {
+        return time.strftime("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    }
+    display_value(value)
+}
+
 fn display_value(value: &Value) -> String {
     value
         .as_str()
@@ -991,7 +1028,39 @@ fn display_value(value: &Value) -> String {
 
 #[cfg(test)]
 mod report_tests {
-    use super::{column_label, display_value, result_rows_key};
+    use super::{column_label, column_width, display_cell, display_value, result_rows_key};
+
+    #[test]
+    fn grouped_candles_fit_the_narrow_panel_and_keep_utc_milliseconds() {
+        let mut keys = [
+            "complete_groups",
+            "end_close_time_ms_utc",
+            "instrument",
+            "interval",
+            "sample_bars",
+            "unused_tail_bars",
+        ];
+        keys.sort_by_key(|key| column_label(key).0);
+        assert_eq!(
+            keys.map(|key| column_label(key).1),
+            [
+                "标的",
+                "周期",
+                "样本根数",
+                "完整组数",
+                "尾部余量（根）",
+                "末根收盘（UTC）"
+            ]
+        );
+        assert!(keys[..5].iter().map(|key| column_width(key)).sum::<f32>() <= 460.);
+        let t = serde_json::json!(1_798_372_800_072_i64);
+        assert_eq!(display_cell(keys[5], &t), "2026-12-27 12:00:00.072");
+        assert_eq!(display_cell("duration_ms", &t), "1798372800072");
+        assert_eq!(
+            display_cell(keys[5], &serde_json::json!(i64::MAX)),
+            i64::MAX.to_string()
+        );
+    }
 
     #[test]
     fn study_reports_keep_original_keys_and_normalize_display_labels() {
