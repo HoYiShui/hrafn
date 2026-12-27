@@ -80,6 +80,9 @@ type SessionContextReader = {
   memory_dependencies?: MemoryDependencies | undefined;
   validation: ContextValidation;
   has_memory_revisions?: boolean;
+  record_queries?: ReturnType<typeof prepare_model_record_queries>;
+  find_record?: ReturnType<DatabaseSync["prepare"]>;
+  readable_discussion?: ReturnType<DatabaseSync["prepare"]>;
   memory_views: Map<string, ReadonlySet<string>>;
   reply_statuses: Map<string, boolean>;
   chart_reply_drawings: Map<string, ChartDrawing[] | undefined>;
@@ -242,10 +245,11 @@ function prepare_model_record_queries(db: DatabaseSync, include_memory_predecess
 }
 
 function is_model_record_readable(db: DatabaseSync, session: string, reader: SessionContextReader, record_ref: string, active?: string,
-  batch?: WatchCancellationBatch, { sources, matching_binding } = prepare_model_record_queries(db, has_memory_revisions(db, session, reader)),
-  validation = reader.validation, history_at?: number, memory_successors?: ReadonlySet<string>) {
+  batch?: WatchCancellationBatch, validation = reader.validation, history_at?: number, memory_successors?: ReadonlySet<string>) {
+  const { sources, matching_binding } = reader.record_queries ??= prepare_model_record_queries(db, has_memory_revisions(db, session, reader));
   let grants: string | undefined;
-  for (const row of sources.iterate({ ref: record_ref, active: active ?? null, history_at: history_at ?? null })) {
+  // Finish the statement before descending into another memory on the same reader.
+  for (const row of sources.all({ ref: record_ref, active: active ?? null, history_at: history_at ?? null })) {
     if (row.session_id !== session || row.account_id !== null || row.matching_scope !== 1 || row.readable_origin !== 1
       || row.verified_sources !== 1 || row.known !== 1
       || (typeof row.successor === "string" && !memory_successors?.has(row.successor)
@@ -267,7 +271,7 @@ function project_model_record(db: DatabaseSync, session: string, reader: Session
   if (row.kind === "recap" && typeof row.content_json === "string") {
     if ((validation ?? reader.validation).recall_only) return;
     if (history_at !== undefined && !is_model_record_readable(db, session, reader, z.uuid().parse(row.record_ref),
-      active, batch, undefined, validation, history_at)) return;
+      active, batch, validation, history_at)) return;
     const recap = get_recap_content(db, session, grants ?? get_episode_history_grants(db, session),
       z.uuid().parse(row.record_ref), row.content_json, true);
     return recap ? { ...row, content_json: JSON.stringify(recap) } : undefined;
@@ -279,7 +283,7 @@ function project_model_record(db: DatabaseSync, session: string, reader: Session
     return { ...row, content_json: JSON.stringify(get_episode_evidence_content(db, session,
       grants ?? get_episode_history_grants(db, session), row.record_ref, source.data)) };
   }
-  if (!is_model_record_readable(db, session, reader, row.record_ref, active, batch, undefined, validation, history_at, memory_successors)) return;
+  if (!is_model_record_readable(db, session, reader, row.record_ref, active, batch, validation, history_at, memory_successors)) return;
   if (typeof row.successor_ref === "string" && memory_successors?.has(row.successor_ref)) return { ...row, successor_ref: null };
   return row;
 }
@@ -287,8 +291,9 @@ function project_model_record(db: DatabaseSync, session: string, reader: Session
 function get_session_record(db: DatabaseSync, session: string, reader: SessionContextReader, source: RecordSource,
   active?: string, batch?: WatchCancellationBatch, validation?: ContextValidation, history_at?: number, memory_successors?: ReadonlySet<string>) {
   if (memory_successors?.has(source.record_ref)) return;
-  const row = db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.id=? AND r.revision=?`)
-    .get(session, source.record_ref, source.revision);
+  const find = reader.find_record ??= db.prepare(
+    `SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.id=? AND r.revision=?`);
+  const row = find.get(session, source.record_ref, source.revision);
   return row && project_model_record(db, session, reader, row, undefined, active, batch, validation, history_at, memory_successors);
 }
 
@@ -781,7 +786,7 @@ function create_watch_feedback_reader(db: DatabaseSync, session: string, reader:
   const feedback: WatchFeedbackReader = {
     // Validate provenance at the original sender's input. Only the authorized excerpt reaches the Watch.
     is_memory_readable: ref => is_model_record_readable(db, session, reader, ref.record_ref, ref.input_ref,
-      batch, undefined, validation, undefined, memory_successors),
+      batch, validation, undefined, memory_successors),
     memory_successors,
     is_request_current: (input_ref, call_ref) => is_watch_request_current(db, session, reader, input_ref, call_ref, feedback),
     cancellations: batch ? list_input_watch_cancellations(db, session, batch.input_ref)
@@ -797,7 +802,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
     historical_account_at?: number | undefined; account_purpose?: AccountReadPurpose; watch_reader?: WatchFeedbackReader | undefined } = {}) {
   const reply_statuses = !batch && validation === reader.validation ? reader.reply_statuses : undefined;
   const { memory_views } = reader;
-  const readable_discussion = db.prepare(`SELECT e.source,e.payload_json->>'$.text' text FROM inbox_events a
+  const readable_discussion = reader.readable_discussion ??= db.prepare(`SELECT e.source,e.payload_json->>'$.text' text FROM inbox_events a
     JOIN conversation_scopes c ON c.id=a.scope_id AND c.kind='session' AND c.session_id=?
     JOIN inbox_events e ON ${prior_user_discussion}
     WHERE a.id=? AND e.id=? AND e.semantic_status IN (?,?)`);
@@ -1089,11 +1094,9 @@ export function get_session_basis(db: DatabaseSync, session: string, active: str
     ORDER BY r.rowid DESC`);
   const batch = call?.include_watch_cancellations ? { input_ref: active, model_call_ref: call.model_call_ref } : undefined;
   const reader = create_session_context_reader(db, session);
-  let queries: ReturnType<typeof prepare_model_record_queries> | undefined;
   for (const row of candidates.iterate(session, call?.model_call_ref ?? null)) {
     const ref = z.uuid().parse(row.record_ref);
-    queries ??= prepare_model_record_queries(db, has_memory_revisions(db, session, reader));
-    if (is_model_record_readable(db, session, reader, ref, active, batch, queries)) return { ...version, evidence_ref: ref };
+    if (is_model_record_readable(db, session, reader, ref, active, batch)) return { ...version, evidence_ref: ref };
   }
   return { ...version, evidence_ref: null };
 }
