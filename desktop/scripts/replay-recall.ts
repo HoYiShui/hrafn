@@ -17,16 +17,15 @@ import { z } from "zod";
 import { api_principal } from "../../src/adapters/http/protocol.js";
 import { telegram_config_preview } from "../../src/contracts/telegram-config.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "../../tests/scenarios/core-fixture.js";
-import { start_recall_ranker_for_tests } from "../../tests/scenarios/recall-fixture.js";
+import { entry_exception, entry_query, entry_recap, start_recall_ranker_for_tests } from "../../tests/scenarios/recall-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, topic_id, user_id } from "../../tests/scenarios/telegram-fixture.js";
 
 const desktop = resolve(import.meta.dirname, "..");
 const memory_path = "/v1/personal/memory";
 const recall_path = "/v1/personal/recall";
 const config_path = "/v1/config/telegram";
-const query = "我常提前入场吗？";
+const query = entry_query;
 const original = `这次我比计划早了十分钟入场。复盘问题：${query}\n${"复盘时对照开盘的确认记录。".repeat(40)}\n原话尾段：等收盘再判断。`;
-const exception = "本次按计划准时开仓，没有抢跑";
 const legacy = process.env.HRAFN_REPLAY_LEGACY_CORE;
 const partial = process.env.HRAFN_REPLAY_PARTIAL === "1";
 const external = process.env.TEST_PERSONAL_EMBEDDING_SOCKET;
@@ -36,7 +35,7 @@ type MemoryState = {
   input: string;
   query: string;
   page: null | { retrieval: string | null; coverage: null | { scoring: string; candidate_limit: boolean; more_matches: boolean };
-    records: [string, string[]][]; memories: [string, string[]][] };
+    records: [string, string[]][]; quotes: [string, string, boolean][]; memories: [string, string[]][] };
   source: null | { text: string; session_ref: string };
 };
 type WindowState = { active_scope: string; personal: number | null; ready: boolean; memory: MemoryState | null };
@@ -49,7 +48,7 @@ test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t =
     assert(!legacy && !external, "Use partial replay without a legacy Core or external socket");
     socket = await start_recall_ranker_for_tests(t, (q, text) => {
       if (q === "原话尾段" || (q === query && original.startsWith(text))) return null;
-      return text === exception ? 0.56 : 0.1;
+      return text === entry_exception ? 0.56 : 0.1;
     });
   }
   const admin = randomUUID();
@@ -88,7 +87,8 @@ test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t =
     return { event, session_ref };
   }
   const own = await seed_for_tests("开盘复盘", original, false);
-  const paired = await seed_for_tests("按计划开仓", exception, true);
+  assert.ok(![...query].some(char => entry_recap.includes(char)));
+  const paired = await seed_for_tests("按计划开仓", entry_recap, true);
   const saved = await core.api(memory_path, { method: "POST", body: { action: "create", kind: "inference",
     text: "我可能常在计划时间之前入场。", expires_at_ms: Date.now() + 86400000, source_refs: [own.event], counterexample_refs: [paired.event] } });
   assert.equal(saved.status, 200, await saved.clone().text());
@@ -151,7 +151,7 @@ test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t =
       await until_for_tests("reordered memory", s => s.memory?.page?.memories[4]?.[0] === record_ref && !s.memory.source);
       await inspect_for_tests("shot,01-return", `button,memory-source-${record_ref}-true-${paired.event}`);
       const contrary = await until_for_tests("contrary original", s => !!s.memory?.source);
-      assert.deepEqual(contrary.memory!.source, { text: exception, session_ref: paired.session_ref });
+      assert.deepEqual(contrary.memory!.source, { text: entry_recap, session_ref: paired.session_ref });
       await inspect_for_tests("shot,01-counter", "button,memory-source-back");
       await until_for_tests("return from counterexample", s => !!s.memory?.page && !s.memory.source);
       await inspect_for_tests(`button,memory-edit-${record_ref}`, "button,memory-cancel", "button,memory-close", "button,personal-memory");
@@ -163,7 +163,15 @@ test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t =
     assert.equal(hits.memory!.page!.retrieval, legacy ? null : socket ? "literal_and_sentence_embedding" : "literal");
     const reasons = new Map(hits.memory!.page!.records);
     assert.deepEqual(reasons.get(own.event)?.includes("literal"), !legacy);
-    if (socket && !legacy) assert.deepEqual(reasons.get(paired.event), ["semantic"]);
+    if (socket && !legacy) {
+      assert.deepEqual(reasons.get(paired.event), ["semantic"]);
+      assert.deepEqual(hits.memory!.page!.quotes.filter(([id]) => id === paired.event), [[paired.event, entry_exception, true]]);
+      await inspect_for_tests("shot,02-tail", `button,memory-source-${paired.event}`);
+      const full = await until_for_tests("full counterexample from semantic hit", s => !!s.memory?.source);
+      assert.deepEqual(full.memory!.source, { text: entry_recap, session_ref: paired.session_ref });
+      await inspect_for_tests("button,memory-source-back");
+      await until_for_tests("return from semantic hit", s => !!s.memory?.page && !s.memory.source);
+    }
     await inspect_for_tests("shot,02-hits", `button,memory-source-${own.event}`);
     const detail = await until_for_tests("full source", s => !!s.memory?.source);
     assert.deepEqual(detail.memory!.source, { text: original, session_ref: own.session_ref });
@@ -190,12 +198,12 @@ test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t =
     assert.equal(changed.memory!.page, null);
     assert.equal(changed.memory!.source, null);
     if (!legacy) {
-      await inspect_for_tests("key,cmd-a", `commit,${socket ? query : exception}`, "key,enter");
+      await inspect_for_tests("key,cmd-a", `commit,${socket ? query : entry_exception}`, "key,enter");
       await until_for_tests("counterexample memory", s => !!s.memory?.page?.memories.some(([id, why]) =>
         id === record_ref && why.includes("counterexample")));
       await inspect_for_tests("button,memory-list", "shot,05-counterexample", `button,memory-source-${record_ref}-true-${paired.event}`);
       const counter = await until_for_tests("counterexample source", s => !!s.memory?.source);
-      assert.deepEqual(counter.memory!.source, { text: exception, session_ref: paired.session_ref });
+      assert.deepEqual(counter.memory!.source, { text: entry_recap, session_ref: paired.session_ref });
       await inspect_for_tests("shot,06-before-revoke");
       function configure_for_tests(suffix: string, body: object) {
         return fetch(`http://127.0.0.1:${core.port}${config_path}${suffix}`, { method: "POST", headers: {

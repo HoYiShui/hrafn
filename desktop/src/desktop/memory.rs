@@ -226,6 +226,7 @@ impl Desktop {
                     "retrieval": page.retrieval,
                     "coverage": page.coverage,
                     "records": page.records.iter().map(|r| (r.event_ref, &r.matches)).collect::<Vec<_>>(),
+                    "quotes": page.records.iter().map(|r| (r.event_ref, &r.text, r.partial)).collect::<Vec<_>>(),
                     "memories": page.memories.iter().map(|m| (m.record_ref, &m.matches)).collect::<Vec<_>>(),
                 })),
                 "source": panel.source.as_ref().and_then(|s| s.original.as_ref()).map(|r| json!({
