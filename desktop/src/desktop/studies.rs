@@ -1,4 +1,5 @@
 mod links;
+mod samples;
 
 use super::{
     layout::{button, row},
@@ -18,6 +19,7 @@ pub(super) struct Studies {
     pub selected: Option<Uuid>,
     pub cited: Option<(Uuid, u64)>,
     pub link_notice: Option<&'static str>,
+    replay: Option<samples::Replay>,
     link_read: Option<Uuid>,
     read: Option<Uuid>,
     next: Option<Instant>,
@@ -111,6 +113,13 @@ impl Desktop {
                                     .iter()
                                     .any(|s| s.task_ref == *id && Some(s) == previous)
                             });
+                            if state
+                                .replay
+                                .as_ref()
+                                .is_some_and(|r| !items.iter().any(|item| r.matches(item)))
+                            {
+                                state.replay = None;
+                            }
                             state.items = items;
                         }
                         changed
@@ -554,6 +563,19 @@ impl Desktop {
                 })
         };
         let mut actions = row().flex_wrap().gap(px(5.));
+        if study.status == Status::Completed {
+            let desktop = desktop.clone();
+            actions = actions.child(
+                button(p, format!("study-replay-{id}"), true)
+                    .h(px(27.))
+                    .child("样本回放")
+                    .on_click(move |_, window, cx| {
+                        desktop.update(cx, |app, cx| {
+                            app.start_sample_replay(index, id, revision, window, cx)
+                        });
+                    }),
+            );
+        }
         if study.can_retry() {
             actions = actions.child(control("retry", "重新研究".into()).text_color(rgb(p.accent)));
         }

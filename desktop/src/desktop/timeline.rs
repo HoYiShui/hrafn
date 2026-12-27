@@ -1,5 +1,6 @@
-#[cfg(feature = "progress-replay")]
-use super::replay::{PaintedKind, paint_probe};
+progress_replay!({
+    use super::replay::{PaintedKind, paint_probe};
+});
 use super::{
     layout::{button, raven, row},
     markdown_view::MarkdownText,
@@ -102,9 +103,10 @@ impl Render for Timeline {
                             .bg(rgb(p.subtle))
                             .text_color(rgb(p.muted))
                             .child("连接中断 · 正在重连");
-                        #[cfg(feature = "progress-replay")]
-                        let notice =
-                            notice.child(paint_probe(PaintedKind::Reconnecting, "正在重连"));
+                        progress_replay!({
+                            let notice =
+                                notice.child(paint_probe(PaintedKind::Reconnecting, "正在重连"));
+                        });
                         notice
                     } else {
                         div()
@@ -124,8 +126,9 @@ impl Render for Timeline {
                             .shadow_xs()
                             .child("↓")
                             .child(label);
-                        #[cfg(feature = "progress-replay")]
-                        let follow = follow.child(paint_probe(PaintedKind::Follow, label));
+                        progress_replay!({
+                            let follow = follow.child(paint_probe(PaintedKind::Follow, label));
+                        });
                         follow.on_click(cx.listener(move |timeline, _, _, cx| {
                             scroll.set_follow_mode(FollowMode::Tail);
                             timeline.unseen_updates = false;

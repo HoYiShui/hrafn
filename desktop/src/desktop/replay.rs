@@ -611,11 +611,13 @@ pub(crate) fn run() {
         .iter()
         .find_map(|arg| arg.strip_prefix("--capture="))
         .map(std::path::PathBuf::from);
+    #[cfg(not(feature = "replay-gpu"))]
+    assert!(
+        capture.is_none(),
+        "--capture requires --features replay-gpu"
+    );
+    #[cfg(feature = "replay-gpu")]
     if let Some(output) = &capture {
-        assert!(
-            cfg!(feature = "replay-gpu"),
-            "--capture requires --features replay-gpu"
-        );
         std::fs::create_dir(output).expect("new screenshot directory");
     }
     let legacy = args.iter().any(|arg| arg == "--legacy");

@@ -353,22 +353,21 @@ impl RenderOnce for MarkdownText {
                 .top_0()
                 .left_0(),
             );
-        #[cfg(feature = "progress-replay")]
-        let body = if self.reply {
-            use super::replay::{PaintedKind, paint_probe};
-            body.child(paint_probe(PaintedKind::Reply, self.document.text.clone()))
-                .children(
-                    self.document
-                        .text
-                        .get(selected)
-                        .filter(|s| !s.is_empty())
-                        .map(|text| paint_probe(PaintedKind::Selection, text.to_owned())),
-                )
-        } else {
-            body
-        };
-        #[cfg(not(feature = "progress-replay"))]
-        let _ = self.reply;
+        progress_replay!({
+            let body = if self.reply {
+                use super::replay::{PaintedKind, paint_probe};
+                body.child(paint_probe(PaintedKind::Reply, self.document.text.clone()))
+                    .children(
+                        self.document
+                            .text
+                            .get(selected)
+                            .filter(|s| !s.is_empty())
+                            .map(|text| paint_probe(PaintedKind::Selection, text.to_owned())),
+                    )
+            } else {
+                body
+            };
+        } else { let _ = self.reply; });
         body
     }
 }

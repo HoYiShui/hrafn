@@ -123,11 +123,12 @@ impl RenderOnce for MessageText {
         let selection = state.read(cx);
         let focus = selection.focus.clone();
         let display_text = selection.text.clone();
-        #[cfg(feature = "progress-replay")]
-        let selected_text = display_text
-            .get(selection.range())
-            .unwrap_or_default()
-            .to_owned();
+        progress_replay!({
+            let selected_text = display_text
+                .get(selection.range())
+                .unwrap_or_default()
+                .to_owned();
+        });
         let text = StyledText::new(display_text.clone())
             .with_highlights(highlights(selection, Palette::get(cx)));
         let layout = text.layout().clone();
@@ -218,18 +219,19 @@ impl RenderOnce for MessageText {
                 .top_0()
                 .left_0(),
             );
-        #[cfg(feature = "progress-replay")]
-        let paragraph = if self.bold {
-            use super::replay::{PaintedKind, paint_probe};
-            paragraph
-                .child(paint_probe(PaintedKind::Reply, display_text))
-                .children(
-                    (!selected_text.is_empty())
-                        .then(|| paint_probe(PaintedKind::Selection, selected_text)),
-                )
-        } else {
-            paragraph
-        };
+        progress_replay!({
+            let paragraph = if self.bold {
+                use super::replay::{PaintedKind, paint_probe};
+                paragraph
+                    .child(paint_probe(PaintedKind::Reply, display_text))
+                    .children(
+                        (!selected_text.is_empty())
+                            .then(|| paint_probe(PaintedKind::Selection, selected_text)),
+                    )
+            } else {
+                paragraph
+            };
+        });
         paragraph
     }
 }

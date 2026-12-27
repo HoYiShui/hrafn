@@ -9,10 +9,9 @@ pub(super) const QUESTION_HOVER: &str = "question-actions";
 pub(super) const REPLY_HOVER: &str = "reply-actions";
 
 pub(super) fn copy_text(cx: &mut App, text: String) {
-    #[cfg(feature = "progress-replay")]
-    super::replay::copy_text(cx, text);
-    #[cfg(not(feature = "progress-replay"))]
-    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    progress_replay!({
+        super::replay::copy_text(cx, text);
+    } else { cx.write_to_clipboard(ClipboardItem::new_string(text)); });
 }
 
 #[derive(Default)]
@@ -447,11 +446,12 @@ fn compact_button(
         .aria_label(label)
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .child(label);
-    #[cfg(feature = "progress-replay")]
-    let control = control.child(super::replay::paint_probe(
-        super::replay::PaintedKind::ChatControl,
-        label,
-    ));
+    progress_replay!({
+        let control = control.child(super::replay::paint_probe(
+            super::replay::PaintedKind::ChatControl,
+            label,
+        ));
+    });
     control
 }
 

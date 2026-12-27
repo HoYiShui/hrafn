@@ -106,23 +106,24 @@ struct ResultErrorCode {
 }
 
 impl Client {
-    #[cfg(feature = "progress-replay")]
-    pub(crate) fn local_replay_client(port: u16) -> Self {
-        Self {
-            personal: false,
-            port,
-            agent: ureq::Agent::new_with_config(
-                ureq::Agent::config_builder()
-                    .proxy(None)
-                    .max_redirects(0)
-                    .http_status_as_error(false)
-                    .timeout_global(Some(Duration::from_secs(1)))
-                    .build(),
-            ),
-            base: format!("http://127.0.0.1:{port}"),
-            authorization: HeaderValue::from_static("Bearer synthetic-replay"),
+    progress_replay!({
+        pub(crate) fn local_replay_client(port: u16) -> Self {
+            Self {
+                personal: false,
+                port,
+                agent: ureq::Agent::new_with_config(
+                    ureq::Agent::config_builder()
+                        .proxy(None)
+                        .max_redirects(0)
+                        .http_status_as_error(false)
+                        .timeout_global(Some(Duration::from_secs(1)))
+                        .build(),
+                ),
+                base: format!("http://127.0.0.1:{port}"),
+                authorization: HeaderValue::from_static("Bearer synthetic-replay"),
+            }
         }
-    }
+    });
 
     pub fn get_session_result(
         &self,

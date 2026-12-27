@@ -337,6 +337,7 @@ impl Chart {
         let hollow = self.settings.hollow_up;
         let mono = self.settings.monochrome;
         let volume = self.show_volume;
+        let sample_window = self.sample_window;
         let volume_max = if volume {
             bars.iter().map(|(_, b)| b.volume).fold(0.0, f64::max)
         } else {
@@ -351,6 +352,20 @@ impl Chart {
                 let mut paint = |x, y, w, h, color| {
                     window.paint_quad(fill(place(bounds.origin, Rect { x, y, w, h }), color));
                 };
+                if let Some((start, end)) = sample_window {
+                    let edge = |ms: i64| (a.time.at(ms as f64) - a.spacing() / 2.).clamp(0., right);
+                    let (left, end) = (edge(start), edge(end));
+                    if left < end {
+                        paint(
+                            left,
+                            top,
+                            end - left,
+                            bottom - top,
+                            rgba(p.accent << 8 | 24),
+                        );
+                        paint(end - 1., top, 1., bottom - top, rgba(p.accent << 8 | 160));
+                    }
+                }
                 for (x, b) in &bars {
                     let x = snap(*x);
                     let y = snap(a.price.at(b.open.max(b.close)));

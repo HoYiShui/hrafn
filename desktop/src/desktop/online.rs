@@ -694,6 +694,28 @@ impl Desktop {
     }
 }
 
+fn get_history_pages(
+    client: &Client,
+    session: Uuid,
+    before: Option<i64>,
+    known: Option<i64>,
+) -> Result<Vec<SessionPage>, HistoryError> {
+    let mut pages = vec![client.get_session_messages(session, before)?];
+    // D01 exposes a backward cursor. Cross any gap to the last observed history seq.
+    if before.is_none()
+        && let Some(known) = known
+    {
+        while let Some(cursor) = pages
+            .last()
+            .and_then(|page| page.next_before)
+            .filter(|cursor| *cursor > known)
+        {
+            pages.push(client.get_session_messages(session, Some(cursor))?);
+        }
+    }
+    Ok(pages)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Market, MarketRequest};
@@ -728,26 +750,4 @@ mod tests {
         assert!(market.complete_request(retry, 10));
         assert!(!market.complete_request(retry, 10));
     }
-}
-
-fn get_history_pages(
-    client: &Client,
-    session: Uuid,
-    before: Option<i64>,
-    known: Option<i64>,
-) -> Result<Vec<SessionPage>, HistoryError> {
-    let mut pages = vec![client.get_session_messages(session, before)?];
-    // D01 exposes a backward cursor. Cross any gap to the last observed history seq.
-    if before.is_none()
-        && let Some(known) = known
-    {
-        while let Some(cursor) = pages
-            .last()
-            .and_then(|page| page.next_before)
-            .filter(|cursor| *cursor > known)
-        {
-            pages.push(client.get_session_messages(session, Some(cursor))?);
-        }
-    }
-    Ok(pages)
 }

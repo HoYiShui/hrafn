@@ -4,8 +4,9 @@ use super::{
 };
 use crate::api::ToolStatus;
 
-#[cfg(feature = "progress-replay")]
-use super::replay::{PaintedKind, paint_probe};
+progress_replay!({
+    use super::replay::{PaintedKind, paint_probe};
+});
 
 pub(super) fn tool_activity(
     index: usize,
@@ -82,8 +83,9 @@ pub(super) fn tool_activity(
                 }
             });
         });
-    #[cfg(feature = "progress-replay")]
-    let activity = activity.child(paint_probe(PaintedKind::Tool, summary));
+    progress_replay!({
+        let activity = activity.child(paint_probe(PaintedKind::Tool, summary));
+    });
     let mut group = div()
         .w_full()
         .min_w_0()
@@ -121,8 +123,9 @@ pub(super) fn tool_activity(
                         .line_height(px(18.))
                         .text_color(rgb(p.muted))
                         .child(label.clone());
-                    #[cfg(feature = "progress-replay")]
-                    let detail = detail.child(paint_probe(PaintedKind::Detail, label));
+                    progress_replay!({
+                        let detail = detail.child(paint_probe(PaintedKind::Detail, label));
+                    });
                     detail
                 })),
         );

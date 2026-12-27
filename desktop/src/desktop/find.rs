@@ -516,11 +516,12 @@ fn find_button(
         .aria_label(name)
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .when(!label.is_empty(), |b| b.child(label));
-    #[cfg(feature = "progress-replay")]
-    let control = control.child(super::replay::paint_probe(
-        super::replay::PaintedKind::ChatControl,
-        name,
-    ));
+    progress_replay!({
+        let control = control.child(super::replay::paint_probe(
+            super::replay::PaintedKind::ChatControl,
+            name,
+        ));
+    });
     control
 }
 

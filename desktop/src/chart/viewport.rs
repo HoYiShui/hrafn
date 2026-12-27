@@ -97,6 +97,12 @@ impl Chart {
         let domain = self.view.time.unwrap_or_else(|| {
             let last = self.displayed_last_candle().time.as_millisecond() as f64;
             let visible_bars = (f64::from(width) / 6.5).max(8.);
+            if let Some((start, _)) = self.sample_window {
+                let end = self.as_of_ms as f64;
+                let width = (end - start as f64 + 20. * interval_ms)
+                    .max(visible_bars.min(96.) * interval_ms);
+                return (end - width, end);
+            }
             let count = self.bars.len() + usize::from(self.forming.is_some());
             let right_bars = (visible_bars.min(count as f64) * 0.15).max(0.5);
             let end = if self.replaying {

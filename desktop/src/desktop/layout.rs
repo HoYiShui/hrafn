@@ -805,11 +805,12 @@ impl Desktop {
                         ))
                         .when(!sending && s.ready, |r| {
                             let retry = button(p, request, false);
-                            #[cfg(feature = "progress-replay")]
-                            let retry = retry.relative().child(super::replay::paint_probe(
-                                super::replay::PaintedKind::ChatControl,
-                                "重试原发送",
-                            ));
+                            progress_replay!({
+                                let retry = retry.relative().child(super::replay::paint_probe(
+                                    super::replay::PaintedKind::ChatControl,
+                                    "重试原发送",
+                                ));
+                            });
                             r.child(
                                 retry
                                     .tooltip(Tooltip::text(receipt_status))
@@ -863,11 +864,10 @@ impl Desktop {
         } else {
             ""
         };
-        #[cfg(feature = "progress-replay")]
-        {
+        progress_replay!({
             use super::replay::{PaintedKind, paint_probe};
             composer = composer.child(paint_probe(PaintedKind::Composer, ""));
-        }
+        });
         let limit_error = over_limit.then(|| ATTACHMENT_LIMIT.to_string());
         let error = state
             .and_then(|state| state.saving_error.as_ref())
@@ -1074,6 +1074,9 @@ impl Render for Desktop {
                 .child(raven(p, 32.))
                 .child(loading_label("session-startup", "正在连接会话…", p))
                 .into_any_element();
+        }
+        if let Some(view) = self.render_sample_replay(cx) {
+            return view;
         }
         self.sync_workspace(cx);
         self.update_find(false, cx);

@@ -8,6 +8,10 @@ macro_rules! window_plot_probe {
         $plot
     };
 }
+macro_rules! progress_replay {
+    ({ $($enabled:tt)* } $(else { $($disabled:tt)* })?) => { $($($disabled)*)? };
+}
+
 macro_rules! window_replay_fixture {
     ($($unused:tt)*) => {};
 }

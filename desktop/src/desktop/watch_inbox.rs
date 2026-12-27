@@ -96,83 +96,6 @@ impl WatchPanel {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{FollowUp, Instant, Timestamp, Uuid, WatchPanel, WatchSnapshot};
-    use serde_json::json;
-
-    fn snapshot_for_tests() -> WatchSnapshot {
-        let row = |seq: u64, delivery: &str| -> FollowUp {
-            serde_json::from_value(json!({
-                "input_ref": Uuid::new_v4(), "message_ref": Uuid::from_u128(seq.into()),
-                "seq": seq, "received_at_ms": seq, "queued_at_ms": seq,
-                "semantic_status": "processed", "delivery": delivery,
-                "text": format!("第 {seq} 次跟进"), "event": {"kind":"discussion_timer"}
-            }))
-            .unwrap()
-        };
-        WatchSnapshot {
-            follow_ups: vec![
-                row(13, "response_lost"),
-                row(11, "sent"),
-                row(7, "sent"),
-                row(3, "sent"),
-            ],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn only_published_follow_ups_appear_between_the_original_questions() {
-        let mut panel = WatchPanel::default();
-        panel.apply_read(Ok(snapshot_for_tests()), Timestamp::now());
-        let seq = |lo, hi| {
-            panel
-                .published_between(lo, hi)
-                .map(|i| i.seq)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(seq(None, Some(4)), [3]);
-        assert_eq!(seq(Some(4), Some(9)), [7]);
-        assert_eq!(seq(Some(9), None), [11]);
-        assert_eq!(seq(None, None), [11, 7, 3]);
-    }
-
-    #[test]
-    fn switching_sessions_preserves_badges_without_carrying_bodies_or_overwriting_new_reads() {
-        let mut panel = WatchPanel::default();
-        let now = Instant::now();
-        let first = panel.begin_read(now, true).unwrap();
-        panel.deactivate();
-        let second = panel.begin_read(now, true).unwrap();
-        assert!(!panel.complete_read(first));
-        assert!(panel.begin_read(now, true).is_none());
-        assert!(panel.complete_read(second));
-        panel.record_background_snapshot(snapshot_for_tests());
-        assert_eq!(panel.unread_count(), 3);
-        assert_eq!(panel.latest_activity_ms(), Some(11));
-        assert!(panel.last.is_none());
-        assert!(panel.chart_drawings().next().is_none());
-        panel.activate();
-        panel.apply_read(Ok(snapshot_for_tests()), Timestamp::now());
-        assert!(panel.inbox.mark_read(Some(Uuid::from_u128(11))));
-        assert!(!panel.inbox.mark_read(Some(Uuid::from_u128(11))));
-        assert!(!panel.inbox.mark_read(Some(Uuid::from_u128(13))));
-        panel.deactivate();
-        assert_eq!(panel.unread_count(), 2);
-        assert!(panel.last.is_none());
-        let mut reopened = WatchPanel::default();
-        reopened.restore_read_follow_ups(panel.read_follow_ups());
-        reopened.record_background_snapshot(snapshot_for_tests());
-        assert_eq!(reopened.unread_count(), 2);
-        assert!(reopened.inbox.mark_read(None));
-        assert_eq!(reopened.unread_count(), 0);
-        panel.revoke_access();
-        assert_eq!(panel.unread_count(), 0);
-        assert_eq!(panel.latest_activity_ms(), None);
-    }
-}
-
 impl Desktop {
     pub(super) fn poll_background_watch(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
@@ -422,5 +345,82 @@ impl Desktop {
             }
         }
         Some(card)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FollowUp, Instant, Timestamp, Uuid, WatchPanel, WatchSnapshot};
+    use serde_json::json;
+
+    fn snapshot_for_tests() -> WatchSnapshot {
+        let row = |seq: u64, delivery: &str| -> FollowUp {
+            serde_json::from_value(json!({
+                "input_ref": Uuid::new_v4(), "message_ref": Uuid::from_u128(seq.into()),
+                "seq": seq, "received_at_ms": seq, "queued_at_ms": seq,
+                "semantic_status": "processed", "delivery": delivery,
+                "text": format!("第 {seq} 次跟进"), "event": {"kind":"discussion_timer"}
+            }))
+            .unwrap()
+        };
+        WatchSnapshot {
+            follow_ups: vec![
+                row(13, "response_lost"),
+                row(11, "sent"),
+                row(7, "sent"),
+                row(3, "sent"),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_published_follow_ups_appear_between_the_original_questions() {
+        let mut panel = WatchPanel::default();
+        panel.apply_read(Ok(snapshot_for_tests()), Timestamp::now());
+        let seq = |lo, hi| {
+            panel
+                .published_between(lo, hi)
+                .map(|i| i.seq)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seq(None, Some(4)), [3]);
+        assert_eq!(seq(Some(4), Some(9)), [7]);
+        assert_eq!(seq(Some(9), None), [11]);
+        assert_eq!(seq(None, None), [11, 7, 3]);
+    }
+
+    #[test]
+    fn switching_sessions_preserves_badges_without_carrying_bodies_or_overwriting_new_reads() {
+        let mut panel = WatchPanel::default();
+        let now = Instant::now();
+        let first = panel.begin_read(now, true).unwrap();
+        panel.deactivate();
+        let second = panel.begin_read(now, true).unwrap();
+        assert!(!panel.complete_read(first));
+        assert!(panel.begin_read(now, true).is_none());
+        assert!(panel.complete_read(second));
+        panel.record_background_snapshot(snapshot_for_tests());
+        assert_eq!(panel.unread_count(), 3);
+        assert_eq!(panel.latest_activity_ms(), Some(11));
+        assert!(panel.last.is_none());
+        assert!(panel.chart_drawings().next().is_none());
+        panel.activate();
+        panel.apply_read(Ok(snapshot_for_tests()), Timestamp::now());
+        assert!(panel.inbox.mark_read(Some(Uuid::from_u128(11))));
+        assert!(!panel.inbox.mark_read(Some(Uuid::from_u128(11))));
+        assert!(!panel.inbox.mark_read(Some(Uuid::from_u128(13))));
+        panel.deactivate();
+        assert_eq!(panel.unread_count(), 2);
+        assert!(panel.last.is_none());
+        let mut reopened = WatchPanel::default();
+        reopened.restore_read_follow_ups(panel.read_follow_ups());
+        reopened.record_background_snapshot(snapshot_for_tests());
+        assert_eq!(reopened.unread_count(), 2);
+        assert!(reopened.inbox.mark_read(None));
+        assert_eq!(reopened.unread_count(), 0);
+        panel.revoke_access();
+        assert_eq!(panel.unread_count(), 0);
+        assert_eq!(panel.latest_activity_ms(), None);
     }
 }

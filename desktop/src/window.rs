@@ -13,6 +13,15 @@ macro_rules! window_plot_probe {
     };
 }
 
+#[cfg(feature = "progress-replay")]
+macro_rules! progress_replay {
+    ({ $($enabled:tt)* } $(else { $($disabled:tt)* })?) => { $($enabled)* };
+}
+#[cfg(not(feature = "progress-replay"))]
+macro_rules! progress_replay {
+    ({ $($enabled:tt)* } $(else { $($disabled:tt)* })?) => { $($($disabled)*)? };
+}
+
 macro_rules! window_replay_fixture {
     ($desktop:ident, navigation) => {
         impl $desktop {
@@ -56,10 +65,13 @@ macro_rules! window_replay_fixture {
                 #[cfg(not(feature = "progress-replay"))]
                 let copied: Option<&str> = None;
                 let s = &self.sessions[self.current];
-                let visible = self.trade_replay.as_ref().map(|replay| &replay.chart).or_else(|| s.visible_chart());
+                let visible = self.sample_replay_chart()
+                    .or_else(|| self.trade_replay.as_ref().map(|replay| &replay.chart))
+                    .or_else(|| s.visible_chart());
                 let chart = visible.map(|entity| {
                     let c = entity.read(cx);
                     serde_json::json!({
+                        "sample_window": c.sample_window,
                         "instrument": c.instrument.label(),
                         "interval_ms": c.interval_ms,
                         "indicators": c.indicators,

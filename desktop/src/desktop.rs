@@ -29,8 +29,12 @@ mod navigation;
 mod online;
 mod overview;
 mod progress;
-#[cfg(feature = "progress-replay")]
+// rustfmt cannot discover modules declared inside macros.
+#[cfg(rustfmt)]
 pub(crate) mod replay;
+progress_replay!({
+    pub(crate) mod replay;
+});
 mod result_poll;
 mod selection;
 mod state;
