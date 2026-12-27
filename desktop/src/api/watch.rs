@@ -122,6 +122,7 @@ pub(crate) struct MarketCheck {
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct CloseLeg {
+    pub interval: Option<String>,
     pub instrument: String,
     pub close_time_ms: i64,
     pub close: String,
@@ -141,6 +142,30 @@ pub(crate) struct MarketSample {
     pub close: Option<String>,
     pub price: Option<String>,
     pub reason: Option<String>,
+}
+
+impl MarketSample {
+    pub(crate) fn cross_interval_closes(&self) -> Option<(&CloseLeg, &CloseLeg)> {
+        let [first, second] = self.legs.as_slice() else {
+            return None;
+        };
+        let end = self.source_time_ms?;
+        let instrument = self.instrument.as_deref()?;
+        if self.status != "current" || first.interval == second.interval || instrument.is_empty() {
+            return None;
+        }
+        for leg in [first, second] {
+            let interval = super::Interval::from_label(leg.interval.as_deref()?)?;
+            if leg.instrument != instrument
+                || leg.close.is_empty()
+                || leg.close_time_ms != end
+                || end % interval.ms() != 0
+            {
+                return None;
+            }
+        }
+        Some((first, second))
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]

@@ -1193,6 +1193,7 @@ fn watch_source(watch: &Watch) -> String {
             Some(
                 "candle_close"
                 | "candle_close_all"
+                | "cross_interval_close"
                 | "candle_reclaim"
                 | "price_cross"
                 | "chart_retest"
@@ -1260,6 +1261,19 @@ fn outcome_label(outcome: &str, count: usize) -> String {
 }
 
 fn sample_label(sample: &MarketSample) -> String {
+    if sample.kind.as_deref() == Some("cross_interval_close") {
+        let Some((a, b)) = sample.cross_interval_closes() else {
+            return "跨周期 · 缺少同一时点的收盘数据".into();
+        };
+        return format!(
+            "{} 同一收盘 · {} {}、{} {}",
+            a.instrument,
+            a.interval.as_deref().unwrap_or_default(),
+            a.close,
+            b.interval.as_deref().unwrap_or_default(),
+            b.close
+        );
+    }
     if sample.kind.as_deref() == Some("candle_close_all") {
         let leg = |symbol: &str| sample.legs.iter().find(|v| v.instrument == symbol);
         if sample.status == "current"
@@ -1583,6 +1597,31 @@ mod tests {
         );
         assert!(super::reclaim_summary("普通提醒 · 开 100、收 110").is_none());
         assert!(super::reclaim_summary(&text.replace("49730.0", "未知")).is_none());
+    }
+
+    #[test]
+    fn cross_interval_closes_require_two_distinct_periods_at_one_cutoff() {
+        let mut sample: crate::api::watch::MarketSample = serde_json::from_value(json!({
+            "kind":"cross_interval_close", "status":"current", "instrument":"BTC",
+            "source_time_ms":3600000, "interval":"1h", "close":"101.00",
+            "legs":[{"instrument":"BTC","interval":"1h","close":"101.00","close_time_ms":3600000},
+                    {"instrument":"BTC","interval":"15m","close":"101.00","close_time_ms":3600000}]
+        }))
+        .unwrap();
+        assert_eq!(
+            super::sample_label(&sample),
+            "BTC 同一收盘 · 1h 101.00、15m 101.00"
+        );
+        sample.legs[1].close_time_ms -= 900000;
+        assert!(super::sample_label(&sample).contains("缺少"));
+        sample.legs[1].close_time_ms += 900000;
+        sample.legs[1].interval = Some("1h".into());
+        assert!(super::sample_label(&sample).contains("缺少"));
+        sample.legs[1].interval = Some("15m".into());
+        sample.legs[1].instrument = "ETH".into();
+        assert!(super::sample_label(&sample).contains("缺少"));
+        sample.legs.pop();
+        assert!(super::sample_label(&sample).contains("缺少"));
     }
 
     #[test]
