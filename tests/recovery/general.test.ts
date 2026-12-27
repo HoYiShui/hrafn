@@ -410,7 +410,8 @@ for (const restart of ["core", "agent"]) {
     const instance = z.object({ core_instance: z.uuidv4() }).parse(decision);
     assert.deepEqual(decision, {
       schema_version: 1, kind: "general_access", ...instance, ...work, input_ref: ref, allowed: true, receipts: [saved],
-      personal_memory: { memories: [], records: [], retrieval: "literal", more: false },
+      personal_memory: { memories: [], records: [], retrieval: "literal", more: false,
+        coverage: { scoring: "unavailable", candidate_limit: false, more_matches: false } },
       study_summary: { studies: [], more: [] }, watch_summary: { observations: [], more: false },
     });
     const replay = await app.invoke(first);
