@@ -391,6 +391,10 @@ function get_order_items(db: DatabaseSync, input: Pick<SessionInput, "session_re
 }
 
 export function list_current_order_choices(db: DatabaseSync, input: OrderContext & { simulate: boolean }, view_ref: string) {
+  return list_order_approval_choices(db, input, view_ref).map(choice => choice.ordinal);
+}
+
+export function list_order_approval_choices(db: DatabaseSync, input: OrderContext & { simulate: boolean }, view_ref: string) {
   const view = get_order_items(db, input, view_ref);
   if (!view?.current || view.simulation !== input.simulate || db.prepare(`SELECT 1 FROM inbox_events e
     JOIN conversation_scopes c ON c.id=e.scope_id AND c.session_id=?
@@ -398,7 +402,9 @@ export function list_current_order_choices(db: DatabaseSync, input: OrderContext
   return view.items.flatMap((item, index) => item.approval_decision_id === null
     && (item.status === "proposed" || item.status === "deferred")
     && view.actionable_item_refs?.includes(item.item_ref) !== false && has_testnet_order_warning(view, item)
-    && has_current_order_basis(db, input, item) && !has_superseded_order_observation(db, input, view, item) ? [index + 1] : []);
+    && has_current_order_basis(db, input, item) && !has_superseded_order_observation(db, input, view, item) ? [{
+      ordinal: index + 1, deadline_at_ms: item.basis.testnet ? get_testnet_grant(input.testnet, item.intent.account_ref)?.expires_at_ms : undefined,
+    }] : []);
 }
 
 export function read_http_proposal_view(db: DatabaseSync, args: {

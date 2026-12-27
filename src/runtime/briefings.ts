@@ -7,7 +7,7 @@ const seq = z.int().nonnegative();
 const feedback = z.enum(["useful", "irrelevant"]);
 const keys = z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(100);
 export const settings = z.strictObject({ enabled: z.boolean(), morning: time, evening: time,
-  updates: z.boolean().optional(), system: z.boolean().optional(),
+  updates: z.boolean().optional(), system: z.boolean().optional(), quiet_important: z.boolean().optional(),
   weekly_day: z.int().min(1).max(7), quiet_start: time, quiet_end: time, utc_offset: z.int().min(-720).max(840) });
 export const briefing_change = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("feedback"), id: seq, feedback }),
@@ -42,7 +42,7 @@ function get_source_key(item: TodayItem, event: string | null | undefined) {
 }
 
 function is_important(item: TodayItem) {
-  return ["approval", "execution", "evidence", "discussion_timer"].includes(item.kind) || item.incomplete === true
+  return ["approval", "execution", "evidence", "discussion_timer"].includes(item.kind) || item.important === true || item.incomplete === true
     || item.stage === "interrupted" || item.stage === "invalidated";
 }
 
@@ -93,35 +93,41 @@ export function record_briefing_check(state: State, now: number, events: (string
       if (slot === "evening" && (new Date(midnight).getUTCDay() || 7) === config.weekly_day) due.add("weekly");
     }
   }
-  const pending = updates.filter(key => config.updates !== false && (state.pending?.includes(key) ||
-    (state.checked_at_ms !== null && !state.known.includes(key))));
-  if (pending.length) due.add("update");
-  else due.delete("update");
-  state.pending = quiet ? pending : [];
-  state.known = [...new Set([...updates, ...state.known])].slice(0, 512);
-  state.checked_at_ms = now;
-  state.deferred = quiet ? [...due] : [];
-  if (quiet) return;
+  const pending = new Set(updates.filter(key => config.updates !== false && (state.pending?.includes(key) ||
+    (state.checked_at_ms !== null && !state.known.includes(key)))));
   for (const [key, until] of Object.entries(state.reduced ?? {})) {
     if (until <= now) delete state.reduced![key];
   }
   const rows = view?.items.map((item, i) => ({ item, event: events[i], key: get_source_key(item, events[i]) }));
-  const important = new Set<string>();
-  for (const entry of due) {
+  const important = new Map<string, string>();
+  const ordinary = new Map<string, string>();
+  for (const { item, event, key } of rows ?? []) {
+    if (!event || !pending.has(event)) continue;
+    if (is_important(item)) {
+      if (!quiet || config.quiet_important === true) important.set(event, key);
+    } else if (!item.muted && !state.reduced?.[get_frequency_key(item)]) ordinary.set(event, key);
+    else pending.delete(event);
+  }
+  for (const event of important.keys()) pending.delete(event);
+  if (pending.size) due.add("update");
+  else due.delete("update");
+  state.pending = quiet ? [...pending] : [];
+  state.known = [...new Set([...updates, ...state.known])].slice(0, 512);
+  state.checked_at_ms = now;
+  state.deferred = quiet ? [...due] : [];
+  const important_sources = new Set(important.values());
+  if (!quiet) for (const entry of due) {
     let sources = rows?.map(row => row.key);
     if (entry === "update" && rows) {
-      const ordinary = new Map<string, string>();
-      for (const { item, event, key } of rows) {
-        if (!event || !pending.includes(event)) continue;
-        if (is_important(item)) important.add(key);
-        else if (!item.muted && !state.reduced?.[get_frequency_key(item)]) ordinary.set(event, key);
-      }
       if (!ordinary.size || due.has("catchup")) continue;
       sources = [...ordinary.values()];
+    } else if (entry === "catchup" && important_sources.size) {
+      sources = sources?.filter(key => !important_sources.has(key));
+      if (sources?.length === 0) continue;
     }
     state.notices.push({ id: ++state.latest, kind: entry, created_at_ms: now, sources, partial: view?.more });
   }
-  for (const key of important) {
+  for (const key of important_sources) {
     state.notices.push({ id: ++state.latest, kind: "update", important: true, created_at_ms: now, sources: [key] });
   }
   state.notices = state.notices.slice(-64);
@@ -156,15 +162,19 @@ export function get_briefing_inbox(state: State, view?: View, events: (string | 
         ? "检查时没有可核对的来源，无法判断是否有变化。要查看当前来源吗？"
         : "历史通知 · 原始来源无法复核，请查看下方当前来源。" };
       const count = (kind: string) => matched.filter(row => row.item.kind === kind).length;
+      const expired = matched.filter(({ item }) => item.kind === "approval" && item.stage === "expired").length;
+      const approvals = `待确认 ${count("approval") - expired}${expired ? ` · 确认已到期 ${expired}` : ""}`;
       const lead = {
-        morning: `待确认 ${count("approval")} · 观察 ${count("watch")} · 账户记录 ${count("account")}`,
-        evening: `研究及分析 ${count("study")} · 待确认 ${count("approval")} · 观察 ${count("watch")}`,
+        morning: `${approvals} · 观察 ${count("watch")} · 账户记录 ${count("account")}`,
+        evening: `研究及分析 ${count("study")} · ${approvals} · 观察 ${count("watch")}`,
         weekly: `近七天可复核结束轮次 ${count("review")} · 未统计盈亏`,
         update: `本次新增 ${matched.length} 条可复核进展`,
         catchup: `恢复时可复核 ${matched.length} 条 · 离线期间变化可能遗漏`,
       }[notice.kind];
       const gaps = [];
       if (partial || view?.more || matched.length !== sources?.length) gaps.push("仅部分来源可复核");
+      const todo = matched.filter(({ item }) => item.research_todo).length;
+      if (notice.kind !== "update" && todo) gaps.push(`研究待办 ${todo} 条`);
       if (notice.kind !== "update" && (!count("account") || matched.some(({ item }) => item.kind === "account"
         && item.incomplete))) gaps.push("账户观察缺失或不完整");
       if (notice.kind === "update") gaps.push("仅含本次检查新发现的来源，未核对其他变化");

@@ -9,8 +9,8 @@ import { restore_user_message } from "../adapters/http/protocol.js";
 import { client_principal as principal, create_dialogue_memory_reader } from "./dialogue-evidence.js";
 import { session_listing, session_messages_request, session_navigation_listing, session_navigation_request,
   type SessionListing, type SessionMessage, type SessionMessagesPage } from "../contracts/session-dialogue.js";
-import { list_current_order_choices } from "../trading/order-proposals.js";
-import { has_current_session_approval_basis } from "../trading/session-proposals.js";
+import { list_order_approval_choices } from "../trading/order-proposals.js";
+import { get_session_approval_status } from "../trading/session-proposals.js";
 import { max_api_response_bytes } from "../contracts/session-history.js";
 import { client_result_columns, client_result_input, client_result_joins, project_client_result } from "../runtime/client-scopes.js";
 import { define_operation } from "../store/db-operation.js";
@@ -27,9 +27,10 @@ const message_row = z.object({
 
 const navigation_request = session_navigation_request.extend({ personal });
 
+export type SessionApproval = { view_ref: string; expired: boolean; deadline_at_ms: number | undefined };
+
 export function list_session_navigation(db: DatabaseSync, order_mode: z.infer<typeof navigation_request>,
-  approvals?: Map<string, string[]>) {
-  const now = Date.now();
+  approvals?: Map<string, SessionApproval[]>, now = Date.now()) {
   const access = get_dialogue_access(db, order_mode.personal);
   const sessions = db.prepare(`SELECT s.id session_ref, t.name, s.system_id system_ref, s.default_version_id version_ref,
     MAX(s.created_at, COALESCE((SELECT MAX(MAX(e.received_at, COALESCE(r.finished_at, e.received_at)))
@@ -41,11 +42,14 @@ export function list_session_navigation(db: DatabaseSync, order_mode: z.infer<ty
     (${http_session}) has_business_history,
     (s.status='active' AND t.status<>'archived' AND ${http_session}) active
     ${access.sessions} ORDER BY s.created_at DESC, s.id`).all({ ...access.params, now });
-  const list_waiting_views = db.prepare(`SELECT DISTINCT v.id view_ref, i.kind FROM proposals p
+  const list_waiting_views = db.prepare(`SELECT DISTINCT v.id view_ref, i.kind, EXISTS (
+      SELECT 1 FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.session_id=p.session_id
+      WHERE e.id=v.calculation_basis_json->>'input_ref' AND e.source='http' AND e.principal_json=:principal
+    ) http_origin FROM proposals p
     JOIN proposal_views v ON v.proposal_id=p.id AND v.session_id=p.session_id AND v.sealed_at IS NOT NULL
     JOIN proposal_view_items m ON m.view_id=v.id
     JOIN proposal_items i ON i.id=m.item_id AND i.status='proposed' AND i.approval_decision_id IS NULL
-    WHERE p.session_id=? AND p.status IN ('presented','decided','deferred') AND NOT EXISTS (
+    WHERE p.session_id=:session_ref AND p.status IN ('presented','decided','deferred') AND NOT EXISTS (
       SELECT 1 FROM proposal_views newer WHERE newer.proposal_id=p.id AND newer.revision>v.revision AND newer.sealed_at IS NOT NULL)
     AND json_extract(v.display_json,'$.approve.args.view_ref')=v.id`);
   const home = personal_navigation(db, order_mode.personal);
@@ -53,17 +57,29 @@ export function list_session_navigation(db: DatabaseSync, order_mode: z.infer<ty
     const identity = session_listing.safeParse(row);
     if (!identity.success) return [];
     const { session_ref, name } = identity.data;
-    const waiting = row.active === 1 ? list_waiting_views.all(session_ref).filter(view => {
+    const context = { session_ref, now, version_ref: z.uuid().nullable().parse(row.version_ref) };
+    const readable = new Map<string, SessionApproval>();
+    let awaiting_confirmation = false;
+    for (const view of row.active === 1 ? list_waiting_views.all({ session_ref, principal }) : []) {
       const view_ref = z.uuid().parse(view.view_ref);
-      const context = { session_ref, now, version_ref: z.uuid().nullable().parse(row.version_ref) };
+      let status;
       if (view.kind === "order") {
-        return list_current_order_choices(db, { ...order_mode, ...context, simulate: order_mode.simulate === true }, view_ref).length > 0;
+        const choices = list_order_approval_choices(db, { ...order_mode, ...context, simulate: order_mode.simulate === true }, view_ref);
+        if (!choices.length) continue;
+        const deadlines = choices.flatMap(choice => choice.deadline_at_ms === undefined ? [] : [choice.deadline_at_ms]);
+        status = { expired: false, deadline_at_ms: deadlines.length ? Math.min(...deadlines) : undefined };
+      } else {
+        status = get_session_approval_status(db, { ...context, system_ref: z.uuid().parse(row.system_ref) }, view_ref);
       }
-      return has_current_session_approval_basis(db, { ...context, system_ref: z.uuid().parse(row.system_ref) }, view_ref);
-    }) : [];
-    if (waiting.length) approvals?.set(session_ref, [...new Set(waiting.map(view => String(view.view_ref)))]);
+      if (!status) continue;
+      awaiting_confirmation ||= !status.expired;
+      if (view.http_origin === 1 && (!status.expired || now - status.deadline_at_ms! <= 7 * 86400000)) {
+        readable.set(view_ref, { view_ref, ...status });
+      }
+    }
+    if (readable.size) approvals?.set(session_ref, [...readable.values()]);
     return [session_navigation_listing.parse({ session_ref, name, activity: {
-      latest_activity_ms: row.latest_activity_ms, running: row.running === 1, awaiting_confirmation: waiting.length > 0,
+      latest_activity_ms: row.latest_activity_ms, running: row.running === 1, awaiting_confirmation,
       ...(row.has_business_history !== 1 && { dialogue_only: true }),
     } })];
   }) };

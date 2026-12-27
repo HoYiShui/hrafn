@@ -169,6 +169,15 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
     return body.account_risk;
   };
   const risk = async (id: string) => (await overview()).find(row => row.session_ref === id);
+  const today_risk = async (id: string) => {
+    const before = reads;
+    const reply = await f.api("/v1/personal/today");
+    assert.equal(reply.status, 200);
+    const { items } = z.object({ items: z.array(z.looseObject({ session_ref: z.uuid(), kind: z.string(), detail: z.string() })) })
+      .parse(await reply.json());
+    assert.equal(reads, before);
+    return items.find(item => item.kind === "account" && item.session_ref === id);
+  };
   assert.equal((await f.api(overview_path, { authorized: false })).status, 401);
   for (const query of ["refresh=1", `session_ref=${a}`, "telegram_user_id=42"]) {
     assert.equal((await f.api(`${overview_path}?${query}`)).status, 400);
@@ -209,6 +218,10 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
   assert.equal(stale.status, "stale");
   assert.deepEqual(await risk(b), { session_ref: b, status: "stale", exchange: "hyperliquid", network: "replay",
     observed_at_ms: stale.observed_at_ms, source_time_us: `${time}000` });
+  const today_stale = await today_risk(b);
+  assert.partialDeepStrictEqual(today_stale, { stage: "stale", observed_at_ms: stale.observed_at_ms, source_time_us: `${time}000` });
+  assert.match(today_stale!.detail, /观察已过期 · 持仓未确认.*交易所.*Core 观察/u);
+  assert.doesNotMatch(today_stale!.detail, /SOL|12\.5%|空仓/u);
   const expired = await read_portfolio();
   assert.equal(expired.stale, 1);
   assert.equal(expired.groups[0]?.margin_used, null);
@@ -225,6 +238,9 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
     net: [{ market: "SOL", quantity: "-9001.000000000000000000000000000000000000000000009" }],
     margin_used: "0.000000000000000001", unrealized_pnl: "-0.21",
     distances: [{ session_ref: b, market: "SOL", percent: "12.5" }] }]);
+  const today_current = await today_risk(b);
+  assert.partialDeepStrictEqual(today_current, { stage: "current", observed_at_ms: second.observed_at_ms, source_time_us: `${time}000` });
+  assert.match(today_current!.detail, /SOL 空（强平距离 12\.5%）.*交易所.*Core 观察/u);
   const populated = await f.api("/v1/personal/today");
   assert.equal(populated.status, 200);
   assert.doesNotMatch(await populated.text(), /portfolio|margin_used|distances|9001\.000000000000000000/);
@@ -261,6 +277,7 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
     const denied = await query(a, true);
     assert.equal(denied.account.reason, "no_read_authorization");
     assert.deepEqual((await overview()).map(row => row.session_ref), [b]);
+    assert.equal(await today_risk(a), undefined);
     assert.equal((await read_portfolio()).groups[0]?.net[0]?.quantity, "-9000");
     assert.equal(denied.market.status, "current");
     assert.equal(reads, before);

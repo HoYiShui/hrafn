@@ -62,6 +62,7 @@ export function create_today(path: string, db: Database, mode: SessionRuntime["o
         if (state.revision !== input.revision) reject_http(409, "BRIEFING_CHANGED");
         if (state.settings.enabled && input.settings.enabled) {
           next.settings.updates = input.settings.updates;
+          if (input.settings.quiet_important !== true) next.settings.quiet_important = input.settings.quiet_important;
           record_briefing_check(next, Date.now(), updates, view);
         }
         next.revision++;

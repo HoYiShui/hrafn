@@ -471,6 +471,7 @@ test("Core Today groups actual Watch hits, keeps approvals separate and applies 
   for (const i of group!.source_indices!) {
     assert.equal(released.items[i]?.session_ref, session_ref);
     assert.ok(watches.some(w => w.watch_ref === released.items[i]?.watch_ref));
+    assert.match(released.items[i]!.detail, /研究待办：回看触发样本与原条件.*\d{4}-\d{2}-\d{2}T/u);
   }
   const feedback = { action: "feedback", id: group!.id, feedback: "irrelevant" };
   await post_for_tests(today, feedback);

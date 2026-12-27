@@ -29,7 +29,7 @@ export const timer_target_is_deferred = `(
       AND (target.pinned_version_id IS NULL OR target.pinned_version_id=w.pinned_version_id))))`;
 
 function list_deferred_items_for_timer(db: DatabaseSync, input: DiscussionContext, intent: TimerIntent) {
-  if (!input.version_ref || intent.due_at_ms <= input.now) return [];
+  if (!input.version_ref) return [];
   return db.prepare(`SELECT target.id item_ref,target.approval_decision_id FROM proposals p, ${deferred_proposal_items}
     AND p.id=? AND p.session_id=? AND (target.pinned_version_id IS NULL OR target.pinned_version_id=?)
     AND NOT EXISTS (SELECT 1 FROM watches WHERE session_id=p.session_id AND kind='discussion_timer' AND finished_at IS NULL
@@ -38,11 +38,16 @@ function list_deferred_items_for_timer(db: DatabaseSync, input: DiscussionContex
 }
 
 export function build_discussion_intent(db: DatabaseSync, input: SessionInput, intent: TimerIntent) {
+  if (intent.due_at_ms <= input.now) return null;
   const deferred_items = list_deferred_items_for_timer(db, input, intent);
   return input.version_ref && deferred_items.length ? { ...intent, system_version_ref: input.version_ref, deferred_items } : null;
 }
 
 export function can_schedule_discussion(db: DatabaseSync, input: DiscussionContext, intent: StoredTimerIntent) {
+  return input.now < intent.due_at_ms && has_current_discussion_target(db, input, intent);
+}
+
+export function has_current_discussion_target(db: DatabaseSync, input: DiscussionContext, intent: StoredTimerIntent) {
   if (intent.system_version_ref !== input.version_ref) return false;
   const current = list_deferred_items_for_timer(db, input, intent);
   return intent.deferred_items ? intent.deferred_items.every(item => current.some(candidate =>

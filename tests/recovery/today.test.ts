@@ -111,6 +111,28 @@ test("frequency feedback respects scope, revocation and importance without dupli
   assert.deepEqual(state.notices.slice(5).map(n => [n.kind, n.important]), [["catchup", undefined], ["update", true]]);
 });
 
+test("quiet hours can show important changes once before releasing ordinary changes", () => {
+  const state = create_briefing_state();
+  Object.assign(state.settings, { enabled: true, quiet_important: true });
+  const risk = { kind: "account", stage: "stale", incomplete: true, title: "风险", detail: "旧观察", session_ref: "A" };
+  const watch = { kind: "watch", title: "研究待办", detail: "样本", session_ref: "B" };
+  const pending = { items: [risk, watch, { ...watch, muted: true }], more: false };
+  const events = [update("stale"), update("watch"), update("muted")];
+  record_briefing_check(state, sunday, [], { items: [], more: false });
+  record_briefing_check(state, sunday + minute, events, pending);
+  assert.deepEqual(state.pending, [events[1]]);
+  assert.deepEqual(state.notices.map(n => [n.kind, n.important]), [["update", true]]);
+  const restored = briefing_state.parse(JSON.parse(JSON.stringify(state)));
+  record_briefing_check(restored, sunday + 2 * minute, events, pending);
+  record_briefing_check(restored, sunday + 420 * minute, events, pending);
+  assert.deepEqual(get_briefing_inbox(restored, pending, events).notices.map(n => "source_indices" in n ? n.source_indices : undefined), [[1], [0]]);
+  const after = { items: [risk, watch], more: false };
+  const next = [update("new-risk"), update("new-watch")];
+  record_briefing_check(restored, sunday + (3 * 1440 + 421) * minute, next, after);
+  assert.deepEqual(get_briefing_inbox(restored, after, next).notices.slice(0, 2).map(n => [n.kind, "source_indices" in n ? n.source_indices : undefined]),
+    [["update", [0]], ["catchup", [1]]]);
+});
+
 test("revoked deferred updates and disabled progress reminders do not surface later", () => {
   const state = create_briefing_state();
   state.settings.enabled = true;

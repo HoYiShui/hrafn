@@ -9,20 +9,22 @@ import { define_operation } from "../store/db-operation.js";
 import { get_episode_history_grants } from "./episode-history.js";
 import { execution_notification_query } from "./execution-notifications.js";
 import { list_operator_observations } from "./personal-watch.js";
-import { list_session_navigation, session_dialogue_operations } from "./session-dialogue.js";
+import { list_session_navigation, session_dialogue_operations, type SessionApproval } from "./session-dialogue.js";
 
 export type TodayItem = {
-  incomplete?: boolean; muted?: boolean; reminder_topic?: string; message_ref?: string;
+  incomplete?: boolean; important?: boolean; muted?: boolean; reminder_topic?: string; message_ref?: string;
   kind: string; title: string; detail: string; session_ref: string; task_ref?: string; revision?: number;
+  view_ref?: string; deadline_at_ms?: number; observed_at_ms?: number; source_time_us?: string; research_todo?: string;
   watch_ref?: string; stage?: string; record_ref?: string; touch_ref?: string; close_ref?: string; interruption_ref?: string;
 };
 
 // One private HTTP snapshot. Never load a Telegram binding here, refresh an
 // exchange account, or use the resulting list as approval authority.
 export const get_today = define_operation("read", session_navigation_request, (db, mode) => {
-  const approvals = new Map<string, string[]>();
-  const { sessions } = list_session_navigation(db, mode, approvals);
-  const { account_risk } = session_dialogue_operations.get_personal_overview.run(db, {});
+  const now = Date.now();
+  const approvals = new Map<string, SessionApproval[]>();
+  const { sessions } = list_session_navigation(db, mode, approvals, now);
+  const { account_risk, portfolio } = session_dialogue_operations.get_personal_overview.run(db, {});
   const names = new Map(sessions.map(s => [s.session_ref, s.name]));
   const items: TodayItem[] = [];
   const updates: (string | null)[] = [];
@@ -32,11 +34,17 @@ export const get_today = define_operation("read", session_navigation_request, (d
     updates.push(key ? createHash("sha256").update(key).digest("hex") : null);
   };
   for (const { session_ref, name } of sessions) {
-    for (const ref of approvals.get(session_ref) ?? []) add({ kind: "approval", session_ref, title: `${name} · 待确认`,
-      detail: `提案展示 ${ref.slice(0, 8)} · 回到原会话核对最新提案和适用范围` }, `proposal:${session_ref}:${ref}`);
+    for (const { view_ref, deadline_at_ms, expired } of approvals.get(session_ref) ?? []) {
+      const stage = expired ? "expired" : deadline_at_ms !== undefined && deadline_at_ms - now <= 30 * 60000 ? "due" : "pending";
+      const label = { expired: "确认已到期", due: "确认即将到期", pending: "待确认" }[stage];
+      const deadline = deadline_at_ms === undefined ? "" : ` · 截止 ${new Date(deadline_at_ms).toISOString()}`;
+      add({ kind: "approval", session_ref, view_ref, stage, title: `${name} · ${label}`,
+        ...(deadline_at_ms !== undefined && { deadline_at_ms }),
+        detail: `提案展示 ${view_ref.slice(0, 8)}${deadline} · ${expired ? "回原会话核对并重新展示" : "回原会话核对适用范围"}` },
+      `proposal:${session_ref}:${view_ref}:${stage}:${deadline_at_ms ?? "open"}`);
+    }
   }
   // Use the same immutable, currently authorized HTTP receipts as Desktop history.
-  const now = Date.now();
   const follow_ups = db.prepare(`SELECT c.session_id, e.payload_json, m.id message_ref, m.created_at,
       ${effective_ordinary_reminders} enabled
     FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
@@ -77,12 +85,25 @@ export const get_today = define_operation("read", session_navigation_request, (d
     const { session_ref } = risk;
     const grant = authority.get(session_ref);
     if (!grant) continue;
-    const current = risk.status === "current";
-    const detail = current ? `已有记录 · ${risk.positions.kind === "partial" ? "部分可见 · " : ""}${risk.positions.value.length} 条持仓 · ${new Date(risk.observed_at_ms).toISOString()}`
-      : risk.status === "stale" ? "观察已过期 · 持仓未确认" : "尚无有效持仓观察";
-    add({ kind: "account", session_ref, title: `${names.get(session_ref)} · 账户`, detail,
-      incomplete: !current || risk.positions.kind === "partial" },
-    `account:${grant.id}:${grant.revision}:${current ? risk.positions.kind : risk.status}`);
+    const positions = risk.status === "current" ? risk.positions.value : [];
+    const distances = new Map(portfolio?.groups.flatMap(group => group.distances)
+      .filter(row => row.session_ref === session_ref).map(row => [row.market, row.percent]));
+    const exposure = positions.slice(0, 5).map(({ market, side }) => {
+      const distance = distances.get(market);
+      return `${market} ${side === "long" ? "多" : "空"}（${distance === undefined ? "强平距离未知" : `强平距离 ${distance}%`}）`;
+    });
+    const partial = risk.status === "current" && risk.positions.kind === "partial";
+    const detail = risk.status === "stale" ? "观察已过期 · 持仓未确认"
+      : risk.status === "unknown" ? "尚无有效持仓观察"
+      : positions.length === 0 ? "该快照观察到空仓"
+      : `${partial ? "仅部分可见 · " : ""}${positions.length} 条持仓 · ${exposure.join("、")}${positions.length > exposure.length ? "…" : ""}`;
+    const observation = risk.status === "unknown" ? {} : { observed_at_ms: risk.observed_at_ms, source_time_us: risk.source_time_us };
+    const timestamps = risk.status === "unknown" ? "" :
+      ` · ${risk.exchange}/${risk.network} · 交易所 ${new Date(Number(BigInt(risk.source_time_us) / 1000n)).toISOString().slice(0, -1)}${risk.source_time_us.slice(-3)}Z · Core 观察 ${new Date(risk.observed_at_ms).toISOString()}`;
+    add({ kind: "account", session_ref, stage: risk.status, title: `${names.get(session_ref)} · 持仓风险`,
+      detail: detail + timestamps, ...observation, important: positions.length > 0,
+      incomplete: risk.status !== "current" || partial },
+    JSON.stringify(["account", grant.id, grant.revision, risk.status, partial, positions.map(p => `${p.market}:${p.side}`).sort()]));
   }
   const watch = list_operator_observations(db);
   const source = db.prepare(`SELECT w.session_id, ${effective_ordinary_reminders} enabled, w.registration_json->>'paused' paused
@@ -104,22 +125,32 @@ export const get_today = define_operation("read", session_navigation_request, (d
     const evidence = !check ? line || "暂无采样" : check.kind === "unknown" ? "采样缺失"
       : `${hit ? "最近采样已触发" : check.kind === "close" ? "收盘价" : "最近采样"} · ${check.price}`;
     const gap = row.stage === "interrupted" || row.stage === "invalidated" || (row.status === "interrupted" && origin?.paused !== 1);
+    const next = gap ? "研究待办：复核原条件与中断或失效证据"
+      : hit ? "研究待办：回看触发样本与原条件"
+      : row.stage === "confirmed" || row.stage === "touched" ? "研究待办：回看已记录证据和待验证条件" : undefined;
     add({ kind: "watch", session_ref, watch_ref: row.watch_ref, muted: origin?.enabled !== 1,
       reminder_topic: `${row.trigger.kind}:${row.trigger.instrument}`,
-      ...(gap && { incomplete: true }), ...(row.stage && { stage: row.stage }),
+      ...(gap && { incomplete: true }), ...(row.stage && { stage: row.stage }), ...(next && { research_todo: next }),
       ...(row.record_ref && { record_ref: row.record_ref }), ...(row.touch_ref && { touch_ref: row.touch_ref }),
       ...(row.close_ref && { close_ref: row.close_ref }), ...(row.interruption_ref && { interruption_ref: row.interruption_ref }),
       title: `${row.trigger.instrument}${line && check ? ` ${line}` : ""} · ${state}`,
-      detail: `${row.session} · ${evidence}${check ? ` · ${new Date(check.as_of_ms).toISOString()}` : ""}${check?.skipped_slots ? ` · 缺 ${check.skipped_slots} 次` : ""}` },
+      detail: [next, row.session, evidence, check && new Date(check.as_of_ms).toISOString(),
+        check?.skipped_slots && `缺 ${check.skipped_slots} 次`].filter(Boolean).join(" · ") },
     gap ? `gap:${row.watch_ref}:${row.revision}:${row.interruption_ref ?? row.record_ref ?? row.status}`
-      : hit ? `watch:${row.watch_ref}:${row.revision}:${check.as_of_ms}` : undefined);
+      : hit ? `watch:${row.watch_ref}:${row.revision}:${check.as_of_ms}`
+      : next && (row.close_ref || row.touch_ref) ? `watch-review:${row.watch_ref}:${row.revision}:${row.stage}:${row.close_ref ?? row.touch_ref}` : undefined);
   }
   const research = list_personal_studies(db);
   const status = { completed: "研究完成", failed: "研究失败", running: "研究中", queued: "排队中", cancelled: "已取消" };
   for (const s of research.studies) {
     const { session_ref, task_ref, revision } = s;
-    add({ kind: "study", session_ref, task_ref, revision, incomplete: s.status === "failed", title: `${s.instruments.join(" / ")} · ${s.interval} · ${status[s.status]}`,
-      detail: `${names.get(session_ref)} · 第 ${revision} 版 · ${s.completed_pages}/${s.total_pages} 页` },
+    const next = s.status === "failed" ? "研究待办：查看失败原因并决定是否重试"
+      : s.status === "completed" ? "研究待办：核对结果与样本覆盖" : undefined;
+    add({ kind: "study", session_ref, task_ref, revision, stage: s.status, incomplete: s.status === "failed",
+      ...(next && { research_todo: next }),
+      title: `${s.instruments.join(" / ")} · ${s.interval} · ${status[s.status]}`,
+      detail: [next, names.get(session_ref), `第 ${revision} 版 · ${s.completed_pages}/${s.total_pages} 页`,
+        `图表截至 ${new Date(s.as_of_ms).toISOString()}`].filter(Boolean).join(" · ") },
     s.status === "completed" || s.status === "failed" ? `study:${task_ref}:${revision}:${s.status}` : undefined);
     if (s.status !== "completed") continue;
     const job = analysis_operations.read_study_analysis.run(db, { task_ref, revision, session_ref })?.analysis;

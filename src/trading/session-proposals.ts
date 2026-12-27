@@ -4,7 +4,8 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { binding_account, demo_account, refuse_session_command, session_confirmation, system_content,
   type SessionConfirmation, type SessionDraft, type SessionInput, type SessionResult } from "../contracts/session.js";
-import { build_discussion_intent, can_schedule_discussion, discussion_time, schedule_discussion, stored_timer_intent } from "../watch/timer.js";
+import { build_discussion_intent, can_schedule_discussion, discussion_time, has_current_discussion_target,
+  schedule_discussion, stored_timer_intent } from "../watch/timer.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { get_preferences } from "../store/preferences.js";
 import { get_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
@@ -234,13 +235,23 @@ function get_session_confirmation_items(view: NonNullable<ReturnType<typeof get_
   return items;
 }
 
-export function has_current_session_approval_basis(db: DatabaseSync, input: ApprovalContext, view_ref: string): boolean {
+export function get_session_approval_status(db: DatabaseSync, input: ApprovalContext, view_ref: string) {
   const view = get_proposal_view(db, input.session_ref, view_ref);
-  if (!view?.current || input.now >= view.calculation_basis.expires_at) return false;
+  if (!view?.current) return;
   const command = session_confirmation.safeParse(view.display.approve);
-  if (!command.success || command.data.args.view_ref !== view_ref || command.data.args.decision !== "approve") return false;
+  if (!command.success || command.data.args.view_ref !== view_ref || command.data.args.decision !== "approve") return;
   const items = get_session_confirmation_items(view, command.data);
-  return !!items && items.every(is_undecided) && !("state" in get_session_approval(db, input, items, command.data));
+  if (!items?.length || !items.every(is_undecided)) return;
+  const card_deadline = z.int().positive().safeParse(view.calculation_basis.expires_at).data;
+  if (command.data.kind === "record_timer_confirmation") {
+    const intent = stored_timer_intent.parse(JSON.parse(items[0]!.intent_json));
+    if (!has_current_discussion_target(db, input, intent)) return;
+    const deadline_at_ms = Math.min(card_deadline ?? intent.due_at_ms, intent.due_at_ms);
+    return { expired: input.now >= deadline_at_ms, deadline_at_ms };
+  }
+  if (card_deadline !== undefined && input.now >= card_deadline) return;
+  if ("state" in get_session_approval(db, input, items, command.data)) return;
+  return { expired: false, deadline_at_ms: card_deadline };
 }
 
 export function record_session_confirmation(db: DatabaseSync, input: SessionInput, command: SessionConfirmation): SessionResult {

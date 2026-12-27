@@ -462,6 +462,45 @@ async function defer_for_tests(post: Awaited<ReturnType<typeof setup_for_tests>>
   return z.uuid().parse(deferred.proposal_ref);
 }
 
+test("Core Today keeps a real approval cutoff through quiet hours and restart", async t => {
+  const { db, core, post, api, start, session_ref } = await setup_for_tests(t);
+  const today = "/v1/personal/today";
+  const shape = z.object({ revision: z.int(), checked_at_ms: z.int().nullable(), items: z.array(z.object({
+    kind: z.string(), session_ref: z.uuid(), view_ref: z.uuid(), stage: z.string(), deadline_at_ms: z.int(), detail: z.string(),
+  })), notices: z.array(z.looseObject({ id: z.int(), important: z.boolean(), summary: z.string(), source_index: z.int().optional() })) });
+  const get = async () => shape.parse(await (await api(today)).json());
+  const now = new Date();
+  const clock = (offset: number) => new Date(now.getTime() + offset * 60000).toISOString().slice(11, 16);
+  const settings = { enabled: true, updates: true, quiet_important: true, system: false,
+    morning: clock(90), evening: clock(120), weekly_day: 7, quiet_start: clock(-2), quiet_end: clock(5), utc_offset: 0 };
+  const check = (revision: number) => post({ action: "configure", settings, revision }, randomUUID(), 200, today).then(shape.parse);
+  await check(0);
+  const proposal_ref = await defer_for_tests(post);
+  const due_at_ms = Date.now() + 1800;
+  const display = await post({ kind: "discussion_timer", proposal_ref, due_at_ms, time_zone: "Asia/Shanghai", purpose: "复议" });
+  const command = z.object({ kind: z.literal("record_timer_confirmation"), args: z.looseObject({ view_ref: z.uuid() }) }).parse(display.approve);
+  const pending = await check(1);
+  assert.partialDeepStrictEqual(pending.items, [{ kind: "approval", session_ref, view_ref: command.args.view_ref,
+    stage: "due", deadline_at_ms: due_at_ms }]);
+  assert.match(pending.items[0]!.detail, /截止 .*Z/u);
+  assert.partialDeepStrictEqual(pending.notices, [{ id: 1, important: true, source_index: 0 }]);
+  core.child.kill("SIGTERM");
+  assert.equal((await core.finished).status, 0);
+  await wait_for_for_tests(() => Date.now() >= due_at_ms);
+  await start();
+  const expired = await check(2);
+  assert.partialDeepStrictEqual(expired.items, [{ view_ref: command.args.view_ref, stage: "expired", deadline_at_ms: due_at_ms }]);
+  assert.partialDeepStrictEqual(expired.notices, [{ id: 2, important: true, source_index: 0 }, { id: 1, important: true }]);
+  assert.match(expired.notices[0]!.summary, /确认已到期/u);
+  assert.match(expired.notices[1]!.summary, /无法复核/u);
+  assert.equal(expired.notices[1]!.source_index, undefined);
+  assert.equal((await post(command)).state, "refused");
+  assert.deepEqual((await check(3)).notices, (await get()).notices);
+  assert.equal((await get()).notices.length, 2);
+  assert.equal(db.prepare("SELECT count(*) n FROM watches").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
 test("timer needs its own displayed approval, never replaces the deferred decision", async t => {
   const { db, post, watch } = await setup_for_tests(t);
   const proposal_ref = await defer_for_tests(post);
