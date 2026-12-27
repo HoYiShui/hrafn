@@ -245,6 +245,7 @@ impl Desktop {
         let session = &mut self.sessions[self.current];
         let previous = session.history_chart.take().map(Box::new);
         session.history_chart = Some(HistoryChart {
+            watch_source: None,
             source: None,
             source_chart: None,
             telegram: false,

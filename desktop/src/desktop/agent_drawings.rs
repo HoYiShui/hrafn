@@ -176,7 +176,7 @@ impl Desktop {
             && let Some(key) = snapshot.watch_source
             && s.get_agent_drawing(key).is_none_or(|draw| {
                 draw.snapshot.as_of_ms != snapshot.as_of_ms
-                    || draw.snapshot.annotation != snapshot.mark
+                    || Some(draw.snapshot.annotation) != snapshot.mark
             })
         {
             s.history_chart = None;
