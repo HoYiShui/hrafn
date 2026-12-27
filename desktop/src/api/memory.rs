@@ -75,6 +75,23 @@ pub(crate) struct Memory {
     pub matches: Vec<Match>,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[cfg_attr(feature = "progress-replay", derive(Serialize))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Scoring {
+    Complete,
+    Partial,
+    Unavailable,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(feature = "progress-replay", derive(Serialize))]
+pub(crate) struct Coverage {
+    pub scoring: Scoring,
+    pub candidate_limit: bool,
+    pub more_matches: bool,
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Page {
     schema_version: u32,
@@ -82,6 +99,64 @@ pub(crate) struct Page {
     pub memories: Vec<Memory>,
     pub records: Vec<Record>,
     pub more: bool,
+    pub coverage: Option<Coverage>,
+}
+
+impl Page {
+    pub(crate) fn retrieval_summary(&self) -> String {
+        let mut labels = vec![match (self.retrieval, self.coverage.as_ref()) {
+            (None, _) => "旧版 Core · 记忆搜索",
+            (Some(Retrieval::Literal), _) => "仅字面检索 · 无可用语义评分",
+            (_, Some(c)) => match c.scoring {
+                Scoring::Partial => "字面与语义检索 · 部分候选未评分，可能漏检",
+                Scoring::Complete => "字面与语义检索 · 本批候选均已评分",
+                Scoring::Unavailable => "无可用语义评分",
+            },
+            (_, None) => "字面与语义检索 · 旧版 Core 未报告评分覆盖",
+        }];
+        if let Some(c) = &self.coverage {
+            if c.candidate_limit {
+                labels.push("语义候选已截断");
+            }
+            if c.more_matches {
+                labels.push("还有匹配内容，请缩小范围");
+            }
+        } else if self.more {
+            labels.push("结果不完整");
+        }
+        labels.join(" · ")
+    }
+}
+
+#[test]
+fn recall_summary_distinguishes_legacy_pages_and_missing_scores() {
+    let mut value = serde_json::json!({
+        "schema_version": 1, "records": [], "memories": [], "more": true,
+    });
+    let summary = |page| {
+        serde_json::from_value::<Page>(page)
+            .unwrap()
+            .retrieval_summary()
+    };
+    assert_eq!(summary(value.clone()), "旧版 Core · 记忆搜索 · 结果不完整");
+    value["retrieval"] = "literal_and_sentence_embedding".into();
+    assert_eq!(
+        summary(value.clone()),
+        "字面与语义检索 · 旧版 Core 未报告评分覆盖 · 结果不完整"
+    );
+    value["coverage"] = serde_json::json!({
+        "scoring": "partial", "candidate_limit": false, "more_matches": false,
+    });
+    assert_eq!(
+        summary(value.clone()),
+        "字面与语义检索 · 部分候选未评分，可能漏检"
+    );
+    value["coverage"]["candidate_limit"] = true.into();
+    value["coverage"]["more_matches"] = true.into();
+    assert_eq!(
+        summary(value),
+        "字面与语义检索 · 部分候选未评分，可能漏检 · 语义候选已截断 · 还有匹配内容，请缩小范围"
+    );
 }
 
 #[derive(Serialize)]
@@ -168,6 +243,7 @@ impl Client {
         }
         if path == PATH {
             page.retrieval = None;
+            page.coverage = None;
         }
         Ok(page)
     }

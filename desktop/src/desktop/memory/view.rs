@@ -288,11 +288,7 @@ impl Desktop {
             };
         };
         if !m.query.is_empty() {
-            let retrieval = match page.retrieval {
-                Some(Retrieval::LiteralAndSentenceEmbedding) => "字面与语义检索",
-                Some(Retrieval::Literal) => "字面检索 · 语义服务暂不可用",
-                None => "旧版 Core · 记忆搜索",
-            };
+            let retrieval = page.retrieval_summary();
             body = body.child(
                 div()
                     .text_size(px(12.))
@@ -448,7 +444,7 @@ impl Desktop {
                 list = list.child(card);
             }
         }
-        if page.more {
+        if m.query.is_empty() && page.more {
             list = list.child("还有匹配内容，请缩小搜索范围。");
         }
         body.child(list)

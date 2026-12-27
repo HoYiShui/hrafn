@@ -1,5 +1,6 @@
 // From the repository root, after building the window example with replay-gpu,progress-replay:
 // mise exec -- node --import tsx --test desktop/scripts/replay-recall.ts
+// Set HRAFN_REPLAY_PARTIAL=1 for deterministic partial, complete, unavailable and paged searches.
 // Optional: TEST_PERSONAL_EMBEDDING_SOCKET for real semantic search,
 // HRAFN_REPLAY_LEGACY_CORE for an older checkout, and HRAFN_REPLAY_COMPUTER_USE=1 to inspect the window.
 import assert from "node:assert/strict";
@@ -12,8 +13,11 @@ import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { z } from "zod";
 import { api_principal } from "../../src/adapters/http/protocol.js";
+import { telegram_config_preview } from "../../src/contracts/telegram-config.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "../../tests/scenarios/core-fixture.js";
+import { start_recall_ranker_for_tests } from "../../tests/scenarios/recall-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, topic_id, user_id } from "../../tests/scenarios/telegram-fixture.js";
 
 const desktop = resolve(import.meta.dirname, "..");
@@ -24,13 +28,15 @@ const query = "我常提前入场吗？";
 const original = `这次我比计划早了十分钟入场。复盘问题：${query}\n${"复盘时对照开盘的确认记录。".repeat(40)}\n原话尾段：等收盘再判断。`;
 const exception = "本次按计划准时开仓，没有抢跑";
 const legacy = process.env.HRAFN_REPLAY_LEGACY_CORE;
-const socket = process.env.TEST_PERSONAL_EMBEDDING_SOCKET;
-const mode = legacy ? "legacy" : socket ? "semantic" : "literal";
+const partial = process.env.HRAFN_REPLAY_PARTIAL === "1";
+const external = process.env.TEST_PERSONAL_EMBEDDING_SOCKET;
+const mode = legacy ? "legacy" : partial ? "partial" : external ? "semantic" : "literal";
 
 type MemoryState = {
   input: string;
   query: string;
-  page: null | { retrieval: string | null; records: [string, string[]][]; memories: [string, string[]][] };
+  page: null | { retrieval: string | null; coverage: null | { scoring: string; candidate_limit: boolean; more_matches: boolean };
+    records: [string, string[]][]; memories: [string, string[]][] };
   source: null | { text: string; session_ref: string };
 };
 type WindowState = { active_scope: string; personal: number | null; ready: boolean; memory: MemoryState | null };
@@ -38,6 +44,14 @@ type WindowState = { active_scope: string; personal: number | null; ready: boole
 test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t => {
   const core = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);
+  let socket = external;
+  if (partial) {
+    assert(!legacy && !external, "Use partial replay without a legacy Core or external socket");
+    socket = await start_recall_ranker_for_tests(t, (q, text) => {
+      if (q === "原话尾段" || (q === query && original.startsWith(text))) return null;
+      return text === exception ? 0.56 : 0.1;
+    });
+  }
   const admin = randomUUID();
   const env = { ...tg.env_for_database(core.db), CONFIG_AUTH_TOKEN: admin,
     HRAFN_PERSONAL_TELEGRAM: `781:${chat_id}:${user_id}`, HRAFN_PERSONAL_EMBEDDING_SOCKET: socket };
@@ -63,7 +77,7 @@ test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t =
   async function seed_for_tests(name: string, text: string, paired: boolean) {
     const response = await core.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name } });
     assert.equal(response.status, 200);
-    const { session_ref } = await response.json();
+    const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await response.json());
     if (paired) db.prepare("UPDATE trading_sessions SET route_json=? WHERE id=?").run(JSON.stringify(route), session_ref);
     const scope = String(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
     const seq = Number(db.prepare("SELECT coalesce(max(seq),0) n FROM inbox_events WHERE scope_id=?").get(scope)?.n);
@@ -78,7 +92,7 @@ test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t =
   const saved = await core.api(memory_path, { method: "POST", body: { action: "create", kind: "inference",
     text: "我可能常在计划时间之前入场。", expires_at_ms: Date.now() + 86400000, source_refs: [own.event], counterexample_refs: [paired.event] } });
   assert.equal(saved.status, 200, await saved.clone().text());
-  const { record_ref } = await saved.json();
+  const { record_ref } = z.object({ record_ref: z.uuid() }).parse(await saved.json());
   const url = `${recall_path}?${new URLSearchParams({ q: query })}`;
   assert.equal((await core.api(url)).status, legacy ? 404 : 200);
   const frame_prefix = process.env.HRAFN_REPLAY_FRAMES ?? `${desktop}/target/recall-${mode}`;
@@ -158,6 +172,20 @@ test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t =
     assert.equal(back.memory!.input, hits.memory!.input);
     assert.equal(back.memory!.query, hits.memory!.query);
     await inspect_for_tests("shot,04-return");
+    if (partial) {
+      assert.deepEqual(reasons.get(own.event), ["literal"]);
+      assert.deepEqual(hits.memory!.page!.coverage, { scoring: "partial", candidate_limit: false, more_matches: false });
+      assert.deepEqual(back.memory!.page!.coverage, hits.memory!.page!.coverage);
+      for (const [q, scoring] of [["复盘问题", "complete"], ["原话尾段", "unavailable"]] as const) {
+        await inspect_for_tests("key,cmd-a", `commit,${q}`, "key,enter");
+        const state = await until_for_tests(scoring, s => s.memory?.query === q && !!s.memory.page);
+        const page = state.memory!.page!;
+        assert.deepEqual(page.coverage, { scoring, candidate_limit: false, more_matches: false });
+        assert.equal(page.retrieval, scoring === "complete" ? "literal_and_sentence_embedding" : "literal");
+        assert.deepEqual(new Map(page.records).get(own.event), ["literal"]);
+        await inspect_for_tests(`shot,04-${scoring}`);
+      }
+    }
     const changed = await inspect_for_tests("key,cmd-a", "commit,新查询还未提交", `no-button,memory-source-${own.event}`);
     assert.equal(changed.memory!.page, null);
     assert.equal(changed.memory!.source, null);
@@ -177,7 +205,8 @@ test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t =
       const operation = { action: "revoke" };
       const preview_response = await configure_for_tests("/preview", operation);
       assert.equal(preview_response.status, 200);
-      const { expected_version, preview_id } = await preview_response.json();
+      const { expected_version, preview_id } = telegram_config_preview.extend({ schema_version: z.literal(1) })
+        .parse(await preview_response.json());
       const confirm = await configure_for_tests("", { operation, expected_version, preview_id });
       assert.equal(confirm.status, 200);
       assert.equal((await core.api(`${memory_path}/source?event_ref=${paired.event}`)).status, 404);
@@ -197,6 +226,21 @@ test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t =
       assert(!verified.memory!.page!.records.some(([id]) => id === paired.event));
       assert(!verified.memory!.page!.memories.some(([id]) => id === record_ref));
       await inspect_for_tests(`no-button,memory-source-${paired.event}`, "shot,08-after-revoke");
+      if (partial) {
+        const scope = String(db.prepare("SELECT scope_id FROM inbox_events WHERE id=?").get(own.event)?.scope_id);
+        const seq = Number(db.prepare("SELECT max(seq) n FROM inbox_events WHERE scope_id=?").get(scope)?.n);
+        for (let i = 1; i <= 96; i++) {
+          const text = i <= 51 ? `分页样本 ${i}` : `其他样本 ${i}`;
+          const time = Date.now();
+          insert.run(randomUUID(), scope, "http", randomUUID(), seq + i, JSON.stringify({ text }), JSON.stringify(api_principal), time, time);
+          if (i !== 51 && i !== 96) continue;
+          const q = i === 51 ? "分页样本" : "其他样本";
+          await inspect_for_tests("key,cmd-a", `commit,${q}`, "key,enter");
+          const state = await until_for_tests(q, s => s.memory?.query === q && !!s.memory.page);
+          assert.deepEqual(state.memory!.page!.coverage, { scoring: "complete", candidate_limit: i === 96, more_matches: i === 51 });
+          await inspect_for_tests(`shot,${i === 51 ? "09-page" : "10-limit"}`);
+        }
+      }
     }
     child.stdin.end();
     assert.deepEqual(await exit, [0, null]);

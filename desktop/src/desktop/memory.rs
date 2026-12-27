@@ -2,9 +2,7 @@ use super::{
     layout::{button, row},
     *,
 };
-use crate::api::memory::{
-    Edit, Failure, Fields, Kind, Match, Memory, Origin, Page, Record, Retrieval,
-};
+use crate::api::memory::{Edit, Failure, Fields, Kind, Match, Memory, Origin, Page, Record};
 
 pub(super) struct Panel {
     search: Entity<TextInput>,
@@ -226,6 +224,7 @@ impl Desktop {
                 "query": panel.query,
                 "page": panel.page.as_ref().map(|page| json!({
                     "retrieval": page.retrieval,
+                    "coverage": page.coverage,
                     "records": page.records.iter().map(|r| (r.event_ref, &r.matches)).collect::<Vec<_>>(),
                     "memories": page.memories.iter().map(|m| (m.record_ref, &m.matches)).collect::<Vec<_>>(),
                 })),
