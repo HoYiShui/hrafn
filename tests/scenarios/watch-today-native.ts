@@ -18,15 +18,19 @@ type WatchSource = {
   sample: { as_of_ms: number; price: string } | null;
 };
 export type NativeTodayState = {
+  window_id: number;
+  index: number;
   active_scope: string;
   ready: boolean;
   personal: number | null;
+  personal_today_visible: boolean;
   watch_open: boolean;
   watch_today_source: WatchSource | null;
   today: {
     open: boolean;
     loading: boolean;
     message: string | null;
+    through: number | null;
     notices: [id: number, feedback: string | null, sources: number[]][] | null;
     controls: string[];
   };
@@ -55,11 +59,25 @@ export function start_watch_today_native_for_tests(t: TestContext, core: Core, f
   let window = launch("before-restart");
   t.after(() => { window.child.kill(); });
   async function inspect(...commands: string[]): Promise<NativeTodayState> {
-    window.child.stdin.write([...commands, "inspect-chart", ""].join("\n"));
-    for (;;) {
-      const { done, value } = await window.lines.next();
-      if (done) assert.fail(`Native window closed before ${commands.join(" / ")} (${JSON.stringify(await window.closed)})`);
-      if (value.startsWith("CHART ")) return JSON.parse(value.slice(6)) as NativeTodayState;
+    const { child, closed, lines } = window;
+    const batch = [...commands, "inspect-chart"];
+    const label = `${batch.join(" / ")} in native PID ${child.pid}`;
+    child.stdin.write(`${batch.join("\n")}\n`);
+    const deadline = new AbortController();
+    const reply = async () => {
+      for (;;) {
+        const { done, value } = await lines.next();
+        if (done) assert.fail(`Native window closed before ${label} (${JSON.stringify(await closed)})`);
+        if (value.startsWith("CHART ")) return JSON.parse(value.slice(6)) as NativeTodayState;
+      }
+    };
+    try {
+      return await Promise.race([
+        reply(),
+        delay(12_000, undefined, { signal: deadline.signal }).then(() => assert.fail(`No reply for ${label}`)),
+      ]);
+    } finally {
+      deadline.abort();
     }
   }
   async function until(predicate: (state: NativeTodayState) => boolean, label: string): Promise<NativeTodayState> {
@@ -74,13 +92,18 @@ export function start_watch_today_native_for_tests(t: TestContext, core: Core, f
   }
   async function open_today() {
     let state = await until(s => s.ready && s.personal !== null, "Core session discovery");
-    if (state.active_scope !== "general") {
+    if (state.index !== state.personal) {
       await inspect("button,personal-session");
-      state = await until(s => s.active_scope === "general" && s.ready, "Personal session");
     }
-    if (state.today.open) await inspect("button,today-close");
+    state = await until(s => s.index === s.personal && s.ready &&
+      (s.personal_today_visible || s.today.controls.includes("today-close")), "Personal Today controls painted");
+    if (state.today.open) {
+      await inspect("button,today-close");
+      await until(s => s.personal_today_visible, "Today entry painted after closing the panel");
+    }
     await inspect("button,personal-today");
-    return until(s => s.today.open && !s.today.loading && s.today.notices !== null, "Today read from Core");
+    return until(s => s.today.open && !s.today.loading && s.today.notices !== null &&
+      s.today.controls.includes("today-close"), "Today read from Core and painted");
   }
   async function show_controls(...ids: string[]) {
     let state = await inspect();
@@ -93,9 +116,9 @@ export function start_watch_today_native_for_tests(t: TestContext, core: Core, f
     window.child.stdin.end();
     assert.deepEqual(await window.closed, [0, null]);
   }
-  async function restart(folder = "after-restart") {
+  async function restart() {
     await stop();
-    window = launch(folder);
+    window = launch("after-restart");
   }
   return { inspect, until, open_today, show_controls, restart, stop, get pid() { return window.child.pid; } };
 }

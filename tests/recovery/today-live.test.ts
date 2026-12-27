@@ -114,16 +114,21 @@ test("Core Today recovers two missed briefings on the natural clock", { skip, ti
 
   const frames = process.env.HRAFN_LIVE_TODAY_FRAMES;
   const native = frames ? start_watch_today_native_for_tests(t, f, frames) : undefined;
+  let idle: { pid: number | undefined; window_id: number; since: number } | undefined;
   if (native) {
     if (process.env.HRAFN_LIVE_TODAY_CU === "1") {
       await native.until(s => s.ready && s.personal !== null, "Native window ready for Computer Use");
       const snapshot = spawnSync("alma", ["cu", "get_app_state", String(native.pid)], { encoding: "utf8", timeout: 8000 });
       log("computer_use_hrafn", { pid: native.pid, status: snapshot.status, stdout: snapshot.stdout, stderr: snapshot.stderr });
     }
-    const screen = await native.open_today();
-    log("metal_quiet", screen.today);
+    await native.open_today();
+    const screen = await native.inspect("shot,quiet-important");
     assert.deepEqual(screen.today.notices, [[2, "irrelevant", [0]], [1, null, []]]);
-    await native.inspect("shot,quiet-important");
+    assert.equal(screen.today.through, 1);
+    assert.ok(screen.today.open && screen.today.controls.includes("today-close"));
+    assert.ok(native.pid && screen.window_id > 0 && Date.now() < release);
+    idle = { pid: native.pid, window_id: screen.window_id, since: performance.now() };
+    log("metal_quiet", { pid: idle.pid, window_id: idle.window_id, today: screen.today });
   }
 
   // GET is read-only. Wait for the regular Core heartbeat to release the card.
@@ -143,10 +148,16 @@ test("Core Today recovers two missed briefings on the natural clock", { skip, ti
   assert.equal(saved_release.backlog, undefined);
   assert.deepEqual(saved_release.deferred, []);
   if (native) {
-    await native.restart("after-release");
-    const screen = await native.open_today();
-    log("metal_released", screen.today);
+    assert.ok(idle);
+    const idle_ms = performance.now() - idle.since;
+    assert.ok(idle_ms > 30_000, `Native window must be idle longer than one Core heartbeat (${idle_ms}ms)`);
+    const screen = await native.until(s => s.today.open && s.today.notices?.[0]?.[0] === 3 &&
+      s.today.controls.includes("today-close"), "Catchup painted in the idle Today panel");
+    assert.equal(native.pid, idle.pid);
+    assert.equal(screen.window_id, idle.window_id);
+    log("metal_released", { pid: native.pid, window_id: screen.window_id, idle_ms, today: screen.today });
     assert.deepEqual(screen.today.notices, [[3, null, []], [2, "irrelevant", [0]], [1, null, []]]);
+    assert.equal(screen.today.through, 1);
     await native.inspect("shot,released-catchup");
     await native.show_controls("today-useful-3");
     await native.inspect("button,today-useful-3");
@@ -155,6 +166,12 @@ test("Core Today recovers two missed briefings on the natural clock", { skip, ti
     await native.show_controls("today-read");
     await native.inspect("button,today-read");
     await wait_for_for_tests(() => saved().through === 3);
+    await native.until(s => s.today.open && s.today.through === 3, "Read cursor from Core");
+    const saved_screen = await native.inspect("no-button,today-read", "shot,feedback-and-read");
+    assert.equal(native.pid, idle.pid);
+    assert.equal(saved_screen.window_id, idle.window_id);
+    assert.equal(saved_screen.today.notices?.[0]?.[1], "useful");
+    log("metal_feedback_and_read", { pid: native.pid, window_id: saved_screen.window_id, today: saved_screen.today });
   } else {
     await request_for_tests(today, { action: "feedback", id: 3, feedback: "useful" });
     await request_for_tests(today, { action: "read", through: 3 });
@@ -173,9 +190,11 @@ test("Core Today recovers two missed briefings on the natural clock", { skip, ti
   if (native) {
     await native.restart();
     const screen = await native.open_today();
-    log("metal_restored", screen.today);
+    assert.ok(idle && native.pid && native.pid !== idle.pid);
     assert.deepEqual(screen.today.notices, [[3, "useful", []], [2, "irrelevant", [0]], [1, null, []]]);
+    assert.equal(screen.today.through, 3);
     await native.inspect("no-button,today-read", "shot,feedback-and-read-restored");
+    log("metal_restored", { pid: native.pid, window_id: screen.window_id, today: screen.today });
     await native.stop();
   }
   await stop();
