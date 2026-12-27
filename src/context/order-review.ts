@@ -32,7 +32,7 @@ export function get_order_position_basis(db: DatabaseSync, session_ref: string, 
     known_at_ms: source.created_at, positions: positions.map(({ side, quantity }) => ({ side, quantity })) } : null;
 }
 
-function get_target_quantity(plan: Plan, basis: OrderReview["position_basis"]) {
+export function get_target_quantity(plan: Plan, basis: OrderReview["position_basis"]) {
   if (plan.quantity.kind === "absolute") return plan.quantity.unit === "base" ? plan.quantity.quantity : null;
   const held = basis?.positions.find(p => p.side === (plan.side === "buy" ? "short" : "long"));
   return plan.position_effect === "reduce" && held && new Finance(held.quantity).gt(0)
@@ -70,7 +70,7 @@ function get_protection_comparison(plan: Plan): OrderReview["protection_comparis
   return { status: delta.isZero() ? "same_level" : "different_level", approved_minus_plan_trigger: delta.toFixed() };
 }
 
-function get_evidence({ kind, at_ms, known_at_ms, text, refs, revision }: Entry) {
+export function get_evidence({ kind, at_ms, known_at_ms, text, refs, revision }: Entry) {
   return { kind, at_ms, known_at_ms, text, refs, ...(typeof revision === "number" && { revision }) };
 }
 
@@ -78,7 +78,7 @@ function get_text(value: unknown) {
   return typeof value === "string" ? value : null;
 }
 
-function get_review_mode(entry: Entry): OrderReview["mode"] {
+export function get_review_mode(entry: Entry): OrderReview["mode"] {
   if (entry.mode === "simulated") return "simulated";
   if (entry.mode === "mainnet") return "mainnet";
   return "unknown";
@@ -99,8 +99,10 @@ function get_approval_evidence(timeline: Entry[], proposal: Entry, approval: Ent
 
 type Cancellation = NonNullable<OrderReview["cancellation"]>;
 
-function list_simulator_cancellations(db: DatabaseSync, session_ref: string, grants: string, cutoff: number) {
-  const cancellations = new Map<string, Omit<Cancellation, "fills_match_report">>();
+export type TerminalOrder = Omit<Cancellation, "cancelled_base_quantity" | "fills_match_report"> & { status: "filled" | "cancelled" };
+
+function list_simulator_terminal_orders(db: DatabaseSync, session_ref: string, grants: string, cutoff: number) {
+  const terminals = new Map<string, TerminalOrder>();
   // orders only stores the latest snapshot. Read the immutable observation and
   // bind it to the exact place attempt rather than using the current order state.
   const rows = db.prepare(`SELECT r.id record_ref,r.source,r.content_json,r.observed_at,
@@ -115,12 +117,12 @@ function list_simulator_cancellations(db: DatabaseSync, session_ref: string, gra
       AND o.exchange_order_id=CAST(r.content_json->>'$.order.order_id' AS TEXT)
     JOIN json_each(?2) permitted ON permitted.key=t.account_id AND permitted.value IS NULL
     WHERE r.session_id=?1 AND r.kind='observation' AND r.source IN ('simulator:history','simulator:order_event')
-      AND r.content_json->>'$.order.status'='cancelled' AND t.sent_at<=r.observed_at AND known_at_ms<=?3
+      AND r.content_json->>'$.order.status' IN ('filled','cancelled') AND t.sent_at<=r.observed_at AND known_at_ms<=?3
       AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id AND n.created_at<=?3)
     ORDER BY known_at_ms,r.observed_at,r.id`).all(session_ref, grants, cutoff);
   for (const row of rows) {
     const item_ref = String(row.item_id);
-    if (cancellations.has(item_ref)) continue;
+    if (terminals.has(item_ref)) continue;
     const schema = row.source === "simulator:history" ? found_history : published_order_snapshot;
     const snapshot = schema.safeParse(JSON.parse(String(row.content_json))).data;
     const request = submission.safeParse(JSON.parse(String(row.request_json))).data;
@@ -131,18 +133,25 @@ function list_simulator_cancellations(db: DatabaseSync, session_ref: string, gra
     if (order.account_id !== `sim-${row.account_id}` || order.account_id !== request.account_id
       || order.client_order_id !== row.client_order_id || order.client_order_id !== request.client_order_id
       || observed_at_ms !== row.observed_at || order.accepted_at_ms < Number(row.sent_at) || order.accepted_at_ms > observed_at_ms
-      || !submitted.eq(request.quantity) || !filled.lt(submitted) || !new Finance(order.remaining_quantity).isZero()) continue;
-    cancellations.set(item_ref, { refs: { record_ref: String(row.record_ref), order_ref: String(row.order_ref),
+      || !submitted.eq(request.quantity) || !new Finance(order.remaining_quantity).isZero()) continue;
+    if (order.status !== "filled" && order.status !== "cancelled") continue;
+    if (order.status === "filled" ? !filled.eq(submitted) : !filled.lt(submitted)) continue;
+    terminals.set(item_ref, { status: order.status, refs: { record_ref: String(row.record_ref), order_ref: String(row.order_ref),
       attempt_ref: String(row.attempt_ref) }, observed_at_ms, known_at_ms: Number(row.known_at_ms),
-      submitted_base_quantity: submitted.toFixed(), reported_filled_base_quantity: filled.toFixed(),
-      cancelled_base_quantity: submitted.minus(filled).toFixed() });
+      submitted_base_quantity: submitted.toFixed(), reported_filled_base_quantity: filled.toFixed() });
   }
-  return cancellations;
+  return terminals;
 }
 
-export function list_order_reviews(db: DatabaseSync, session_ref: string, grants: string, cutoff: number, timeline: Entry[]): OrderReview[] {
-  const cancellations = list_simulator_cancellations(db, session_ref, grants, cutoff);
-  return build_order_reviews(session_ref, cutoff, timeline, cancellations);
+export function list_order_reviews(db: DatabaseSync, session_ref: string, grants: string, cutoff: number, timeline: Entry[]) {
+  const terminal_orders = list_simulator_terminal_orders(db, session_ref, grants, cutoff);
+  const cancellations = new Map<string, Omit<Cancellation, "fills_match_report">>();
+  for (const [item_ref, { status, ...report }] of terminal_orders) {
+    if (status !== "cancelled") continue;
+    cancellations.set(item_ref, { ...report,
+      cancelled_base_quantity: new Finance(report.submitted_base_quantity).minus(report.reported_filled_base_quantity).toFixed() });
+  }
+  return { reviews: build_order_reviews(session_ref, cutoff, timeline, cancellations), terminal_orders };
 }
 
 export function build_order_reviews(session_ref: string, cutoff: number, entries: Entry[],

@@ -6,7 +6,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
-import { entry_review } from "../../src/contracts/entry-review.js";
+import { entry_review, order_item_review } from "../../src/contracts/entry-review.js";
 import { connect_database } from "../../src/store/db-client.js";
 import type { reconciliation_operations } from "../../src/trading/reconciliation.js";
 import { create_core_fixture_for_tests, replay_order_review_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
@@ -15,7 +15,7 @@ import type { Event } from "./simulator/protocol.js";
 
 const confirmations = z.object({ approve: z.looseObject({ kind: z.string() }) });
 
-async function submit_for_tests(t: TestContext, fault: "partial_fill" | "hide_filled_history", objective?: string) {
+async function submit_for_tests(t: TestContext, fault: "normal" | "partial_fill" | "hide_filled_history", objective?: string) {
   const app = await create_core_fixture_for_tests(t);
   const simulator = await create_simulator_for_tests();
   t.after(() => simulator.dispose());
@@ -45,7 +45,7 @@ async function submit_for_tests(t: TestContext, fault: "partial_fill" | "hide_fi
   const db = new DatabaseSync(app.db, { readOnly: true });
   t.after(() => db.close());
   const attempt = db.prepare("SELECT client_order_id,status FROM order_attempts");
-  await wait_for_for_tests(() => attempt.get()?.status === (fault === "partial_fill" ? "succeeded" : "response_lost"));
+  await wait_for_for_tests(() => attempt.get()?.status === (fault === "hide_filled_history" ? "response_lost" : "succeeded"));
   assert.ok(core.child.kill("SIGTERM"));
   const stopped = await core.finished;
   assert.equal(stopped.status, 0, stopped.stderr);
@@ -206,8 +206,44 @@ test("merge a fill before its snapshot across restart and add a late fill after 
   assert.deepEqual(settled.executions.map(fill => fill.quantity).sort(), ["0.002", "0.003"]);
   assert.deepEqual(settled.cancellation, { ...at_cancel.cancellation, fills_match_report: true });
   assert.ok(!settled.unknown.includes("execution_coverage"));
+  async function review_item(as_of_ms: number) {
+    const response = await f.app.api(`/v1/sessions/${f.session_ref}/review?as_of_ms=${as_of_ms}`);
+    assert.equal(response.status, 200);
+    const { order_item_reviews: [row] } = z.object({ order_item_reviews: z.tuple([order_item_review]) }).parse(await response.json());
+    return row;
+  }
+  assert.partialDeepStrictEqual(await review_item(terminal_known_at), { execution_state: "observed",
+    visible_base_quantity: first.fill.quantity, actual_base_quantity: null, actual_quantity_delta: null,
+    terminal_order: { reported_filled_base_quantity: "0.005", fills_match_report: false } });
+  assert.partialDeepStrictEqual(await review_item(Date.now()), { execution_state: "confirmed",
+    visible_base_quantity: "0.005", actual_base_quantity: "0.005", actual_quantity_delta: "-0.005",
+    terminal_order: { reported_filled_base_quantity: "0.005", fills_match_report: true } });
   t.diagnostic(`Core API cancellation replay: reported ${at_cancel.cancellation?.reported_filled_base_quantity}, visible at cutoff ${terminal_known_at} was ${at_cancel.visible_base_quantity}, settled visible ${settled.visible_base_quantity} across ${settled.executions.length} fills.`);
   await replay_order_review_for_tests("delayed", f.app, f.session_ref);
+});
+
+test("order item review confirms zero only after a reconciled zero-fill cancellation", { timeout: 20_000 }, async t => {
+  const f = await submit_for_tests(t, "normal", "Verify the cancelled order's actual quantity");
+  await f.app.start();
+  const path = `/v1/sessions/${f.session_ref}/review`;
+  async function read_item() {
+    const response = await f.app.api(path);
+    assert.equal(response.status, 200);
+    return z.object({ order_item_reviews: z.tuple([order_item_review]) }).parse(await response.json()).order_item_reviews[0];
+  }
+  assert.partialDeepStrictEqual(await read_item(), { submission: { state: "accepted" }, execution_state: "unknown",
+    visible_base_quantity: null, actual_base_quantity: null, actual_quantity_delta: null });
+  await f.simulator.cancel_remaining(f.ref);
+  const access = await start_reader_endpoint_for_tests(t, f.ref, async (path, res) => {
+    if (path === "/events") reply(res, await f.reader.list_events(f.ref));
+    else reply(res, await f.reader.get_history(f.ref));
+  });
+  start_reconciler_for_tests(t, f.path, access);
+  await wait_for_for_tests(() => f.job.get()?.status === "succeeded");
+  assert.partialDeepStrictEqual(await read_item(), { execution_state: "confirmed", executions: [], visible_base_quantity: null,
+    actual_base_quantity: "0", actual_quantity_delta: "-0.01", terminal_order: { status: "cancelled", fills_match_report: true } });
+  assert.equal((await f.simulator.inspect()).fills.length, 0);
+  assert_no_resend(f);
 });
 
 for (const unavailable of ["/events", "/history"]) {

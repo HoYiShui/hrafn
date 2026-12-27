@@ -6,6 +6,7 @@ import { submission } from "../adapters/exchanges/simulator/protocol.js";
 import { restore_user_message } from "../adapters/http/protocol.js";
 import { order_intent } from "../contracts/order-proposals.js";
 import { list_order_reviews, get_order_position_basis } from "./order-review.js";
+import { list_order_item_reviews } from "./order-item-review.js";
 import { system_content } from "../contracts/session.js";
 import { client_result_columns, client_result_input, client_result_joins } from "../runtime/client-scopes.js";
 import { define_operation } from "../store/db-operation.js";
@@ -246,7 +247,7 @@ function list_review_proposals({ db, session, grants, cutoff, timeline }: Review
     LEFT JOIN proposal_decisions d ON d.id=x.decision_id AND d.created_at<=?2
     LEFT JOIN inbox_events e ON e.id=d.input_id AND e.received_at<=?2
       AND e.scope_id=(SELECT id FROM conversation_scopes WHERE session_id=?1)
-    WHERE i.session_id=?1 AND i.created_at<=?2 ORDER BY v.sealed_at,v.id,m.ordinal,d.created_at,d.id`).all(session, cutoff);
+    WHERE i.session_id=?1 AND i.created_at<=?2 ORDER BY v.sealed_at,v.revision,v.id,m.ordinal,d.created_at,d.rowid`).all(session, cutoff);
   const seen = new Set<string>();
   for (const row of rows) {
     const refs = { item_ref: String(row.id), proposal_ref: String(row.proposal_id), view_ref: String(row.view_ref) };
@@ -325,8 +326,10 @@ export const get_decision_review = define_operation("read", request, (db, { sess
     }
   }
   review.timeline.sort((a, b) => a.known_at_ms - b.known_at_ms || a.at_ms - b.at_ms);
-  const order_reviews = list_order_reviews(db, session_ref, review.grants, review.cutoff, review.timeline).filter(row => !episode_ref
-    || row.executions.some(fill => fill.episode_ref === episode_ref));
+  const { reviews, terminal_orders } = list_order_reviews(db, session_ref, review.grants, review.cutoff, review.timeline);
+  const order_item_reviews = list_order_item_reviews(db, session_ref, review.grants, review.cutoff, review.timeline,
+    reviews, terminal_orders, episode_ref);
+  const order_reviews = reviews.filter(row => !episode_ref || row.executions.some(fill => fill.episode_ref === episode_ref));
   const timeline = review.timeline.filter(entry => {
     if (entry.kind === "fill" || entry.episode_ref) return !episode_ref || entry.episode_ref === episode_ref;
     const { item_ref, event_ref, version_ref } = entry.refs;
@@ -339,5 +342,5 @@ export const get_decision_review = define_operation("read", request, (db, { sess
   const observed = new Set(timeline.map(entry => entry.kind));
   const unknown = (["system_version", "basis", "discussion", "proposal", "decision", "fill"] as const)
     .filter(kind => !observed.has(kind));
-  return { session_ref, as_of_ms: as_of_ms ?? null, episodes, timeline, unknown, order_reviews };
+  return { session_ref, as_of_ms: as_of_ms ?? null, episodes, timeline, unknown, order_reviews, order_item_reviews };
 });

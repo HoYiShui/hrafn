@@ -14,6 +14,10 @@
 
 `through_ms` 和会话复盘的 `as_of_ms` 都按可知时间截断证据。之后收到的成交、轮次归属及撤单回报在旧截面中不可见。查询始终沿用当前读取授权。
 
+会话复盘另返回 `order_item_reviews`，按 `proposal_ref`、`view_ref`、`item_ref` 核对同组中每个减仓项和带决策计划的下单项。`decisions` 保存截至查询时已受理的逐项选择。批准后再拒绝或暂缓，记为 `withdrawn`，原批准和撤回动作均可回查。`submission` 分开记录未发送、已停止发送、已开始发送及有凭据的模拟受理或拒单。`sent_at_ms` 记录本地开始发送的时间，模拟请求数量取自该次提交记录。按轮次查询时，同一展示中有明确归属的项可以带出尚无成交的同组项。同组项的 `episode_ref` 仍为空，提交和成交证据各自归到原提案项。
+
+`target_base_quantity` 来自原计划。`visible_base_quantity` 和 `quantity_delta` 只使用已核对的逐笔成交。已发送而无可核对成交时，数量和差额均为空。只有模拟终态回报的累计量与原订单的逐笔成交一致时，`actual_base_quantity` 和 `actual_quantity_delta` 才确认最终结果。零成交的撤单也须有终态回报。若逐笔成交迟到，先显示回报及可见累计，补齐后才确认最终差额。旧有 `order_reviews` 仍提供批准后的对照。
+
 Desktop 从交易会话的「决策复盘」打开「订单对照」。同标的不同批准提案项可分别选择。批准、逐笔成交和撤单回报各有「遮住此后」，按该条证据的可知时间重新读取。订单对照打开期间会重查同一截面的读取授权，撤回的证据随响应移除。旧 Core 未提供订单对照时，仍可使用决策时间线。
 
 ## 收盘承诺
@@ -64,3 +68,21 @@ mise exec -- node --import tsx --test \
 - 独立 reconciler 重启场景重复投递逐笔成交、旧订单快照和撤单快照。Core 读取 `1798369534596` 截面时，撤单已报告成交 `0.005`，仅有一笔 `0.003` 可见，`fills_match_report=false`。迟到的 `0.002` 入库后可见累计为 `0.005`，两笔各计一次，`fills_match_report=true`。提交任务只执行一次。
 
 新增撤单证据实测覆盖 `demo-empty` 的模拟市价单。`demo-open`、真实交易所的主网与测试网、只读账户的外部订单、保护组撤单和实际保护均未用于本次新增路径验收。该复盘不能用来确认实盘鉴权、最终持仓或套保盈亏。
+
+### 三币逐项决策与重启
+
+[三币隔离回放](../tests/scenarios/episodes.test.ts)通过本地模拟器建立 UsageScenario 同量的三笔空仓，再通过 Core 原展示逐项操作。BTC 提交后模拟器暂缓受理，此时批准 SOL、暂缓 ETH。重启后读取原截面，再撤回 SOL、拒绝 ETH，最后由模拟器释放 BTC、成交一笔并撤销余量。Core 共重启三次。回放核对待发送、撤回和部分成交三个历史截面，以及同展示的项引用和模拟器账本。三币减仓组只有一次提交和一笔成交，非 HTTP 出站消息为零。
+
+| 提案项 | 计划数量 | 逐项决定及提交 | 已核对最终成交 | 最终差额 |
+| --- | ---: | --- | ---: | ---: |
+| BTC | 0.00723 | 批准，开始提交后结果一度未知，实际提交 0.007 | 0.003，撤余 0.004 | -0.00423 |
+| ETH | 0.46895 | 暂缓后拒绝 | 空 | 空 |
+| SOL | 21.51 | 批准、待发送，重启后撤回 | 空 | 空 |
+
+```sh
+mise exec -- node --import tsx --test \
+  --test-name-pattern='three-market decision review|late fill after cancellation|reconciled zero-fill' \
+  tests/scenarios/{episodes,execution-events}.test.ts
+```
+
+本次回放的提案 `a5fdfb3c-e11c-4537-8659-372271fa7383` 使用展示 `ac6e10ad-e7ca-4eec-88f9-5e1ee01afd7d`。待发送、撤回和部分成交截面为 `1798389593107`、`1798389595164` 和 `1798389598063`。BTC 提交 `2bf3db26-598c-4afa-8779-87276eae7113` 对应成交 `cc5b8da4-0bf5-41c6-8595-f01ab7f9f75b` 和撤单观测 `16a1f73a-bf11-49b7-beba-ab01ec6ba253`。重跑会生成新的引用，逐项决定引用可从测试输出核对。[独立回报测试](../tests/scenarios/execution-events.test.ts)另查迟到成交入库前后的最终数量，以及只有可信零成交撤单回报才确认零。

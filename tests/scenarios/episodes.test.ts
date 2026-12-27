@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
-import { entry_review } from "../../src/contracts/entry-review.js";
+import { entry_review, order_item_review } from "../../src/contracts/entry-review.js";
 import { order_publication } from "../../src/contracts/order-proposals.js";
 import { session_facts } from "../../src/contracts/facts.js";
 import { history_fill } from "../../src/contracts/session-history.js";
@@ -153,7 +153,8 @@ async function create_market_session_for_tests(t: TestContext, options: { entry?
     assert.equal(episodes.size, 1);
     return { episode_ref: z.uuid().parse([...episodes][0]), positions, ref, fills };
   }
-  return { app, db, core, simulator, session_ref, version_ref, send, command, confirm, episodes, recaps, order, trade, fill_approved, halve_shorts };
+  return { app, db, core, simulator, session_ref, version_ref, send, command, confirm, episodes, recaps, order, trade, fill_approved,
+    halve_shorts, intent, refresh };
 }
 
 test("Personal entry review separates approval from simulated execution and excludes evidence added between them", async t => {
@@ -422,10 +423,14 @@ test("decision-aware review links a natural-language multi-market reduction to e
   assert.ok(!sol.unknown.includes("execution_coverage"));
   assert.deepEqual((await review_at(sol.cancellation.known_at_ms, sol.cancellation.observed_at_ms)).order_reviews, [sol]);
   assert.deepEqual((await review_at(sol.cancellation.known_at_ms - 1)).order_reviews?.find(row => row.refs.item_ref === sol_item), second_leg);
-  const linked = z.object({ order_reviews: entry_review.shape.order_reviews.unwrap() })
+  const linked = z.object({ order_reviews: entry_review.shape.order_reviews.unwrap(), order_item_reviews: z.array(order_item_review) })
     .parse(await (await f.app.api(btc.review_url)).json());
   assert.deepEqual(new Map(linked.order_reviews.map(row => [row.refs.item_ref, row])),
     new Map(rows.map(row => [row.refs.item_ref, row])));
+  assert.partialDeepStrictEqual(linked.order_item_reviews.find(row => row.refs.item_ref === btc_item), {
+    execution_state: "confirmed", actual_base_quantity: "0.01", actual_quantity_delta: "0",
+    terminal_order: { status: "filled", fills_match_report: true },
+  });
   const archive = z.object({ timeline: z.array(z.object({ refs: z.object({ record_ref: z.uuid().optional() }) })) })
     .parse(await (await f.app.api(`${path}/review`)).json());
   assert.ok(archive.timeline.some(e => e.refs.record_ref === late));
@@ -449,6 +454,166 @@ test("decision-aware review links a natural-language multi-market reduction to e
       ({ fill_ref: refs.fill_ref, at_ms, known_at_ms, quantity, visible_base_quantity, quantity_delta })),
     cancellation: sol.cancellation, counterexample_ref: contrary, late_evidence_ref: late }));
   await replay_order_review_for_tests("multicoin", f.app, f.session_ref);
+});
+
+test("three-market decision review preserves independent choices, unknown and partial execution across Core restarts", { timeout: 60_000 }, async t => {
+  const f = await create_market_session_for_tests(t);
+  const [btc, eth, sol] = ["BTC", "ETH", "SOL"] as const;
+  const opened = [[btc, "0.01446", "0.015"], [eth, "0.9379", "0.94"], [sol, "43.02", "43.1"]] as const;
+  const seed = await f.trade(btc, opened[0][2], "increase", f.version_ref, [opened[0][1]]);
+  const { episode_ref } = seed;
+  await f.simulator.cancel_remaining(seed.ref);
+  for (const [market, quantity, requested] of opened.slice(1)) {
+    const leg = await f.trade(market, requested, "increase", f.version_ref, [quantity]);
+    assert.equal(leg.episode_ref, episode_ref);
+    await f.simulator.cancel_remaining(leg.ref);
+  }
+  assert.deepEqual(await f.refresh(), opened.map(([market, quantity]) => [market, "short", quantity]));
+  const simulation = { ...f.send, HRAFN_SIM_FAULT: "defer_acceptance" };
+  async function restart(core: typeof f.core) {
+    assert.ok(core.child.kill("SIGTERM"));
+    const exit = await core.finished;
+    assert.equal(exit.status, 0, exit.stderr);
+    return f.app.start(simulation);
+  }
+  let core = await restart(f.core);
+  const path = `/v1/sessions/${f.session_ref}`;
+  const facts = await f.app.api(`${path}/facts?refresh=1`);
+  assert.equal(facts.status, 200);
+  const account = session_facts.extend({ schema_version: z.literal(1) }).parse(await facts.json()).account;
+  assert.equal(account.status, "current");
+  const pub = z.object(order_publication.shape).parse(await f.command({ kind: "order", items: opened.map(([market]) => f.intent(market,
+    { kind: "proportion", ratio: "0.5", basis: account.source, basis_description: "按同一快照各减半", rounding_policy: "floor" },
+    "reduce", f.version_ref, "回补一半空头，按后续走势再复议")) }));
+  const [btc_item, eth_item, sol_item] = z.tuple([z.uuid(), z.uuid(), z.uuid()]).parse(pub.approve.args.item_refs);
+  async function choose(item_ref: string, decision: "approve" | "defer" | "reject", state: string) {
+    const result = await f.command({ ...pub.approve, args: { ...pub.approve.args, item_refs: [item_ref], decision } });
+    assert.equal(result.state, state);
+    assert.deepEqual(result.item_refs, [item_ref]);
+    return z.uuid().parse(result.decision_ref);
+  }
+  const page = z.object({ order_item_reviews: z.array(order_item_review), order_reviews: entry_review.shape.order_reviews.unwrap() });
+  async function review(as_of_ms?: number, episode?: string) {
+    const query = new URLSearchParams();
+    if (as_of_ms !== undefined) query.set("as_of_ms", String(as_of_ms));
+    if (episode) query.set("episode_ref", episode);
+    const response = await f.app.api(`${path}/review?${query}`);
+    assert.equal(response.status, 200);
+    return page.parse(await response.json());
+  }
+  const get_rows = ({ order_item_reviews }: z.infer<typeof page>) =>
+    order_item_reviews.filter(row => row.refs.proposal_ref === pub.proposal_ref);
+  const summary = (rows: ReturnType<typeof get_rows>) => rows.map(row => [row.plan.market, row.decision_state, row.submission.state,
+    row.execution_state, row.target_base_quantity, row.submission.submitted_base_quantity, row.visible_base_quantity,
+    row.quantity_delta, row.actual_base_quantity, row.actual_quantity_delta]);
+  const blank = [null, null, null, null, null];
+  assert.deepEqual(summary(get_rows(await review())), [
+    [btc, "proposed", "not_sent", "not_sent", "0.00723", ...blank],
+    [eth, "proposed", "not_sent", "not_sent", "0.46895", ...blank],
+    [sol, "proposed", "not_sent", "not_sent", "21.51", ...blank],
+  ]);
+
+  const btc_approval = await choose(btc_item, "approve", "approved");
+  const attempt = f.db.prepare(`SELECT id,client_order_id,status FROM order_attempts WHERE item_id=?`);
+  await wait_for_for_tests(() => attempt.get(btc_item)?.status === "response_lost");
+  const btc_attempt = z.object({ id: z.uuid(), client_order_id: z.string() }).parse(attempt.get(btc_item));
+  const ledger_pending = await f.simulator.inspect();
+  assert.equal(ledger_pending.receipts.length, 4);
+  assert.equal(ledger_pending.orders.length, 3);
+  const request = ledger_pending.receipts[3]!.request;
+  assert.equal(request.client_order_id, btc_attempt.client_order_id);
+  assert.deepEqual(request.trade, { market: btc, side: "buy", position_effect: "reduce" });
+  assert.equal(request.quantity, "0.007");
+  const sol_approval = await choose(sol_item, "approve", "approved");
+  const eth_deferral = await choose(eth_item, "defer", "deferred");
+  const queued_cutoff = Date.now();
+  const queued = await review(queued_cutoff);
+  assert.deepEqual(summary(get_rows(queued)), [
+    [btc, "approved", "send_started", "unknown", "0.00723", "0.007", null, null, null, null],
+    [eth, "deferred", "not_sent", "not_sent", "0.46895", ...blank],
+    [sol, "approved", "not_sent", "not_sent", "21.51", ...blank],
+  ]);
+  assert.equal(attempt.get(sol_item), undefined);
+  assert.ok(get_rows(queued)[2]?.submission.refs.job_ref);
+  core = await restart(core);
+  assert.deepEqual(await review(queued_cutoff), queued);
+  assert.deepEqual(summary(get_rows(await review())), summary(get_rows(queued)));
+
+  const sol_withdrawal = await choose(sol_item, "reject", "rejected");
+  const eth_rejection = await choose(eth_item, "reject", "rejected");
+  const withdrew_cutoff = Date.now();
+  const withdrew = await review(withdrew_cutoff);
+  assert.deepEqual(summary(get_rows(withdrew)), [
+    [btc, "approved", "send_started", "unknown", "0.00723", "0.007", null, null, null, null],
+    [eth, "rejected", "not_sent", "not_sent", "0.46895", ...blank],
+    [sol, "withdrawn", "stopped_before_send", "not_sent", "21.51", ...blank],
+  ]);
+  const decisions = (row: ReturnType<typeof get_rows>[number]) => row.decisions.map(d => [d.action, d.refs.decision_ref]);
+  assert.deepEqual(decisions(get_rows(withdrew)[1]!), [["defer", eth_deferral], ["reject", eth_rejection]]);
+  assert.deepEqual(decisions(get_rows(withdrew)[2]!), [["approve", sol_approval], ["reject", sol_withdrawal]]);
+  const ledger_withdrew = await f.simulator.inspect();
+  assert.deepEqual(ledger_withdrew.receipts.map(r => r.request), ledger_pending.receipts.map(r => r.request));
+  assert.deepEqual(ledger_withdrew.orders, ledger_pending.orders);
+  assert.deepEqual(ledger_withdrew.fills, ledger_pending.fills);
+
+  await f.simulator.release({ account_id: request.account_id, client_order_id: request.client_order_id });
+  const partial = await f.fill_approved(btc_item, btc, "0.007", "reduce", ["0.003"]);
+  assert.equal(partial.episode_ref, episode_ref);
+  assert.deepEqual(partial.positions, [[btc, "short", "0.01146"], [eth, "short", "0.9379"], [sol, "short", "43.02"]]);
+  const partial_cutoff = Date.now();
+  const partial_page = await review(partial_cutoff, episode_ref);
+  const partial_rows = get_rows(partial_page);
+  assert.deepEqual(summary(partial_rows), [
+    [btc, "approved", "accepted", "observed", "0.00723", "0.007", "0.003", "-0.00423", null, null],
+    ...summary(get_rows(withdrew)).slice(1),
+  ]);
+  assert.deepEqual(partial_rows.map(row => row.episode_ref), [episode_ref, null, null]);
+  assert.deepEqual(partial_page.order_reviews.map(row => row.refs.item_ref), [btc_item]);
+  for (const [index, row] of partial_rows.entries()) {
+    assert.equal(row.refs.view_ref, pub.approve.args.view_ref);
+    assert.equal(row.refs.item_ref, pub.approve.args.item_refs[index]);
+    assert.equal(row.plan.system_version_ref, f.version_ref);
+    assert.equal(row.position_basis?.record_ref, account.source.record_ref);
+    assert.deepEqual(row.position_basis?.positions, [{ side: "short", quantity: opened[index]![1] }]);
+  }
+  const [fill] = partial_rows[0]!.executions;
+  assert.ok(fill);
+  const stored = f.db.prepare("SELECT id FROM fills WHERE exchange_fill_id=?").get(partial.fills[0]!.fill_id);
+  assert.partialDeepStrictEqual(fill.refs, { fill_ref: stored?.id, item_ref: btc_item, decision_ref: btc_approval, attempt_ref: btc_attempt.id });
+  assert.deepEqual(partial_rows.slice(1).map(row => row.executions), [[], []]);
+
+  await f.simulator.cancel_remaining(partial.ref);
+  const cancelled_order = f.db.prepare(`SELECT last_observation_id FROM orders WHERE attempt_id=? AND status='cancelled'`);
+  await wait_for_for_tests(() => !!cancelled_order.get(btc_attempt.id));
+  const latest = await review(undefined, episode_ref);
+  const final_rows = get_rows(latest);
+  assert.deepEqual(summary(final_rows), [
+    [btc, "approved", "accepted", "confirmed", "0.00723", "0.007", "0.003", "-0.00423", "0.003", "-0.00423"],
+    ...summary(get_rows(withdrew)).slice(1),
+  ]);
+  const terminal = final_rows[0]!.terminal_order;
+  assert.partialDeepStrictEqual(terminal, { status: "cancelled", reported_filled_base_quantity: "0.003", fills_match_report: true,
+    refs: { record_ref: cancelled_order.get(btc_attempt.id)?.last_observation_id, attempt_ref: btc_attempt.id } });
+  assert.equal(latest.order_reviews[0]?.cancellation?.cancelled_base_quantity, "0.004");
+  await restart(core);
+  assert.deepEqual(await review(queued_cutoff), queued);
+  assert.deepEqual(await review(withdrew_cutoff), withdrew);
+  assert.deepEqual(await review(partial_cutoff, episode_ref), partial_page);
+  assert.deepEqual(await review(undefined, episode_ref), latest);
+  const ledger = await f.simulator.inspect();
+  assert.deepEqual(ledger.receipts.map(r => r.request), ledger_pending.receipts.map(r => r.request));
+  assert.deepEqual([ledger.receipts.length, ledger.orders.length, ledger.fills.length], [4, 4, 4]);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json->>'$.channel'<>'http'").get()?.n, 0);
+  t.diagnostic(`Session ${f.session_ref}, episode ${episode_ref}`);
+  t.diagnostic(`Proposal ${pub.proposal_ref}, view ${pub.approve.args.view_ref}`);
+  t.diagnostic(`Cutoffs (queued, withdrawn, partial) ${queued_cutoff}, ${withdrew_cutoff}, ${partial_cutoff}`);
+  for (const row of final_rows) {
+    t.diagnostic(`${row.plan.market} item ${row.refs.item_ref}, target ${row.target_base_quantity}, actual ${row.actual_base_quantity}`);
+    for (const decision of row.decisions) t.diagnostic(`${row.plan.market} ${decision.action} ${decision.refs.decision_ref}`);
+  }
+  t.diagnostic(`BTC attempt ${btc_attempt.id}, calculation ${final_rows[0]!.submission.refs.calculation_ref}`);
+  t.diagnostic(`BTC fill ${fill.refs.fill_ref}, terminal observation ${terminal!.refs.record_ref}`);
+  t.diagnostic("Reduction group: 1 simulator request, 1 fill, 0 non-HTTP outbox messages");
 });
 
 test("decision review isolates sessions and reveals only evidence known at the cutoff", async t => {

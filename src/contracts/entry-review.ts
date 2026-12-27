@@ -51,6 +51,27 @@ const order_review = z.strictObject({
   unknown: z.array(z.string()),
 });
 export type OrderReview = z.infer<typeof order_review>;
+
+export const order_item_review = z.strictObject({
+  refs: z.record(z.string(), z.string()), view_revision: z.int().positive(), episode_ref: z.uuid().nullable(),
+  mode: review_mode, plan: review_order_plan, position_basis: order_position_basis.nullable(),
+  decision_state: z.enum(["proposed", "approved", "withdrawn", "rejected", "deferred", "superseded"]),
+  decisions: z.array(evidence.extend({ action: z.enum(["approve", "reject", "defer"]) })),
+  submission: z.strictObject({
+    state: z.enum(["not_sent", "stopped_before_send", "send_started", "accepted", "rejected"]),
+    refs: z.record(z.string(), z.string()), sent_at_ms: time.nullable(), submitted_base_quantity: z.string().nullable(),
+  }),
+  execution_state: z.enum(["not_sent", "unknown", "observed", "confirmed"]),
+  target_base_quantity: z.string().nullable(), visible_base_quantity: z.string().nullable(),
+  quantity_delta: z.string().nullable(), actual_base_quantity: z.string().nullable(), actual_quantity_delta: z.string().nullable(),
+  executions: order_review.shape.executions,
+  terminal_order: z.strictObject({
+    status: z.enum(["filled", "cancelled"]), refs: z.record(z.string(), z.string()),
+    observed_at_ms: time, known_at_ms: time, reported_filled_base_quantity: z.string(), fills_match_report: z.boolean(),
+  }).nullable(),
+});
+export type OrderItemReview = z.infer<typeof order_item_review>;
+
 export const entry_review = z.strictObject({
   comparisons: z.array(comparison),
   order_reviews: z.array(order_review).optional(),
