@@ -96,6 +96,9 @@ test("HTTP recall reopens ranked evidence after in-flight corrections and revoca
   const partial_page = recall_page.parse(await partial_response.json());
   assert.equal(partial_page.retrieval, "literal_and_sentence_embedding");
   assert.equal(partial_page.more, true);
+  assert.deepEqual(partial_page.coverage, { scoring: "partial", candidate_limit: false, more_matches: false });
+  const { coverage, ...legacy } = partial_page;
+  assert.deepEqual(recall_page.parse(legacy), legacy);
   assert.deepEqual(partial_page.records.map(item => [item.event_ref, item.matches]),
     [[own.ref, ["literal"]], [paired.ref, ["semantic"]]]);
 
@@ -144,4 +147,34 @@ test("HTTP recall reopens ranked evidence after in-flight corrections and revoca
   assert.equal(fallback.retrieval, "literal");
   assert.deepEqual(fallback.records.map(item => [item.event_ref, item.matches]), [[own.ref, ["literal"]]]);
   assert.deepEqual(fallback.memories, page.memories);
+  assert.deepEqual(fallback.coverage, { scoring: "unavailable", candidate_limit: false, more_matches: false });
+  assert.deepEqual(page.coverage, { scoring: "partial", candidate_limit: false, more_matches: false });
+
+  async function search_for_tests(score: (text: string) => number | null, suffix = "") {
+    const index = requests.length;
+    const result = app.api(url + suffix);
+    await wait_for_for_tests(() => requests.length > index);
+    const { client, texts } = requests[index]!;
+    client.end(JSON.stringify(texts.slice(1).map(score)));
+    return recall_page.parse(await (await result).json());
+  }
+  assert.deepEqual(await search_for_tests(() => null), fallback);
+  const complete = await search_for_tests(() => 0.55);
+  assert.equal(complete.more, false);
+  assert.deepEqual(complete.coverage, { scoring: "complete", candidate_limit: false, more_matches: false });
+  assert.deepEqual(complete.records, fallback.records);
+  for (let i = 0; i < 96; i++) {
+    insert.run(randomUUID(), scope, "http", randomUUID(), last_seq + 7 + i,
+      JSON.stringify({ text: i ? `extra ${i}` : query }), JSON.stringify(api_principal), '{"kind":"session"}');
+    if (!i) {
+      const paged = await search_for_tests(() => 0, "&limit=1");
+      assert.equal(paged.more, true);
+      assert.deepEqual(paged.coverage, { scoring: "complete", candidate_limit: false, more_matches: true });
+    }
+  }
+  const capped = await search_for_tests(() => 0);
+  assert.equal(capped.more, true);
+  assert.deepEqual(capped.coverage, { scoring: "complete", candidate_limit: true, more_matches: false });
+  const combined = await search_for_tests(text => text === "current judgment" ? null : 0, "&limit=1");
+  assert.deepEqual(combined.coverage, { scoring: "partial", candidate_limit: true, more_matches: true });
 });

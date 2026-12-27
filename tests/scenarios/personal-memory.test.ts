@@ -12,6 +12,7 @@ import { get_active_envelope } from "../../src/contracts/personal.js";
 import { list_personal_candidates } from "../../src/context/personal-memory.js";
 import { personal_memory, personal_recall, personal_recall_path } from "../../src/contracts/personal-memory.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { start_recall_ranker_for_tests } from "./recall-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests } from "./telegram-fixture.js";
 
 const path = "/v1/personal/memory";
@@ -23,7 +24,10 @@ test("Private trader memory follows the current revision, supporting and contrar
   const tg = await create_telegram_fixture_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
   const socket = process.env.TEST_PERSONAL_EMBEDDING_SOCKET;
-  const env = { ...tools, ...tg.env_for_database(app.db), HRAFN_PERSONAL_EMBEDDING_SOCKET: socket };
+  const partial_query = "查找计划执行特例";
+  const exception = "本次按计划准时开仓，没有抢跑";
+  const ranker = socket ?? await start_recall_ranker_for_tests(t, (q, text) => q === partial_query && text === exception ? 0.56 : null);
+  const env = { ...tools, ...tg.env_for_database(app.db), HRAFN_PERSONAL_EMBEDDING_SOCKET: ranker };
   const bound = await app.start({ ...env, HRAFN_PERSONAL_TELEGRAM: "781:-111:42" });
   using db = new DatabaseSync(app.db, { timeout: 2000 });
   const model = "synthetic-memory";
@@ -263,7 +267,7 @@ test("Private trader memory follows the current revision, supporting and contrar
   assert.match(stats.request, /unlinked_commitment/);
   assert.match(stats.request, /我等15m收盘确认再入场/);
   assert.doesNotMatch((await ask_for_tests("今日天气")).request, /entry_review/);
-  const originals = ["开仓比计划早了十分钟", "本次按计划准时开仓，没有抢跑"];
+  const originals = ["开仓比计划早了十分钟", exception];
   const refs: string[] = [];
   for (const [i, session_ref] of [source.session_ref, contrary.session_ref].entries()) {
     const response = await app.api(`/v1/messages?scope=session:${session_ref}`, {
@@ -290,6 +294,17 @@ test("Private trader memory follows the current revision, supporting and contrar
   const result = await ask_for_tests(query);
   const snapshot = get_saved_personal_memory(result.request)!;
   assert.equal(snapshot.retrieval, socket ? "literal_and_sentence_embedding" : "literal");
+  if (!socket) {
+    assert.equal(snapshot.coverage?.scoring, "unavailable");
+    const request = (await ask_for_tests(partial_query)).request;
+    const partial = get_saved_personal_memory(request)!;
+    assert.match(request, /Some readable candidates were unscored/);
+    assert.doesNotMatch(request, /No semantic scores were available/);
+    assert.match(result.request, /No semantic scores were available/);
+    assert.equal(partial.coverage?.scoring, "partial");
+    assert.equal(partial.more, true);
+    assert.deepEqual(partial.records.filter(row => refs.includes(row.event_ref)).map(row => row.text), [exception]);
+  }
   assert.deepEqual(snapshot.records.filter(row => refs.includes(row.event_ref)).map(row => row.text).sort(), socket ? [...originals].sort() : []);
   assert.doesNotMatch(result.request, /BTC foreign|forum-only-signal|paired-preference|always-breakout|wait-for-close/);
   if (socket) {

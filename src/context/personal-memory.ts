@@ -1,4 +1,4 @@
-import type { PersonalCandidates, PersonalRanking, RecallCandidates } from "./personal-ranking.js";
+import { recall_ranking, type PersonalCandidates, type PersonalRanking, type RecallCandidates } from "./personal-ranking.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { DatabaseSync } from "node:sqlite";
@@ -191,6 +191,25 @@ export function list_personal_candidates(db: DatabaseSync, input_ref: string, bi
   return { input_ref, ...list_recall_candidates(db, query, binding, input_ref) };
 }
 
+// Rebuild the bounded set inside the final read. Revoked or revised candidates must not
+// affect either the matches or the reported coverage. Only aggregate flags leave Core.
+function get_current_ranking(db: DatabaseSync, query: string, binding: PersonalBinding | undefined,
+  scored?: PersonalRanking["scored"], active?: string) {
+  const batch = scored && list_recall_candidates(db, query, binding, active);
+  const current = new Map(batch?.candidates.map(item => [item.ref, item.text]));
+  const valid = scored?.filter(item => current.get(item.ref) === item.text) ?? [];
+  const scoring = !valid.length ? "unavailable" : valid.length < current.size ? "partial" : "complete";
+  const refs = valid.filter(item => item.match).map(item => item.ref);
+  return { refs, scoring, candidate_limit: batch?.more ?? false } as const;
+}
+
+function apply_recall_coverage(page: PersonalMemory | PersonalRecall, ranking: ReturnType<typeof get_current_ranking>) {
+  const { scoring, candidate_limit } = ranking;
+  page.retrieval = scoring === "unavailable" ? "literal" : "literal_and_sentence_embedding";
+  page.coverage = { scoring, candidate_limit, more_matches: page.more };
+  page.more ||= candidate_limit || scoring === "partial";
+}
+
 function merge_matches<T>(literal: T[], ranked: T[], key: (value: T) => string) {
   const unique = new Map<string, T>();
   for (const item of [...literal.slice(0, 3), ...ranked, ...literal.slice(3)]) {
@@ -201,12 +220,12 @@ function merge_matches<T>(literal: T[], ranked: T[], key: (value: T) => string) 
 
 // Reopen every candidate under the current grant. Scores never authorize a read.
 function apply_personal_ranking(db: DatabaseSync, binding: PersonalBinding | undefined, snapshot: PersonalMemory,
-  ranking: PersonalRanking, terms: string[]) {
+  refs: string[], terms: string[]) {
   const reader = create_record_reader(db, binding);
   const current = db.prepare(`${current_memory} AND r.id=?`);
   const records: PersonalMemory["records"] = [];
   const memories: PersonalMemory["memories"] = [];
-  for (const ref of ranking.refs) {
+  for (const ref of refs) {
     const row = current.get(ref);
     if (row) {
       const item = get_memory(row, reader);
@@ -233,8 +252,7 @@ function apply_personal_ranking(db: DatabaseSync, binding: PersonalBinding | und
   const notes = merge_matches(revisions, [...related, ...memories, ...snapshot.memories], item => item.record_ref);
   snapshot.records = merged.slice(0, 6);
   snapshot.memories = notes.slice(0, 6);
-  snapshot.more ||= ranking.more || merged.length > 6 || notes.length > 6;
-  snapshot.retrieval = "literal_and_sentence_embedding";
+  snapshot.more ||= merged.length > 6 || notes.length > 6;
 }
 
 export function get_personal_memory(db: DatabaseSync, active: string, binding?: PersonalBinding, previous?: unknown, ranking?: PersonalRanking) {
@@ -245,8 +263,9 @@ export function get_personal_memory(db: DatabaseSync, active: string, binding?: 
   const text = String(db.prepare("SELECT payload_json->>'$.text' text FROM inbox_events WHERE id=?").get(active)?.text);
   const terms = text.toLowerCase().match(/[a-z][a-z0-9._-]+|[\p{Script=Han}]{2,}/gu) ?? [];
   const snapshot = list_memory(db, binding, [...new Set(terms)].slice(0, 8), 6, active);
-  snapshot.retrieval = "literal";
-  if (ranking?.input_ref === active) apply_personal_ranking(db, binding, snapshot, ranking, terms);
+  const current = get_current_ranking(db, text, binding, ranking?.input_ref === active ? ranking.scored : undefined, active);
+  if (current.scoring !== "unavailable") apply_personal_ranking(db, binding, snapshot, current.refs, terms);
+  apply_recall_coverage(snapshot, current);
   const window = get_entry_window(text, Date.now());
   if (window) snapshot.entry_review = get_entry_review(db, window, true);
   // The authorized read succeeded even if no saved notes or matching originals exist.
@@ -270,20 +289,21 @@ function link_source(source: MemoryRecord) {
 const personal = personal_binding.optional();
 const recall_request = recall_query.extend({ personal });
 const search_request = recall_request.extend({
-  ranked_candidates: z.array(z.strictObject({ ref: z.uuid(), text: z.string().max(1000) })).max(128).optional(),
+  scored: recall_ranking.optional(),
 });
 
 // Reopen ranked candidates inside this read transaction. Compare the scored text and use only current grants and revisions.
-function search_personal_recall(db: DatabaseSync, { q, limit, personal, ranked_candidates }: z.infer<typeof search_request>): PersonalRecall {
+function search_personal_recall(db: DatabaseSync, { q, limit, personal, scored }: z.infer<typeof search_request>): PersonalRecall {
   const query = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu");
   const reader = create_record_reader(db, personal);
-  const ranked = new Map(ranked_candidates?.map(({ ref, text }) => [ref, text]));
+  const ranking = get_current_ranking(db, q, personal, scored);
+  const ranked = new Set(ranking.refs);
   const literal = reader.search_full_text(query, limit);
   const literal_refs = new Set(literal.map(item => item.event_ref));
   const semantic: MemoryRecord[] = [];
-  for (const [ref, text] of ranked) {
+  for (const ref of ranked) {
     const original = reader.get_source(ref);
-    if (!original || build_excerpt(original, 0).text !== text) continue;
+    if (!original) continue;
     const match = query.exec(original.text);
     if (match) literal_refs.add(ref);
     semantic.push(build_excerpt(original, match?.index ?? 0));
@@ -307,7 +327,7 @@ function search_personal_recall(db: DatabaseSync, { q, limit, personal, ranked_c
     if (!item) continue;
     const matches: PersonalRecall["memories"][number]["matches"] = [];
     if (query.test(item.text)) matches.push("literal");
-    if (ranked.get(item.record_ref) === item.text) matches.push("semantic");
+    if (ranked.has(item.record_ref)) matches.push("semantic");
     if (item.sources.some(matches_source) || (item.correction && matches_source(item.correction))) matches.push("source");
     if (item.counterexamples.some(matches_source)) matches.push("counterexample");
     if (!matches.length) continue;
@@ -316,8 +336,10 @@ function search_personal_recall(db: DatabaseSync, { q, limit, personal, ranked_c
       ...(correction && { correction: link_source(correction) }) });
     if (memories.length > limit) break;
   }
-  return { retrieval: ranked_candidates ? "literal_and_sentence_embedding" : "literal", records: records.slice(0, limit),
+  const page: PersonalRecall = { retrieval: "literal", records: records.slice(0, limit),
     memories: memories.slice(0, limit), more: records.length > limit || memories.length > limit };
+  apply_recall_coverage(page, ranking);
+  return page;
 }
 
 export function record_personal_memory(db: DatabaseSync, personal: PersonalBinding | undefined, edit: z.infer<typeof memory_edit>,

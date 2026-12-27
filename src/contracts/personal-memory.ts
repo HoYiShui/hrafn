@@ -25,7 +25,12 @@ export const personal_recall_path = "/v1/personal/recall";
 export const personal_source_path = "/v1/personal/memory/source";
 export const memory_record = z.strictObject({ event_ref: z.uuid(), session_ref: z.uuid().nullable(),
   origin: z.enum(["http", "telegram"]), text: z.string(), received_at_ms: z.int(), partial: z.boolean() });
+const coverage = z.strictObject({
+  scoring: z.enum(["complete", "partial", "unavailable"]),
+  candidate_limit: z.boolean(), more_matches: z.boolean(),
+});
 export const personal_memory = z.strictObject({
+  coverage: coverage.optional(),
   retrieval: z.enum(["literal", "literal_and_sentence_embedding"]).optional(),
   memories: z.array(z.strictObject({ record_ref: z.uuid(), revision: z.int().positive(), kind, text, expires_at_ms,
     sources: z.array(memory_record), counterexamples: z.array(memory_record), correction: memory_record.optional(), created_at_ms: z.int() })),
@@ -35,6 +40,7 @@ export type PersonalMemory = z.infer<typeof personal_memory>;
 
 const recall_source = memory_record.extend({ source_path: z.string() });
 export const personal_recall = z.strictObject({
+  coverage: coverage.optional(),
   retrieval: personal_memory.shape.retrieval.unwrap(),
   records: z.array(recall_source.extend({ matches: z.array(z.enum(["literal", "semantic"])) })),
   memories: z.array(personal_memory.shape.memories.element.extend({
