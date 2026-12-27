@@ -72,18 +72,21 @@ impl Chart {
         (start.floor() as i64, end.ceil() as i64)
     }
 
-    #[cfg(feature = "replay-gpu")]
-    pub(crate) fn replay_axes(&self) -> serde_json::Value {
-        let axes = self.axes();
-        let x = f32::from(self.bounds.origin.x);
-        let y = f32::from(self.bounds.origin.y);
-        serde_json::json!({
-            "time": [axes.time.domain.0, axes.time.domain.1],
-            "price": [axes.price.domain.0, axes.price.domain.1],
-            "x": [x + axes.time.range.0, x + axes.time.range.1],
-            "y": [y + axes.price.range.0, y + axes.price.range.1],
-        })
-    }
+    window_replay_fixture!(
+        inspect,
+        #[cfg(feature = "replay-gpu")]
+        pub(crate) fn replay_axes(&self) -> serde_json::Value {
+            let axes = self.axes();
+            let x = f32::from(self.bounds.origin.x);
+            let y = f32::from(self.bounds.origin.y);
+            serde_json::json!({
+                "time": [axes.time.domain.0, axes.time.domain.1],
+                "price": [axes.price.domain.0, axes.price.domain.1],
+                "x": [x + axes.time.range.0, x + axes.time.range.1],
+                "y": [y + axes.price.range.0, y + axes.price.range.1],
+            })
+        }
+    );
 
     pub(super) fn is_near_history_edge(&self) -> bool {
         self.history.is_none()
