@@ -14,7 +14,11 @@
 
 ## 保存并复用复盘方法
 
-在本地交易会话说「以后每次复盘都按这个方法来」。Agent 会整理出可审核的 Skill JSON，包含名称、摘要、预期版本和具体步骤。检查市场、周期、形态定义、观察窗口和来源要求，把确认过的 JSON 保存为 `skill.json`，再通过本机 CLI 提交。CLI 使用已连接 Core 的 `API_AUTH_TOKEN` 和 `API_PORT`。
+在 Desktop 自己的交易会话里说「以后每次复盘都按这个方法来」。Agent 会在回复中整理出一份 Skill 草稿。点回复下方的「预览研究 Skill 草稿」，检查来源会话、名称、预期版本、摘要和完整方法正文，尤其是市场、周期、形态定义、观察窗口和来源要求。点「确认保存 Skill」提交，也可以点「取消」回到原会话。收到保存回执后，连接同一 Core 的新交易会话就可以加载这份方法。
+
+Desktop 用已连接 Core 的授权调用 `POST /v1/research-skills`。Core 把请求编号与 Skill 版本一起保存，Desktop 的请求编号包含来源会话和消息引用。澄清和聊天本身只产生草稿。预览和取消都无需写入 Skill。结果待确认时，点「重试同一次保存」会沿用草稿和请求编号。即使重开 Desktop，同一回复里的同一份草稿也保有原请求编号。发生版本冲突时，Desktop 读取当前正文供核对。确认需要更新后，在会话里按当前版本拟一份新草稿，再预览并确认。
+
+CLI 也可提交经过审核的 `skill.json`。它使用已连接 Core 的 `API_AUTH_TOKEN` 和 `API_PORT`。
 
 ```sh
 mise exec -- pnpm --silent hrafn research-skill list
@@ -25,6 +29,14 @@ mise exec -- pnpm --silent hrafn research-skill get three_bearish_pullback
 `get` 的参数是草稿中的 `skill`。创建时用 `expected_version: 0`。编辑时读取当前版本，改用新的请求 ID。同一次提交结果未知时，用相同 ID 和 JSON 重试。Skill 可以在同一个 Core 的多个交易会话使用。涉及 TradingSystem 的变更仍需独立确认。
 
 在新交易会话框选已收盘的区间，问「过去一年出现类似回踩，后面通常怎么走？按我保存的三阴回踩方法研究这个选区」。Agent 可以先用 `tool_search` 找方法摘要，再用 `load_skill` 读取指定版本的正文，最后调用 `start_market_study`。三个工具回执分别记录发现、加载和研究受理。
+
+在 `desktop` 目录可用[原生回放](../desktop/scripts/replay-research-skills.mjs)复验已保存的 Astra 草稿日志。它在回环模型端重放原问题对应的完整回复，用真实的隔离 Core 保存和加载 Skill，并用 GPUI 窗口、Metal 客户区帧和 SQLite 核对结果。
+
+```sh
+cargo build --locked --offline --features progress-replay,replay-gpu --example window
+mise exec -- node --import tsx scripts/replay-research-skills.mjs \
+  ../../Hrafn-Day/research22-independent.jsonl target/research-skill-evidence
+```
 
 ## 按问题找回分析和来源
 
