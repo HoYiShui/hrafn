@@ -9,7 +9,7 @@ import { entry_review } from "../../src/contracts/entry-review.js";
 import { order_publication } from "../../src/contracts/order-proposals.js";
 import { session_facts } from "../../src/contracts/facts.js";
 import { history_fill } from "../../src/contracts/session-history.js";
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_core_fixture_for_tests, replay_order_review_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_simulator_for_tests } from "./simulator/fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
 import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
@@ -448,6 +448,7 @@ test("decision-aware review links a natural-language multi-market reduction to e
     sol_fills: sol.executions.map(({ refs, at_ms, known_at_ms, quantity, visible_base_quantity, quantity_delta }) =>
       ({ fill_ref: refs.fill_ref, at_ms, known_at_ms, quantity, visible_base_quantity, quantity_delta })),
     cancellation: sol.cancellation, counterexample_ref: contrary, late_evidence_ref: late }));
+  await replay_order_review_for_tests("multicoin", f.app, f.session_ref);
 });
 
 test("decision review isolates sessions and reveals only evidence known at the cutoff", async t => {

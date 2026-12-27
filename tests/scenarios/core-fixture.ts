@@ -112,6 +112,21 @@ export async function create_core_fixture_for_tests(t: TestContext) {
   return { db, token, port, launch, start, api, cli };
 }
 
+export async function replay_order_review_for_tests(
+  scenario: "multicoin" | "delayed",
+  app: Awaited<ReturnType<typeof create_core_fixture_for_tests>>,
+  session_ref: string,
+) {
+  const evidence = process.env.HRAFN_ORDER_REVIEW_FRAMES;
+  if (!evidence) return;
+  const child = spawn(process.execPath, ["scripts/replay-order-review.mjs", scenario, resolve(evidence)], {
+    cwd: join(root, "desktop"), stdio: "inherit", signal: AbortSignal.timeout(50_000),
+    env: { ...process.env, API_PORT: String(app.port), API_AUTH_TOKEN: app.token, HRAFN_DESKTOP_SESSIONS: session_ref },
+  });
+  const [code, signal] = await once(child, "exit");
+  assert.equal(code, 0, String(signal));
+}
+
 export async function wait_for_for_tests(test: () => boolean, deadline_ms = 5000): Promise<void> {
   const deadline = performance.now() + deadline_ms;
   while (!test()) {

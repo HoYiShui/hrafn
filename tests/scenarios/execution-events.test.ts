@@ -9,7 +9,7 @@ import { z } from "zod";
 import { entry_review } from "../../src/contracts/entry-review.js";
 import { connect_database } from "../../src/store/db-client.js";
 import type { reconciliation_operations } from "../../src/trading/reconciliation.js";
-import { create_core_fixture_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_core_fixture_for_tests, replay_order_review_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_reader_for_tests, create_simulator_for_tests } from "./simulator/fixture.js";
 import type { Event } from "./simulator/protocol.js";
 
@@ -50,7 +50,7 @@ async function submit_for_tests(t: TestContext, fault: "partial_fill" | "hide_fi
   const stopped = await core.finished;
   assert.equal(stopped.status, 0, stopped.stderr);
   const ref = { account_id: "sim-demo-empty", client_order_id: z.string().parse(attempt.get()?.client_order_id) };
-  return { app, path: app.db, db, attempt, ref, simulator, reader: create_reader_for_tests(read_access),
+  return { app, session_ref, path: app.db, db, attempt, ref, simulator, reader: create_reader_for_tests(read_access),
     fills: db.prepare("SELECT exchange_fill_id,quantity FROM fills ORDER BY exchange_fill_id"),
     order: db.prepare("SELECT status,filled_quantity,revision FROM orders"),
     job: db.prepare("SELECT status,claim_generation,error_json FROM jobs WHERE kind='reconcile_order'") };
@@ -140,7 +140,9 @@ test("standalone reconciler discovers a filled order through events after the si
   assert_no_resend(f);
 });
 
-test("merge a fill before its snapshot across restart and add a late fill after cancellation", { timeout: 25_000 }, async t => {
+test("merge a fill before its snapshot across restart and add a late fill after cancellation", {
+  timeout: process.env.HRAFN_ORDER_REVIEW_FRAMES ? 65_000 : 25_000,
+}, async t => {
   const f = await submit_for_tests(t, "partial_fill", "Replay a partially filled order against its plan");
   await f.simulator.cancel_remaining(f.ref);
   const events = await f.reader.list_events(f.ref);
@@ -199,6 +201,7 @@ test("merge a fill before its snapshot across restart and add a late fill after 
   assert.deepEqual(settled.cancellation, { ...at_cancel.cancellation, fills_match_report: true });
   assert.ok(!settled.unknown.includes("execution_coverage"));
   t.diagnostic(`Core API cancellation replay: reported ${at_cancel.cancellation?.reported_filled_base_quantity}, visible at cutoff ${terminal_known_at} was ${at_cancel.visible_base_quantity}, settled visible ${settled.visible_base_quantity} across ${settled.executions.length} fills.`);
+  await replay_order_review_for_tests("delayed", f.app, f.session_ref);
 });
 
 for (const unavailable of ["/events", "/history"]) {
