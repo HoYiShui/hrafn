@@ -386,6 +386,40 @@ test("Telegram rechecks a queued reply after a position change and preserves the
   assert.equal(app.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 });
 
+test("a rejected expired proportion can reread the account and present a new basis in the same turn", t => {
+  const app = create_simulated_account_for_tests(t);
+  app.refresh();
+  const call = app.turn("BTC 空仓减半，请出订单");
+  const read = call("get_account_facts", {});
+  assert.equal(read.kind, "accepted");
+  const original = account_receipt.parse(read.value).session_data.account.source;
+  const expired = call("create_proposal", build_reduction_for_tests(app.version, original), () => {
+    for (let i = 0; i < 2; i++) {
+      app.advance(15_000);
+      app.refresh();
+    }
+    app.advance(1);
+  });
+  assert.deepEqual(expired, { kind: "rejected", reason: "item_not_applicable" });
+  const fresh = call("get_account_facts", {}, request => {
+    const messages = JSON.parse(request).messages.slice(1);
+    assert.equal(JSON.stringify(messages).includes(original.record_ref), false);
+  });
+  assert.equal(fresh.kind, "accepted");
+  const basis = account_receipt.parse(fresh.value).session_data.account.source;
+  assert.notEqual(basis.record_ref, original.record_ref);
+  const proposal = call("create_proposal", build_reduction_for_tests(app.version, basis), request => {
+    assert.ok(request.includes(basis.record_ref));
+    app.advance(15_000);
+    app.refresh();
+  });
+  assert.equal(proposal.kind, "accepted");
+  const items = app.db.prepare("SELECT intent_json FROM proposal_items WHERE kind='order'").all();
+  assert.equal(items.length, 1);
+  assert.deepEqual(JSON.parse(z.string().parse(items[0]?.intent_json)).quantity.basis, basis);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+});
+
 test("Telegram presents a proportional reduction after two equivalent 15-second refreshes and requires separate approval", t => {
   const app = create_simulated_account_for_tests(t);
   app.refresh();

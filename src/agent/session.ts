@@ -10,6 +10,7 @@ import { get_discussion_fibonacci_levels, get_discussion_position_metrics, get_v
 import { build_session_context, can_reference_current_record, create_session_reply_reader, get_input_memory_failure, get_session_basis, get_session_input,
   is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { list_input_watch_cancellations } from "../context/session-results.js";
+import { is_session_account_read_current } from "../context/facts.js";
 import { list_input_watch_registrations } from "../context/session-search.js";
 import { is_watch_proposal_read_current } from "../context/watch-closes.js";
 import { parse_session_reply, record_evidence_receipt, watch_registration_receipt } from "../contracts/conversation.js";
@@ -101,6 +102,9 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const replayed_model_call_refs: string[] = [];
   const watch_registration_failures: { tool_use_id: string; reason: z.infer<typeof stale_registration>["reason"] }[] = [];
   const cancellations = new Map(list_input_watch_cancellations(db, session_ref, active).map(row => [row.tool_call_ref, row]));
+  const rejected_proportion = db.prepare(`SELECT 1 FROM tool_calls t WHERE t.input_id=? AND t.status='failed'
+    AND t.tool_name IN ('create_proposal','replace_proposal_items') AND t.error_json->>'$.reason'='item_not_applicable'
+    AND EXISTS (SELECT 1 FROM json_tree(t.args_json) WHERE key='kind' AND value='proportion') LIMIT 1`).get(active);
   const previous = db.prepare(`SELECT m.id,m.request_json,m.response_json,s.tool_call_refs_json,
     (m.request_json->>'$.messages[0].content')->>'$.basis.version_ref' version_ref FROM model_calls m
     JOIN agent_steps s ON s.id=m.step_id JOIN checkpoints c ON c.id=m.input_checkpoint_id
@@ -151,6 +155,13 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     if (current && (!has_memory || row.version_ref === context.system.version_ref) && results.every((result, index) => {
       const saved: unknown = JSON.parse(result.content);
       const tool = calls[index];
+      // An equivalent refresh can preserve an in-flight answer. A new step needs a
+      // usable basis, or the model will keep retrying the same expired proposal.
+      if (rejected_proportion && !result.is_error && tool?.tool_name === "get_account_facts") {
+        const receipt = z.object({ session_data: z.object({ account: z.unknown() }) }).safeParse(saved);
+        if (!receipt.success || !is_session_account_read_current(db, session_ref, receipt.data.session_data.account,
+          { purpose: "proposal" })) return false;
+      }
       if (!result.is_error && tool?.tool_name === "register_watch"
         && !registered_watches.has(watch_registration_receipt.parse(saved).watch_ref)) return false;
       if (market_observation && !result.is_error && tool?.tool_name === "get_proposal_view"
