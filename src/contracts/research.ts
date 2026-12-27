@@ -1,6 +1,13 @@
 import { public_market_catalog, public_market_result } from "./public-market.js";
 import { z } from "zod";
 
+// The ToolRuntime and Agent budgets also account for this public-source deadline.
+export const public_web_read_timeout_ms = 8000;
+
+export function is_public_web_source_tool(name: string): name is "web_search" | "web_fetch" {
+  return name === "web_search" || name === "web_fetch";
+}
+
 const source = z.enum(["fed", "kraken", "ecb"]);
 const time = z.int().nonnegative();
 const cutoff = time.optional().describe("Decision cutoff in UTC Unix milliseconds, separate from the event time. Results describe timing relative to this cutoff and do not reconstruct past content.");

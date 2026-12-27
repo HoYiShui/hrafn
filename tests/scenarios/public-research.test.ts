@@ -232,14 +232,19 @@ test("Session Agent reads a live ECB statement through EOF", { skip: process.env
   reply.send([{ type: "text", text: `已读完这次提取的声明与问答。${hit.url}` }], "end_turn");
 });
 
-test("Session Agent reads a controlled long WebFetch through EOF and rejects unrelated references", async t => {
+test("Session Agent reads a slow five-page ECB WebFetch through EOF and rejects unrelated references", async t => {
   const app = await create_core_fixture_for_tests(t);
   const llm = await start_model_for_tests(t);
   const runtime = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const body = `${"a".repeat(7999)}📈第二页 ${"b".repeat(8300)}结尾独有证据`;
+  const prefix = `${"a".repeat(7999)}📈第二页 `;
+  const ending = "结尾独有证据";
+  const body = prefix + "b".repeat(34628 - prefix.length - ending.length) + ending;
   const core = await app.start({ ...runtime, NODE_OPTIONS: "--import=./tests/scenarios/public-research-transport.mjs",
-    HRAFN_TEST_RESEARCH_BODY: body }, "src/bootstrap/role-process.ts");
-  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...runtime, ...llm.env, HRAFN_DB_PATH: app.db });
+    HRAFN_TEST_RESEARCH_SOURCE: "ecb", HRAFN_TEST_RESEARCH_BODY: body, HRAFN_TEST_RESEARCH_DELAY_MS: "6000" },
+    "src/bootstrap/role-process.ts");
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], {
+    ...runtime, ...llm.env, TEST_MODEL_TIMEOUT: "2000", HRAFN_DB_PATH: app.db,
+  });
   t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
   async function create_session() {
     const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "WebFetch coverage" } });
@@ -256,12 +261,23 @@ test("Session Agent reads a controlled long WebFetch through EOF and rejects unr
   assert.match(first.body.system, /same coverage\.snapshot_ref/);
   assert.match(first.body.system, /through end_of_body=true/);
   const known_at_ms = Date.UTC(2020, 0, 1);
-  first.send([tool("find", "web_search", { source: "fed", query: "FOMC", known_at_ms })]);
+  for (const name of ["web_search", "web_fetch", "read_web_fetch"]) {
+    assert.ok(first.body.tools.some(tool => tool.name === name));
+  }
+  first.send([tool("find", "web_search", { source: "ecb", query: "Monetary policy statement", known_at_ms })]);
   const found = await llm.next(1);
   const hits = web_result.parse(results.parse(found.body.messages.at(-1)?.content)[0]!.content);
   assert.ok("items" in hits && hits.items[0] && hits.items[1]);
   const args = { url: hits.items[0].url, known_at_ms };
+  assert.match(args.url, /ecb\.is261217~/);
   found.send([tool("fetch", "web_fetch", args)]);
+  using db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+  await wait_for_for_tests(() => llm.requests.length > 2, 12_000).catch(error => {
+    const statuses = db.prepare("SELECT tool_name, status FROM tool_calls ORDER BY rowid").all();
+    const aborted_reads = core.stdout.split("\n").filter(line => line.includes('"kind":"research_fixture_aborted"')).length;
+    t.diagnostic(JSON.stringify({ statuses, aborted_reads }));
+    throw error;
+  });
   const head = await llm.next(2);
   const page1 = web_fetch_page.parse(results.parse(head.body.messages.at(-1)?.content)[0]!.content);
   const start_ref = z.uuid().parse(page1.coverage.next_page_ref);
@@ -279,11 +295,19 @@ test("Session Agent reads a controlled long WebFetch through EOF and rejects unr
   assert.doesNotMatch(JSON.stringify(middle.body), /retained_tail|结尾独有证据/);
   middle.send([tool("read3", "read_web_fetch", { page_ref: page2.coverage.next_page_ref }),
     tool("malformed", "web_fetch", { url: hits.items[1].url, known_at_ms })]);
-  const end = await llm.next(4);
+  let turn = 4;
+  let end = await llm.next(turn);
   const [third, malformed] = results.parse(end.body.messages.at(-1)?.content);
   const page3 = web_fetch_page.parse(third!.content);
   assert.equal(malformed!.content.error, "source_unavailable");
   const pages = [page1, page2, page3];
+  for (const index of [4, 5]) {
+    assert.doesNotMatch(JSON.stringify(end.body), /retained_tail|结尾独有证据/);
+    const page_ref = z.uuid().parse(pages.at(-1)?.coverage.next_page_ref);
+    end.send([tool(`read${index}`, "read_web_fetch", { page_ref })]);
+    end = await llm.next(++turn);
+    pages.push(web_fetch_page.parse(results.parse(end.body.messages.at(-1)?.content)[0]!.content));
+  }
   for (const [index, page] of pages.entries()) {
     assert.deepEqual(page.item, page1.item);
     assert.equal(page.known_at_ms, known_at_ms);
@@ -295,22 +319,27 @@ test("Session Agent reads a controlled long WebFetch through EOF and rejects unr
     assert.ok(page.untrusted && page.observed_after_cutoff);
   }
   assert.equal(pages.map(page => page.text).join(""), body);
-  assert.deepEqual([page3.coverage.end, page3.coverage.end_of_body, page3.coverage.next_page_ref, page3.truncated],
+  const last = pages.at(-1)!;
+  assert.deepEqual([last.coverage.end, last.coverage.end_of_body, last.coverage.next_page_ref, last.truncated],
     [body.length, true, null, false]);
   assert.ok(JSON.stringify(end.body.messages[0]).includes(goal));
-  using db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
-  const saved = JSON.parse(String(db.prepare("SELECT result_json FROM tool_calls WHERE id=?").get(start_ref)?.result_json));
+  assert.doesNotMatch(JSON.stringify(end.body), /retained_tail/);
+  const stored = db.prepare("SELECT result_json FROM tool_calls WHERE id=? AND status='succeeded'").get(start_ref)?.result_json;
+  assert.ok(typeof stored === "string");
+  const saved = JSON.parse(stored);
   assert.equal(saved.text + saved.retained_tail, body);
+  assert.ok(Buffer.byteLength(stored) > 32 * 1024);
   assert.equal(core.stdout.split("\n").filter(line => line.includes('"kind":"research_fixture_read"')).length, 5);
-  t.diagnostic(`Controlled source ${args.url} ranges ${pages.map(page => `[${page.coverage.start},${page.coverage.end})`).join(" ")} of ${body.length}, EOF=true`);
+  assert.doesNotMatch(core.stdout, /research_fixture_aborted/);
+  t.diagnostic(`Controlled ECB source ranges ${pages.map(page => `[${page.coverage.start},${page.coverage.end})`).join(" ")} of ${body.length}, EOF=true; stored ${Buffer.byteLength(stored)} bytes`);
   end.send([{ type: "text", text: "已读到模拟公告正文结尾。" }], "end_turn");
 
   const other_session = await create_session();
-  for (const [index, session_ref] of [other_session, first_session].entries()) {
+  for (const session_ref of [other_session, first_session]) {
     await post(session_ref, "尝试使用先前的正文引用。");
-    const request = await llm.next(5 + index * 2);
+    const request = await llm.next(++turn);
     request.send([tool("old", "read_web_fetch", { page_ref: start_ref })]);
-    const rejected = await llm.next(6 + index * 2);
+    const rejected = await llm.next(++turn);
     assert.deepEqual(results.parse(rejected.body.messages.at(-1)?.content)[0]!.content, { kind: "rejected", reason: "invalid_reference" });
     assert.doesNotMatch(JSON.stringify(rejected.body), /retained_tail|第二页|结尾独有证据/);
     rejected.send([{ type: "text", text: "此前的正文引用在当前输入不可用。" }], "end_turn");
