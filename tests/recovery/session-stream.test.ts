@@ -1207,6 +1207,16 @@ test("Study analysis binds Session replies, survives Core interruption and fence
     answer(matched.following, primary_expected === "completed" ? "已执行，样本数为 21 根。" : "执行失败，没有结果。");
   }
   const primary_reply = await wait_for_snapshot(primary.read, s => s.state === "reply");
+  const lookup_progress = primary_reply.progress.tools.map(tool => z.strictObject({
+    tool_call_ref: z.uuid(), tool_name: z.string(), label: z.string(), status: z.string(),
+    started_at_ms: z.int(), finished_at_ms: z.int().nullable(),
+  }).parse(tool)).filter(tool => tool.tool_name === "read_study_analysis");
+  const lookup_ids = db.prepare(`SELECT id FROM tool_calls WHERE input_id=? AND tool_name='read_study_analysis'
+    AND canonical_call_id IS NULL ORDER BY created_at, id`).all(primary.event_ref).map(row => row.id);
+  assert.ok(lookup_ids.length > 0);
+  assert.deepEqual(lookup_progress.map(tool => tool.tool_call_ref), lookup_ids);
+  assert.ok(lookup_progress.every(tool => tool.label === "读取已保存的研究分析"));
+  assert.ok(lookup_progress.some(tool => tool.status === "succeeded" && tool.finished_at_ms !== null));
   const recalls = db.prepare(`SELECT result_json FROM tool_calls WHERE input_id=? AND tool_name='read_study_analysis'
     AND status='succeeded' ORDER BY rowid`).all(primary.event_ref).map(row => study_analysis_read_result.parse(JSON.parse(String(row.result_json))));
   const matching = recalls.find(item => item.view === "study" && item.analysis?.run_ref === final.run_ref);

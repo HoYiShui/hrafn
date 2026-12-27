@@ -14,6 +14,9 @@ import { is_session_model_input_authorized, session_telegram_access } from "../t
 import { client_scope_operations } from "./client-scopes.js";
 import { session_preview_binding } from "./session-preview.js";
 
+// Telegram-only forms and internal completion calls have no Desktop activity row.
+type DesktopTool = Exclude<SessionTool["tool_name"] | GeneralRequest["tool_name"],
+  "get_session_options" | "read_recap" | "present_session_proposal" | "record_input_processing" | "record_general_input_processing">;
 const visible_tools = {
   compare_perpetuals: "比较公开永续合约行情",
   get_order_book: "查询 Bybit 永续盘口深度",
@@ -28,6 +31,10 @@ const visible_tools = {
   get_candles: "查询 K 线",
   get_market_snapshot: "查询市场快照",
   read_market_studies: "查询历史研究进度与结果",
+  read_study_analysis: "读取已保存的研究分析",
+  get_account_facts: "核对账户快照",
+  pause_watch: "暂停观察",
+  resume_watch: "恢复观察",
   start_market_study: "提交历史研究请求",
   get_chart_context: "读取图表与行情",
   draw_chart: "绘制图表标注",
@@ -48,7 +55,7 @@ const visible_tools = {
   register_watch: "登记观察",
   cancel_watch: "取消观察",
   record_clarification_resolution: "记录澄清结论",
-} satisfies Partial<Record<SessionTool["tool_name"] | GeneralRequest["tool_name"], string>>;
+} satisfies Record<DesktopTool, string>;
 const visible_tool_names = Object.keys(visible_tools);
 
 const tool_progress = z.object({
