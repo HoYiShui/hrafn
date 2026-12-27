@@ -6,22 +6,53 @@ use crate::api::{Receipt, SendOutcome};
 use std::collections::{HashMap, HashSet};
 
 pub(super) enum Continuity {
-    Offline,
+    Offline(Option<Box<StoredDraft>>),
     Unloaded,
     Loading,
     Unavailable(String),
-    Ready(Box<OnlineDraft>),
+    Ready(Box<StoredDraft>),
 }
 
 impl Continuity {
-    pub fn online(&self) -> Option<&OnlineDraft> {
+    pub fn open_offline(key: &str) -> (Self, Option<String>) {
+        match StateStore::open_offline(key) {
+            Ok((store, data)) => (
+                Self::Offline(Some(Box::new(StoredDraft::new(store, data)))),
+                None,
+            ),
+            Err(error) => (
+                Self::Offline(None),
+                Some(format!("无法读取本地草稿 · {error}")),
+            ),
+        }
+    }
+
+    pub fn has_draft_edits(&self) -> bool {
+        self.draft().is_some_and(|draft| draft.generation != 0)
+    }
+
+    pub fn draft(&self) -> Option<&StoredDraft> {
+        match self {
+            Self::Offline(draft) => draft.as_deref(),
+            _ => self.online(),
+        }
+    }
+
+    fn draft_mut(&mut self) -> Option<&mut StoredDraft> {
+        match self {
+            Self::Offline(draft) => draft.as_deref_mut(),
+            _ => self.online_mut(),
+        }
+    }
+
+    pub fn online(&self) -> Option<&StoredDraft> {
         match self {
             Self::Ready(state) => Some(state),
             _ => None,
         }
     }
 
-    fn online_mut(&mut self) -> Option<&mut OnlineDraft> {
+    fn online_mut(&mut self) -> Option<&mut StoredDraft> {
         match self {
             Self::Ready(state) => Some(state),
             _ => None,
@@ -29,11 +60,11 @@ impl Continuity {
     }
 
     pub fn can_edit(&self) -> bool {
-        matches!(self, Self::Offline | Self::Ready(_))
+        matches!(self, Self::Offline(_) | Self::Ready(_))
     }
 }
 
-pub(super) struct OnlineDraft {
+pub(super) struct StoredDraft {
     pub data: SessionState,
     pub saving_error: Option<String>,
     pub sending: HashSet<Uuid>,
@@ -45,7 +76,7 @@ pub(super) struct OnlineDraft {
     next_receipt: usize,
 }
 
-impl Drop for OnlineDraft {
+impl Drop for StoredDraft {
     fn drop(&mut self) {
         // Direct GPUI window removal can release the view before on_app_quit.
         // The store serializes with any in-flight write and skips saved generations.
@@ -55,7 +86,7 @@ impl Drop for OnlineDraft {
     }
 }
 
-impl OnlineDraft {
+impl StoredDraft {
     fn new(store: StateStore, data: SessionState) -> Self {
         Self {
             data,
@@ -126,12 +157,14 @@ impl Session {
     }
 
     fn capture_draft(&mut self, cx: &App) -> bool {
-        if self.continuity.online().is_none() {
+        let discussion = self
+            .continuity
+            .online()
+            .and_then(|_| self.draft_discussion(cx));
+        let Some(state) = self.continuity.draft_mut() else {
             return false;
-        }
-        let discussion = self.draft_discussion(cx);
+        };
         let text = self.field.read(cx).committed().to_owned();
-        let state = self.continuity.online_mut().unwrap();
         if !state.data.draft.replace(text, discussion) {
             return false;
         }
@@ -196,7 +229,7 @@ impl Desktop {
                     Ok((store, state)) => {
                         let text = state.draft.text.clone();
                         s.watch.restore_read_follow_ups(&state.read_follow_ups);
-                        s.continuity = Continuity::Ready(Box::new(OnlineDraft::new(store, state)));
+                        s.continuity = Continuity::Ready(Box::new(StoredDraft::new(store, state)));
                         s.field.update(cx, |field, cx| {
                             field.set_text(text, cx);
                             field.set_disabled(false, cx);
@@ -345,7 +378,7 @@ impl Desktop {
     }
 
     fn save_draft(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(state) = self.sessions[index].continuity.online_mut() else {
+        let Some(state) = self.sessions[index].continuity.draft_mut() else {
             return;
         };
         if state.saving || state.generation == 0 {
@@ -361,7 +394,7 @@ impl Desktop {
             let _ = this.update(cx, |app, cx| {
                 let state = app.sessions[index]
                     .continuity
-                    .online_mut()
+                    .draft_mut()
                     .expect("loaded draft");
                 state.saving = false;
                 state.saving_error = result.err().map(|e| format!("本地草稿保存失败 · {e}"));
@@ -379,7 +412,7 @@ impl Desktop {
         for session in &mut self.sessions {
             session.capture_draft(cx);
             session.capture_live_chart(cx);
-            if let Some(state) = session.continuity.online() {
+            if let Some(state) = session.continuity.draft() {
                 let _ = state.store.save(state.generation, &state.data);
             }
         }
@@ -679,11 +712,11 @@ mod tests {
 
     #[test]
     fn releasing_view_flushes_last_edit_even_if_a_previous_write_is_pending() {
-        use super::{OnlineDraft, StateStore, Uuid};
+        use super::{StateStore, StoredDraft, Uuid};
         let session = Uuid::new_v4();
         let root = std::env::temp_dir().join(format!("hrafn-flush-{session}"));
         let (store, data) = StateStore::open(&root, 8000, session).unwrap();
-        let mut draft = OnlineDraft::new(store.clone(), data);
+        let mut draft = StoredDraft::new(store.clone(), data);
         draft.data.draft.replace("止".into(), None);
         draft.generation = 1;
         draft.saving = true;

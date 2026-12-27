@@ -167,11 +167,18 @@ struct StateWriter {
 impl StateStore {
     pub fn open(root: &Path, port: u16, session: Uuid) -> io::Result<(Self, SessionState)> {
         let directory = root.join(format!("127.0.0.1-{port}"));
+        Self::open_file(directory.join(format!("{session}.json")))
+    }
+
+    pub fn open_offline(key: &str) -> io::Result<(Self, SessionState)> {
+        Self::open_file(state_root()?.join("offline").join(format!("{key}.json")))
+    }
+
+    fn open_file(path: PathBuf) -> io::Result<(Self, SessionState)> {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(&directory)?;
-        let path = directory.join(format!("{session}.json"));
+            .create(path.parent().expect("Desktop state directory"))?;
         let file_lock = OpenOptions::new()
             .read(true)
             .write(true)

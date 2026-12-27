@@ -113,6 +113,7 @@ impl Desktop {
                 .enumerate()
                 .filter(|(i, s)| {
                     *i != self.current
+                        && !self.is_navigation_revoked(*i)
                         && s.remote.is_some()
                         && !s.is_personal()
                         && !s.navigation_activity.dialogue_only

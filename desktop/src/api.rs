@@ -26,8 +26,8 @@ pub(crate) use dialogue::{
     ChartContext, ChartDrawing, DialogueEvidence, DialogueSource, MessageOrigin,
 };
 pub use dialogue::{
-    DialogueMessage, Discussion, HistoryError, MessageResult, MessageState, Receipt, SendOutcome,
-    SessionActivity, SessionPage,
+    DialogueMessage, Discussion, MessageResult, MessageState, Receipt, SendOutcome,
+    SessionActivity, SessionPage, SessionReadError,
 };
 pub use progress::{
     ProgressStage, ReplyPreview, ResultProtocol, ResultRead, SessionProgress, ToolProgress,

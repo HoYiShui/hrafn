@@ -129,8 +129,9 @@ impl Desktop {
             .gap(px(4.))
             .px(px(8.))
             .pb(px(3.));
+        let groups = self.list_session_groups();
         for index in visible.iter().copied() {
-            list = list.child(self.navigation_row(index, window, cx));
+            list = list.child(self.navigation_row(index, &groups, window, cx));
         }
         if visible.is_empty() {
             let label = if !self.navigation.query.read(cx).text().trim().is_empty() {
@@ -154,7 +155,7 @@ impl Desktop {
             .sessions
             .iter()
             .enumerate()
-            .filter(|(i, _)| self.is_session_archived(*i))
+            .filter(|(i, _)| !self.is_navigation_revoked(*i) && self.is_session_archived(*i))
             .count();
         let archive_label = if archived {
             "返回会话"
@@ -234,17 +235,15 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .when_some(
-                self.personal.filter(|_| {
-                    !archived
-                        && self.navigation.filter == Filter::All
-                        && self.navigation.query.read(cx).text().trim().is_empty()
+                self.personal.filter(|&i| {
+                    !self.is_navigation_revoked(i) && self.has_fixed_personal_row(cx)
                 }),
                 |body, index| {
                     body.child(
                         div()
                             .mx(px(8.))
                             .flex_shrink_0()
-                            .child(self.navigation_row(index, window, cx)),
+                            .child(self.navigation_row(index, &groups, window, cx)),
                     )
                 },
             )
@@ -285,19 +284,19 @@ impl Desktop {
                     )
                 },
             )
-            .child(self.session_filters(window, cx))
+            .child(self.session_filters(&groups, window, cx))
             .child(footer)
     }
 
-    fn session_filters(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn session_filters(
+        &self,
+        groups: &std::collections::BTreeSet<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = Palette::get(cx);
         let mut menu = Menu::new();
-        let groups = self
-            .list_navigation_sessions(self.navigation.archived, "")
-            .into_iter()
-            .chain(self.personal.filter(|_| !self.navigation.archived))
-            .filter_map(|i| self.navigation_metadata(i)?.group.clone())
-            .collect::<std::collections::BTreeSet<_>>();
+        let active = &self.navigation.filter;
         for filter in [
             Filter::All,
             Filter::Favorites,
@@ -305,9 +304,10 @@ impl Desktop {
             Filter::Unread,
             Filter::Running,
             Filter::Awaiting,
+            Filter::Ungrouped,
         ]
         .into_iter()
-        .chain(groups.into_iter().map(Filter::Group))
+        .chain(groups.iter().cloned().map(Filter::Group))
         {
             let desktop = cx.weak_entity();
             let label = if let Filter::Group(name) = &filter {
@@ -315,17 +315,22 @@ impl Desktop {
             } else {
                 filter.label().to_owned()
             };
-            menu = menu.item(MenuItem::new(label).on_click(move |_, cx| {
-                let _ = desktop.update(cx, |app, cx| app.apply_session_filter(filter.clone(), cx));
-            }));
+            menu = menu.item(
+                MenuItem::radio(label, &filter == active).on_click(move |_, cx| {
+                    let _ =
+                        desktop.update(cx, |app, cx| app.apply_session_filter(filter.clone(), cx));
+                }),
+            );
         }
-        let active = &self.navigation.filter;
         let trigger = button(p, "session-filter", *active != Filter::All)
             .h(px(26.))
             .max_w(px(112.))
             .px(px(6.))
+            .tab_index(0)
+            .role(Role::Button)
             .focus_ring(cx)
             .aria_label("筛选会话")
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .child(div().truncate().child(format!("{} ▾", active.label())));
         let picker = menu_under(
             "session-filter-menu".into(),
@@ -348,7 +353,10 @@ impl Desktop {
                 button(p, "session-favorites", *active == Filter::Favorites)
                     .h(px(26.))
                     .px(px(5.))
+                    .tab_index(0)
+                    .role(Role::Button)
                     .focus_ring(cx)
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .tooltip(Tooltip::text("筛选收藏 · ⌘D 收藏会话"))
                     .child("★ 收藏")
                     .on_click(cx.listener(|app, _, _, cx| {
@@ -424,6 +432,7 @@ impl Desktop {
     fn navigation_row(
         &self,
         index: usize,
+        groups: &std::collections::BTreeSet<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -474,7 +483,7 @@ impl Desktop {
         } else {
             format!("{name} · {}", detail.join(" · "))
         };
-        let menu = self.session_menu(index, pinned, archived, cx);
+        let menu = self.session_menu(index, pinned, archived, groups, cx);
         let trigger = button(p, ("session-more", index), false)
             .size(px(25.))
             .px_0()
@@ -585,12 +594,18 @@ impl Desktop {
             )
     }
 
-    fn session_menu(&self, index: usize, pinned: bool, archived: bool, cx: &Context<Self>) -> Menu {
+    fn session_menu(
+        &self,
+        index: usize,
+        pinned: bool,
+        archived: bool,
+        groups: &std::collections::BTreeSet<String>,
+        cx: &Context<Self>,
+    ) -> Menu {
         let pin = cx.weak_entity();
         let archive = pin.clone();
         let rename = pin.clone();
         let favorite = pin.clone();
-        let group = pin.clone();
         let personal = self.sessions[index].is_personal();
         let starred = self.navigation_metadata(index).is_some_and(|e| e.favorite);
         let mut menu = Menu::new();
@@ -616,7 +631,7 @@ impl Desktop {
                 .icon(IconName::Pencil)
                 .on_click(move |window, cx| {
                     let _ = rename.update(cx, |app, cx| {
-                        app.start_session_rename(index, false, window, cx)
+                        app.edit_navigation_name(index, false, window, cx)
                     });
                 }),
         );
@@ -650,11 +665,50 @@ impl Desktop {
                     let _ = favorite.update(cx, |app, cx| app.toggle_favorite(index, cx));
                 }),
             )
-            .item(MenuItem::new("设置分组…").on_click(move |window, cx| {
-                let _ = group.update(cx, |app, cx| {
-                    app.start_session_rename(index, true, window, cx)
-                });
-            }))
+            .item(MenuItem::submenu(
+                "移动到分组",
+                self.session_group_menu(index, groups, cx),
+            ))
+    }
+
+    fn session_group_menu(
+        &self,
+        index: usize,
+        groups: &std::collections::BTreeSet<String>,
+        cx: &Context<Self>,
+    ) -> Menu {
+        let current = self
+            .navigation_metadata(index)
+            .and_then(|e| e.group.as_ref());
+        let mut menu = Menu::new();
+        for name in groups {
+            let desktop = cx.weak_entity();
+            let name = name.clone();
+            let selected = current == Some(&name);
+            menu = menu.item(
+                MenuItem::radio(name.clone(), selected).on_click(move |_, cx| {
+                    let _ = desktop.update(cx, |app, cx| {
+                        app.move_session_to_group(index, Some(name.clone()), cx)
+                    });
+                }),
+            );
+        }
+        let create = cx.weak_entity();
+        let remove = create.clone();
+        if !groups.is_empty() {
+            menu = menu.separator();
+        }
+        menu = menu.item(MenuItem::new("新建分组…").on_click(move |window, cx| {
+            let _ = create.update(cx, |app, cx| {
+                app.edit_navigation_name(index, true, window, cx)
+            });
+        }));
+        if current.is_some() {
+            menu = menu.item(MenuItem::new("移出分组").on_click(move |_, cx| {
+                let _ = remove.update(cx, |app, cx| app.move_session_to_group(index, None, cx));
+            }));
+        }
+        menu
     }
 
     pub(in crate::desktop) fn navigation_overlay(
@@ -664,8 +718,8 @@ impl Desktop {
     ) -> Option<AnyElement> {
         let p = Palette::get(cx);
         if self.navigation.renaming.is_some() {
-            let title = if self.navigation.editing_group {
-                "设置分组 · 留空移出分组"
+            let title = if self.navigation.creating_group {
+                "新建分组"
             } else {
                 "在本机重命名会话"
             };

@@ -1,5 +1,5 @@
 use super::*;
-use crate::api::{CandleHistory, HistoryError, SessionPage};
+use crate::api::{CandleHistory, SessionPage, SessionReadError};
 use std::{collections::HashMap, time::Duration};
 
 #[path = "market_refresh.rs"]
@@ -227,12 +227,26 @@ impl Desktop {
                         app.sessions[app.current].memory = None;
                         app.sessions[app.current].overview = None;
                         app.sessions[app.current].today = Default::default();
-                        if discovers {
-                            app.discovery_error = Some(error);
+                        if discovers || error.inaccessible {
+                            app.discovery_error = Some(error.message);
                         }
-                        for session in &mut app.sessions {
-                            session.navigation_activity.running = false;
-                            session.navigation_activity.awaiting_confirmation = false;
+                        if error.inaccessible {
+                            app.personal = None;
+                            for index in 0..app.sessions.len() {
+                                if app.sessions[index]
+                                    .remote
+                                    .as_ref()
+                                    .is_some_and(|(source, _)| source.port == client.port)
+                                {
+                                    app.update_navigation_access(index, false, cx);
+                                }
+                            }
+                            app.relocate_revoked_session(window, cx);
+                        } else {
+                            for session in &mut app.sessions {
+                                session.navigation_activity.running = false;
+                                session.navigation_activity.awaiting_confirmation = false;
+                            }
                         }
                         cx.notify();
                         return;
@@ -247,7 +261,7 @@ impl Desktop {
                     app.sessions[app.current].overview = None;
                     app.sessions[app.current].today = Default::default();
                 }
-                app.overview_sessions = visible;
+                let previous_visible = std::mem::replace(&mut app.overview_sessions, visible);
                 let first = app.sessions.len();
                 let mut attached: HashMap<_, _> = app
                     .sessions
@@ -258,11 +272,19 @@ impl Desktop {
                         (!source.personal && source.port == client.port).then_some((*id, index))
                     })
                     .collect();
-                for &index in attached.values() {
-                    app.sessions[index].navigation_activity.running = false;
-                    app.sessions[index]
-                        .navigation_activity
-                        .awaiting_confirmation = false;
+                for (&id, &index) in &attached {
+                    if app.overview_sessions.contains(&id) {
+                        app.update_navigation_access(index, true, cx);
+                    } else if discovers || previous_visible.contains(&id) {
+                        // A previously advertised Session was withdrawn. Keep its index and local draft.
+                        app.update_navigation_access(index, false, cx);
+                    } else {
+                        // Older Core versions can omit explicitly configured Sessions from navigation.
+                        app.sessions[index].navigation_activity.running = false;
+                        app.sessions[index]
+                            .navigation_activity
+                            .awaiting_confirmation = false;
+                    }
                 }
                 for item in sessions.sessions {
                     let index = if let Some(&index) = attached.get(&item.session_ref) {
@@ -312,6 +334,7 @@ impl Desktop {
                             );
                             index
                         });
+                    app.update_navigation_access(index, true, cx);
                     let session = &mut app.sessions[index];
                     session.name = item.name;
                     session.navigation_activity = item.activity;
@@ -319,17 +342,9 @@ impl Desktop {
                 });
                 if let Some(old) = previous.filter(|old| Some(*old) != app.personal) {
                     app.invalidate_source(window, cx);
-                    app.sessions[old].invalidate_history_sources();
-                    app.sessions[old].revoke_conversation_access();
-                    app.invalidate_timeline(old, cx);
-                    if app.current == old {
-                        let fallback = app
-                            .personal
-                            .or_else(|| app.list_navigation_sessions(false, "").first().copied())
-                            .unwrap_or(0);
-                        app.select_session(fallback, window, cx);
-                    }
+                    app.update_navigation_access(old, false, cx);
                 }
+                app.relocate_revoked_session(window, cx);
                 app.restore_configured_personal(window, cx);
                 app.poll_memory(window, cx);
                 app.poll_today(window, cx);
@@ -339,7 +354,7 @@ impl Desktop {
                     && first == 2
                     && !app.is_session_navigation_open()
                     && !current.field.read(cx).focus().is_focused(window)
-                    && current.field.read(cx).committed().is_empty()
+                    && !current.continuity.has_draft_edits()
                     && current.conversation.messages.is_empty()
                     && current
                         .chart
@@ -375,7 +390,9 @@ impl Desktop {
                         app.check_memory_source(window, cx);
                         app.poll_watch(cx);
                         for index in 0..app.sessions.len() {
-                            app.check_pending_receipts(index, cx);
+                            if !app.is_navigation_revoked(index) {
+                                app.check_pending_receipts(index, cx);
+                            }
                         }
                         tick = (tick + 1) % 3;
                     })
@@ -629,11 +646,11 @@ impl Desktop {
                 .iter()
                 .any(|page| page.binding_epoch != pages[0].binding_epoch)
             {
-                return Err(HistoryError::from(
+                return Err(SessionReadError::from(
                     "个人绑定发生变化，正在重新读取会话".to_owned(),
                 ));
             }
-            Ok::<_, HistoryError>(pages)
+            Ok::<_, SessionReadError>(pages)
         });
         cx.spawn(async move |this, cx| {
             let response = task.await;
@@ -720,7 +737,7 @@ fn get_history_pages(
     session: Uuid,
     before: Option<i64>,
     known: Option<i64>,
-) -> Result<Vec<SessionPage>, HistoryError> {
+) -> Result<Vec<SessionPage>, SessionReadError> {
     let mut pages = vec![client.get_session_messages(session, before)?];
     // D01 exposes a backward cursor. Cross any gap to the last observed history seq.
     if before.is_none()

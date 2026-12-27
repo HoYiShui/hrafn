@@ -221,7 +221,9 @@ impl Desktop {
         );
         app.current = app.get_initial_session();
         window.focus(&app.focus, cx);
-        app.sessions[app.current].error = config_error;
+        if config_error.is_some() {
+            app.sessions[app.current].error = config_error;
+        }
         app.refresh_navigation_sessions(window, cx);
         app.load_session(app.current, cx);
         app.start_refresh(window, cx);
@@ -246,9 +248,17 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let index = self.sessions.len();
-        let (navigation_id, remote) = match origin {
-            SessionOrigin::Offline(key) => (format!("offline:{key}"), None),
-            SessionOrigin::Online(client, id) => (client.scope(id), Some((client, id))),
+        let (navigation_id, remote, continuity, error) = match origin {
+            SessionOrigin::Offline(key) => {
+                let (continuity, error) = Continuity::open_offline(key);
+                (format!("offline:{key}"), None, continuity, error)
+            }
+            SessionOrigin::Online(client, id) => (
+                client.scope(id),
+                Some((client, id)),
+                Continuity::Unloaded,
+                None,
+            ),
         };
         let local = remote.is_none();
         let field = cx.new(|cx| {
@@ -260,18 +270,16 @@ impl Desktop {
                     "输入消息"
                 });
             field.set_disabled(!local, cx);
+            if let Some(draft) = continuity.draft() {
+                field.set_text(draft.data.draft.text.clone(), cx);
+            }
             field
         });
-        if local {
-            cx.subscribe(&field, |_, _, _: &InputEvent, cx| cx.notify())
-                .detach();
-        } else {
-            cx.observe(&field, move |app, _, cx| {
-                app.sync_draft(index, cx);
-                cx.notify();
-            })
-            .detach();
-        }
+        cx.observe(&field, move |app, _, cx| {
+            app.sync_draft(index, cx);
+            cx.notify();
+        })
+        .detach();
         let chart = local.then(|| Self::create_chart(Chart::example(), Some(index), cx));
         let market = chart
             .as_ref()
@@ -312,12 +320,8 @@ impl Desktop {
             result_poll: result_poll::ResultPoll::default(),
             generation_stop: generation_stop::GenerationStop::default(),
             text_recovery: Default::default(),
-            continuity: if local {
-                Continuity::Offline
-            } else {
-                Continuity::Unloaded
-            },
-            error: None,
+            continuity,
+            error,
         });
         self.load_draft(index, cx);
     }
@@ -357,6 +361,7 @@ impl Desktop {
 
     fn select_session(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index == self.current
+            || self.is_navigation_revoked(index)
             || (self.sessions[index].is_personal() && self.personal != Some(index))
         {
             return;

@@ -860,7 +860,7 @@ impl Desktop {
             let _ = view.update(cx, |app, cx| app.send(window, cx));
         });
         let status = if s.remote.is_none() && !self.workspace.sidebar_visible() {
-            "离线示例 · 退出清空"
+            "离线示例 · 草稿存于本机"
         } else if s.remote.is_none() {
             "仅本地"
         } else if matches!(s.continuity, Continuity::Loading) {
@@ -875,7 +875,9 @@ impl Desktop {
             composer = composer.child(paint_probe(PaintedKind::Composer, ""));
         });
         let limit_error = over_limit.then(|| ATTACHMENT_LIMIT.to_string());
-        let error = state
+        let error = s
+            .continuity
+            .draft()
             .and_then(|state| state.saving_error.as_ref())
             .or(limit_error.as_ref())
             .or(s.error.as_ref().filter(|e| e.as_str() != ATTACHMENT_LIMIT));

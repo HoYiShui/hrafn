@@ -185,12 +185,12 @@ pub struct SessionList {
 }
 
 #[derive(Debug)]
-pub struct HistoryError {
+pub struct SessionReadError {
     pub message: String,
     pub inaccessible: bool,
 }
 
-impl From<String> for HistoryError {
+impl From<String> for SessionReadError {
     fn from(message: String) -> Self {
         Self {
             message,
@@ -346,14 +346,25 @@ impl Client {
         }
     }
 
-    pub fn list_sessions(&self) -> Result<SessionList, String> {
+    pub fn list_sessions(&self) -> Result<SessionList, SessionReadError> {
         let mut response = self.get("/v1/sessions?navigation=1")?;
         if response.status() == StatusCode::BAD_REQUEST {
             response = self.get("/v1/sessions")?;
         }
+        if matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            return Err(SessionReadError {
+                message: status_error(response.status()),
+                inaccessible: true,
+            });
+        }
         let list: SessionList = read_json(response, StatusCode::OK)?;
         if list.schema_version != 1 {
-            return Err("Invalid Hrafn Session list".into());
+            return Err(SessionReadError::from(
+                "Invalid Hrafn Session list".to_owned(),
+            ));
         }
         Ok(list)
     }
@@ -362,7 +373,7 @@ impl Client {
         &self,
         session: Uuid,
         before: Option<i64>,
-    ) -> Result<SessionPage, HistoryError> {
+    ) -> Result<SessionPage, SessionReadError> {
         let mut path = if self.personal {
             format!("/v1/personal/messages?limit={PAGE_SIZE}")
         } else {
@@ -376,7 +387,7 @@ impl Client {
             response.status(),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
         ) {
-            return Err(HistoryError {
+            return Err(SessionReadError {
                 message: status_error(response.status()),
                 inaccessible: true,
             });

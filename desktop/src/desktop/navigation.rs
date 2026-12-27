@@ -61,6 +61,7 @@ enum Filter {
     Running,
     Awaiting,
     Pinned,
+    Ungrouped,
     Group(String),
 }
 
@@ -73,6 +74,7 @@ impl Filter {
             Self::Running => "运行中",
             Self::Awaiting => "待确认",
             Self::Pinned => "置顶",
+            Self::Ungrouped => "未分组",
             Self::Group(name) => name,
         }
     }
@@ -80,8 +82,9 @@ impl Filter {
 
 pub(super) struct Navigation {
     filter: Filter,
-    editing_group: bool,
+    creating_group: bool,
     pending_personal: Option<uuid::Uuid>,
+    revoked: std::collections::HashSet<usize>,
     store: Option<NavigationStore>,
     data: NavigationState,
     error: Option<&'static str>,
@@ -155,8 +158,9 @@ impl Navigation {
             error,
             query,
             filter: Filter::All,
-            editing_group: false,
+            creating_group: false,
             pending_personal: None,
+            revoked: Default::default(),
             observed_query: String::new(),
             rename_field,
             searching: false,
@@ -330,6 +334,68 @@ impl Desktop {
             .is_some_and(|entry| entry.archived)
     }
 
+    pub(super) fn is_navigation_revoked(&self, index: usize) -> bool {
+        self.navigation.revoked.contains(&index)
+    }
+
+    pub(super) fn update_navigation_access(
+        &mut self,
+        index: usize,
+        allowed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if allowed {
+            if self.navigation.revoked.remove(&index) {
+                self.sessions[index].watch.activate();
+                self.navigation.reveal_current.set(true);
+            }
+        } else if self.navigation.revoked.insert(index) {
+            let session = &mut self.sessions[index];
+            session.invalidate_history_sources();
+            session.revoke_conversation_access();
+            session.navigation_activity = Default::default();
+            self.navigation.cursor = self.navigation.cursor.filter(|&i| i != index);
+            self.navigation.recent.retain(|&i| i != index);
+            self.invalidate_timeline(index, cx);
+        }
+    }
+
+    pub(super) fn relocate_revoked_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .navigation
+            .renaming
+            .is_some_and(|i| self.is_navigation_revoked(i))
+        {
+            self.close_session_rename(window, cx);
+        }
+        if self.is_navigation_revoked(self.current) {
+            let personal = self.personal.filter(|&i| !self.is_navigation_revoked(i));
+            let fallback = personal
+                .filter(|_| self.sessions[self.current].is_personal())
+                .or_else(|| self.list_navigation_sessions(false, "").first().copied())
+                .or(personal)
+                .or_else(|| self.sessions.iter().position(|s| s.remote.is_none()));
+            if let Some(index) = fallback {
+                self.open_navigation_session(index, window, cx);
+            }
+        }
+        if let Filter::Group(group) = &self.navigation.filter
+            && !self.list_session_groups().contains(group)
+        {
+            self.apply_session_filter(Filter::All, cx);
+        }
+    }
+
+    fn list_session_groups(&self) -> std::collections::BTreeSet<String> {
+        (0..self.sessions.len())
+            .filter(|&index| {
+                !self.is_navigation_revoked(index)
+                    && (!self.sessions[index].is_personal() || self.personal == Some(index))
+            })
+            .filter_map(|index| self.navigation_metadata(index)?.group.clone())
+            .collect()
+    }
+
     pub(super) fn list_navigation_sessions(&self, archived: bool, query: &str) -> Vec<usize> {
         let query = find::fold(query);
         let terms: Vec<_> = query.split_whitespace().collect();
@@ -338,8 +404,9 @@ impl Desktop {
             .iter()
             .enumerate()
             .filter_map(|(index, session)| {
-                if session.is_personal()
-                    && (self.personal != Some(index) || archived || terms.is_empty())
+                if self.is_navigation_revoked(index)
+                    || (session.is_personal()
+                        && (self.personal != Some(index) || archived || terms.is_empty()))
                 {
                     return None;
                 }
@@ -388,27 +455,38 @@ impl Desktop {
     fn visible_navigation_sessions(&self, cx: &App) -> Vec<usize> {
         let query = self.navigation.query.read(cx).text();
         let mut rows = self.list_navigation_sessions(self.navigation.archived, query);
-        if self.navigation.filter != Filter::All
+        if !self.has_fixed_personal_row(cx)
             && query.trim().is_empty()
             && !self.navigation.archived
-            && let Some(index) = self.personal
+            && let Some(index) = self.personal.filter(|&i| !self.is_navigation_revoked(i))
         {
             rows.insert(0, index);
         }
-        rows.retain(|&index| {
-            let entry = self.navigation_metadata(index);
-            let session = &self.sessions[index];
-            match &self.navigation.filter {
-                Filter::All => true,
-                Filter::Favorites => entry.is_some_and(|e| e.favorite),
-                Filter::Pinned => entry.is_some_and(|e| e.pinned),
-                Filter::Unread => session.watch.current_unread_count() > 0,
-                Filter::Running => session.navigation_activity.running,
-                Filter::Awaiting => session.navigation_activity.awaiting_confirmation,
-                Filter::Group(group) => entry.and_then(|e| e.group.as_ref()) == Some(group),
-            }
-        });
+        rows.retain(|&index| self.matches_session_filter(index));
         rows
+    }
+
+    fn has_fixed_personal_row(&self, cx: &App) -> bool {
+        !self.navigation.searching
+            && !self.navigation.archived
+            && self.navigation.filter == Filter::All
+            && self.navigation.query.read(cx).text().trim().is_empty()
+    }
+
+    fn matches_session_filter(&self, index: usize) -> bool {
+        let entry = self.navigation_metadata(index);
+        let group = entry.and_then(|e| e.group.as_ref());
+        let session = &self.sessions[index];
+        match &self.navigation.filter {
+            Filter::All => true,
+            Filter::Favorites => entry.is_some_and(|e| e.favorite),
+            Filter::Pinned => entry.is_some_and(|e| e.pinned),
+            Filter::Unread => session.watch.current_unread_count() > 0,
+            Filter::Running => session.navigation_activity.running,
+            Filter::Awaiting => session.navigation_activity.awaiting_confirmation,
+            Filter::Ungrouped => group.is_none(),
+            Filter::Group(name) => group == Some(name),
+        }
     }
 
     fn apply_session_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
@@ -427,7 +505,7 @@ impl Desktop {
     }
 
     pub(super) fn open_session_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.navigation.renaming.is_some() {
+        if !self.can_navigate_sessions(cx) {
             return;
         }
         if !self.navigation.searching {
@@ -488,6 +566,7 @@ impl Desktop {
         }
         if let Some(&index) = self.navigation.recent.iter().rev().find(|&&i| {
             i != self.current
+                && !self.is_navigation_revoked(i)
                 && !self.is_session_archived(i)
                 && (!self.sessions[i].is_personal() || self.personal == Some(i))
         }) {
@@ -566,13 +645,24 @@ impl Desktop {
                 .focus()
                 .is_focused(window);
         self.select_session(index, window, cx);
-        if keyboard && self.focus.is_focused(window) && self.workspace.is_composer_visible() {
+        if keyboard
+            && (self.focus.is_focused(window)
+                || self.navigation.query.read(cx).focus().is_focused(window))
+            && self.workspace.is_composer_visible()
+            && self.workspace.layout(window.viewport_size().width) != Layout::Single(Pane::Chart)
+        {
             window.focus(&self.sessions[index].field.read(cx).focus().clone(), cx);
         }
         if keep_collapsed && self.workspace.sidebar_visible() {
             self.workspace.toggle_sidebar();
         }
         self.close_session_search(window, cx);
+        self.navigation.archived = self.is_session_archived(self.current);
+        if !self.matches_session_filter(self.current) {
+            self.navigation.filter = Filter::All;
+        }
+        self.navigation.reveal_current.set(true);
+        cx.notify();
     }
 
     fn set_session_archived(
@@ -605,20 +695,21 @@ impl Desktop {
         cx.notify();
     }
 
-    fn start_session_rename(
+    fn edit_navigation_name(
         &mut self,
         index: usize,
-        editing_group: bool,
+        creating_group: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_navigation_revoked(index) {
+            return;
+        }
         self.navigation.renaming = Some(index);
         self.navigation.rename_focus = window.focused(cx);
-        self.navigation.editing_group = editing_group;
-        let title = if editing_group {
-            self.navigation_metadata(index)
-                .and_then(|e| e.group.clone())
-                .unwrap_or_default()
+        self.navigation.creating_group = creating_group;
+        let title = if creating_group {
+            String::new()
         } else {
             self.navigation_title(index).to_owned()
         };
@@ -651,21 +742,47 @@ impl Desktop {
             return;
         }
         let name = input.committed().trim();
-        let group = self.navigation.editing_group;
-        let name = (!name.is_empty() && (group || name != self.sessions[index].name))
-            .then(|| name.to_owned());
-        let id = self.navigation_key(index).into_owned();
-        if self.navigation.update_session(&id, |entry| {
-            if group {
-                entry.group = name
-            } else {
-                entry.name = name
-            }
-        }) {
+        let saved = if self.navigation.creating_group {
+            !name.is_empty() && self.move_session_to_group(index, Some(name.to_owned()), cx)
+        } else {
+            let name =
+                (!name.is_empty() && name != self.sessions[index].name).then(|| name.to_owned());
+            let id = self.navigation_key(index).into_owned();
+            self.navigation
+                .update_session(&id, |entry| entry.name = name)
+        };
+        if saved {
             self.close_session_rename(window, cx);
         } else {
             cx.notify();
         }
+    }
+
+    fn move_session_to_group(
+        &mut self,
+        index: usize,
+        group: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_navigation_revoked(index) {
+            return false;
+        }
+        let id = self.navigation_key(index).into_owned();
+        let moved = self
+            .navigation
+            .update_session(&id, |entry| entry.group = group);
+        if moved {
+            if (self.current == index && !self.matches_session_filter(index))
+                || matches!(&self.navigation.filter, Filter::Group(name) if !self.list_session_groups().contains(name))
+            {
+                self.apply_session_filter(Filter::All, cx);
+            }
+            if self.current == index {
+                self.navigation.reveal_current.set(true);
+            }
+        }
+        cx.notify();
+        moved
     }
 
     pub(super) fn navigate_to_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -682,14 +799,6 @@ impl Desktop {
         }
         if !self.navigation.searching {
             return Some(self.current);
-        }
-        if self.navigation.cursor.is_some()
-            && self.navigation.cursor == self.personal
-            && self.navigation.filter == Filter::All
-            && !self.navigation.archived
-            && self.navigation.query.read(cx).text().trim().is_empty()
-        {
-            return self.personal;
         }
         let visible = self.visible_navigation_sessions(cx);
         self.navigation
@@ -751,7 +860,7 @@ impl Desktop {
             }))
             .on_action(cx.listener(|app, _: &RenameSession, window, cx| {
                 if let Some(index) = app.navigation_target(cx) {
-                    app.start_session_rename(index, false, window, cx);
+                    app.edit_navigation_name(index, false, window, cx);
                 }
             }))
             .on_action(cx.listener(|app, _: &SearchSessions, window, cx| {
