@@ -21,7 +21,7 @@ import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id
 import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
 import { build_topic_callback_for_tests } from "./topic-confirmation-fixture.js";
 import { silence, start_model_for_tests, tool } from "./watch-model-fixture.js";
-import { start_watch_control_replay_for_tests } from "./watch-control-replay.js";
+import { assert_watch_close_frame_for_tests, start_watch_control_replay_for_tests } from "./watch-control-replay.js";
 import { start_watch_today_native_for_tests, type NativeTodayState } from "./watch-today-native.js";
 
 const hour = 3_600_000;
@@ -1311,21 +1311,25 @@ for (const live of [false, true]) test(`BTC/ETH same-close Watch through HTTP an
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 });
 
+const cross_frames = process.env.HRAFN_CROSS_INTERVAL_FRAMES;
 for (const public_candles of [false, true]) test(`Cross-interval close Watch through HTTP and Core (${public_candles ? "public candles" : "controlled closes"})`,
-  { timeout: 45_000, skip: public_candles && !process.env.HRAFN_VERIFY_PUBLIC_WATCH }, async t => {
+  { timeout: public_candles && cross_frames ? 100_000 : 45_000, skip: public_candles && !process.env.HRAFN_VERIFY_PUBLIC_WATCH }, async t => {
   const intervals = ["1h", "15m"] as const;
   const first = Math.floor(Date.now() / hour) * hour - 5 * hour;
   const hit = first + (public_candles ? 1 : 2) * hour;
   const observed = new Map<string, string>();
+  const public_ohlc = new Map<string, [string, string, string, string]>();
   if (public_candles) await Promise.all(intervals.map(async interval => {
     const duration = candle_interval_ms[interval];
     const response = await reference_candles_for_tests({ coin: "BTC", interval, startTime: first - duration, endTime: hit - 1 });
     assert.equal(response.status, 200);
-    const bars = z.array(z.object({ s: z.literal("BTC"), i: z.literal(interval), t: z.int(), T: z.int(), c: z.string() })).parse(await response.json());
+    const bars = z.array(z.object({ s: z.literal("BTC"), i: z.literal(interval), t: z.int(), T: z.int(),
+      o: z.string(), h: z.string(), l: z.string(), c: z.string() })).parse(await response.json());
     for (const cutoff of [first, hit]) {
       const bar = bars.find(bar => bar.t === cutoff - duration && bar.T === cutoff - 1);
       assert.ok(bar, `Missing public ${interval} bar ending ${new Date(cutoff).toISOString()}`);
       observed.set(`${interval}:${cutoff}`, bar.c);
+      if (cutoff === hit) public_ohlc.set(interval, [bar.o, bar.h, bar.l, bar.c]);
     }
   }));
   const prices = intervals.map(interval => public_candles ? z.string().parse(observed.get(`${interval}:${hit}`))
@@ -1453,18 +1457,84 @@ for (const public_candles of [false, true]) test(`Cross-interval close Watch thr
   await restart_core_for_tests(hit + 13_000, { wait_for_today: false });
   assert.equal(wakes(), 1);
   assert.equal(checks().length, public_candles ? 2 : 3);
-  const cross_frames = process.env.HRAFN_CROSS_INTERVAL_FRAMES;
   if (public_candles && cross_frames) {
-    const replay = await start_watch_control_replay_for_tests(t, f, [session_ref], cross_frames);
-    await replay.until(s => s.ready, "original Session ready after Core restart");
+    const other = await fixture.create_for_tests("Independent chart session");
+    const replay = await start_watch_control_replay_for_tests(t, f, [session_ref, other], cross_frames, hit);
+    const baseline = await replay.until(s => s.ready && s.chart !== null, "original Session and chart ready after Core restart");
+    if (process.platform === "darwin") t.diagnostic(await replay.probe_computer_use());
     await replay.inspect("button,toggle-watch");
     await replay.until(s => s.watch_controls.includes("watch-observations"), "cross-interval reminders loaded");
     await replay.inspect("shot,01-reminders", "button,watch-observations");
     const link = "watch-source-" + watch_ref;
     await replay.until(s => s.watch_controls.includes(link), "cross-interval source control available");
     await replay.inspect("shot,02-watch", "button," + link);
-    await replay.until(s => s.dialogue_target === event_ref, "cross-interval Watch returned to the exact original request");
-    await replay.inspect("shot,03-original");
+    const message = follow_up[0]!.message_ref;
+    const open = "watch-close-charts-" + message;
+    const retry = "watch-close-retry-" + message;
+    const original = await replay.until(s => s.dialogue_target === event_ref && s.watch_controls.includes(open),
+      "original source link returns to the exact request and its Watch card");
+    assert.equal(original.history, false);
+    assert.equal(original.watch_close_charts, undefined);
+    await replay.inspect("shot,03-original", "button," + open);
+    await replay.until(s => !!s.watch_close_charts && s.watch_controls.includes("watch-close-return-source"),
+      "one mouse click on the Watch card paints the two historical charts");
+    const paired = await replay.inspect("shot,04-cross-interval-close");
+    assert.ok(paired.history && paired.watch_close_charts);
+    assert.notDeepEqual(public_ohlc.get("1h"), public_ohlc.get("15m"));
+    const { active: first, companion: second } = paired.watch_close_charts;
+    for (const [index, chart] of [first, second].entries()) {
+      const interval = intervals[index]!;
+      const duration = candle_interval_ms[interval];
+      const ohlc = public_ohlc.get(interval)!;
+      assert.partialDeepStrictEqual(chart, { instrument: "BTC", interval_ms: duration, as_of_ms: hit,
+        last_closed_ms: hit, located_ms: hit, forming: false, editable: false, linked_notice: null,
+        cursor: { time_ms: hit, candle_ms: hit - duration, ohlc: ohlc.map(Number) } });
+      assert.ok(chart.axes.time[0] < hit && hit < chart.axes.time[1]);
+      const request = replay.candle_reads.find(read => new URLSearchParams(read.path.split("?")[1]).get("interval") === interval);
+      assert.ok(request);
+      assert.deepEqual(Object.fromEntries(new URLSearchParams(request.path.split("?")[1])), {
+        instrument: "BTC", interval, limit: "100", as_of_ms: String(hit),
+      });
+      const [open, high, low, close] = ohlc;
+      assert.partialDeepStrictEqual(request, { status: "current", last: { open_time_ms: hit - duration, close_time_ms: hit, open, high, low, close } });
+    }
+    assert.equal(replay.candle_reads.length, 2);
+    assert.ok(Math.max(...first.axes.y) < Math.min(...second.axes.y), "separate native candlestick panels");
+    await assert_watch_close_frame_for_tests(cross_frames, "04-cross-interval-close", paired);
+    await replay.inspect("button,watch-close-return-chart");
+    assert.deepEqual((await replay.until(s => !s.history && s.watch_controls.includes(open), "restore the original single chart")).chart, baseline.chart);
+
+    replay.set_candle_failure("missing");
+    await replay.inspect("button," + open);
+    const missing = await replay.until(s => s.watch_controls.includes(retry), "older 15m candles cannot substitute for the exact close");
+    assert.deepEqual(missing.chart, baseline.chart);
+    assert.ok(!missing.history && !missing.watch_close_charts && missing.watch_controls.includes("watch-open-" + message));
+    assert.ok(replay.candle_reads.some(read => read.status === "stale" && read.last!.close_time_ms < hit));
+    await replay.inspect("shot,05-missing-leg");
+    replay.set_candle_failure("failed");
+    await replay.inspect("button," + retry);
+    const failed = await replay.until(s => s.watch_controls.includes(retry) && replay.candle_reads.some(read => read.status === "failed"),
+      "failed 15m fetch keeps the single chart");
+    assert.deepEqual(failed.chart, baseline.chart);
+    assert.ok(!failed.history && !failed.watch_close_charts);
+    await replay.inspect("shot,06-failed-leg");
+
+    replay.set_candle_failure();
+    await replay.inspect("button," + retry);
+    await replay.until(s => !!s.watch_close_charts && s.watch_controls.includes("watch-close-return-source"), "retry restores both verified closes");
+    await replay.inspect("button,watch-close-return-source");
+    const returned = await replay.until(s => s.dialogue_target === event_ref && !s.history && s.watch_controls.includes(open),
+      "return from the two charts to the original request");
+    assert.deepEqual(returned.chart, baseline.chart);
+    await replay.inspect("shot,07-return-original", "button," + open);
+    await replay.until(s => !!s.watch_close_charts, "open chart pair before switching Session");
+    await replay.inspect("button,session-open-1");
+    const switched = await replay.until(s => s.index === 1 && s.ready, "independent Session ready");
+    assert.ok(!switched.history && !switched.watch_close_charts && !switched.watch_controls.includes(open));
+    await replay.inspect("shot,08-other-session", "button,session-open-0");
+    const restored = await replay.until(s => s.index === 0 && s.ready && !!s.chart, "original Session restored without the temporary pair");
+    assert.ok(!restored.history && !restored.watch_close_charts);
+    assert.deepEqual(restored.chart, baseline.chart);
     assert.deepEqual(replay.requests, []);
     await replay.finish();
   }

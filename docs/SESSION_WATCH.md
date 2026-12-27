@@ -136,7 +136,9 @@ Core 在注册后的共同 UTC 收盘点核验 Hyperliquid 主网永续成交 K 
 
 命中后接续原会话。复盘时，`list_watches` 返回登记条件、原输入 `origin_ref`、绑定的 `version_ref`，以及截至提问时最近三条仍有权限读取的 `recent_checks`。每条给出 `record_ref`、共同截止点、各周期的收盘或缺失原因。用这些凭证区分行情确认、反例和未知，成交与用户决定仍需各自的证据。
 
-以下测试运行生产 Core、Agent 工具执行、HTTP 跟进和原会话复盘。本地模型替身提供工具调用和回复。加上 `HRAFN_VERIFY_PUBLIC_WATCH=1` 会另外读取真实 Hyperliquid 主网历史收盘，在受控时钟下复放，并用独立的公开请求核对各周期的值。短周期先收、单腿缺数和 Core 重启由离线场景控制。
+桌面收到已发布的触发提醒后，点卡片上的「同刻双图」即可查看两个周期。两张只读历史图分别显示各自的 OHLC，并用同一个 UTC 收盘时点定位。「返回图表」恢复打开前的图表和布局，「返回原文」定位登记观察的输入。行情服务必须返回两根与凭证一致的收盘 K 线。任一根缺失或读取失败时保留原图，并在提醒卡上提供重试。切换会话会关闭临时双图。
+
+以下测试运行生产 Core、Agent 工具执行、HTTP 跟进和原会话复盘。本地模型替身提供工具调用和回复。加上 `HRAFN_VERIFY_PUBLIC_WATCH=1` 会另外读取真实 Hyperliquid 主网历史收盘，在受控时钟下复放，并用独立的公开请求核对各周期的值。短周期先收、单腿缺数和 Core 重启由离线场景控制。原生点击、行情读取与画面见[桌面双图复验](evidence/watch-cross-interval/README.md)。
 
 ```sh
 HRAFN_VERIFY_PUBLIC_WATCH=1 mise exec -- node --import tsx --test \

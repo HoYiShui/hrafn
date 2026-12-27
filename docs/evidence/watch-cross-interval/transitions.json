@@ -1,0 +1,439 @@
+[
+  {
+    "commands": [
+      "button,toggle-watch"
+    ],
+    "state": {
+      "index": 0,
+      "ready": true,
+      "watch_open": true,
+      "watch_controls": [
+        "watch-close-charts-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-details-0",
+        "watch-observations",
+        "watch-open-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-read-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-toggle-b4725643-ee50-4cd3-833f-e7505f166be7"
+      ],
+      "watch_control_notice": null,
+      "history": false,
+      "window_scale": 2,
+      "chart": {
+        "instrument": "BTC",
+        "interval_ms": 3600000,
+        "history_mark": null
+      },
+      "dialogue_target": null
+    }
+  },
+  {
+    "commands": [
+      "shot,01-reminders",
+      "button,watch-observations"
+    ],
+    "state": {
+      "index": 0,
+      "ready": true,
+      "watch_open": true,
+      "watch_controls": [
+        "watch-close-charts-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-details-0",
+        "watch-details-1",
+        "watch-observations",
+        "watch-open-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-pause-28b021fa-521b-4480-b587-654c91d66bf1",
+        "watch-source-28b021fa-521b-4480-b587-654c91d66bf1",
+        "watch-toggle-b4725643-ee50-4cd3-833f-e7505f166be7"
+      ],
+      "watch_control_notice": null,
+      "history": false,
+      "window_scale": 2,
+      "chart": {
+        "instrument": "BTC",
+        "interval_ms": 3600000,
+        "history_mark": null
+      },
+      "dialogue_target": null
+    }
+  },
+  {
+    "commands": [
+      "shot,02-watch",
+      "button,watch-source-28b021fa-521b-4480-b587-654c91d66bf1"
+    ],
+    "state": {
+      "index": 0,
+      "ready": true,
+      "watch_open": false,
+      "watch_controls": [
+        "watch-close-charts-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-open-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-toggle-b4725643-ee50-4cd3-833f-e7505f166be7"
+      ],
+      "watch_control_notice": null,
+      "history": false,
+      "window_scale": 2,
+      "chart": {
+        "instrument": "BTC",
+        "interval_ms": 3600000,
+        "history_mark": null
+      },
+      "dialogue_target": "ddd3781c-da2c-4552-9748-497f17e53c20"
+    }
+  },
+  {
+    "commands": [
+      "shot,03-original",
+      "button,watch-close-charts-b4725643-ee50-4cd3-833f-e7505f166be7"
+    ],
+    "state": {
+      "index": 0,
+      "ready": true,
+      "watch_open": false,
+      "watch_controls": [
+        "watch-close-loading-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-open-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-toggle-b4725643-ee50-4cd3-833f-e7505f166be7"
+      ],
+      "watch_control_notice": null,
+      "history": false,
+      "window_scale": 2,
+      "chart": {
+        "instrument": "BTC",
+        "interval_ms": 3600000,
+        "history_mark": null
+      },
+      "dialogue_target": "ddd3781c-da2c-4552-9748-497f17e53c20"
+    }
+  },
+  {
+    "commands": [
+      "shot,04-cross-interval-close"
+    ],
+    "state": {
+      "index": 0,
+      "ready": true,
+      "watch_open": false,
+      "watch_controls": [
+        "watch-close-charts-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-close-return-chart",
+        "watch-close-return-source",
+        "watch-open-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-toggle-b4725643-ee50-4cd3-833f-e7505f166be7"
+      ],
+      "watch_control_notice": null,
+      "history": true,
+      "window_scale": 2,
+      "watch_close_charts": {
+        "active": {
+          "instrument": "BTC",
+          "interval_ms": 3600000,
+          "as_of_ms": 1798390800000,
+          "last_closed_ms": 1798390800000,
+          "editable": false,
+          "forming": false,
+          "located_ms": 1798390800000,
+          "linked_notice": null,
+          "axes": {
+            "time": [
+              1798232400000,
+              1798401600000
+            ],
+            "x": [
+              721,
+              1087
+            ],
+            "y": [
+              394,
+              172
+            ]
+          },
+          "cursor": {
+            "time_ms": 1798390800000,
+            "candle_ms": 1798387200000,
+            "ohlc": [
+              49919,
+              50026,
+              49827,
+              49882
+            ]
+          }
+        },
+        "companion": {
+          "instrument": "BTC",
+          "interval_ms": 900000,
+          "as_of_ms": 1798390800000,
+          "last_closed_ms": 1798390800000,
+          "editable": false,
+          "forming": false,
+          "located_ms": 1798390800000,
+          "linked_notice": null,
+          "axes": {
+            "time": [
+              1798351200000,
+              1798393500000
+            ],
+            "x": [
+              721,
+              1087
+            ],
+            "y": [
+              727,
+              505
+            ]
+          },
+          "cursor": {
+            "time_ms": 1798390800000,
+            "candle_ms": 1798389900000,
+            "ohlc": [
+              49919,
+              49943,
+              49857,
+              49882
+            ]
+          }
+        }
+      },
+      "chart": {
+        "instrument": "BTC",
+        "interval_ms": 3600000,
+        "history_mark": null
+      },
+      "dialogue_target": "ddd3781c-da2c-4552-9748-497f17e53c20"
+    }
+  },
+  {
+    "commands": [
+      "button,watch-close-return-chart"
+    ],
+    "state": {
+      "index": 0,
+      "ready": true,
+      "watch_open": false,
+      "watch_controls": [
+        "watch-close-charts-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-open-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-toggle-b4725643-ee50-4cd3-833f-e7505f166be7"
+      ],
+      "watch_control_notice": null,
+      "history": false,
+      "window_scale": 2,
+      "chart": {
+        "instrument": "BTC",
+        "interval_ms": 3600000,
+        "history_mark": null
+      },
+      "dialogue_target": "ddd3781c-da2c-4552-9748-497f17e53c20"
+    }
+  },
+  {
+    "commands": [
+      "button,watch-close-charts-b4725643-ee50-4cd3-833f-e7505f166be7"
+    ],
+    "state": {
+      "index": 0,
+      "ready": true,
+      "watch_open": false,
+      "watch_controls": [
+        "watch-close-loading-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-open-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-toggle-b4725643-ee50-4cd3-833f-e7505f166be7"
+      ],
+      "watch_control_notice": null,
+      "history": false,
+      "window_scale": 2,
+      "chart": {
+        "instrument": "BTC",
+        "interval_ms": 3600000,
+        "history_mark": null
+      },
+      "dialogue_target": "ddd3781c-da2c-4552-9748-497f17e53c20"
+    }
+  },
+  {
+    "commands": [
+      "shot,05-missing-leg"
+    ],
+    "state": {
+      "index": 0,
+      "ready": true,
+      "watch_open": false,
+      "watch_controls": [
+        "watch-close-retry-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-open-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-toggle-b4725643-ee50-4cd3-833f-e7505f166be7"
+      ],
+      "watch_control_notice": null,
+      "history": false,
+      "window_scale": 2,
+      "chart": {
+        "instrument": "BTC",
+        "interval_ms": 3600000,
+        "history_mark": null
+      },
+      "dialogue_target": "ddd3781c-da2c-4552-9748-497f17e53c20"
+    }
+  },
+  {
+    "commands": [
+      "button,watch-close-retry-b4725643-ee50-4cd3-833f-e7505f166be7"
+    ],
+    "state": {
+      "index": 0,
+      "ready": true,
+      "watch_open": false,
+      "watch_controls": [
+        "watch-close-loading-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-open-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-toggle-b4725643-ee50-4cd3-833f-e7505f166be7"
+      ],
+      "watch_control_notice": null,
+      "history": false,
+      "window_scale": 2,
+      "chart": {
+        "instrument": "BTC",
+        "interval_ms": 3600000,
+        "history_mark": null
+      },
+      "dialogue_target": "ddd3781c-da2c-4552-9748-497f17e53c20"
+    }
+  },
+  {
+    "commands": [
+      "shot,06-failed-leg"
+    ],
+    "state": {
+      "index": 0,
+      "ready": true,
+      "watch_open": false,
+      "watch_controls": [
+        "watch-close-retry-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-open-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-toggle-b4725643-ee50-4cd3-833f-e7505f166be7"
+      ],
+      "watch_control_notice": null,
+      "history": false,
+      "window_scale": 2,
+      "chart": {
+        "instrument": "BTC",
+        "interval_ms": 3600000,
+        "history_mark": null
+      },
+      "dialogue_target": "ddd3781c-da2c-4552-9748-497f17e53c20"
+    }
+  },
+  {
+    "commands": [
+      "button,watch-close-retry-b4725643-ee50-4cd3-833f-e7505f166be7"
+    ],
+    "state": {
+      "index": 0,
+      "ready": true,
+      "watch_open": false,
+      "watch_controls": [
+        "watch-close-loading-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-open-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-toggle-b4725643-ee50-4cd3-833f-e7505f166be7"
+      ],
+      "watch_control_notice": null,
+      "history": false,
+      "window_scale": 2,
+      "chart": {
+        "instrument": "BTC",
+        "interval_ms": 3600000,
+        "history_mark": null
+      },
+      "dialogue_target": "ddd3781c-da2c-4552-9748-497f17e53c20"
+    }
+  },
+  {
+    "commands": [
+      "button,watch-close-return-source"
+    ],
+    "state": {
+      "index": 0,
+      "ready": true,
+      "watch_open": false,
+      "watch_controls": [
+        "watch-close-charts-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-open-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-toggle-b4725643-ee50-4cd3-833f-e7505f166be7"
+      ],
+      "watch_control_notice": null,
+      "history": false,
+      "window_scale": 2,
+      "chart": {
+        "instrument": "BTC",
+        "interval_ms": 3600000,
+        "history_mark": null
+      },
+      "dialogue_target": "ddd3781c-da2c-4552-9748-497f17e53c20"
+    }
+  },
+  {
+    "commands": [
+      "shot,07-return-original",
+      "button,watch-close-charts-b4725643-ee50-4cd3-833f-e7505f166be7"
+    ],
+    "state": {
+      "index": 0,
+      "ready": true,
+      "watch_open": false,
+      "watch_controls": [
+        "watch-close-loading-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-open-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-toggle-b4725643-ee50-4cd3-833f-e7505f166be7"
+      ],
+      "watch_control_notice": null,
+      "history": false,
+      "window_scale": 2,
+      "chart": {
+        "instrument": "BTC",
+        "interval_ms": 3600000,
+        "history_mark": null
+      },
+      "dialogue_target": "ddd3781c-da2c-4552-9748-497f17e53c20"
+    }
+  },
+  {
+    "commands": [
+      "button,session-open-1"
+    ],
+    "state": {
+      "index": 1,
+      "ready": true,
+      "watch_open": false,
+      "watch_controls": [],
+      "watch_control_notice": null,
+      "history": false,
+      "window_scale": 2,
+      "chart": null,
+      "dialogue_target": null
+    }
+  },
+  {
+    "commands": [
+      "shot,08-other-session",
+      "button,session-open-0"
+    ],
+    "state": {
+      "index": 0,
+      "ready": true,
+      "watch_open": false,
+      "watch_controls": [
+        "watch-close-charts-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-open-b4725643-ee50-4cd3-833f-e7505f166be7",
+        "watch-toggle-b4725643-ee50-4cd3-833f-e7505f166be7"
+      ],
+      "watch_control_notice": null,
+      "history": false,
+      "window_scale": 2,
+      "chart": {
+        "instrument": "BTC",
+        "interval_ms": 3600000,
+        "history_mark": null
+      },
+      "dialogue_target": "ddd3781c-da2c-4552-9748-497f17e53c20"
+    }
+  }
+]

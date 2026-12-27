@@ -1,0 +1,28 @@
+(node:63222) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:63222) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:63222) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+{"kind":"core_ready","api_enabled":true}
+(node:63222) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:63222) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+{"kind":"core_ready","api_enabled":true}
+Native Watch replay PID 63268
+✔ Cross-interval close Watch through HTTP and Core (public candles) (20688.336709ms)
+ℹ window (pid=63268)
+window: window [0]
+screenshot: FAILED (CUError(code: "internal", message: "No SCWindow with id 0 (was the window closed?)", hint: nil))
+snapshot: s_2026-12-27T210412Z  elements: 0
+
+ℹ {"source":"Hyperliquid MAINNET public perpetual trade OHLCV","session_ref":"3f53019a-5fc7-4ed9-aef0-7b9f79676863","watch_ref":"28b021fa-521b-4480-b587-654c91d66bf1","version_ref":"f271dfc9-d977-45a8-a86a-fa8e008f4df5","origin_ref":"ddd3781c-da2c-4552-9748-497f17e53c20","input_ref":"bdb6833f-4b63-4ffe-ba6a-f17656bdd767","delivery":"isolated HTTP api_available","checks":[{"record_ref":"dca0935e-181e-4c93-8b06-f25c662cfb83","disposition":"triggered","cutoff":"2026-12-27T17:00:00.000Z","legs":[{"interval":"1h","close":"49882.0"},{"interval":"15m","close":"49882.0"}]},{"record_ref":"07162489-fc92-49c2-ab0b-3d88c235ff9c","disposition":"not_matched","cutoff":"2026-12-27T16:00:00.000Z","legs":[{"interval":"1h","close":"49914.0"},{"interval":"15m","close":"49914.0"}]}]}
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 21609.342792
