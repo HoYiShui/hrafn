@@ -748,7 +748,6 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
             position,
             click_count,
             modifiers,
-            ..Default::default()
         });
         let dispatched_at = std::time::Instant::now();
         window.dispatch_event(event, cx);
