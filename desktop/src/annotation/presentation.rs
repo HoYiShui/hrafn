@@ -126,6 +126,15 @@ impl Drawings {
         }
     }
 
+    pub(crate) fn promote_trend_to_channel(&mut self, index: usize, channel: ParallelChannel) {
+        self.record_change();
+        self.marks[index] = Annotation::Channel(channel);
+        if !self.attached.contains(&index) {
+            self.attached.push(index);
+        }
+        self.draft_as_of_ms = None;
+    }
+
     pub(crate) fn agent_source(&self, index: usize) -> Option<AgentSource> {
         self.presentation
             .sources

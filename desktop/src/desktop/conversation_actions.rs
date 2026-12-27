@@ -519,6 +519,10 @@ fn build_discussion_draft(message: &Message) -> String {
                     fib.start_price,
                     fib.end_price
                 ),
+                Annotation::Channel(c) => format!(
+                    "平行通道 · 上沿 {} → {} · 下沿 {} → {}",
+                    c.upper_start_price, c.upper_end_price, c.lower_start_price, c.lower_end_price
+                ),
                 Annotation::Position(pos) => format!(
                     "{} · 入场 {} · 止盈 {} · 止损 {}",
                     pos.direction.label(),

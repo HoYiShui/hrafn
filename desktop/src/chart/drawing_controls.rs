@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    annotation::{Direction, StrokePattern},
+    annotation::{Direction, ParallelChannel, StrokePattern},
     palette::Palette,
 };
 use ely_core::forms::{InputEvent, TextInput};
@@ -107,6 +107,7 @@ fn drawing_name(mark: Annotation, text_only: bool) -> &'static str {
         Annotation::Trend { .. } => "趋势线",
         Annotation::Rectangle { .. } => "矩形",
         Annotation::Fibonacci(_) => "斐波那契回撤",
+        Annotation::Channel(_) => "平行通道",
         Annotation::Position(p) => p.direction.label(),
     }
 }
@@ -306,12 +307,17 @@ impl Chart {
     }
 
     fn extended_trend(&self, index: usize) -> Option<Annotation> {
+        let mark = self.drawings.marks[index];
+        let channel = match mark {
+            Annotation::Channel(c) => Some(c),
+            _ => None,
+        };
         let Annotation::Trend {
             start_ms,
             end_ms,
             start_price,
             end_price,
-        } = self.drawings.marks[index]
+        } = channel.map_or(mark, |c| c.rails()[0])
         else {
             return None;
         };
@@ -323,12 +329,17 @@ impl Chart {
         let end_price = self
             .instrument
             .round_price(end_price.as_f64() + slope * (right - end_ms) as f64)?;
-        Some(Annotation::Trend {
+        let trend = Annotation::Trend {
             start_ms,
             end_ms: right,
             start_price,
             end_price,
-        })
+        };
+        match channel {
+            Some(c) => ParallelChannel::from_trend(trend, c.width(), self.instrument)
+                .map(Annotation::Channel),
+            None => Some(trend),
+        }
     }
 
     fn apply_drawing_command(
@@ -384,7 +395,22 @@ impl Chart {
                     && self.drawings.channel_partner(i).is_none()
                     && let Some(edge) = self.parallel_trend(i)
                 {
-                    self.drawings.add_channel(i, edge);
+                    if self.drawings.agent_source(i).is_some() {
+                        // Preserve the adopted trend and its source revision.
+                        self.drawings.add_channel(i, edge);
+                    } else if let Annotation::Trend { start_price, .. } = self.drawings.marks[i]
+                        && let Annotation::Trend {
+                            start_price: parallel_price,
+                            ..
+                        } = edge
+                        && let Some(channel) = ParallelChannel::from_trend(
+                            self.drawings.marks[i],
+                            parallel_price.difference_units(start_price),
+                            self.instrument,
+                        )
+                    {
+                        self.drawings.promote_trend_to_channel(i, channel);
+                    }
                 }
             }
             Command::ExtendTrend => {
@@ -500,6 +526,9 @@ impl Chart {
                     self.apply_drawing_command(Command::Show(Panel::Layers), window, cx)
                 }
                 ("t", false, false) if !m.modified() => self.select_tool(Some(Tool::Text)),
+                ("p", false, false) if !m.modified() => {
+                    self.select_tool((self.tool != Some(Tool::Channel)).then_some(Tool::Channel))
+                }
                 ("f", false, false) if !m.modified() => self
                     .select_tool((self.tool != Some(Tool::Fibonacci)).then_some(Tool::Fibonacci)),
                 _ => return,
@@ -572,13 +601,22 @@ impl Chart {
                 }
             }
             if let Some(i) = selected
-                && matches!(self.drawings.marks[i], Annotation::Trend { .. })
+                && matches!(
+                    self.drawings.marks[i],
+                    Annotation::Trend { .. } | Annotation::Channel(_)
+                )
             {
-                if self.drawings.channel_partner(i).is_none() {
+                if matches!(self.drawings.marks[i], Annotation::Channel(_)) {
+                    bar = bar.child("拖动上沿终点调宽");
+                } else if self.drawings.channel_partner(i).is_none() {
                     let channel = control(
                         p,
                         "parallel-channel",
-                        "平行通道",
+                        if self.drawings.agent_source(i).is_some() {
+                            "复制平行线"
+                        } else {
+                            "平行通道"
+                        },
                         false,
                         !locked && self.parallel_trend(i).is_some(),
                         Command::Channel,

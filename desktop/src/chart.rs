@@ -93,6 +93,7 @@ pub struct Chart {
     drag: Option<(Drag, (f32, f32), Axes)>,
     measurement: Option<Measurement>,
     fibonacci_start: Option<Anchor>,
+    channel_baseline: Option<Annotation>,
     pub(crate) drawing_error: Option<&'static str>,
     controls: drawing_controls::DrawingControls,
     pub(crate) can_edit_drawings: bool,
@@ -127,6 +128,7 @@ impl Chart {
             drag: None,
             measurement: None,
             fibonacci_start: None,
+            channel_baseline: None,
             drawing_error: None,
             controls: drawing_controls::DrawingControls::default(),
             can_edit_drawings: true,
@@ -230,6 +232,7 @@ impl Chart {
         self.tool = None;
         self.measurement = None;
         self.fibonacci_start = None;
+        self.channel_baseline = None;
         self.drawing_error = None;
         self.controls.close();
     }
@@ -242,7 +245,10 @@ impl Chart {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.history.is_none() && (self.fibonacci_start.is_some() || self.drawings.can_undo())
+        self.history.is_none()
+            && (self.fibonacci_start.is_some()
+                || self.channel_baseline.is_some()
+                || self.drawings.can_undo())
     }
 
     pub fn can_redo(&self) -> bool {
@@ -250,7 +256,7 @@ impl Chart {
     }
 
     pub fn undo(&mut self) {
-        if self.fibonacci_start.take().is_some() {
+        if self.fibonacci_start.take().is_some() || self.channel_baseline.take().is_some() {
             self.clear_pointer();
             self.drawing_error = None;
             return;
@@ -465,6 +471,11 @@ impl Chart {
     }
 
     fn preview(&self, pos: (f32, f32)) -> Option<Annotation> {
+        if let Some(baseline) = self.channel_baseline {
+            return self
+                .preview_channel(self.axes(), baseline, pos)
+                .or(Some(baseline));
+        }
         if let Some(start) = self.fibonacci_start {
             return self.preview_fibonacci(self.axes(), start, pos);
         }
@@ -537,6 +548,20 @@ impl Chart {
                 if let Annotation::Position(position) = edit.base {
                     self.drawing_error = next.is_none().then(|| position.direction.price_order());
                     edit.preview = next.unwrap_or(edit.base);
+                } else if matches!(edit.base, Annotation::Channel(_))
+                    || self.drawings.channel_partner(edit.id).is_some()
+                {
+                    let next = next.filter(|mark| {
+                        self.drawings.channel_partner(edit.id).is_none()
+                            || self
+                                .drawings
+                                .channel_preview(edit.id, *mark, self.instrument)
+                                .is_some()
+                    });
+                    self.drawing_error = next
+                        .is_none()
+                        .then_some("通道需要有效的价格和非零宽度，两边须可移动");
+                    edit.preview = next.unwrap_or(edit.base);
                 } else if let Some(mark) = next {
                     edit.preview = mark;
                 }
@@ -548,6 +573,10 @@ impl Chart {
 
     pub(crate) fn has_fibonacci_start(&self) -> bool {
         self.fibonacci_start.is_some()
+    }
+
+    pub(crate) fn has_channel_baseline(&self) -> bool {
+        self.channel_baseline.is_some()
     }
 
     fn commit_drawing(&mut self, mark: Annotation) {
@@ -585,6 +614,26 @@ impl Chart {
             self.drag = None;
             if axes.contains(pos) && (pos.0 - from.0).hypot(pos.1 - from.1) <= 5. {
                 self.place_fibonacci_anchor(axes, pos);
+            }
+            return;
+        }
+        if let Some((Drag::Draw(Tool::Channel), from, axes)) = self.drag {
+            self.drag = None;
+            if let Some(baseline) = self.channel_baseline {
+                if axes.contains(pos) && (pos.0 - from.0).hypot(pos.1 - from.1) <= 5. {
+                    if let Some(mark) = self.preview_channel(axes, baseline, pos) {
+                        self.channel_baseline = None;
+                        self.commit_drawing(mark);
+                    } else {
+                        self.drawing_error = Some("请点击离开基准边的有效价位，通道宽度必须大于零");
+                    }
+                }
+            } else {
+                self.channel_baseline =
+                    self.preview_drawing(Tool::Channel, axes, from, axes.clamp_point(pos));
+                if self.channel_baseline.is_none() {
+                    self.drawing_error = Some("请拖动基准边，起止时间必须不同");
+                }
             }
             return;
         }
@@ -652,7 +701,7 @@ impl Chart {
                 Drag::Price
                 | Drag::Adjust(_)
                 | Drag::Edit(Edit {
-                    grip: Grip::Profit | Grip::Stop | Grip::Entry,
+                    grip: Grip::Profit | Grip::Stop | Grip::Entry | Grip::ChannelWidth,
                     ..
                 }) => CursorStyle::ResizeUpDown,
                 Drag::Time
@@ -690,6 +739,7 @@ impl Chart {
             }
             return match grip {
                 Grip::Start | Grip::End => CursorStyle::ResizeLeftRight,
+                Grip::ChannelWidth => CursorStyle::ResizeUpDown,
                 Grip::Body => CursorStyle::OpenHand,
                 Grip::Corner { .. } => CursorStyle::Crosshair,
                 _ => CursorStyle::ResizeUpDown,

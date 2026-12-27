@@ -133,6 +133,18 @@ fn levels(p: &'static Palette, mark: Annotation) -> Div {
                 );
                 entries
             }
+            Annotation::Channel(c) => vec![
+                (
+                    "平行通道 · 上沿",
+                    format!("{} → {}", c.upper_start_price, c.upper_end_price),
+                    p.accent,
+                ),
+                (
+                    "下沿",
+                    format!("{} → {}", c.lower_start_price, c.lower_end_price),
+                    p.accent,
+                ),
+            ],
             Annotation::Horizontal { price, .. } => vec![("水平线", price.to_string(), p.accent)],
             Annotation::Trend {
                 start_price,

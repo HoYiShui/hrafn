@@ -252,6 +252,86 @@ try {
     historyMark: historical.history_mark, drawingsRetained: sentEight.user_marks, messageCount: received.length,
   }, null, 2));
   console.log('PASS native Fibonacci two clicks, invalid pair, direction, undo/redo, market isolation, exact history and 9/8 attachment boundary');
+
+  const channelTool = 'button,平行通道 · 拖出基准边后单击另一侧 · P';
+  const baseline = ['down,800,377', 'drag,430,473', 'up,430,473'];
+  const [zeroTime, pendingRail, zeroWidth, cancelledRail, placed, zoomed, channelUndone, channelRedone,
+    pendingSwitch, halfOnCurrentCoin, otherCoin, returned] = await replay('channel', 'button,focus-chart', 'button,磁吸对齐', channelTool,
+    'down,700,380', 'drag,700,470', 'up,700,470', 'inspect-chart',
+    ...baseline, 'inspect-chart', 'click,430,473', 'inspect-chart', 'shot,01-zero-width',
+    'stroke,cmd-z', 'inspect-chart', ...baseline, 'move,620,355', 'shot,02-preview',
+    'click,620,355', 'inspect-chart', 'shot,03-created',
+    'wheel,630,410,4', 'inspect-chart', 'shot,04-zoomed',
+    'button,撤销', 'inspect-chart', 'shot,05-undone', 'button,重做', 'inspect-chart',
+    'button,chart-instrument', 'button,SOL', 'wait,350', 'inspect-chart',
+    'button,discuss-drawings', 'commit,复核通道的上下沿与锚点时间', 'key,enter', 'wait,900', 'shot,06-submitted',
+    'button,focus-chart', channelTool, ...baseline, 'inspect-chart',
+    'button,chart-instrument', 'button,SOL', 'wait,600', 'inspect-chart',
+    'button,chart-instrument', 'button,BTC', 'wait,600', 'inspect-chart');
+  assert.match(zeroTime.drawing_error, /起止时间必须不同/);
+  assert.equal(zeroTime.channel_baseline, false);
+  assert.equal(pendingRail.channel_baseline, true);
+  assert.equal(zeroWidth.channel_baseline, true);
+  assert.match(zeroWidth.drawing_error, /宽度必须大于零/);
+  assert.equal(cancelledRail.channel_baseline, false);
+  for (const attempt of [zeroTime, pendingRail, zeroWidth, cancelledRail, channelUndone]) {
+    assert.deepEqual(attempt.annotations, sentEight.annotations);
+    assert.equal(attempt.attachments, 0);
+  }
+  const assertRails = mark => {
+    assert.equal(mark.kind, 'parallel_channel');
+    assert(mark.start_ms < mark.end_ms);
+    const width = BigInt(mark.upper_start_price) - BigInt(mark.lower_start_price);
+    assert(width > 0n);
+    assert.equal(BigInt(mark.upper_end_price) - BigInt(mark.lower_end_price), width);
+  };
+  const channel = placed.annotations.at(-1);
+  assertRails(channel);
+  assert(BigInt(channel.lower_start_price) < BigInt(channel.lower_end_price));
+  assert.equal(placed.attachments, 1);
+  assert.deepEqual(placed.annotations.slice(0, -1), sentEight.annotations);
+  assert.notDeepEqual(zoomed.visible, placed.visible);
+  for (const state of [zoomed, channelRedone, pendingSwitch, returned]) assert.deepEqual(state.annotations, placed.annotations);
+  assert.equal(pendingSwitch.instrument, 'BTC');
+  assert.equal(pendingSwitch.attachments, 1);
+  assert.equal(halfOnCurrentCoin.channel_baseline, true);
+  assert.equal(otherCoin.instrument, 'SOL');
+  assert.equal(otherCoin.user_marks, 0);
+  assert.equal(otherCoin.channel_baseline, false);
+  assert.equal(returned.channel_baseline, false);
+  assert.equal(returned.attachments, 0);
+  assert.equal(received.length, 5);
+  const channelMessage = received.at(-1).message;
+  assert.deepEqual(channelMessage.discussion.annotations, [channel]);
+  const [channelHistory] = await replay('channel-history',
+    'button,restore-layout', 'button,snapshot-32', 'wait,900', 'inspect-chart', 'shot,07-history');
+  assert.deepEqual(channelHistory.history_mark, channel);
+  assert.equal(channelHistory.as_of_ms, channelMessage.discussion.as_of_ms);
+  assert.equal(channelHistory.can_undo, false);
+
+  const [channelNine, channelBlocked, channelEight, channelSent] = await replay('channel-limit',
+    'button,focus-chart', ...newLines, channelTool,
+    'down,430,320', 'drag,800,400', 'up,800,400', 'click,620,435', 'inspect-chart',
+    'button,discuss-drawings', 'commit,通道限额边界', 'key,enter', 'wait,500', 'inspect-chart', 'shot,08-limit',
+    'button,detach-0', 'inspect-chart', 'button,discuss-drawings', 'key,enter', 'wait,900', 'inspect-chart', 'shot,09-eight-sent');
+  const descending = channelNine.annotations.at(-1);
+  assertRails(descending);
+  assert(BigInt(descending.lower_start_price) > BigInt(descending.lower_end_price));
+  assert.equal(channelNine.attachments, 9);
+  assert.deepEqual(channelBlocked.discussion, channelNine.discussion);
+  assert.equal(channelEight.attachments, 8);
+  assert.equal(channelSent.attachments, 0);
+  assert.deepEqual(channelSent.annotations, channelNine.annotations);
+  assert.equal(received.length, 6);
+  assert.deepEqual(received.at(-1).message.discussion.annotations, channelNine.discussion.annotations.slice(1));
+  assert.equal(unexpectedWrites, 0);
+  await writeFile(resolve(output, 'channel-evidence.json'), JSON.stringify({
+    submitted: channelMessage.discussion, historyMark: channelHistory.history_mark, descending,
+    visibleBeforeZoom: placed.visible, visibleAfterZoom: zoomed.visible,
+    attachmentCounts: [channelNine.attachments, channelBlocked.attachments, channelEight.attachments, channelSent.attachments],
+    drawingsRetained: channelSent.user_marks,
+  }, null, 2));
+  console.log('PASS native parallel channel, invalid anchors and width, zoom, direction, undo/redo, market isolation, exact history and attachment limit');
 } finally {
   server.close();
   server.closeAllConnections();

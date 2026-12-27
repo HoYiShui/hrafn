@@ -668,7 +668,10 @@ impl Chart {
                 .text_center(),
             ));
         }
-        let preview = self.hover.and_then(|pos| self.preview(pos));
+        let preview = self
+            .hover
+            .and_then(|pos| self.preview(pos))
+            .or(self.channel_baseline);
         let adjustment = match (self.drag, preview) {
             (Some((Drag::Adjust(source), ..)), Some(mark)) => Some((source, mark)),
             _ => None,
@@ -1108,6 +1111,18 @@ fn plot_mark_with_style(
                 ((right, y0), (right, y1)),
             ] {
                 layer = stroke(layer, from, to);
+            }
+        }
+        Annotation::Channel(channel) => {
+            for (start, end) in [
+                (channel.lower_start_price, channel.lower_end_price),
+                (channel.upper_start_price, channel.upper_end_price),
+            ] {
+                layer = stroke(
+                    layer,
+                    (left, a.price.at(start.as_f64())),
+                    (right, a.price.at(end.as_f64())),
+                );
             }
         }
         Annotation::Fibonacci(fib) => {

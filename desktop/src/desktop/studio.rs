@@ -30,6 +30,7 @@ const REDO: &[u8] = symbol!("M21 11H9a5 5 0 0 0 0 10h4M16 6l5 5-5 5");
 const LATEST: &[u8] = symbol!("m4 7 5 5-5 5m7-10 5 5-5 5M20 5v14");
 const TEXT: &[u8] = symbol!("M5 5h14M12 5v14m-4 0h8");
 const FIBONACCI: &[u8] = symbol!("M3 4h18M3 9h18M3 15h18M3 20h18M5 20 18 4");
+const CHANNEL: &[u8] = symbol!("M3 14 18 3M6 21 21 10");
 const LAYERS: &[u8] = symbol!("m3 8 9-5 9 5-9 5-9-5Zm0 5 9 5 9-5M3 18l9 5 9-5");
 const VOLUME: &[u8] = symbol!("M4 19v-6m5 6V7m6 12V4m5 15V9");
 
@@ -106,6 +107,11 @@ fn tools(p: &'static Palette, entity: &Entity<Chart>, c: &Chart) -> Stateful<Div
             Some(Tool::Fibonacci),
         ),
         ("测量 · 拖动查看幅度与跨度", MEASURE, Some(Tool::Measure)),
+        (
+            "平行通道 · 拖出基准边后单击另一侧 · P",
+            CHANNEL,
+            Some(Tool::Channel),
+        ),
     ] {
         if matches!(tool, Some(Tool::Position(Direction::Long) | Tool::Measure)) {
             rail = rail.child(separator(p));
@@ -439,6 +445,8 @@ impl Desktop {
                 Some(Tool::Rectangle) => "拖出价格区间",
                 Some(Tool::Fibonacci) if c.has_fibonacci_start() => "点击第二个锚点（0%）",
                 Some(Tool::Fibonacci) => "点击第一个锚点（100%）",
+                Some(Tool::Channel) if c.has_channel_baseline() => "单击另一侧确定通道宽度",
+                Some(Tool::Channel) => "拖出平行通道的基准边",
                 Some(Tool::Text) => "单击放置文字",
                 Some(Tool::Position(Direction::Long)) => "多头 · 从入场向上拖到目标",
                 Some(Tool::Position(Direction::Short)) => "空头 · 从入场向下拖到目标",

@@ -105,6 +105,7 @@ macro_rules! window_replay_fixture {
                         "hide_adjusted": c.hide_adjusted,
                         "history_mark": c.history,
                         "fibonacci_start": c.has_fibonacci_start(),
+                        "channel_baseline": c.has_channel_baseline(),
                         "drawing_error": c.drawing_error,
                         "fibonacci_levels": c.history.into_iter().chain(c.drawings.marks.iter().copied())
                             .filter_map(|mark| match mark {

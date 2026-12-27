@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+mod channel;
 mod fibonacci;
+pub use channel::ParallelChannel;
 mod presentation;
 pub use fibonacci::Fibonacci;
 mod price;
@@ -121,6 +123,8 @@ pub enum Annotation {
     },
     #[serde(rename = "fibonacci_retracement")]
     Fibonacci(Fibonacci),
+    #[serde(rename = "parallel_channel")]
+    Channel(ParallelChannel),
     #[serde(untagged)]
     Position(Position),
 }
@@ -148,6 +152,7 @@ impl Annotation {
         match self {
             Self::Position(p) => p.start_ms,
             Self::Fibonacci(f) => f.start_ms.min(f.end_ms),
+            Self::Channel(c) => c.start_ms,
             Self::Horizontal { start_ms, .. }
             | Self::Trend { start_ms, .. }
             | Self::Rectangle { start_ms, .. } => start_ms,
@@ -158,6 +163,7 @@ impl Annotation {
         match self {
             Self::Position(p) => p.end_ms,
             Self::Fibonacci(f) => f.start_ms.max(f.end_ms),
+            Self::Channel(c) => c.end_ms,
             Self::Horizontal { start_ms, .. } => start_ms,
             Self::Trend { end_ms, .. } | Self::Rectangle { end_ms, .. } => end_ms,
         }
@@ -171,6 +177,7 @@ impl Annotation {
         match self {
             Self::Position(p) => p.is_valid_for(instrument),
             Self::Fibonacci(f) => f.is_valid_for(instrument),
+            Self::Channel(c) => c.is_valid_for(instrument),
             Self::Horizontal { start_ms, price } => start_ms > 0 && price.is_valid_for(instrument),
             Self::Trend {
                 start_ms, end_ms, ..
@@ -198,6 +205,10 @@ impl Annotation {
                 f.start_price.min(f.end_price),
                 f.start_price.max(f.end_price),
             ),
+            Self::Channel(c) => (
+                c.lower_start_price.min(c.lower_end_price),
+                c.upper_start_price.max(c.upper_end_price),
+            ),
             Self::Horizontal { price, .. } => (price, price),
             Self::Trend {
                 start_price,
@@ -219,6 +230,7 @@ pub enum Tool {
     Trend,
     Rectangle,
     Fibonacci,
+    Channel,
     Text,
     Position(Direction),
     Measure,
@@ -232,6 +244,7 @@ pub(crate) enum Grip {
     Stop,
     Start,
     End,
+    ChannelWidth,
     Corner { time: bool, price: bool },
 }
 
@@ -381,6 +394,9 @@ impl Drawings {
         } else {
             other.difference_units(base)
         };
+        if offset == 0 {
+            return None;
+        }
         let parallel = Annotation::Trend {
             start_ms,
             end_ms,

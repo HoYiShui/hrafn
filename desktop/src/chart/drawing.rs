@@ -1,5 +1,5 @@
 use super::{Annotation, Axes, Chart, Grip, Instrument, Tool};
-use crate::annotation::{Fibonacci, Position, Price};
+use crate::annotation::{Fibonacci, ParallelChannel, Position, Price};
 
 use crate::annotation::DrawingStyle;
 use gpui::{Bounds, Pixels, point, px, size};
@@ -63,6 +63,14 @@ pub(super) fn coordinate_fields(mark: Annotation) -> Vec<(&'static str, String)>
             ("结束时间", utc(end_ms)),
             ("终点价格", end_price.to_string()),
         ],
+        Annotation::Channel(c) => vec![
+            ("起始时间", utc(c.start_ms)),
+            ("下沿起点", c.lower_start_price.to_string()),
+            ("上沿起点", c.upper_start_price.to_string()),
+            ("结束时间", utc(c.end_ms)),
+            ("下沿终点", c.lower_end_price.to_string()),
+            ("上沿终点", c.upper_end_price.to_string()),
+        ],
         Annotation::Position(p) => vec![
             ("入场", p.entry.to_string()),
             ("止损", p.stop_loss.to_string()),
@@ -120,6 +128,20 @@ pub(super) fn parse_coordinates(
             end_ms: time(2)?,
             end_price: price(3)?,
         }),
+        Annotation::Channel(_) => {
+            let channel = ParallelChannel {
+                start_ms: time(0)?,
+                lower_start_price: price(1)?,
+                upper_start_price: price(2)?,
+                end_ms: time(3)?,
+                lower_end_price: price(4)?,
+                upper_end_price: price(5)?,
+            };
+            if !channel.is_valid_for(instrument) {
+                return Err("结束时间须晚于起始时间，且上下沿价差须相等并大于零");
+            }
+            Annotation::Channel(channel)
+        }
         Annotation::Position(p) => {
             let position = Position {
                 direction: p.direction,
@@ -173,6 +195,45 @@ fn precise_coordinates_round_trip_without_float_or_bar_snapping() {
     .unwrap();
     assert_eq!(from_epoch.start_ms(), mark.start_ms());
     assert_eq!(from_epoch.price_range().0.to_string(), "9007199254740993");
+}
+
+#[test]
+fn channel_edit_keeps_two_parallel_rails_and_rejects_collapsed_width() {
+    let channel = ParallelChannel {
+        start_ms: 100,
+        end_ms: 200,
+        lower_start_price: "8.1259".parse().unwrap(),
+        lower_end_price: "8.1234".parse().unwrap(),
+        upper_start_price: "8.1266".parse().unwrap(),
+        upper_end_price: "8.1241".parse().unwrap(),
+    };
+    let mark = Annotation::Channel(channel);
+    let fields = coordinate_fields(mark);
+    let values: Vec<_> = fields.iter().map(|(_, value)| value.as_str()).collect();
+    assert_eq!(parse_coordinates(mark, &values, Instrument::Sol), Ok(mark));
+    assert!(parse_coordinates(mark, &values, Instrument::Eth).is_err());
+    let end = Grip::Corner {
+        time: true,
+        price: true,
+    };
+    let Some(Annotation::Channel(edited)) = shift_mark(mark, end, 10, 2, Instrument::Sol) else {
+        panic!("expected valid channel");
+    };
+    assert_eq!(edited.width(), channel.width());
+    assert_eq!(edited.end_ms, 210);
+    assert_eq!(edited.lower_end_price.to_string(), "8.1236");
+    assert_eq!(edited.upper_end_price.to_string(), "8.1243");
+    assert!(
+        shift_mark(
+            mark,
+            Grip::ChannelWidth,
+            0,
+            -channel.width(),
+            Instrument::Sol
+        )
+        .is_none()
+    );
+    assert!(shift_mark(mark, end, -100, 0, Instrument::Sol).is_none());
 }
 
 const GRIP_RADIUS: f32 = 7.;
@@ -307,6 +368,45 @@ impl Chart {
         mark.is_valid_for(self.instrument).then_some(mark)
     }
 
+    pub(super) fn preview_channel(
+        &self,
+        axes: Axes,
+        trend: Annotation,
+        pos: (f32, f32),
+    ) -> Option<Annotation> {
+        if !axes.contains(pos) {
+            return None;
+        }
+        let Annotation::Trend {
+            start_ms,
+            end_ms,
+            start_price,
+            end_price,
+        } = trend
+        else {
+            return None;
+        };
+        let time = axes.time.value(pos.0);
+        let fraction = (time - start_ms as f64) / (end_ms - start_ms) as f64;
+        let on_rail = start_price.as_f64() + fraction * end_price.difference(start_price).as_f64();
+        if (axes.price.at(on_rail) - pos.1).abs() < 1. {
+            return None;
+        }
+        let (_, price) = self.snap_anchor(
+            axes,
+            time.round() as i64,
+            axes.price.value(pos.1),
+            false,
+            true,
+        );
+        let reference = start_price.max(end_price);
+        let shifted = self
+            .instrument
+            .round_price(reference.as_f64() + (price - on_rail))?;
+        ParallelChannel::from_trend(trend, shifted.difference_units(reference), self.instrument)
+            .map(Annotation::Channel)
+    }
+
     pub(super) fn preview_drawing(
         &self,
         tool: Tool,
@@ -320,9 +420,14 @@ impl Chart {
                 start_ms: start.ms,
                 price: start.price,
             },
-            Tool::Trend | Tool::Rectangle if distance(from, to) >= DRAG_THRESHOLD => {
+            Tool::Trend | Tool::Rectangle | Tool::Channel
+                if distance(from, to) >= DRAG_THRESHOLD =>
+            {
                 let mut end = self.anchor_at(axes, to)?;
                 if start.ms == end.ms {
+                    if tool == Tool::Channel {
+                        return None;
+                    }
                     let step = if to.0 < from.0 {
                         -self.interval_ms
                     } else {
@@ -335,7 +440,7 @@ impl Chart {
                 } else {
                     (end, start)
                 };
-                if tool == Tool::Trend {
+                if matches!(tool, Tool::Trend | Tool::Channel) {
                     Annotation::Trend {
                         start_ms: left.ms,
                         end_ms: right.ms,
@@ -435,7 +540,7 @@ impl Chart {
         }
         let (time, price) = match edit.grip {
             Grip::Body => (!horizontal_body, true),
-            Grip::Entry | Grip::Profit | Grip::Stop => (false, true),
+            Grip::Entry | Grip::Profit | Grip::Stop | Grip::ChannelWidth => (false, true),
             Grip::Start | Grip::End => (true, false),
             Grip::Corner { .. } => (true, true),
         };
@@ -487,9 +592,31 @@ pub(super) fn shift_mark(
                 Grip::Stop => p.stop_loss = shift(p.stop_loss)?,
                 Grip::Start => p.start_ms = p.start_ms.checked_add(dt)?,
                 Grip::End => p.end_ms = p.end_ms.checked_add(dt)?,
-                Grip::Corner { .. } => return None,
+                Grip::Corner { .. } | Grip::ChannelWidth => return None,
             }
             Annotation::Position(p)
+        }
+        Annotation::Channel(channel) => {
+            let [lower, _] = channel.rails();
+            let (trend, width) = if grip == Grip::ChannelWidth {
+                (lower, channel.width().checked_add(dp)?)
+            } else {
+                let trend = if grip == Grip::Body {
+                    Annotation::Trend {
+                        start_ms: channel.start_ms.checked_add(dt)?,
+                        end_ms: channel.end_ms.checked_add(dt)?,
+                        start_price: channel.lower_start_price.checked_shift(dp)?,
+                        end_price: channel.lower_end_price.checked_shift(dp)?,
+                    }
+                } else {
+                    shift_mark(lower, grip, dt, dp, instrument)?
+                };
+                (trend, channel.width())
+            };
+            if width <= 0 {
+                return None;
+            }
+            Annotation::Channel(ParallelChannel::from_trend(trend, width, instrument)?)
         }
         Annotation::Horizontal { start_ms, price } => Annotation::Horizontal {
             start_ms: start_ms.checked_add(dt)?,
@@ -567,6 +694,13 @@ fn grip_anchor(mark: Annotation, grip: Grip) -> Anchor {
             },
         ),
         Annotation::Horizontal { start_ms, price } => (start_ms, price),
+        Annotation::Channel(c) => {
+            if grip == Grip::ChannelWidth {
+                (c.end_ms, c.upper_end_price)
+            } else {
+                return grip_anchor(c.rails()[0], grip);
+            }
+        }
         Annotation::Trend {
             start_ms,
             end_ms,
@@ -612,6 +746,7 @@ pub(super) fn grips(mark: Annotation) -> &'static [Grip] {
     match mark {
         Annotation::Horizontal { .. } => &[START],
         Annotation::Trend { .. } | Annotation::Fibonacci(_) => &[START, END],
+        Annotation::Channel(_) => &[START, END, Grip::ChannelWidth],
         Annotation::Rectangle { .. } => &[
             START,
             Grip::Corner {
@@ -678,6 +813,10 @@ impl Axes {
                 );
                 (segment_distance(pos, start, end) <= 5.).then_some(Grip::Body)
             }
+            Annotation::Channel(c) => c
+                .rails()
+                .into_iter()
+                .find_map(|rail| self.hit_mark(rail, pos, outline_only)),
             Annotation::Fibonacci(fib) => {
                 let left = self.time.at(mark.start_ms() as f64);
                 let hits_level = x >= left - 5.
