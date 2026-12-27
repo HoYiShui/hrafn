@@ -215,6 +215,13 @@ impl Session {
 const SWITCH_WITH_ATTACHMENTS: &str = "请先发送含标注的草稿或移除标注附件，再切换标的或周期";
 
 impl Session {
+    pub(super) fn invalidate_history_sources_for_reconnect(&mut self) {
+        // Restore the open panel on reconnect using a fresh projection.
+        let today_open = self.today.open;
+        self.invalidate_history_sources();
+        self.today.open = today_open;
+    }
+
     pub(super) fn invalidate_history_sources(&mut self) {
         self.overview = None;
         self.memory = None;
@@ -299,9 +306,12 @@ impl Desktop {
                     }
                     Err(error) => {
                         app.invalidate_source(window, cx);
-                        app.sessions[app.current].memory = None;
-                        app.sessions[app.current].overview = None;
-                        app.sessions[app.current].today = Default::default();
+                        let session = &mut app.sessions[app.current];
+                        session.memory = None;
+                        session.overview = None;
+                        let today_open = session.today.open && !error.inaccessible;
+                        session.today = Default::default();
+                        session.today.open = today_open;
                         if discovers || error.inaccessible {
                             app.discovery_error = Some(error.message);
                         }
@@ -944,7 +954,11 @@ impl Desktop {
                     }
                     Err(error) => {
                         let reading_reference = s.conversation.reference.is_loading();
-                        s.invalidate_history_sources();
+                        if error.inaccessible {
+                            s.invalidate_history_sources();
+                        } else {
+                            s.invalidate_history_sources_for_reconnect();
+                        }
                         s.history_error = Some(error.message);
                         if error.inaccessible {
                             s.revoke_conversation_access();

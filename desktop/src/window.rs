@@ -78,7 +78,7 @@ macro_rules! window_replay_fixture {
     };
     ($desktop:ident) => {
         impl $desktop {
-            pub(crate) fn inspect_chart_for_replay(&self, cx: &App) {
+            pub(crate) fn inspect_chart_for_replay(&self, window: AnyWindowHandle, cx: &App) {
                 #[cfg(feature = "progress-replay")]
                 let copied = cx.try_global::<crate::desktop::replay::ReplayClipboard>().map(|c| c.0.as_str());
                 #[cfg(not(feature = "progress-replay"))]
@@ -195,6 +195,11 @@ macro_rules! window_replay_fixture {
                     "draft": s.field.read(cx).committed(),
                 });
                 state["reference"] = reference;
+                state["window_id"] = serde_json::json!(window.window_id().as_u64());
+                state["personal_today_visible"] = serde_json::json!(
+                    crate::window_replay::visible_controls("personal-today")
+                        .iter().any(|id| id == "personal-today")
+                );
                 #[cfg(feature = "replay-gpu")]
                 {
                     let companion = if let Some(replay) = &self.trade_replay {
@@ -455,7 +460,7 @@ macro_rules! window_replay_fixture {
     };
     ($desktop:ident, $message:ident, $status:ident) => {
         impl $desktop {
-            pub(crate) fn inspect_chart_for_replay(&self, _: &App) {
+            pub(crate) fn inspect_chart_for_replay(&self, _: AnyWindowHandle, _: &App) {
                 panic!("chart inspection requires the current desktop")
             }
 
@@ -838,7 +843,7 @@ fn main() {
                     continue;
                 }
                 if command == "inspect-chart" {
-                    desktop.update(cx, |app, _, cx| app.inspect_chart_for_replay(cx)).unwrap();
+                    desktop.update(cx, |app, _, cx| app.inspect_chart_for_replay(handle, cx)).unwrap();
                     continue;
                 }
                 if let Some(assertion) = command.strip_prefix("nav,") {
@@ -898,19 +903,17 @@ fn main() {
                     }
                     continue;
                 }
-                handle.update(cx,|_,w,cx| {
-                    if let Some(name) = command.strip_prefix("shot,") {
-                        let path = output.join(format!("{name}.png"));
-                        #[cfg(feature = "replay-gpu")]
-                        if gpu {
-                            w.render_to_image().expect("GPUI GPU frame").save(path).unwrap();
-                            return;
-                        }
-                        capture(w, &path);
-                    } else {
-                        input(&command, w, cx);
+                if let Some(name) = command.strip_prefix("shot,") {
+                    let path = output.join(format!("{name}.png"));
+                    #[cfg(feature = "replay-gpu")]
+                    if gpu {
+                        window_replay::save_gpu_frame(handle, cx, path).await;
+                        continue;
                     }
-                }).unwrap();
+                    handle.update(cx, |_, w, _| capture(w, &path)).unwrap();
+                } else {
+                    handle.update(cx, |_, w, cx| input(&command, w, cx)).unwrap();
+                }
             }
             cx.update(|cx|cx.quit());
         }).detach();

@@ -27,6 +27,7 @@ impl Today {
                 "open": self.open,
                 "loading": self.pending.is_some(),
                 "message": self.message,
+                "through": self.brief.as_ref().map(|brief| brief.through),
                 "notices": self.brief.as_ref().map(|brief| brief.notices.iter()
                     .map(|notice| (notice.id, &notice.feedback, &notice.source_indices))
                     .collect::<Vec<_>>()),

@@ -244,6 +244,40 @@ pub(super) async fn prepare_frame(handle: AnyWindowHandle, cx: &mut AsyncApp, gp
     }
 }
 
+#[cfg(feature = "replay-gpu")]
+pub(super) async fn save_gpu_frame(
+    handle: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    path: std::path::PathBuf,
+) {
+    let frame = handle
+        .update(cx, |_, window, _| {
+            window.render_to_image().expect("GPUI GPU frame")
+        })
+        .unwrap();
+    // PNG encoding is CPU work. Let AppKit and the Core polling tasks keep
+    // running while the captured frame is written, then acknowledge the shot.
+    cx.background_executor()
+        .spawn(async move {
+            use image::{
+                ExtendedColorType, ImageEncoder,
+                codecs::png::{CompressionType, FilterType, PngEncoder},
+            };
+            use std::{
+                fs::File,
+                io::{BufWriter, Write},
+            };
+
+            let (width, height) = frame.dimensions();
+            let mut file = BufWriter::new(File::create(path)?);
+            PngEncoder::new_with_quality(&mut file, CompressionType::Fast, FilterType::Sub)
+                .write_image(frame.as_raw(), width, height, ExtendedColorType::Rgba8)?;
+            file.flush().map_err(image::ImageError::from)
+        })
+        .await
+        .expect("save GPUI GPU frame");
+}
+
 async fn wait_for_plot(
     cx: &AsyncApp,
     since: Instant,

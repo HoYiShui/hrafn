@@ -210,7 +210,7 @@ impl Desktop {
                     pending && !content_changed && !connection_changed,
                 );
                 if disconnected && connection_changed {
-                    s.invalidate_history_sources();
+                    s.invalidate_history_sources_for_reconnect();
                     cx.notify();
                 }
                 if content_changed {
