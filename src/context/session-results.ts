@@ -100,7 +100,7 @@ export function get_legacy_memory_order_reply(db: DatabaseSync, message_ref: str
     .get(input_ref, message_ref));
   if (!row.success) return;
   const { session_ref, view_ref, version_ref, request_json, tool_name, args_json, result_json } = row.data;
-  const { status: context_status, memory } = get_committed_order_context(db, session_ref, input_ref, request_json);
+  const { status: context_status, memory } = get_committed_order_context(db, session_ref, input_ref, request_json, tool_name);
   if (!memory && context_status !== "legacy_memory_failure") return;
   const notices = memory ? [build_memory_failure_notice(memory)] : [];
   if (tool_name === "record_order_confirmation") {

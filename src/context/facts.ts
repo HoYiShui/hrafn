@@ -76,20 +76,26 @@ function primary(data: Observation) {
 
 const simulated_content = z.object({ positions: simulator_account.shape.positions, open_orders: simulator_account.shape.open_orders,
   execution: z.object({ reducible: simulator_account.shape.execution.shape.reducible }) });
-const simulated_observation = source_version.extend({ observed_at_ms: z.int().nonnegative(), content_json: z.string() });
+const simulated_observation = source_version.extend({ observed_at_ms: z.int().nonnegative(), created_at_ms: z.int().nonnegative(),
+  content_json: z.string(), superseded: z.literal([0, 1]) });
+const simulated_observations = `SELECT id record_ref, revision, observed_at observed_at_ms, created_at created_at_ms, content_json,
+    EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=context_records.id) superseded
+  FROM context_records WHERE kind='observation' AND source='synthetic' AND account_id=:account_ref AND session_id=:session_ref
+    AND json_extract(scope_json,'$.binding_ref')=:binding_ref AND json_extract(scope_json,'$.generation')=:generation
+    AND json_type(scope_json,'$.simulator')='true'`;
+const simulated_source_time = (at_ms: number) => String(BigInt(at_ms) * 1000n);
 
-function get_simulated_account_facts(db: DatabaseSync, account: AccountScope) {
-  const { account_ref, session_ref, exchange, network, binding_ref, generation } = account;
-  const row = simulated_observation.safeParse(db.prepare(`SELECT id record_ref, revision, observed_at observed_at_ms, content_json
-    FROM context_records WHERE kind='observation' AND source='synthetic' AND account_id=? AND session_id=?
-      AND json_extract(scope_json,'$.binding_ref')=? AND json_extract(scope_json,'$.generation')=?
-      AND json_type(scope_json,'$.simulator')='true'
-      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=context_records.id)
-    ORDER BY observed_at DESC, created_at DESC, rowid DESC LIMIT 1`).get(account_ref, session_ref, binding_ref, generation));
-  if (!row.success) return unavailable("not_observed");
-  const { record_ref, revision, observed_at_ms, content_json } = row.data;
-  const source_time_us = String(BigInt(observed_at_ms) * 1000n);
-  const now = Date.now();
+function get_simulated_account_facts(db: DatabaseSync, account: AccountScope, now = Date.now()) {
+  const { account_ref, session_ref, binding_ref, generation } = account;
+  const row = simulated_observation.safeParse(db.prepare(`${simulated_observations} AND superseded=0
+    ORDER BY observed_at DESC, created_at DESC, rowid DESC LIMIT 1`).get({ account_ref, session_ref, binding_ref, generation }));
+  return row.success ? build_simulated_account_facts(account, row.data, now) : unavailable("not_observed");
+}
+
+function build_simulated_account_facts(account: AccountScope, row: z.infer<typeof simulated_observation>, now: number) {
+  const { account_ref, exchange, network, binding_ref, generation } = account;
+  const { record_ref, revision, observed_at_ms, content_json } = row;
+  const source_time_us = simulated_source_time(observed_at_ms);
   const status = get_freshness(source_time_us, observed_at_ms, now);
   const data = simulated_content.safeParse(JSON.parse(content_json));
   if (!data.success) return unavailable("incomplete_account_observation");
@@ -182,6 +188,72 @@ export function get_stored_session_account_facts(db: DatabaseSync, session_ref: 
   const account = get_scope(db, session_ref)?.account;
   if (!account) return unavailable("no_active_binding");
   return get_account_facts(db, account, account.demo ? { kind: "simulated" } : { kind: "stored" });
+}
+
+export function is_session_account_read_current(db: DatabaseSync, session_ref: string, saved: unknown,
+  { historical_at, purpose = "read" }: { historical_at?: number | undefined; purpose?: "read" | "proposal" | "confirmation" } = {}) {
+  const account = get_scope(db, session_ref)?.account;
+  if (!account) return isDeepStrictEqual(saved, unavailable("no_active_binding"));
+  if (!account.demo) return isDeepStrictEqual(saved, get_account_facts(db, account, { kind: "stored" }));
+  const now = Date.now();
+  const facts = account_facts.safeParse(saved);
+  if ((historical_at === undefined && purpose === "confirmation") || !facts.success || facts.data.status !== "current") {
+    return isDeepStrictEqual(saved, get_simulated_account_facts(db, account, now));
+  }
+  const original = get_simulated_observation(db, account, facts.data.source);
+  if (!original || original.created_at_ms > Math.min(historical_at ?? now, now)
+    || !isDeepStrictEqual(saved, build_simulated_account_facts(account, original, original.created_at_ms))) return false;
+  // A delivered reply cites the observation it actually read. Recheck its scope and evidence even after it ages.
+  if (historical_at !== undefined) return true;
+  if (purpose === "proposal" && !is_simulated_observation_fresh(original, now)) return false;
+  const current = get_simulated_account_facts(db, account, now);
+  return current.status === "current" && has_equivalent_simulated_refreshes(db, account, original, current.source, now);
+}
+
+function get_simulated_observation(db: DatabaseSync, account: AccountScope, source: z.infer<typeof source_version>) {
+  const { account_ref, session_ref, binding_ref, generation } = account;
+  const row = simulated_observation.safeParse(db.prepare(`${simulated_observations}
+    AND id=:record_ref AND revision=:revision AND superseded=0`).get({ account_ref, session_ref, binding_ref, generation, ...source }));
+  if (row.success) return row.data;
+}
+
+function is_simulated_observation_fresh({ observed_at_ms }: z.infer<typeof simulated_observation>, at: number) {
+  return get_freshness(simulated_source_time(observed_at_ms), observed_at_ms, at) === "current";
+}
+
+function has_equivalent_simulated_refreshes(db: DatabaseSync, account: AccountScope, original: z.infer<typeof simulated_observation>,
+  latest: z.infer<typeof source_version>, now: number) {
+  // Each replacement must already be available while its predecessor is fresh. Check intervening
+  // records too so a change followed by a return to the original values still requires a new read.
+  const { account_ref, session_ref, binding_ref, generation } = account;
+  let previous = original;
+  const content: unknown = JSON.parse(original.content_json);
+  const refreshes = db.prepare(`${simulated_observations}
+    AND rowid>(SELECT rowid FROM context_records WHERE id=:original) ORDER BY rowid`);
+  for (const row of refreshes.iterate({ account_ref, session_ref, binding_ref, generation, original: original.record_ref })) {
+    const next = simulated_observation.safeParse(row);
+    if (!next.success || next.data.superseded || next.data.observed_at_ms < previous.observed_at_ms
+      || next.data.created_at_ms < previous.created_at_ms || next.data.created_at_ms > now
+      || !is_simulated_observation_fresh(previous, next.data.created_at_ms)
+      || !is_simulated_observation_fresh(next.data, next.data.created_at_ms)
+      || !isDeepStrictEqual(content, JSON.parse(next.data.content_json))) return false;
+    previous = next.data;
+  }
+  return previous.record_ref === latest.record_ref;
+}
+
+export function is_simulated_order_proposal_basis_current(db: DatabaseSync, session_ref: string, source: z.infer<typeof source_version>) {
+  // A new proposal can explicitly cite an older receipt from the conversation. Check the cited record itself.
+  if (!db.prepare(`SELECT 1 FROM context_records WHERE id=? AND kind='observation' AND source='synthetic'
+    AND json_type(scope_json,'$.simulator')='true'`).get(source.record_ref)) return true;
+  const account = get_scope(db, session_ref)?.account;
+  if (!account?.demo) return false;
+  const original = get_simulated_observation(db, account, source);
+  const now = Date.now();
+  if (!original || original.created_at_ms > now || !is_simulated_observation_fresh(original, original.created_at_ms)
+    || !is_simulated_observation_fresh(original, now)) return false;
+  const latest = get_simulated_account_facts(db, account, now);
+  return latest.status === "current" && has_equivalent_simulated_refreshes(db, account, original, latest.source, now);
 }
 
 export function record_market(db: DatabaseSync, session_ref: string, sample: FactRequest["market"]) {

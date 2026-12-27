@@ -11,7 +11,8 @@ import { market_watch_source, watch_control_receipt } from "../contracts/watch.j
 import { current_follow_up, current_watch_input, list_input_watch_controls } from "../watch/lifecycle.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { list_attribution_facts } from "../trading/fact-attribution.js";
-import { get_stored_session_account_facts } from "./facts.js";
+import { source_version } from "../contracts/facts.js";
+import { is_session_account_read_current, is_simulated_order_proposal_basis_current } from "./facts.js";
 import { read_episode_recap } from "./active-recap.js";
 import { dialogue_parent, type PersonalBinding } from "../contracts/personal.js";
 import { can_read_paired_session_history } from "./paired-dialogue.js";
@@ -412,9 +413,48 @@ function get_tool_context(result: unknown): unknown[] {
   return ("kind" in result && result.kind === "chart_context") || "chart_drawings" in result || "session_data" in result || "studies" in result ? [result] : [];
 }
 
-function is_telegram_read_current(db: DatabaseSync, session_ref: string, data: unknown) {
+function get_account_read_purpose(tool_name: unknown) {
+  if (tool_name === "record_order_confirmation") return "confirmation";
+  if (tool_name === "create_proposal" || tool_name === "replace_proposal_items") return "proposal";
+  return "read";
+}
+
+type AccountReadPurpose = ReturnType<typeof get_account_read_purpose>;
+
+function get_model_account_read_purpose(db: DatabaseSync, model_call_ref: string) {
+  const order_tool = db.prepare(`SELECT block.value->>'$.name' tool_name
+    FROM model_calls m, json_each(m.response_json,'$.content') block WHERE m.id=? AND block.value->>'$.type'='tool_use'
+    AND block.value->>'$.name' IN ('create_proposal','replace_proposal_items','record_order_confirmation')
+    ORDER BY (tool_name='record_order_confirmation') DESC LIMIT 1`).get(model_call_ref);
+  return get_account_read_purpose(order_tool?.tool_name);
+}
+
+function are_model_order_proposal_bases_current(db: DatabaseSync, session_ref: string, model_call_ref: string) {
+  const sources = db.prepare(`WITH proposals(tool_name, args) AS (
+      SELECT block.value->>'$.name', block.value->'$.input'
+      FROM model_calls m, json_each(m.response_json,'$.content') block WHERE m.id=? AND block.value->>'$.type'='tool_use'
+    ), intents(intent) AS (
+      SELECT item.value->'$.intent' FROM proposals, json_each(args,'$.items') item WHERE tool_name='create_proposal'
+      UNION ALL
+      SELECT item.value->'$.intent' FROM proposals, json_each(args,'$.replacements') replacement,
+        json_each(replacement.value,'$.new_items') item WHERE tool_name='replace_proposal_items'
+    ), quantities(quantity) AS (
+      SELECT intent->'$.quantity' FROM intents WHERE intent->>'$.action'='place'
+      UNION ALL
+      SELECT protection.value->'$.quantity' FROM intents, json_each(intent,'$.protections') protection WHERE intent->>'$.action'='place'
+    ) SELECT DISTINCT quantity->'$.basis' basis FROM quantities WHERE quantity->>'$.kind'='proportion'`);
+  for (const row of sources.iterate(model_call_ref)) {
+    if (typeof row.basis !== "string") return false;
+    const source = source_version.safeParse(JSON.parse(row.basis));
+    if (!source.success || !is_simulated_order_proposal_basis_current(db, session_ref, source.data)) return false;
+  }
+  return true;
+}
+
+function is_session_data_current(db: DatabaseSync, session_ref: string, data: unknown, historical_at: number | undefined,
+  purpose: AccountReadPurpose) {
   if (!data || typeof data !== "object") return false;
-  if ("account" in data) return isDeepStrictEqual(data.account, get_stored_session_account_facts(db, session_ref));
+  if ("account" in data) return is_session_account_read_current(db, session_ref, data.account, { historical_at, purpose });
   if ("facts" in data && Array.isArray(data.facts) && data.facts.length) {
     const current = list_attribution_facts(db, { session_ref, now: Date.now() });
     if (!data.facts.every(saved => current.some(fact => isDeepStrictEqual(fact, saved)))) return false;
@@ -463,13 +503,16 @@ function get_model_contexts(request_json: string): unknown[] {
 const input_attribution_summary = z.strictObject({ facts: z.int().positive(), new_episodes: z.int().nonnegative() });
 const reply_request = z.object({ session_id: z.uuid(), request_json: z.string(), model_call_ref: z.uuid(), market_watch: z.literal([0, 1]),
   memory_failure: memory_failure_state.optional(), memory_failure_absent: z.literal([0, 1]), revoked: z.literal([0, 1]),
-  closed_clarifications: z.int().positive().nullable(), attribution: input_attribution_summary.nullable() });
+  closed_clarifications: z.int().positive().nullable(), attribution: input_attribution_summary.nullable(),
+  tool_name: z.string(), historical_account_at: z.int().nonnegative().nullable() });
 
 export function get_reply_request(db: DatabaseSync, input_ref: string) {
-  const row = db.prepare(`SELECT c.session_id,m.request_json,m.id model_call_ref,
+  const row = db.prepare(`SELECT c.session_id,m.request_json,m.id model_call_ref,t.tool_name,
     (e.kind='watch' AND e.source='${market_watch_source}') market_watch,
     e.processing_json->>'$.memory_failure' memory_failure, json_type(e.processing_json,'$.memory_failure') IS NULL memory_failure_absent,
     e.processing_json->>'$.closed_clarifications' closed_clarifications,e.processing_json->>'$.attribution' attribution,
+    CASE WHEN EXISTS (SELECT 1 FROM outbox_messages o WHERE o.id=e.processing_json->>'$.message_ref'
+      AND o.scope_id=c.id AND o.status='sent') THEN m.created_at END historical_account_at,
     (r.error_json->>'$.kind' IS 'access_denied' AND r.error_json->>'$.model_call_ref' IS m.id) revoked FROM inbox_events e
     JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
     JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
@@ -722,7 +765,8 @@ function create_watch_feedback_reader(db: DatabaseSync, session: string, reader:
 const chart_revisions = z.array(chart_drawing);
 function are_session_contexts_current(db: DatabaseSync, session: string, reader: SessionContextReader, active: string, contexts: unknown[],
   batch?: WatchCancellationBatch, validation = reader.validation, model_call_ref?: string,
-  { historical = false, watch_reader }: { historical?: boolean; watch_reader?: WatchFeedbackReader | undefined } = {}) {
+  { historical = false, historical_account_at, account_purpose = "read", watch_reader }: { historical?: boolean;
+    historical_account_at?: number | undefined; account_purpose?: AccountReadPurpose; watch_reader?: WatchFeedbackReader | undefined } = {}) {
   const { order_recovery } = validation;
   const reply_statuses = !batch && validation === reader.validation ? reader.reply_statuses : undefined;
   const { memory_views } = reader;
@@ -730,9 +774,9 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
     JOIN conversation_scopes c ON c.id=a.scope_id AND c.kind='session' AND c.session_id=?
     JOIN inbox_events e ON ${prior_user_discussion}
     WHERE a.id=? AND e.id=? AND e.semantic_status IN (?,?)`);
-  const pending = contexts.map(snapshot => ({ active, snapshot, model_call_ref, historical }));
+  const pending = contexts.map(snapshot => ({ active, snapshot, model_call_ref, historical, historical_account_at, account_purpose } as const));
   const checked_replies = new Set<string>();
-  for (const { active, snapshot, model_call_ref, historical } of pending) {
+  for (const { active, snapshot, model_call_ref, historical, historical_account_at, account_purpose } of pending) {
     if (!can_read_paired_session_history(db, active, snapshot, validation.personal)) return false;
     let memory_successors: ReadonlySet<string> | undefined;
     if (model_call_ref && has_memory_revisions(db, session, reader)) {
@@ -771,7 +815,8 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
           && original_request !== get_market_study_request(db, task_ref))) return false;
         continue;
       }
-      if ("session_data" in snapshot && !is_telegram_read_current(db, session, snapshot.session_data)) return false;
+      if ("session_data" in snapshot && !is_session_data_current(db, session, snapshot.session_data, historical_account_at,
+        account_purpose)) return false;
       let drawings: ChartDrawing[] | undefined;
       if ("verified_adjustments" in snapshot) {
         const saved = z.array(z.object({ original: chart_drawing })).safeParse(snapshot.verified_adjustments);
@@ -883,7 +928,9 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       }
       if (!is_reply_disposition_current(db, session, input_ref, previous)) return false;
       pending.push(...get_reply_contexts(db, reader, input_ref, previous.request_json)
-        .map(snapshot => ({ active: input_ref, snapshot, model_call_ref: previous.model_call_ref, historical: true })));
+        .map(snapshot => ({ active: input_ref, snapshot, model_call_ref: previous.model_call_ref, historical: true,
+          historical_account_at: previous.historical_account_at ?? undefined,
+          account_purpose: get_account_read_purpose(previous.tool_name) } as const)));
     }
   }
   if (reply_statuses) for (const input_ref of checked_replies) reply_statuses.set(input_ref, true);
@@ -915,8 +962,11 @@ export function is_model_session_context_current(db: DatabaseSync, session: stri
   if (call && db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND kind='watch' AND source=?").get(active, market_watch_source)) {
     return is_watch_request_current(db, session, reader, active, call.model_call_ref);
   }
+  const account_purpose = call ? get_model_account_read_purpose(db, call.model_call_ref) : "read";
+  if (call && account_purpose === "proposal" && !are_model_order_proposal_bases_current(db, session, call.model_call_ref)) return false;
   return are_session_contexts_current(db, session, reader, active, get_model_contexts(request_json),
-    call?.include_watch_cancellations ? { input_ref: active, model_call_ref: call.model_call_ref } : undefined, undefined, call?.model_call_ref);
+    call?.include_watch_cancellations ? { input_ref: active, model_call_ref: call.model_call_ref } : undefined, undefined, call?.model_call_ref,
+    { account_purpose });
 }
 
 function is_reply_disposition_current(db: DatabaseSync, session: string, input_ref: string,
@@ -936,18 +986,20 @@ function is_readable_session_reply_current(db: DatabaseSync, input_ref: string, 
     && isDeepStrictEqual(row.memory_failure, get_input_memory_failure(db, input_ref, undefined, reader))
     && (row.market_watch ? is_watch_request_current(db, row.session_id, reader, input_ref, row.model_call_ref)
       : are_session_contexts_current(db, row.session_id, reader, input_ref, get_reply_contexts(db, reader, input_ref, row.request_json),
-        undefined, undefined, row.model_call_ref, { historical: true }))
+        undefined, undefined, row.model_call_ref, { historical: true, historical_account_at: row.historical_account_at ?? undefined,
+          account_purpose: get_account_read_purpose(row.tool_name) }))
     && is_reply_disposition_current(db, row.session_id, input_ref, row);
   reader.reply_statuses.set(input_ref, current);
   return current;
 }
 
-export function get_committed_order_context(db: DatabaseSync, session: string, active: string, request_json: string) {
+export function get_committed_order_context(db: DatabaseSync, session: string, active: string, request_json: string, tool_name: string) {
   const reader = create_session_context_reader(db, session);
   const order_recovery = { missing_memory_failure: false };
   const validation: ContextValidation = { memory_statuses: new Map(), order_recovery };
   const memory = get_input_memory_failure(db, active, undefined, reader, validation);
-  const current = are_session_contexts_current(db, session, reader, active, get_model_contexts(request_json), undefined, validation);
+  const current = are_session_contexts_current(db, session, reader, active, get_model_contexts(request_json), undefined,
+    validation, undefined, { account_purpose: get_account_read_purpose(tool_name) });
   const status: ContextStatus = !current ? "stale" : order_recovery.missing_memory_failure ? "legacy_memory_failure" : "current";
   return { status, memory };
 }
