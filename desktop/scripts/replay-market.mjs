@@ -126,14 +126,14 @@ async function waitFor(test, description) {
 }
 
 async function verify_history_for_tests() {
-  dispatch('shot,attachments', 'click,561,192');
+  dispatch('shot,attachments', 'button,snapshot-1');
   const history = await waitFor(chart => chart.first_ms < oldAnchor, 'second annotation outside initial page');
   assert.equal(history.as_of_ms, snapshotCutoff);
   assert.equal(history.forming, null);
   assert(history.ordered && history.last_ms > oldAnchor && history.last_ms + hour <= snapshotCutoff);
   assert(history.visible[0] < oldAnchor && oldAnchor < history.visible[1]);
   assert(olderRequests > 0);
-  dispatch('shot,old-annotation', 'click,1110,83');
+  dispatch('shot,old-annotation', 'button,restore');
   const returned = await waitFor(chart => chart.forming?.[0] === origin, 'return to the original live chart');
   assert.equal(returned.bars, 400);
   assert.equal(denied, 0);
