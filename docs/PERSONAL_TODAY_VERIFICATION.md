@@ -97,6 +97,22 @@ mise exec -- node --import tsx --test --test-concurrency=1 --test-name-pattern='
 mise exec -- pnpm exec tsc --noEmit --pretty false --target ES2024 --lib ES2024 --module NodeNext --moduleResolution NodeNext --types node --strict --exactOptionalPropertyTypes --noUncheckedIndexedAccess tests/recovery/today.test.ts tests/scenarios/watch-market.test.ts tests/scenarios/watch.test.ts
 ```
 
+## Watch 分组到原生会话
+
+独立验收复用 `Core Today groups actual Watch hits` 的 Core、临时 SQLite、时钟和模拟行情。GPUI/Ely 窗口直接访问同一个回环端口，Today、会话列表、跟进和反馈都走生产 HTTP 路由。两条 Watch 在同一会话和同一个 BTC 15 分钟收盘触发，各有独立的观察目的与条件。定时确认仍是独立通知。
+
+今日分组中的编号按钮打开原会话的对应 Watch 卡片。卡片显示原观察条件与该命中的价格和 UTC 时间。验收还会通过窗口提交「不相关」，重启 Core 与窗口后再读反馈，撤回首条来源后点击刷新前的旧按钮，最后刷新并显式打开同组仍有效的来源。常规 Core 场景保留原 35 秒时限，Metal 验收单独启用。
+
+在工作树根目录运行，帧输出使用全新目录。
+
+```sh
+(cd desktop && mise exec -- cargo build --offline --example window --features replay-gpu,progress-replay)
+HRAFN_NATIVE_TODAY_FRAMES="$(mktemp -d)" mise exec -- node --import tsx --test \
+  --test-name-pattern='Native Today opens' tests/scenarios/watch-market.test.ts
+```
+
+本次 macOS 会话锁屏。Computer Use 已获授权，Alma 返回窗口 ID 0、无控件，ScreenCaptureKit 无对应窗口。验收使用后台原生窗口的 GPUI 客户区鼠标事件与 Metal 截帧。正式实例、系统通知、桌面实体鼠标、真实行情和交易执行均在本次验证范围之外。
+
 ## 先前的原生回放与验证
 
 - 锁屏下使用原生 GPUI 客户区事件与 Metal 帧，独立回环服务提供合成来源，摘要调用生产 `record_briefing_check` 和 `get_briefing_inbox` 生成。各类通知分别展示，回放没有模拟连续收件顺序。最终运行有 19 次今日读取、4 次设置、1 次已读、1 次有用反馈，无聊天提交。轮询次数会随运行时间变化。

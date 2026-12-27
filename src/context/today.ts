@@ -17,7 +17,9 @@ export type TodayItem = {
   incomplete?: boolean; important?: boolean; muted?: boolean; reminder_topic?: string; message_ref?: string;
   kind: string; title: string; detail: string; session_ref: string; task_ref?: string; revision?: number; run_ref?: string;
   view_ref?: string; deadline_at_ms?: number; observed_at_ms?: number; source_time_us?: string; research_todo?: string;
-  watch_ref?: string; stage?: string; record_ref?: string; touch_ref?: string; close_ref?: string; interruption_ref?: string;
+  watch_ref?: string; watch_revision?: number; watch_purpose?: string; stage?: string;
+  watch_sample?: { as_of_ms: number; price: string };
+  record_ref?: string; touch_ref?: string; close_ref?: string; interruption_ref?: string;
 };
 
 type WatchConclusion = { subject: string; conclusion: string };
@@ -120,7 +122,7 @@ export const get_today = define_operation("read", session_navigation_request, (d
     JSON.stringify(["account", grant.id, grant.revision, risk.status, partial, positions.map(p => `${p.market}:${p.side}`).sort()]));
   }
   const watch = list_operator_observations(db);
-  const source = db.prepare(`SELECT w.session_id, w.pinned_version_id, w.intent_json,
+  const source = db.prepare(`SELECT w.session_id, w.pinned_version_id, w.intent_json, w.intent_json->>'purpose' purpose,
     ${effective_ordinary_reminders} enabled, w.registration_json->>'paused' paused, w.registration_json->>'resumed_at_ms' resumed_at_ms
     FROM watches w JOIN conversation_scopes c ON c.session_id=w.session_id AND c.kind='session' WHERE w.id=?`);
   for (const row of watch.observations) {
@@ -143,7 +145,9 @@ export const get_today = define_operation("read", session_navigation_request, (d
     const next = gap ? "研究待办：复核原条件与中断或失效证据"
       : hit ? "研究待办：回看触发样本与原条件"
       : row.stage === "confirmed" || row.stage === "touched" ? "研究待办：回看已记录证据和待验证条件" : undefined;
-    add({ kind: "watch", session_ref, watch_ref: row.watch_ref, muted: origin?.enabled !== 1,
+    add({ kind: "watch", session_ref, watch_ref: row.watch_ref, watch_revision: row.revision, muted: origin.enabled !== 1,
+      ...(typeof origin.purpose === "string" && { watch_purpose: origin.purpose }),
+      ...(hit && { watch_sample: { as_of_ms: check.as_of_ms, price: check.price } }),
       reminder_topic: `${row.trigger.kind}:${row.trigger.instrument}`,
       ...(gap && { incomplete: true }), ...(row.stage && { stage: row.stage }), ...(next && { research_todo: next }),
       ...(row.record_ref && { record_ref: row.record_ref }), ...(row.touch_ref && { touch_ref: row.touch_ref }),

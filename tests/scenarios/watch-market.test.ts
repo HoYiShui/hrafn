@@ -15,6 +15,7 @@ import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
 import { build_topic_callback_for_tests } from "./topic-confirmation-fixture.js";
 import { silence, start_model_for_tests, tool } from "./watch-model-fixture.js";
 import { start_watch_control_replay_for_tests } from "./watch-control-replay.js";
+import { start_watch_today_native_for_tests } from "./watch-today-native.js";
 
 const hour = 3_600_000;
 const day = hour * 24;
@@ -447,12 +448,26 @@ test("Core Today invalidates account risk references on read revocation and regr
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 });
 
-test("Core Today groups actual Watch hits, keeps approvals separate and applies feedback across restart", { timeout: 35000 }, async t => {
+test("Core Today groups actual Watch hits, keeps approvals separate and applies feedback across restart", { timeout: 35000 },
+  t => run_grouped_watch_today_for_tests(t));
+
+const native_today_frames = process.env.HRAFN_NATIVE_TODAY_FRAMES;
+if (native_today_frames) {
+  test("Native Today opens and revalidates actual grouped Watch hits", { timeout: 100000 },
+    t => run_grouped_watch_today_for_tests(t, native_today_frames));
+}
+
+async function run_grouped_watch_today_for_tests(t: TestContext, native_frames?: string) {
   const fixture = await create_http_watch_fixture_for_tests(t);
   const { close, f, db, post_for_tests, create_for_tests, restart_core_for_tests } = fixture;
   const { register_watch_for_tests, path, session_ref } = await create_chart_watch_session_for_tests(fixture);
   const trigger = { kind: "candle_close", instrument: "BTC", interval: "15m" };
-  const refs = [await register_watch_for_tests("First close", trigger), await register_watch_for_tests("Second close", trigger)];
+  const purposes = ["First close", "Second close"] as const;
+  const watch_conditions = ["Review the close above 100", "Review the close below 102"] as const;
+  const refs = [
+    await register_watch_for_tests(purposes[0], trigger, native_frames ? watch_conditions[0] : undefined),
+    await register_watch_for_tests(purposes[1], trigger, native_frames ? watch_conditions[1] : undefined),
+  ];
   const conditions = () => db.prepare("SELECT id,intent_json,pinned_version_id FROM watches ORDER BY id").all();
   const original = conditions();
   const today = "/v1/personal/today";
@@ -489,8 +504,48 @@ test("Core Today groups actual Watch hits, keeps approvals separate and applies 
     assert.match(released.items[i]!.detail, /研究待办：回看触发样本与原条件.*\d{4}-\d{2}-\d{2}T/u);
   }
   const feedback = { action: "feedback", id: group!.id, feedback: "irrelevant" };
-  await post_for_tests(today, feedback);
+  const native: ReturnType<typeof start_watch_today_native_for_tests> | undefined = native_frames
+    ? start_watch_today_native_for_tests(t, f, native_frames) : undefined;
+  if (native) {
+    const [first, second] = group!.source_indices!;
+    const controls = [`today-check-${group!.id}`, `today-check-${group!.id}-${second}`];
+    for (const [position, source] of [first!, second!].entries()) {
+      const state = await native.open_today();
+      assert.deepEqual(state.today.notices?.find(([id]) => id === group!.id)?.[2], group!.source_indices);
+      const control = controls[position]!;
+      if (position === 0) await native.inspect("shot,00-today-open");
+      await native.show_controls(control);
+      if (position === 0) await native.inspect("shot,01-grouped-today");
+      await native.inspect(`button,${control}`);
+      const landed: Awaited<ReturnType<typeof native.until>> = await native.until(s => s.active_scope === `session:${session_ref}` && s.watch_open, "Original Watch session");
+      const watch = landed.watch_today_source;
+      const watch_ref = released.items[source]!.watch_ref;
+      assert.equal(watch?.watch_ref, watch_ref);
+      const index = refs.indexOf(watch_ref!);
+      assert.equal(watch?.purpose, purposes[index]);
+      assert.equal(watch?.condition, watch_conditions[index]);
+      assert.equal(watch?.checked_slot_ms, close);
+      assert.deepEqual(watch?.sample, { as_of_ms: close, price: "101" });
+      await native.inspect(`shot,0${position + 2}-watch-source`);
+      t.diagnostic(JSON.stringify({ source: source + 1, session_ref, watch }));
+    }
+    await native.open_today();
+    const irrelevant = `today-irrelevant-${group!.id}`;
+    await native.show_controls(irrelevant);
+    await native.inspect(`button,${irrelevant}`);
+    await native.until(s => s.today.notices?.some(([id, value]) => id === group!.id && value === "irrelevant") === true, "Native feedback saved");
+    await native.inspect("shot,04-feedback-saved");
+  } else {
+    await post_for_tests(today, feedback);
+  }
   await restart_core_for_tests(close + 120000);
+  if (native) {
+    await native.restart();
+    const restarted = await native.open_today();
+    assert.equal(restarted.today.notices?.find(([id]) => id === group!.id)?.[1], "irrelevant");
+    await native.show_controls(`today-irrelevant-${group!.id}`);
+    await native.inspect("shot,05-feedback-after-restart");
+  }
   await advance(15);
   const reduced = await check();
   assert.equal(reduced.notices.length, 2);
@@ -512,9 +567,31 @@ test("Core Today groups actual Watch hits, keeps approvals separate and applies 
   assert.match(restored.notices[0]!.summary, /本次新增 2 条/);
   assert.equal(restored.notices[0]!.id, next.id + 2); // morning and one grouped update
   assert.deepEqual(conditions(), original);
-  for (const watch_ref of refs) {
+  const latest = restored.notices[0]!;
+  const primary = restored.items[latest.source_indices![0]!]!.watch_ref!;
+  const stale = `today-check-${latest.id}`;
+  if (native) {
+    await native.open_today();
+    await native.show_controls(stale);
+    await native.inspect("shot,06-before-withdrawal");
+  }
+  for (const watch_ref of native ? [primary, refs.find(ref => ref !== primary)!] : refs) {
     const expected_revision = db.prepare("SELECT revision FROM watches WHERE id=?").get(watch_ref)?.revision;
     await post_for_tests(path, { kind: "cancel_watch", args: { kind: "observation", watch_ref, expected_revision, reason: "Withdraw source" } });
+    if (native && watch_ref === primary) {
+      await native.inspect(`button,${stale}`);
+      const refused = await native.until(s => s.today.message?.includes("来源已变化") === true, "Stale source refused");
+      assert.equal(refused.active_scope, "general");
+      assert.equal(refused.watch_open, false);
+      await native.inspect("shot,07-stale-source-refused", "button,today-refresh");
+      const refreshed = await native.until(s => s.today.notices !== null, "Remaining source");
+      assert.equal(refreshed.today.notices?.find(([id]) => id === latest.id)?.[2].length, 1);
+      await native.show_controls(stale);
+      await native.inspect(`no-button,today-irrelevant-${latest.id}`, "shot,08-remaining-source", `button,${stale}`);
+      const survivor = await native.until(s => s.active_scope === `session:${session_ref}` && s.watch_open, "Explicitly reopened surviving source");
+      assert.equal(survivor.watch_today_source?.watch_ref, refs.find(ref => ref !== primary));
+      t.diagnostic(JSON.stringify({ withdrawn: primary, stale_click_stayed: refused.active_scope, surviving: survivor.watch_today_source?.watch_ref }));
+    }
   }
   assert.equal((await f.api(today, { method: "POST", body: feedback })).status, 409);
   const revoked = await check();
@@ -525,7 +602,8 @@ test("Core Today groups actual Watch hits, keeps approvals separate and applies 
   assert.deepEqual(recovered.notices.map(n => n.kind), ["catchup", ...revoked.notices.map(n => n.kind)]);
   assert.deepEqual((await check()).notices, recovered.notices);
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
-});
+  if (native) await native.stop();
+}
 
 test("Core Today restores a cross-week quiet backlog, drops a late revoked source and preserves unread", { timeout: 30000 }, async t => {
   const close = Date.UTC(2026, 4, 4); // Monday UTC
