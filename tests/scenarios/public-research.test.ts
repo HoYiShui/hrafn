@@ -267,6 +267,123 @@ async function read_live_release_for_tests(t: import("node:test").TestContext, s
   assert.doesNotMatch(JSON.stringify(receipts), /retained_tail|next_page_ref|"text":/);
 }
 
+test("Session Agent reads a live Coinbase Status incident through EOF",
+  { skip: process.env.HRAFN_TEST_COINBASE_RESEARCH !== "1" }, t => read_coinbase_for_tests(t));
+
+test("Session Agent retains paged Coinbase Status evidence and a controlled detail failure", t =>
+  read_coinbase_for_tests(t, `${"Detail-only text 📈 ".repeat(450)}Last update sentence.`));
+
+async function read_coinbase_for_tests(t: import("node:test").TestContext, fixture_body?: string) {
+  const app = await create_core_fixture_for_tests(t);
+  const llm = await start_model_for_tests(t);
+  const runtime = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const core = fixture_body === undefined ? await app.start(runtime) : await app.start({ ...runtime,
+    NODE_OPTIONS: "--import=./tests/scenarios/public-research-transport.mjs",
+    HRAFN_TEST_RESEARCH_SOURCE: "coinbase", HRAFN_TEST_RESEARCH_BODY: fixture_body }, "src/bootstrap/role-process.ts");
+  const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "Coinbase Status" } });
+  const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...runtime, ...llm.env, HRAFN_DB_PATH: app.db });
+  t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+  const posted = await app.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(),
+    body: { text: "查 Coinbase Status 近期事件，读完正文并区分发布与历史时点可见性。" } });
+  assert.equal(posted.status, 201);
+  const first = await llm.next(0);
+  assert.match(first.body.system, /Select coinbase for Coinbase Status or kraken for Kraken Status/);
+  first.send([tool("discover", "tool_search", { query: "Coinbase Status" }), tool("methods", "tool_search", { query: "event_analysis" })]);
+  const discovered = await llm.next(1);
+  const [tools, methods] = results.parse(discovered.body.messages.at(-1)?.content);
+  const [search_tool] = tools!.content.matches;
+  assert.equal(search_tool.name, "web_search");
+  assert.ok(search_tool.input_schema.properties.source.enum.includes("coinbase"));
+  const [method_tool] = methods!.content.matches;
+  assert.equal(method_tool.name, "load_skill");
+  assert.equal(method_tool.skills[0].skill, "event_analysis");
+  assert.equal(method_tool.skills[0].version, 3);
+  const known_at_ms = Date.UTC(2020, 0, 1);
+  discovered.send([tool("method", "load_skill", { skill: "event_analysis", version: 3 }),
+    tool("search", "web_search", { source: "coinbase", known_at_ms, ...(fixture_body && { query: "funding" }) })]);
+  await wait_for_for_tests(() => llm.requests.length > 2, 12_000);
+  const found = await llm.next(2);
+  const [method, hit_receipt] = results.parse(found.body.messages.at(-1)?.content);
+  assert.match(method!.content.instructions, /coinbase for Coinbase Status/);
+  const search = web_result.parse(hit_receipt!.content);
+  assert.ok("items" in search && search.items[0], JSON.stringify(search));
+  assert.equal(search.source, "coinbase");
+  assert.equal(search.feed_url, "https://status.coinbase.com/api/v2/incidents.json");
+  const [hit, failing_hit] = search.items;
+  assert.equal(hit.freshness?.availability, "publication_after_cutoff");
+  found.send([tool("fetch", "web_fetch", { url: hit.url, known_at_ms }),
+    ...(fixture_body ? [tool("failed", "web_fetch", { url: failing_hit!.url, known_at_ms })] : [])]);
+  let turn = 3;
+  await wait_for_for_tests(() => llm.requests.length > turn, 12_000);
+  let reply = await llm.next(turn);
+  const [first_page, failed] = results.parse(reply.body.messages.at(-1)?.content);
+  const page_result = web_fetch_page.safeParse(first_page!.content);
+  assert.ok(page_result.success, JSON.stringify(first_page!.content));
+  const head = page_result.data;
+  if (fixture_body) assert.equal(failed?.content.error, "source_unavailable");
+  assert.equal(head.source, search.source);
+  assert.equal(head.feed_url, search.feed_url);
+  assert.equal(head.item.url, hit.url);
+  assert.equal(head.item.published_at_ms, hit.published_at_ms);
+  assert.equal(head.item.publication, "after_cutoff");
+  assert.equal(head.item.latest_update, "after_cutoff");
+  assert.equal(head.item.freshness?.availability, "publication_after_cutoff");
+  assert.deepEqual(head.item.freshness.publication_claims.map(claim => claim.field),
+    ["coinbase_incident_created_at", "coinbase_incident_detail_created_at"]);
+  assert.ok(head.observed_after_cutoff && head.untrusted);
+  assert.equal(head.known_at_ms, known_at_ms);
+  assert.match(head.text, /^published_at_ms=\d+ updated_at_ms=\d+: \S/);
+  const pages = [head];
+  let page = head;
+  while (!page.coverage.end_of_body) {
+    const end = page.coverage.end;
+    reply.send([tool(`page-${turn}`, "read_web_fetch", { page_ref: page.coverage.next_page_ref })]);
+    reply = await llm.next(++turn);
+    page = web_fetch_page.parse(results.parse(reply.body.messages.at(-1)?.content)[0]!.content);
+    assert.equal(page.source, head.source);
+    assert.deepEqual(page.item, head.item);
+    assert.equal(page.coverage.start, end);
+    assert.equal(page.coverage.snapshot_ref, head.coverage.snapshot_ref);
+    assert.equal(page.retrieved_at_ms, head.retrieved_at_ms);
+    assert.equal(page.known_at_ms, known_at_ms);
+    pages.push(page);
+  }
+  const body = pages.map(page => page.text).join("");
+  assert.equal(body.length, head.coverage.total);
+  if (fixture_body) {
+    assert.ok(head.truncated);
+    assert.equal(body.slice(body.indexOf(": ") + 2), fixture_body);
+    assert.equal(core.stdout.split("\n").filter(line => line.includes('"kind":"research_fixture_read"')).length, 5);
+  }
+  t.diagnostic(`Coinbase ${hit.url} feed ${search.feed_url}`);
+  t.diagnostic(`Coinbase timing ${JSON.stringify({ event_at_ms: head.item.freshness.event_at_ms,
+    published_at_ms: head.item.published_at_ms, updated_at_ms: head.item.updated_at_ms,
+    retrieved_at_ms: head.retrieved_at_ms, known_at_ms, availability: head.item.freshness.availability })}`);
+  t.diagnostic(`Coinbase coverage ${pages.map(({ coverage }) => `[${coverage.start},${coverage.end})`).join(" ")} of ${body.length}, EOF=true`);
+  const answer = `已读完本次取得的 Coinbase Status 正文。${head.item.url}`;
+  reply.send([{ type: "text", text: answer }], "end_turn");
+  using db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+  await wait_for_for_tests(() => !!db.prepare(`SELECT 1 FROM outbox_messages WHERE status='sent'
+    AND content_json->>'$.text'=?`).get(answer));
+  const history = await app.api(`/v1/sessions/${session_ref}/messages?limit=10`);
+  assert.equal(history.status, 200);
+  const { messages } = await history.json() as SessionMessagesPage;
+  const evidence = messages[0]?.evidence?.web_sources;
+  assert.equal(evidence?.length, pages.length + (fixture_body ? 2 : 1));
+  const receipt = evidence![1]!.receipt;
+  assert.ok("characters_read" in receipt);
+  assert.deepEqual(receipt.item, head.item);
+  assert.equal(receipt.retrieved_at_ms, head.retrieved_at_ms);
+  assert.equal(receipt.known_at_ms, known_at_ms);
+  assert.deepEqual(receipt.coverage?.ranges, [[0, body.length]]);
+  assert.equal(receipt.coverage.complete, true);
+  if (fixture_body) {
+    assert.ok(evidence!.some(({ receipt }) => "error" in receipt && receipt.error === "source_unavailable"));
+  }
+  assert.doesNotMatch(JSON.stringify(evidence), /retained_tail|next_page_ref|"text":/);
+}
+
 test("Session Agent reads a slow five-page ECB WebFetch through EOF and rejects unrelated references", async t => {
   const app = await create_core_fixture_for_tests(t);
   const llm = await start_model_for_tests(t);

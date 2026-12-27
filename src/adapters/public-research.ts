@@ -10,20 +10,24 @@ import { type publication_claim, type web_fetch_args, type web_search_args, publ
 const feeds = {
   fed: "https://www.federalreserve.gov/feeds/press_monetary.xml",
   kraken: "https://status.kraken.com/api/v2/incidents.json",
+  coinbase: "https://status.coinbase.com/api/v2/incidents.json",
   boc: "https://www.bankofcanada.ca/content_type/press-releases/feed/",
   ecb: "https://www.ecb.europa.eu/rss/press.html",
 };
 const fed_release = /^https:\/\/www\.federalreserve\.gov\/newsevents\/pressreleases\/monetary\d{8}[a-z]\.htm$/;
 const ecb_release = /^https:\/\/www\.ecb\.europa\.eu\/press\/(?:pr\/date\/\d{4}\/html\/ecb\.(?:pr|mp)|press_conference\/monetary-policy-statement\/\d{4}\/html\/ecb\.is)\d{6}(?:_\d+)?~[a-f0-9]{10}\.en\.html$/;
 const boc_release = /^https:\/\/www\.bankofcanada\.ca\/(\d{4})\/(\d{2})\/fad-press-release-\1-\2-(\d{2})\/$/;
-const incident = /^https:\/\/status\.kraken\.com\/incidents\/[a-z0-9]{12}$/;
+const kraken_incident = /^https:\/\/status\.kraken\.com\/incidents\/[a-z0-9]{12}$/;
+const coinbase_incident = /^https:\/\/status\.coinbase\.com\/incidents\/[a-z0-9]{12}$/;
+const coinbase_incident_api = /^https:\/\/status\.coinbase\.com\/api\/v2\/incidents\/[a-z0-9]{12}\.json$/;
 
 function get_web_source(url: string) {
   if (fed_release.test(url)) return "fed";
   if (ecb_release.test(url)) return "ecb";
   const boc = boc_release.exec(url);
   if (boc && iso_date.safeParse(`${boc[1]}-${boc[2]}-${boc[3]}`).success) return "boc";
-  if (incident.test(url)) return "kraken";
+  if (kraken_incident.test(url)) return "kraken";
+  if (coinbase_incident.test(url)) return "coinbase";
   return null;
 }
 
@@ -64,7 +68,8 @@ export async function resolve_feed_address(host: string, address: string, signal
 
 function request_public_document(url: string, signal: AbortSignal) {
   const allowed = url === feeds.fed || url === feeds.ecb || url === feeds.boc ? ["application/rss+xml", "application/xml", "text/xml"]
-    : url === feeds.kraken || url === public_market_feeds.blocks || url.startsWith("https://api.bybit.com/v5/market/") ? ["application/json"] : ["text/html"];
+    : url === feeds.kraken || url === feeds.coinbase || coinbase_incident_api.test(url)
+      || url === public_market_feeds.blocks || url.startsWith("https://api.bybit.com/v5/market/") ? ["application/json"] : ["text/html"];
   return request_document(url, signal, allowed, 2_000_000);
 }
 
@@ -204,19 +209,37 @@ function list_releases(xml: string, source: "fed" | "ecb" | "boc") {
   return [...rows.values()].map(row => ({ ...row, updated_at_ms: null, event_at_ms: null, updates: [] }));
 }
 
-function list_incidents(json: string) {
-  const date = z.string().nullish();
-  const update = z.object({ created_at: date, updated_at: date, body: z.string() });
-  const feed = z.object({ incidents: z.array(z.object({ id: z.string().regex(/^[a-z0-9]{12}$/), name: z.string(),
-    started_at: date, created_at: date, updated_at: date, incident_updates: z.array(update) })) });
-  const { incidents } = feed.parse(JSON.parse(json));
-  if (new Set(incidents.map(row => row.id)).size !== incidents.length) throw new Error("Duplicate incident");
-  return incidents.map(row => ({ title: get_plain_text(row.name), url: `https://status.kraken.com/incidents/${row.id}`,
-    publication_claims: [{ field: "kraken_incident_created_at", at_ms: get_time(row.created_at), on: null } as const],
+type IncidentSource = "kraken" | "coinbase";
+const incident_time = z.string().nullish();
+const incident_record = z.object({ id: z.string().regex(/^[a-z0-9]{12}$/), name: z.string(),
+  started_at: incident_time, created_at: incident_time, updated_at: incident_time,
+  incident_updates: z.array(z.object({ created_at: incident_time, updated_at: incident_time, body: z.string() })),
+});
+const incident_feed = z.object({ incidents: z.array(incident_record) });
+const incident_detail = z.object({ incident: incident_record });
+
+function build_incident_row(row: z.infer<typeof incident_record>, source: IncidentSource,
+  field: PublicationClaim["field"]) {
+  return { id: row.id, title: get_plain_text(row.name), url: `${new URL(feeds[source]).origin}/incidents/${row.id}`,
+    publication_claims: [{ field, at_ms: get_time(row.created_at), on: null }] satisfies PublicationClaim[],
     updated_at_ms: get_time(row.updated_at), event_at_ms: get_time(row.started_at),
     updates: row.incident_updates.map(entry => ({ published_at_ms: get_time(entry.created_at),
       updated_at_ms: get_time(entry.updated_at), text: get_plain_text(entry.body) })),
-  }));
+  };
+}
+
+function list_incidents(json: string, source: IncidentSource) {
+  const { incidents } = incident_feed.parse(JSON.parse(json));
+  if (new Set(incidents.map(row => row.id)).size !== incidents.length) throw new Error("Duplicate incident");
+  const field = source === "coinbase" ? "coinbase_incident_created_at" : "kraken_incident_created_at";
+  return incidents.map(row => build_incident_row(row, source, field));
+}
+
+function read_coinbase_incident(json: string, entry: ReturnType<typeof build_incident_row>) {
+  const { incident } = incident_detail.parse(JSON.parse(json));
+  if (incident.id !== entry.id) throw new Error("Mismatched incident");
+  const detail = build_incident_row(incident, "coinbase", "coinbase_incident_detail_created_at");
+  return { ...detail, publication_claims: [...entry.publication_claims, ...detail.publication_claims] };
 }
 
 type ResearchRow = ReturnType<typeof list_releases>[number] | ReturnType<typeof list_incidents>[number];
@@ -226,8 +249,9 @@ const ecb_date = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Berlin", y
 
 function get_publication(row: ResearchRow, page?: ReleasePage) {
   const publication_claims = page ? [...row.publication_claims, page.claim] : row.publication_claims;
-  const [feed_time, conflicting_time] = row.publication_claims.flatMap(claim => claim.at_ms === null ? [] : [claim.at_ms]);
-  let publication_conflict = conflicting_time !== undefined;
+  const feed_time = row.publication_claims[0]?.at_ms ?? undefined;
+  const claimed_times = new Set(row.publication_claims.flatMap(claim => claim.at_ms === null ? [] : [claim.at_ms]));
+  let publication_conflict = claimed_times.size > 1;
   if (!publication_conflict && feed_time !== undefined && page) {
     const { at_ms, on, field } = page.claim;
     if (at_ms !== null) {
@@ -295,7 +319,7 @@ export async function read_public_research(request: WebRequest | PublicMarketReq
     deadline.throwIfAborted();
     const body = await read(feed_url, deadline);
     let retrieved_at_ms = Date.now();
-    const rows = source === "kraken" ? list_incidents(body) : list_releases(body, source);
+    const rows = source === "kraken" || source === "coinbase" ? list_incidents(body, source) : list_releases(body, source);
     if (!rows.length && source === "fed") throw new Error("Missing feed items");
     if ("source" in args) {
       const terms = args.query?.trim().toLowerCase().split(/\s+/) ?? [];
@@ -306,11 +330,18 @@ export async function read_public_research(request: WebRequest | PublicMarketReq
       const items = hits.slice(0, 10).map(({ row, matched_in }) => ({ ...describe_item(row, known_at_ms, retrieved_at_ms), matched_in }));
       return public_research_observation.parse({ ...observation(retrieved_at_ms), truncated: hits.length > 10, items });
     }
-    const row = rows.find(item => item.url === args.url);
+    let row = rows.find(item => item.url === args.url);
     if (!row) return { research_tool, attempted_at_ms, error: "item_unavailable" };
-    // Only a verified feed entry can select a second request. Kraken embeds the updates in its public feed.
+    // Only a verified feed entry can select a second request. Kraken uses its embedded updates.
     let page: ReleasePage | undefined;
-    if (source !== "kraken") {
+    if ("id" in row) {
+      if (source === "coinbase") {
+        const detail_url = new URL(`/api/v2/incidents/${row.id}.json`, feed_url).href;
+        const json = await read(detail_url, deadline);
+        retrieved_at_ms = Date.now();
+        row = read_coinbase_incident(json, row);
+      }
+    } else {
       const html = await read(row.url, deadline);
       retrieved_at_ms = Date.now();
       page = source === "boc" ? read_boc_release(html, row.url) : source === "ecb" ? read_ecb_release(html) : read_fed_release(html);

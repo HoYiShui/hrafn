@@ -16,6 +16,19 @@ const text = process.env.HRAFN_TEST_RESEARCH_BODY;
 const article = ecb ? `<meta property="article:published_time" content="2026-12-17"><main><h1></h1><div class="section"><p>${text}</p></div></main>`
   : `<div id="article"><p>${text}</p><div id="lastUpdate">Last Update: January 01, 2025</div>`;
 const delay_ms = Number(process.env.HRAFN_TEST_RESEARCH_DELAY_MS ?? 0);
+const coinbase = process.env.HRAFN_TEST_RESEARCH_SOURCE === "coinbase";
+const coinbase_api = "https://status.coinbase.com/api/v2/incidents";
+const coinbase_record = { id: "example12345", name: "Funding delays", started_at: "2025-01-01T18:30:00Z",
+  created_at: "2025-01-01T19:00:00Z", updated_at: "2025-01-01T19:15:00Z",
+  incident_updates: [{ created_at: "2025-01-01T19:15:00Z", updated_at: "2025-01-01T19:15:00Z", body: "Funding update in list" }] };
+const coinbase_failed_id = "example12346";
+const coinbase_failed_url = `${coinbase_api}/${coinbase_failed_id}.json`;
+const coinbase_responses = new Map([
+  [`${coinbase_api}.json`, { incidents: [coinbase_record, { ...coinbase_record, id: coinbase_failed_id }] }],
+  [`${coinbase_api}/${coinbase_record.id}.json`, { incident: { ...coinbase_record,
+    incident_updates: [{ ...coinbase_record.incident_updates[0], body: text }] } }],
+  [coinbase_failed_url, { error: "Controlled unavailable incident" }],
+]);
 
 // Stand-in for HTTPS in the Core child only. The source adapter still consumes and parses the stream.
 https.get = (url, options, callback) => {
@@ -23,7 +36,8 @@ https.get = (url, options, callback) => {
   queueMicrotask(async () => {
     const target = String(url);
     const is_feed = target === feed;
-    const body = is_feed ? `<rss><channel>${[release, malformed].map(link => `<item><title>${title}</title><link>${link}</link><pubDate>${pub_date}</pubDate></item>`).join("")}</channel></rss>`
+    const body = coinbase ? JSON.stringify(coinbase_responses.get(target)) ?? null
+      : is_feed ? `<rss><channel>${[release, malformed].map(link => `<item><title>${title}</title><link>${link}</link><pubDate>${pub_date}</pubDate></item>`).join("")}</channel></rss>`
       : target === release ? article
       : target === malformed ? "<html><body>Missing article</body></html>" : null;
     try {
@@ -37,8 +51,8 @@ https.get = (url, options, callback) => {
     }
     console.log(JSON.stringify({ kind: "research_fixture_read", url: target }));
     const response = Readable.from([Buffer.from(body)]);
-    response.statusCode = 200;
-    response.headers = { "content-type": is_feed ? "application/rss+xml" : "text/html" };
+    response.statusCode = coinbase && target === coinbase_failed_url ? 503 : 200;
+    response.headers = { "content-type": coinbase ? "application/json" : is_feed ? "application/rss+xml" : "text/html" };
     callback(response);
   });
   return request;

@@ -100,6 +100,84 @@ test("an exchange incident published before the decision can contain later evide
   assert.equal(page.text, `published_at_ms=${known_at_ms + 1} updated_at_ms=${known_at_ms + 2}: Funding recovered`);
 });
 
+const coinbase_origin = "https://status.coinbase.com";
+const coinbase_feed = `${coinbase_origin}/api/v2/incidents.json`;
+const coinbase_id = "example12345";
+const coinbase_url = `${coinbase_origin}/incidents/${coinbase_id}`;
+const coinbase_detail = `${coinbase_origin}/api/v2/incidents/${coinbase_id}.json`;
+const coinbase_incident = { id: coinbase_id, name: "Service degradation", shortlink: "https://example.com/untrusted",
+  started_at: "2025-01-01T10:00:00-08:00", created_at: "2025-01-01T10:59:59-08:00", updated_at: "2025-01-01T11:00:02-08:00",
+  incident_updates: [{ created_at: "2025-01-01T11:00:01-08:00", display_at: "2025-01-01T10:00:00-08:00",
+    updated_at: "2025-01-01T11:00:02-08:00", body: "Funding recovered in the current list" }] };
+const coinbase_search = { tool_name: "web_search", args: { source: "coinbase", query: "funding", known_at_ms } } as const;
+const coinbase_fetch = { tool_name: "web_fetch", args: { url: coinbase_url, known_at_ms } } as const;
+
+test("Coinbase discovers current update matches and verifies detail with independent timestamps", async t => {
+  const request = JSON.stringify({ tools: build_session_model_tools("discussion", false) });
+  for (const query of ["Coinbase Status", "交易所 状态"]) {
+    assert.deepEqual(search_research_tools(request, { query }), { matches: ["web_search"] });
+  }
+  assert.equal(await resolve_feed_address("status.coinbase.com", "1.1.1.1", signal), "1.1.1.1");
+  t.mock.timers.enable({ apis: ["Date"], now: known_at_ms + 3000 });
+  const requests: string[] = [];
+  const read = async (target: string) => {
+    requests.push(target);
+    if (target === coinbase_feed) return JSON.stringify({ incidents: [coinbase_incident] });
+    assert.equal(target, coinbase_detail);
+    t.mock.timers.tick(1);
+    return JSON.stringify({ incident: { ...coinbase_incident,
+      incident_updates: [{ ...coinbase_incident.incident_updates[0], body: "Funding recovered in the incident detail" }] } });
+  };
+  const search = await read_public_research(coinbase_search, signal, read);
+  assert.ok("items" in search && search.items[0]);
+  const [hit] = search.items;
+  assert.equal(hit.url, coinbase_url);
+  assert.equal(hit.matched_in, "current_updates");
+  assert.equal(hit.freshness?.availability, "unverified");
+  const page = await read_public_research({ ...coinbase_fetch, args: { url: hit.url, known_at_ms } }, signal, read);
+  assert.ok("text" in page);
+  assert.deepEqual(requests, [coinbase_feed, coinbase_feed, coinbase_detail]);
+  assert.equal(page.retrieved_at_ms, search.retrieved_at_ms + 1);
+  assert.equal(page.item.freshness?.event_at_ms, known_at_ms - 3_600_000);
+  assert.equal(page.item.published_at_ms, known_at_ms - 1000);
+  assert.equal(page.item.publication, "by_cutoff");
+  assert.equal(page.item.latest_update, "after_cutoff");
+  assert.equal(page.item.freshness?.availability, "unverified");
+  assert.deepEqual(page.item.freshness?.publication_claims, [
+    { field: "coinbase_incident_created_at", at_ms: known_at_ms - 1000, on: null },
+    { field: "coinbase_incident_detail_created_at", at_ms: known_at_ms - 1000, on: null },
+  ]);
+  assert.equal(page.text, `published_at_ms=${known_at_ms + 1000} updated_at_ms=${known_at_ms + 2000}: Funding recovered in the incident detail`);
+});
+
+test("Coinbase keeps unsupported, missing, failed and conflicting evidence distinct", async () => {
+  const requests: string[] = [];
+  const read = async (target: string) => {
+    requests.push(target);
+    return JSON.stringify({ incidents: [] });
+  };
+  for (const url of [coinbase_detail, coinbase_url + "?x", coinbase_url.replace(".com/", ".com.example/")]) {
+    const rejected = await read_public_research({ ...coinbase_fetch, args: { url } }, signal, read);
+    assert.ok("error" in rejected && rejected.error === "unsupported_url");
+  }
+  assert.deepEqual(requests, []);
+  const missing = await read_public_research(coinbase_fetch, signal, read);
+  assert.ok("error" in missing && missing.error === "item_unavailable");
+  assert.deepEqual(requests, [coinbase_feed]);
+  const list = JSON.stringify({ incidents: [coinbase_incident] });
+  for (const payload of ["{}", JSON.stringify({ incident: { ...coinbase_incident, id: "example12346" } })]) {
+    const failed = await read_public_research(coinbase_fetch, signal, async target => target === coinbase_feed ? list : payload);
+    assert.ok("error" in failed && failed.error === "source_unavailable");
+  }
+  const detail = JSON.stringify({ incident: { ...coinbase_incident, created_at: "2025-01-01T11:00:00-08:00" } });
+  const conflict = await read_public_research(coinbase_fetch, signal, async target => target === coinbase_feed ? list : detail);
+  assert.ok("item" in conflict && conflict.item.freshness?.publication_conflict);
+  assert.equal(conflict.item.published_at_ms, null);
+  assert.equal(conflict.item.publication, "unknown");
+  assert.equal(conflict.item.freshness.availability, "unverified");
+  assert.deepEqual(conflict.item.freshness.publication_claims.map(claim => claim.at_ms), [known_at_ms - 1000, known_at_ms]);
+});
+
 test("Fed page and feed preserve precise publication and the date-only modification", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: known_at_ms });
   const page_html = `<div id="article"><p class="article__time">January 01, 2025</p>
@@ -337,7 +415,7 @@ test("BoC restricts discovery and fetch to matching current rate releases", asyn
   for (const query of ["加拿大央行", "Bank of Canada", "BoC"]) {
     assert.deepEqual(search_research_tools(request, { query }), { matches: ["web_search"] });
   }
-  assert.equal(load_research_skill("event_analysis").version, 2);
+  assert.match(load_research_skill("event_analysis").instructions, /boc for Bank of Canada/);
   const calls: string[] = [];
   const read = async (url: string) => { calls.push(url); return boc_xml.replace(boc_entry,
     boc_entry.replace(boc_url, "other") + boc_entry.replaceAll("fad-press-release", "other")); };
