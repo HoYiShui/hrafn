@@ -85,7 +85,7 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   let read_delay_ms = 0;
   let in_flight = 0;
   let peak_reads = 0;
-  const delayed_reads: string[] = [];
+  const delayed_reads: { kind: string; started_at: number; closed_ms?: number; sent?: boolean }[] = [];
   let cloid = "";
   let created_at = 0;
   let reconciled_remaining = initial_remaining;
@@ -210,7 +210,12 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
       }
       assert.equal(req.url, "/info");
       if (read_delay_ms && (query.type !== "userFillsByTime" || writes.length === 0) && (query.type !== "orderStatus" || query.oid === oid)) {
-        delayed_reads.push(z.string().parse(query.type));
+        const read: (typeof delayed_reads)[number] = { kind: z.string().parse(query.type), started_at: Date.now() };
+        delayed_reads.push(read);
+        res.once("close", () => {
+          read.closed_ms = Date.now() - read.started_at;
+          read.sent = res.writableFinished;
+        });
         peak_reads = Math.max(peak_reads, ++in_flight);
         try { await setTimeout(read_delay_ms); } finally { in_flight--; }
       }
@@ -1196,9 +1201,19 @@ for (const scenario of [
   const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
   const initial_writes = f.writes.length;
   f.delay_reads_for_tests(scenario.latency);
-  assert.equal((await f.approve(proposal)).state, "approved");
-  await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > initial_writes, 18_000);
-  assert.equal(f.did_delay(ref), false, "preflight must not postpone a valid approval for freshness");
+  const started_at = Date.now();
+  try {
+    assert.equal((await f.approve(proposal)).state, "approved");
+    await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > initial_writes, 18_000);
+    assert.equal(f.did_delay(ref), false, "preflight must not postpone a valid approval for freshness");
+  } finally {
+    const observed_at = z.object({ time: z.number() }).safeParse(info.clearinghouseState).data?.time;
+    const job = f.job(ref);
+    t.diagnostic(JSON.stringify({ elapsed_ms: Date.now() - started_at, account_age_at_approval_ms: observed_at === undefined
+      ? undefined : started_at - observed_at, job_status: job?.status, postponed: f.did_delay(ref),
+    orders_sent: f.writes.length - initial_writes, attempts: f.attempts().length - initial_writes, peak_reads: f.peak_reads,
+    reads: f.delayed_reads.map(({ started_at: at, ...read }) => ({ ...read, start_ms: at - started_at })) }));
+  }
   assert.equal(f.writes.length, initial_writes + 1);
   assert.equal(f.attempts().length, initial_writes + 1);
   assert.equal(f.delayed_reads.length, scenario.reads, "one read per fact, including cancel target lookup");

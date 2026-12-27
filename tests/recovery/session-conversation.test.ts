@@ -336,10 +336,23 @@ test("Session parses a selected order from active text and blocks approval if la
   await send("nonterminal-confirmation", `展示 ${args.view_ref} 先登记第一项`);
   await wait_for_for_tests(() => app.state("nonterminal-confirmation") === "processed");
   assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
-  const next = await app.api(`/v1/messages?scope=session:${session}`, { method: "POST", id: "explicit-again", body: { text: first } });
+  await send("missing-view-ref", "只批准第一项");
+  await wait_for_for_tests(() => app.state("missing-view-ref") === "processed");
+  assert.equal(app.db.prepare(`SELECT t.status FROM tool_calls t JOIN inbox_events e ON e.id=t.input_id
+    WHERE e.source_event_id='missing-view-ref' AND t.tool_name='record_order_confirmation'`).get()?.status, "failed");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+  const replayable = () => app.api(`/v1/messages?scope=session:${session}`, { method: "POST", id: "explicit-again", body: { text: first } });
+  const next = await replayable();
   assert.equal(next.status, 201);
+  const original_receipt: unknown = await next.json();
   await wait_for_for_tests(() => app.state("explicit-again") === "processed");
-  assert.equal(app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").get()?.item_id, args.item_refs[0]);
+  const replay = await replayable();
+  assert.equal(replay.status, 201);
+  assert.deepEqual(await replay.json(), original_receipt);
+  assert.deepEqual(app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").all().map(row => row.item_id), [args.item_refs[0]]);
+  assert.equal(app.db.prepare(`SELECT count(*) n FROM proposal_decisions d JOIN inbox_events e ON e.id=d.input_id
+    WHERE e.source_event_id='explicit-again'`).get()?.n, 1);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 
   await send("unparsed-approval", `展示 ${args.view_ref} 这次只确认第二项`);
   const failure = app.db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id

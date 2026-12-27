@@ -77,6 +77,11 @@ test("the loopback model pauses once, health stays fresh across client reconnect
   await wait_for_for_tests(() => input.get("1")?.status === "failed");
   assert.equal(input.get("1")?.semantic_status, "pending");
   assert.equal(requests.length, 1);
+  const failures = db.prepare(`SELECT r.error_json->>'$.kind' run_error, m.status, m.error_json->>'$.kind' call_error
+    FROM agent_runs r JOIN agent_steps s ON s.run_id=r.id JOIN model_calls m ON m.step_id=s.id
+    WHERE r.id=?`).all(z.uuid().parse(input.get("1")?.run_ref)).map(row => ({ ...row }));
+  assert.deepEqual(failures, [{ run_error: "model_unavailable", status: "failed", call_error: "unavailable" }]);
+  t.diagnostic(JSON.stringify({ fixture_http_status: 503, model_requests: requests.length, ...failures[0] }));
 
   const reconnected = await read_health_for_tests();
   assert.ok(reconnected.telegram.last_poll_at > before.telegram.last_poll_at);

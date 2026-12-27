@@ -74,7 +74,17 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     assert.ok(current(db, local_ref, requests[2]!, binding));
     assert.ok(!current(db, local_ref, requests[2]!));
     assert.ok(!current(db, local_ref, requests[2]!, { ...binding, user_id: "43" }));
-    assert.equal((await send("shared", "shared-marker", true)).status, 201);
+    const watch_layer = { message_ref: randomUUID(), drawing_refs: [randomUUID()] };
+    for (const extra of [{ watch_layer }, { audience: "telegram", watch_layer }]) {
+      const invalid = await app.api(path, { method: "POST", id: "invalid-audience",
+        body: { text: "invalid", ...extra } });
+      assert.equal(invalid.status, 400);
+      assert.equal((await invalid.json()).error.code, "INVALID_MESSAGE");
+    }
+    const original_share = await send("shared", "shared-marker", true);
+    assert.equal(original_share.status, 201);
+    const shared_receipt = await original_share.json();
+    assert.equal((await send("shared", "shared-marker")).status, 409);
     await get_turn_for_tests(4);
     assert.equal(tg.calls.filter(call => call.method === "sendMessage").length, 2);
     const back = telegram_message_for_tests(503, "resume", route);
@@ -103,7 +113,9 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     tg.updates.push(reply, telegram_message_for_tests(504, "wrong-person", { ...route, user: 43 }));
     await get_turn_for_tests(6);
     assert.doesNotMatch(requests[5]!, /shared-marker|private-account-marker|forum-marker|answer-[1345]/);
-    assert.equal((await send("shared", "shared-marker", true)).status, 201);
+    const replay = await send("shared", "shared-marker", true);
+    assert.equal(replay.status, 201);
+    assert.deepEqual(await replay.json(), shared_receipt);
     assert.deepEqual(messages.parse(await (await app.api(page)).json()), before);
     assert.equal(requests.length, 6);
     assert.equal(tg.calls.filter(call => call.method === "sendMessage").length, 4);
@@ -132,6 +144,9 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
       WHERE e.source_event_id='505' AND o.status='cancelled'`).get(), 8000);
     assert.equal(tg.calls.filter(call => call.method === "sendMessage").length, 5);
     assert.equal((await send("revoked", "no-share", true)).status, 403);
+    assert.equal((await send("shared", "shared-marker", true)).status, 403);
+    const writes = db.prepare("SELECT source_event_id FROM inbox_events WHERE source='http' ORDER BY seq").all();
+    assert.deepEqual(writes.map(row => row.source_event_id), ["local", "shared"]);
     assert.deepEqual(messages.parse(await (await app.api(page)).json()).messages.map(m => m.text), ["private-account-marker", "shared-marker"]);
     assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   });

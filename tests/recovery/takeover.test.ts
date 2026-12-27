@@ -68,11 +68,16 @@ async function stop_role_for_tests(role: ReturnType<typeof run_entry_for_tests>)
   }
 }
 
-function require_status(response: Response, status: number) {
-  assert.equal(response.status, status, `${response.url}: ${response.status}`);
-  return response.json().catch((error: unknown) => {
-    throw new Error(`Could not read response from ${response.url}`, { cause: error });
+async function require_status(response: Response, status: number) {
+  const path = new URL(response.url).pathname;
+  const body: unknown = await response.json().catch((error: unknown) => {
+    throw new Error(`Could not read HTTP ${response.status} response from ${path}`, { cause: error });
   });
+  if (response.status !== status) {
+    const code = z.object({ error: z.object({ code: z.string().regex(/^[A-Z_]{1,64}$/) }) }).safeParse(body).data?.error.code;
+    assert.equal(response.status, status, `${path}: HTTP ${response.status}${code ? ` (${code})` : ""}`);
+  }
+  return body;
 }
 
 async function observe_denial<Status extends number>(request: Promise<Response>, expected: Status): Promise<Status> {
@@ -90,15 +95,21 @@ async function wait_for_role_ready_for_tests(role: ReturnType<typeof run_entry_f
   ]);
 }
 
-async function get_first_receipt_for_tests(get: () => Promise<Response>, started: number) {
+async function get_first_receipt_for_tests(t: TestContext, get: () => Promise<Response>, started: number) {
   const deadline = started + startup_deadline_ms;
+  let transport_failures = 0;
   for (;;) {
     const response = await get().catch((error: unknown) => {
       if (error instanceof TypeError && error.message === "fetch failed") return undefined;
       throw error;
     });
-    if (response) return { value: receipt.parse(await require_status(response, 200)), ms: Math.round(performance.now() - started) };
-    assert.ok(performance.now() < deadline, "restored API did not become queryable");
+    if (response) {
+      const first_http_ms = Math.round(performance.now() - started);
+      t.diagnostic(JSON.stringify({ first_http_ms, first_http_status: response.status, transport_failures }));
+      return { value: receipt.parse(await require_status(response, 200)), ms: Math.round(performance.now() - started) };
+    }
+    transport_failures++;
+    assert.ok(performance.now() < deadline, `restored API did not become queryable after ${transport_failures} transport failures`);
     await delay(20);
   }
 }
@@ -346,7 +357,7 @@ test("one restored backup preserves and controls the original attempt, Watch and
   assert.deepEqual(timer_follow.all(timer_ref), []);
   const core_started = performance.now();
   const restored_core = target.launch({ ...subprocess_env, ...tg.env_for_database(target.db) });
-  const first_query = get_first_receipt_for_tests(() => target.api(approval_receipt_path), core_started);
+  const first_query = get_first_receipt_for_tests(t, () => target.api(approval_receipt_path), core_started);
   const scanned = wait_for_for_tests(() => read_watch(timer_ref).status === "completed"
     && timer_follow.get(timer_ref)?.status === "sent", startup_deadline_ms)
     .then(() => Math.round(performance.now() - core_started));

@@ -265,18 +265,20 @@ test("decision review checks observation identity, receipt time and the current 
 
 async function hold_chart_fill_response_for_tests(t: TestContext, session: string) {
   const end = ServerResponse.prototype.end;
-  let held: { page: z.infer<typeof chart_fill_page>; release: () => Promise<boolean> } | undefined;
+  let held: { page: z.infer<typeof chart_fill_page>; release: () => Promise<{ sent: boolean; held_ms: number }> } | undefined;
   t.mock.method(ServerResponse.prototype, "end", function (this: ServerResponse, ...args: Parameters<typeof end>) {
     const [body] = args;
     if (!held && this.req.url?.startsWith(`/v1/sessions/${session}/chart-fills?`) && typeof body === "string") {
+      const held_at = performance.now();
       held = {
         page: chart_fill_page.parse(JSON.parse(body)),
         release: async () => {
-          if (this.destroyed) return false;
+          const held_ms = Math.round(performance.now() - held_at);
+          if (this.destroyed) return { sent: false, held_ms };
           const closed = once(this, "close");
           end.apply(this, args);
           await closed;
-          return this.writableFinished;
+          return { sent: this.writableFinished, held_ms };
         },
       };
       return this;
@@ -421,29 +423,31 @@ test("native Metal window reviews and replays the real Core fill projection", { 
     const held = await hold_chart_fill_response_for_tests(t, f.other);
     let future: z.infer<typeof native_state>;
     let future_checked_at_ms: number;
-    let recovered: z.infer<typeof native_state>;
-    let stale_response_sent: boolean;
+    let stale_delivery: Awaited<ReturnType<typeof held.release>>;
     try {
       assert.deepEqual(held.page.fills.map(fill => fill.fill_ref), [foreign.fill_ref]);
-      future = await inspect("hscroll,1050,400,-1800", "shot,09-future-empty");
+      future = await inspect("hscroll,1050,400,-1800");
       future_checked_at_ms = Date.now();
       assert.ok(future.chart && future.chart.visible[0] > future_checked_at_ms, JSON.stringify(future.chart?.visible));
       assert.deepEqual(future.chart.fills, []);
       assert.equal(future.chart.selected_fill, null);
-      const fresh = f.record_fill(f.secondary, start + 2 * hour + 5 * 60_000);
-      await inspect("button,重置视图");
-      const readable = await wait_for_value(inspect, state => state.chart?.fills.length === 2);
-      assert.deepEqual(readable.chart?.fills.map(([id]) => id), [foreign.fill_ref, fresh.fill_ref]);
-      assert.equal(readable.chart?.selected_fill, null);
-      recovered = await inspect("button,fill-next", "button,fill-next", "shot,10-readable-again");
-      assert.equal(recovered.chart?.selected_fill, fresh.fill_ref);
     } finally {
-      stale_response_sent = await held.release();
+      // Deliver the stale page while its viewport is invalid. GPU captures and a new
+      // HTTP poll would consume the deadline of the already in-flight request.
+      stale_delivery = await held.release();
+      t.diagnostic(`stale fill response: ${JSON.stringify(stale_delivery)}`);
     }
-    assert.equal(stale_response_sent, true, "the stale response must be sent before the client disconnects");
-    const late = await inspect("wait,350");
-    assert.deepEqual(late.chart?.fills, recovered.chart?.fills);
-    assert.equal(late.chart?.selected_fill, recovered.chart?.selected_fill);
+    assert.equal(stale_delivery.sent, true, "the stale response must be sent before the client disconnects");
+    const late = await inspect("wait,350", "shot,09-future-empty");
+    assert.deepEqual(late.chart?.fills, []);
+    assert.equal(late.chart?.selected_fill, null);
+    const fresh = f.record_fill(f.secondary, start + 2 * hour + 5 * 60_000);
+    await inspect("button,重置视图");
+    const readable = await wait_for_value(inspect, state => state.chart?.fills.length === 2);
+    assert.deepEqual(readable.chart?.fills.map(([id]) => id), [foreign.fill_ref, fresh.fill_ref]);
+    assert.equal(readable.chart?.selected_fill, null);
+    const recovered = await inspect("button,fill-next", "button,fill-next", "shot,10-readable-again");
+    assert.equal(recovered.chart?.selected_fill, fresh.fill_ref);
 
     await inspect("key,cmd-k", "commit,成交复盘样本", "key,enter");
     const returned = await wait_for_value(inspect, state => state.index === 0 && state.ready && !!state.chart);
@@ -458,7 +462,8 @@ test("native Metal window reviews and replays the real Core fill projection", { 
     await inspect("shot,11-current-read-grant");
     writeFileSync(join(target, "asserted-states.json"), JSON.stringify({ live, blocked, initial, next, spike_frame,
       crossed, revoked, restored, switched, held_fills: held.page.fills.map(fill => fill.fill_ref), future,
-      future_checked_at_ms, recovered, stale_response_sent, late, returned, regranted }, null, 2) + "\n");
+      future_checked_at_ms, recovered, stale_response_sent: stale_delivery.sent, stale_response_held_ms: stale_delivery.held_ms,
+      late, returned, regranted }, null, 2) + "\n");
   } catch (error) {
     if (last_state) writeFileSync(join(target, "last-state.json"), JSON.stringify(last_state, null, 2) + "\n");
     throw error;

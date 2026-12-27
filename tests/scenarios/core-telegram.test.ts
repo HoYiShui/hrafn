@@ -45,7 +45,9 @@ test("Telegram reconnects and keeps whitelisted General and mapped Topic events 
     telegram_message_for_tests(18, "请确认收到消息", { thread: topic_id, chat: -222 }));
   let dropped = false;
   let checked_offset = false;
-  using sql = new DatabaseSync(f.db, { readOnly: true });
+  const sql = new DatabaseSync(f.db, { readOnly: true });
+  // The polling hook can still run during cleanup of the Core and Telegram fixture.
+  t.after(() => sql.close());
   tg.hooks.set("getUpdates", (call, res) => {
     if (!dropped) { dropped = true; res.destroy(); return true; }
     if (call.args.offset === 19) {

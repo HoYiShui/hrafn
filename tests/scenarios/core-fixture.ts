@@ -45,7 +45,7 @@ export function run_entry_for_tests(entry: string, args: string[], env: NodeJS.P
       child.once("close", (status, signal) => resolve({ status, signal, stdout, stderr }));
     },
   );
-  return { child, finished, get stdout() { return stdout; } };
+  return { child, finished, get stdout() { return stdout; }, get stderr() { return stderr; } };
 }
 
 export async function create_core_fixture_for_tests(t: TestContext) {
@@ -74,7 +74,13 @@ export async function create_core_fixture_for_tests(t: TestContext) {
 
   async function start(extra: NodeJS.ProcessEnv = {}, entry?: string) {
     const proc = launch(extra, entry);
-    await wait_for_for_tests(() => proc.stdout.includes('"kind":"core_ready"'), 7000);
+    try {
+      await wait_for_for_tests(() => proc.stdout.includes('"kind":"core_ready"'), 7000);
+    } catch (cause) {
+      const { exitCode, signalCode } = proc.child;
+      const codes = [...new Set(proc.stderr.match(/\b(?:EADDRINUSE|EACCES|ECONNREFUSED|SQLITE_BUSY|ERR_SQLITE_ERROR)\b/g))];
+      throw new Error(`Core did not signal readiness (${JSON.stringify({ exitCode, signalCode, codes })})`, { cause });
+    }
     return proc;
   }
 
