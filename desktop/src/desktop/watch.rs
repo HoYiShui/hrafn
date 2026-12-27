@@ -955,7 +955,11 @@ fn render_record(
                         super::evidence::source_button(
                             p,
                             format!("watch-source-{}", watch.watch_ref),
-                            "查看观察原话",
+                            if watch.trigger.as_deref() == Some("channel_close") {
+                                "查看通道原图"
+                            } else {
+                                "查看观察原话"
+                            },
                             source,
                             session,
                             desktop,
@@ -1101,7 +1105,7 @@ fn watch_source(watch: &Watch) -> String {
             _,
             Some(
                 "candle_close" | "candle_close_all" | "candle_reclaim" | "price_cross"
-                | "chart_retest",
+                | "chart_retest" | "channel_close",
             ),
         ) => "Hyperliquid MAINNET",
         _ => "Watch",
