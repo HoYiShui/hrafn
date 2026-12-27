@@ -258,7 +258,7 @@ export const watch_chart_copy: ToolCopy = {
     drawings: "One to eight lines. Every line must use a verified time and price pair from the same check.",
     "drawings[].label": drawing_label,
     "drawings[].annotation.start_ms": "Exact UTC epoch milliseconds from a market anchor or the submitted_line on this record. Draw a submitted line by itself.",
-    "drawings[].annotation.price": "Use the price string paired with that time. For an original level use submitted_line.price. Market anchors carry verified OHLC or the sampled best bid.",
+    "drawings[].annotation.price": "Use the exact price string from the same anchor as start_ms. For an original level use submitted_line.price. Market anchors carry verified OHLC or the sampled best bid.",
   },
 };
 
