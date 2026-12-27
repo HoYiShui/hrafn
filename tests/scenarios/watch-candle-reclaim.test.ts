@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
 import { create_hyperliquid_market } from "../../src/adapters/exchanges/hyperliquid/public-market.js";
 import { parse_role_config } from "../../src/bootstrap/config.js";
@@ -11,7 +12,7 @@ import { market_candle } from "../../src/contracts/market.js";
 import { candle_reclaim_trigger, market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
 import { evaluate_candle_reclaim } from "../../src/watch/candle-reclaim.js";
 import { read_market_watch_samples } from "../../src/watch/market.js";
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { start_model_for_tests, tool } from "./watch-model-fixture.js";
 
 const duration = 900_000;
@@ -60,6 +61,17 @@ function get_tool_result_for_tests(step: ModelStep, id: string) {
 
 test("Core registers and lists independent reclaim Watches, persists exact evidence and delivers once per matched close", { timeout: 55_000 }, async t => {
   t.mock.timers.enable({ apis: ["Date"], now: now - 20_000 });
+  let core: Promise<void> | undefined;
+  function stop_core_for_tests() {
+    const running = core;
+    core = undefined;
+    if (running) process.emit("disconnect");
+    return running;
+  }
+  t.after(async () => {
+    // The test observes Core failures. Let the fixture still reap the Agent and remove the database.
+    await stop_core_for_tests()?.catch(() => {});
+  });
   const f = await create_core_fixture_for_tests(t);
   const llm = await start_model_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
@@ -88,25 +100,35 @@ test("Core registers and lists independent reclaim Watches, persists exact evide
     const current = venue_bar(cutoff, touch_only ? req.coin === "BTC" ? { low: price } : { high: price } : undefined);
     return Response.json([current, ...neighbors]);
   });
-  let core = start_core(core_config);
-  void core.catch(() => {});
-  t.after(async () => { process.emit("disconnect"); await core; });
-  async function wait_for_core_for_tests() {
+  async function wait_for_core_for_tests(signal: AbortSignal) {
     const deadline = performance.now() + 7000;
-    while (!(await f.api("/v1/health").catch(() => null))?.ok) {
+    for (;;) {
+      const response = await f.api("/v1/health", { signal }).catch(() => null);
+      await response?.body?.cancel();
+      if (response?.ok) return;
       assert.ok(performance.now() < deadline, "Core startup timed out");
-      await new Promise<void>(resolve => setTimeout(resolve, 20));
+      await setTimeout(20, undefined, { signal });
+    }
+  }
+  async function start_core_for_tests() {
+    const running = start_core(core_config);
+    core = running;
+    const polling = new AbortController();
+    try {
+      await Promise.race([
+        wait_for_core_for_tests(AbortSignal.any([polling.signal, t.signal])),
+        running.then(() => assert.fail("Core stopped before readiness")),
+      ]);
+    } finally {
+      polling.abort();
     }
   }
   async function restart_for_tests(at: number) {
-    process.emit("disconnect");
-    await core;
+    await stop_core_for_tests();
     t.mock.timers.setTime(at);
-    core = start_core(core_config);
-    void core.catch(() => {});
-    await wait_for_core_for_tests();
+    await start_core_for_tests();
   }
-  await wait_for_core_for_tests();
+  await start_core_for_tests();
   async function post_for_tests(path: string, body: object, status = 200) {
     const response = await f.api(path, { method: "POST", id: randomUUID(), body });
     const result = z.looseObject({}).parse(await response.json());
@@ -119,10 +141,13 @@ test("Core registers and lists independent reclaim Watches, persists exact evide
     entry_exit_conditions: "Discuss clearly defined prices", position_management: "Observation only" } });
   assert.equal((await post_for_tests(path, z.looseObject({}).parse(proposal.approve))).state, "confirmed");
   const ask_for_tests = async (text: string) => z.uuid().parse((await post_for_tests(`/v1/messages?scope=session:${session}`, { text }, 201)).event_ref);
-  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, ...llm.env, HRAFN_DB_PATH: f.db });
-  t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
-  const db = new DatabaseSync(f.db, { readOnly: true, timeout: 1000 });
-  t.after(() => db.close());
+  const agent = f.launch({ ...tools, ...llm.env }, "src/bootstrap/role-process.ts", "agent");
+  t.after(async () => {
+    const { status, signal } = await agent.finished;
+    assert.deepEqual({ status, signal }, { status: 0, signal: null });
+    t.diagnostic("Agent exited cleanly");
+  });
+  using db = new DatabaseSync(f.db, { readOnly: true, timeout: 1000 });
   const processed = (ref: string) => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(ref)?.semantic_status === "processed";
   const state = (ref: string) => db.prepare("SELECT status,revision,trigger_generation,capability_status FROM watches WHERE id=?").get(ref);
   const control = (kind: string, watch_ref: string, expected_revision = state(watch_ref)?.revision) => post_for_tests(path, { kind, args: {
@@ -245,6 +270,7 @@ test("Core registers and lists independent reclaim Watches, persists exact evide
   const second_follow = await publish_for_tests(5, now + 5 * duration);
   // The existing control revision hides prior mixed replies. Their delivery receipts remain in the outbox.
   assert.deepEqual((await history()).follow_up.map(row => row.input_ref), [second_follow]);
+  const reads_before_restart = reads.length;
   await restart_for_tests(now + 5 * duration + 12_000);
   assert.deepEqual(events().map(event => event.id), [first_follow, second_follow]);
   assert.deepEqual(delivery(), Array.from({ length: 2 }, () => ({ status: "sent", kind: "api_available" })));
@@ -260,6 +286,10 @@ test("Core registers and lists independent reclaim Watches, persists exact evide
     t.diagnostic(`${coin} watch=${ref}`);
     for (const row of checks(ref)) t.diagnostic(`${coin} receipt=${row.id} disposition=${row.disposition}`);
   }
+  await stop_core_for_tests();
+  assert.equal(reads.length, reads_before_restart);
+  assert.deepEqual(events().map(event => event.id), [first_follow, second_follow]);
+  assert.equal(delivery().length, 2);
   t.diagnostic(`Follow-up inputs ${first_follow} ${second_follow}`);
   t.diagnostic("Two api_available deliveries, zero order attempts");
 });

@@ -65,8 +65,8 @@ export async function create_core_fixture_for_tests(t: TestContext) {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function launch(extra: NodeJS.ProcessEnv = {}, entry = "src/bootstrap/main.ts") {
-    const proc = run_entry_for_tests(entry, ["--roles=core"], { ...env, ...extra });
+  function launch(extra: NodeJS.ProcessEnv = {}, entry = "src/bootstrap/main.ts", role: "core" | "agent" = "core") {
+    const proc = run_entry_for_tests(entry, [`--roles=${role}`], { ...env, ...extra });
     children.add(proc);
     void proc.finished.then(() => children.delete(proc), () => children.delete(proc));
     return proc;
@@ -84,8 +84,9 @@ export async function create_core_fixture_for_tests(t: TestContext) {
     return proc;
   }
 
-  function api(path: string, options: { method?: string; body?: object | string; id?: string; authorized?: boolean } = {}) {
-    const { method = "GET", body, id, authorized = true } = options;
+  function api(path: string, options: { method?: string; body?: object | string; id?: string; authorized?: boolean; signal?: AbortSignal } = {}) {
+    const { method = "GET", body, id, authorized = true, signal } = options;
+    const deadline = AbortSignal.timeout(6000);
     return fetch(`http://127.0.0.1:${port}${path}`, {
       method,
       headers: {
@@ -94,7 +95,7 @@ export async function create_core_fixture_for_tests(t: TestContext) {
         ...(body !== undefined && { "Content-Type": "application/json" }),
       },
       ...(body !== undefined && { body: typeof body === "string" ? body : JSON.stringify(body) }),
-      signal: AbortSignal.timeout(6000),
+      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
     });
   }
 
