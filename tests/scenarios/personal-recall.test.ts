@@ -57,7 +57,7 @@ test("HTTP recall reopens ranked evidence after in-flight corrections and revoca
   const insert = db.prepare(`INSERT INTO inbox_events(id,scope_id,source,source_event_id,kind,seq,payload_json,principal_json,
     schema_version,received_at,semantic_status,processing_json,processed_at) VALUES (?,?,?,?,'user_message',?,?,?,1,1,'processed',?,1)`);
   const own = { ref: randomUUID(), text: "recall-anchor own plan" };
-  const paired = { ref: randomUUID(), text: "recall-anchor paired plan" };
+  const paired = { ref: randomUUID(), text: "paired plan" };
   const telegram_principal = (id: number) => JSON.stringify({ kind: "user", id: String(id) });
   insert.run(own.ref, scope, "http", randomUUID(), last_seq + 1, JSON.stringify({ text: own.text }),
     JSON.stringify(api_principal), '{"kind":"session"}');
@@ -87,9 +87,21 @@ test("HTTP recall reopens ranked evidence after in-flight corrections and revoca
   const revoked = await edit_for_tests({ ...note, text: "paired contradiction", counterexample_refs: [paired.ref] });
   const query = "recall-anchor";
   const url = `${personal_recall_path}?q=${query}`;
-  const inflight = app.api(url);
+  const partial = app.api(url);
   await wait_for_for_tests(() => requests.length === 1);
-  const [pending] = requests;
+  const request = requests[0]!;
+  request.client.end(JSON.stringify(request.texts.slice(1).map(text => text === paired.text ? 0.56 : null)));
+  const partial_response = await partial;
+  assert.equal(partial_response.status, 200);
+  const partial_page = recall_page.parse(await partial_response.json());
+  assert.equal(partial_page.retrieval, "literal_and_sentence_embedding");
+  assert.equal(partial_page.more, true);
+  assert.deepEqual(partial_page.records.map(item => [item.event_ref, item.matches]),
+    [[own.ref, ["literal"]], [paired.ref, ["semantic"]]]);
+
+  const inflight = app.api(url);
+  await wait_for_for_tests(() => requests.length === 2);
+  const pending = requests[1];
   assert.ok(pending);
   assert.deepEqual(new Set(pending.texts), new Set([query, own.text, paired.text, "stale judgment", "removed judgment", "paired contradiction"]));
 
@@ -128,7 +140,7 @@ test("HTTP recall reopens ranked evidence after in-flight corrections and revoca
   const degraded = await app.api(url);
   assert.equal(degraded.status, 200);
   const fallback = recall_page.parse(await degraded.json());
-  assert.deepEqual(requests[1]?.texts, [query, own.text, "current judgment"]);
+  assert.deepEqual(requests[2]?.texts, [query, own.text, "current judgment"]);
   assert.equal(fallback.retrieval, "literal");
   assert.deepEqual(fallback.records.map(item => [item.event_ref, item.matches]), [[own.ref, ["literal"]]]);
   assert.deepEqual(fallback.memories, page.memories);

@@ -1,5 +1,6 @@
 """Serve a locally installed BGE-M3 ONNX export on a private Unix socket."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -12,34 +13,58 @@ import onnxruntime as ort
 from tokenizers import Tokenizer
 
 
+RANK_BUDGET_SECONDS = 1.8
+
+
 def build_ranker(directory):
     tokenizer = Tokenizer.from_file(str(directory / 'tokenizer.json'))
     tokenizer.enable_truncation(max_length=512)
-    tokenizer.enable_padding(pad_id=tokenizer.token_to_id('<pad>'))
+    tokenizer.no_padding()
+    pad_id = tokenizer.token_to_id('<pad>')
     options = ort.SessionOptions()
     options.intra_op_num_threads = min(6, os.cpu_count() or 1)
     model = ort.InferenceSession(str(directory / 'model.onnx'), options, providers=['CPUExecutionProvider'])
+    # A native operator may still be running when the request has to return.
+    inference = ThreadPoolExecutor(max_workers=1)
 
     def rank(texts):
-        vectors = [None] * len(texts)
         # Leave time for Core to reopen sources within its four-second access deadline.
-        # Null scores keep incomplete scans distinguishable from low similarity.
-        deadline = time.monotonic() + 1.8
-        order = sorted(range(1, len(texts)), key=lambda i: len(texts[i]))
-        order.insert(0, 0)
+        deadline = time.monotonic() + RANK_BUDGET_SECONDS
+        encoded = tokenizer.encode_batch_fast(texts)
+        lengths = [len(item.ids) for item in encoded]
+        order = [0, *sorted(range(1, len(texts)), key=lengths.__getitem__)]
+        vectors = [None] * len(texts)
         start = 0
         while start < len(order) and time.monotonic() < deadline:
             end = start + 1
-            while end < min(start + 16, len(order)) and (end + 1 - start) * max(len(texts[order[start]]), len(texts[order[end]])) <= 320:
+            shortest = longest = lengths[order[start]]
+            while end < min(start + 16, len(order)):
+                length = lengths[order[end]]
+                width = max(longest, length)
+                if width > 2 * min(shortest, length) or (end + 1 - start) * width > 320:
+                    break
+                shortest, longest = min(shortest, length), width
                 end += 1
             indices = order[start:end]
             start = end
-            batch = tokenizer.encode_batch([texts[i] for i in indices])
+            batch = [encoded[i] for i in indices]
+            for item in batch:
+                item.pad(longest, pad_id=pad_id)
             inputs = {'input_ids': np.array([item.ids for item in batch], dtype=np.int64),
                       'attention_mask': np.array([item.attention_mask for item in batch], dtype=np.int64)}
-            embeddings, = model.run(['sentence_embedding'], inputs)
+            if time.monotonic() >= deadline:
+                break
+            run_options = ort.RunOptions()
+            pending = inference.submit(model.run, ['sentence_embedding'], inputs, run_options)
+            try:
+                embeddings, = pending.result(timeout=max(0, deadline - time.monotonic()))
+            except TimeoutError:
+                if not pending.cancel():
+                    run_options.terminate = True
+                break
             for index, vector in zip(indices, embeddings, strict=True):
                 vectors[index] = vector / np.linalg.norm(vector)
+        # Null scores keep incomplete scans distinguishable from low similarity.
         return [None if v is None else float(v @ vectors[0]) for v in vectors[1:]]
     return rank
 

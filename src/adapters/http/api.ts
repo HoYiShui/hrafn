@@ -137,7 +137,8 @@ export async function route_api_request(
     // Leave room within the HTTP deadline for the final authorized read and literal fallback.
     const batch = embedding_socket && await db.execute("list_recall_candidates", args, signal);
     const ranking = batch && embedding_socket ? await rank_recall_candidates(batch, embedding_socket, signal, 2200) : undefined;
-    return { status: 200, body: await db.execute("search_personal_recall", { ...args, ranked_candidates: ranking?.candidates }, signal) };
+    const page = await db.execute("search_personal_recall", { ...args, ranked_candidates: ranking?.candidates }, signal);
+    return { status: 200, body: { ...page, more: page.more || ranking?.more === true } };
   }
   if (pathname === personal_source_path && method === "GET") {
     const ref = z.uuid().safeParse(search_params.get("event_ref"));
