@@ -9,6 +9,51 @@ fn label(kind: Kind) -> &'static str {
     }
 }
 
+impl Evidence {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Support => "支持",
+            Self::Counterexample => "反例",
+            Self::Correction => "纠正",
+        }
+    }
+}
+
+fn local_time(ms: Option<i64>) -> String {
+    ms.filter(|&value| value > 0)
+        .and_then(|value| jiff::Timestamp::from_millisecond(value).ok())
+        .map(|t| {
+            t.to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "时间未知".into())
+}
+
+fn memory_basis(item: &Memory) -> String {
+    let expiry = match item.expires_at_ms {
+        Some(ms) => format!("{} 到期", local_time(Some(ms))),
+        None => "未注明期限".to_owned(),
+    };
+    let mut parts = vec![
+        format!("本版记录于 {}", local_time(item.created_at_ms)),
+        expiry,
+    ];
+    for role in [
+        Evidence::Support,
+        Evidence::Counterexample,
+        Evidence::Correction,
+    ] {
+        let count = role.records(item).len();
+        if count > 0 {
+            parts.push(format!("{} {count}", role.label()));
+        } else if item.kind == Kind::Inference {
+            parts.push(format!("未附{}原话", role.label()));
+        }
+    }
+    parts.join(" · ")
+}
+
 fn memory_input(field: &Entity<TextInput>, cx: &App) -> Div {
     let p = Palette::get(cx);
     div()
@@ -77,13 +122,7 @@ impl Desktop {
                 .unwrap_or_else(|| format!("交易会话 · {:.8}", id.to_string())),
             None => "个人助手".into(),
         };
-        let time = jiff::Timestamp::from_millisecond(record.received_at_ms)
-            .map(|t| {
-                t.to_zoned(jiff::tz::TimeZone::system())
-                    .strftime("%Y-%m-%d %H:%M")
-                    .to_string()
-            })
-            .unwrap_or_default();
+        let time = local_time(Some(record.received_at_ms));
         let partial = if record.partial { " · 节选" } else { "" };
         div()
             .mt(px(4.))
@@ -163,14 +202,29 @@ impl Desktop {
         if m.writing {
             return body.p(px(10.)).child("正在保存记忆…");
         }
-        if m.source.is_some() {
+        if let Some(source) = &m.source {
             header = header.child(self.memory_control(
                 "memory-source-back",
-                "‹ 返回搜索结果",
+                if source.memory.is_some() {
+                    "‹ 返回该记忆"
+                } else {
+                    "‹ 返回搜索结果"
+                },
                 false,
                 Action::BackFromSource,
                 cx,
             ));
+            if let Some((id, role)) = source.memory
+                && let Some(item) = m.item(id)
+            {
+                header = header.child(div().flex_1().min_w_0().truncate().child(format!(
+                    "{}原话 · {} v{} · {}",
+                    role.label(),
+                    label(item.kind),
+                    item.revision,
+                    item.text
+                )));
+            }
         } else if m.draft.is_none() {
             header = header
                 .child(self.memory_control(
@@ -191,13 +245,10 @@ impl Desktop {
         } else {
             header = header.child("编辑记忆 · 可从搜索结果引用原文");
         }
-        header = header.child(div().flex_1()).child(self.memory_control(
-            "memory-close",
-            "关闭",
-            false,
-            Action::Close,
-            cx,
-        ));
+        header = header.child(
+            self.memory_control("memory-close", "关闭", false, Action::Close, cx)
+                .ml_auto(),
+        );
         let search = row()
             .gap(px(4.))
             .child(memory_input(&m.search, cx).flex_1().min_w(px(60.)))
@@ -255,7 +306,14 @@ impl Desktop {
             } else {
                 "memory-items"
             })
-            .max_h(px(if m.draft.is_some() { 146. } else { 240. }))
+            .when(!m.records, |list| list.track_scroll(&m.memory_scroll))
+            .max_h(px(if m.draft.is_some() {
+                146.
+            } else if m.records {
+                240.
+            } else {
+                300.
+            }))
             .overflow_y_scroll();
         if m.records {
             if page.records.is_empty() {
@@ -269,7 +327,7 @@ impl Desktop {
                         format!("memory-source-{id}"),
                         "打开完整原话",
                         false,
-                        Action::OpenSource(id),
+                        Action::OpenSource(id, None),
                         cx,
                     ));
                 }
@@ -348,28 +406,43 @@ impl Desktop {
                     .bg(rgb(p.surface))
                     .rounded(px(6.))
                     .p(px(8.))
+                    .when(m.return_to == Some(id), |d| {
+                        d.border_1().border_color(rgb(p.accent))
+                    })
                     .child(bar)
                     .when(!item.matches.is_empty(), |d| {
                         d.child(memory_matches(&item.matches, p))
                     })
-                    .child(item.text.clone());
-                for (counter, role, items) in [
-                    ("correction", "纠正原话", item.correction.as_slice()),
-                    ("false", "来源", item.sources.as_slice()),
-                    ("true", "反例", item.counterexamples.as_slice()),
+                    .child(item.text.clone())
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(p.muted))
+                            .child(memory_basis(item)),
+                    );
+                for (counter, role) in [
+                    ("correction", Evidence::Correction),
+                    ("false", Evidence::Support),
+                    ("true", Evidence::Counterexample),
                 ] {
-                    for record in items {
+                    for record in role.records(item) {
                         let event = record.event_ref;
-                        card = card.child(self.memory_record(record, role, cx));
-                        if record.has_source_link(page.retrieval) {
-                            card = card.child(self.memory_control(
+                        let evidence = row().gap(px(4.)).child(
+                            self.memory_record(record, role.label(), cx)
+                                .flex_1()
+                                .min_w_0(),
+                        );
+                        card = card.child(if record.has_source_link(page.retrieval) {
+                            evidence.child(self.memory_control(
                                 format!("memory-source-{id}-{counter}-{event}"),
-                                "打开完整原话",
+                                format!("打开{}原话", role.label()),
                                 false,
-                                Action::OpenSource(event),
+                                Action::OpenSource(event, Some((id, role))),
                                 cx,
-                            ));
-                        }
+                            ))
+                        } else {
+                            evidence.child(div().text_color(rgb(p.muted)).child("原话链接不可用"))
+                        });
                     }
                 }
                 list = list.child(card);

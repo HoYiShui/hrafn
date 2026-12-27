@@ -21,7 +21,7 @@ const memory_path = "/v1/personal/memory";
 const recall_path = "/v1/personal/recall";
 const config_path = "/v1/config/telegram";
 const query = "我常提前入场吗？";
-const original = `复盘问题：${query}\n${"复盘时对照开盘的确认记录。".repeat(40)}\n原话尾段：等收盘再判断。`;
+const original = `这次我比计划早了十分钟入场。复盘问题：${query}\n${"复盘时对照开盘的确认记录。".repeat(40)}\n原话尾段：等收盘再判断。`;
 const exception = "本次按计划准时开仓，没有抢跑";
 const legacy = process.env.HRAFN_REPLAY_LEGACY_CORE;
 const socket = process.env.TEST_PERSONAL_EMBEDDING_SOCKET;
@@ -75,8 +75,8 @@ test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t =
   }
   const own = await seed_for_tests("开盘复盘", original, false);
   const paired = await seed_for_tests("按计划开仓", exception, true);
-  const saved = await core.api(memory_path, { method: "POST", body: { action: "create", kind: "judgment",
-    text: "留意开仓时间与原计划的偏差。", source_refs: [own.event], counterexample_refs: [paired.event] } });
+  const saved = await core.api(memory_path, { method: "POST", body: { action: "create", kind: "inference",
+    text: "我可能常在计划时间之前入场。", expires_at_ms: Date.now() + 86400000, source_refs: [own.event], counterexample_refs: [paired.event] } });
   assert.equal(saved.status, 200, await saved.clone().text());
   const { record_ref } = await saved.json();
   const url = `${recall_path}?${new URLSearchParams({ q: query })}`;
@@ -121,7 +121,30 @@ test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t =
     const empty = await until_for_tests("empty memory listing", s => !!s.memory?.page);
     assert.equal(empty.memory!.query, "");
     assert.equal(empty.memory!.page!.retrieval, null);
-    await inspect_for_tests("shot,01-empty", `commit,${legacy ? "复盘问题" : query}`, "key,enter");
+    await inspect_for_tests("shot,01-empty");
+    if (!legacy) {
+      await inspect_for_tests(`button,memory-source-${record_ref}-false-${own.event}`);
+      const support = await until_for_tests("supporting original", s => !!s.memory?.source);
+      assert.deepEqual(support.memory!.source, { text: original, session_ref: own.session_ref });
+      await inspect_for_tests("shot,01-support");
+      // Move the target below the fold while the original is open. Replay clicks only painted controls.
+      for (let n = 1; n <= 4; n++) {
+        const newer = await core.api(memory_path, { method: "POST", body: { action: "create", kind: "inference",
+          text: `待核对的复盘笔记 ${n}` } });
+        assert.equal(newer.status, 200);
+      }
+      await inspect_for_tests("button,memory-source-back");
+      await until_for_tests("reordered memory", s => s.memory?.page?.memories[4]?.[0] === record_ref && !s.memory.source);
+      await inspect_for_tests("shot,01-return", `button,memory-source-${record_ref}-true-${paired.event}`);
+      const contrary = await until_for_tests("contrary original", s => !!s.memory?.source);
+      assert.deepEqual(contrary.memory!.source, { text: exception, session_ref: paired.session_ref });
+      await inspect_for_tests("shot,01-counter", "button,memory-source-back");
+      await until_for_tests("return from counterexample", s => !!s.memory?.page && !s.memory.source);
+      await inspect_for_tests(`button,memory-edit-${record_ref}`, "button,memory-cancel", "button,memory-close", "button,personal-memory");
+      await until_for_tests("fresh memory list", s => !!s.memory?.page);
+      await inspect_for_tests("shot,01-unknown");
+    }
+    await inspect_for_tests(`commit,${legacy ? "复盘问题" : query}`, "key,enter");
     const hits = await until_for_tests("search hits", s => !!s.memory?.page?.records.some(([id]) => id === own.event));
     assert.equal(hits.memory!.page!.retrieval, legacy ? null : socket ? "literal_and_sentence_embedding" : "literal");
     const reasons = new Map(hits.memory!.page!.records);
@@ -138,8 +161,8 @@ test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t =
     const changed = await inspect_for_tests("key,cmd-a", "commit,新查询还未提交", `no-button,memory-source-${own.event}`);
     assert.equal(changed.memory!.page, null);
     assert.equal(changed.memory!.source, null);
-    if (socket && !legacy) {
-      await inspect_for_tests("key,cmd-a", `commit,${query}`, "key,enter");
+    if (!legacy) {
+      await inspect_for_tests("key,cmd-a", `commit,${socket ? query : exception}`, "key,enter");
       await until_for_tests("counterexample memory", s => !!s.memory?.page?.memories.some(([id, why]) =>
         id === record_ref && why.includes("counterexample")));
       await inspect_for_tests("button,memory-list", "shot,05-counterexample", `button,memory-source-${record_ref}-true-${paired.event}`);

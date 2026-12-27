@@ -64,6 +64,8 @@ impl Record {
 pub(crate) struct Memory {
     pub record_ref: Uuid,
     pub revision: u64,
+    pub created_at_ms: Option<i64>,
+    pub expires_at_ms: Option<i64>,
     pub kind: Kind,
     pub text: String,
     pub sources: Vec<Record>,

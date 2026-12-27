@@ -12,6 +12,8 @@ pub(super) struct Panel {
     page: Option<Page>,
     records: bool,
     source: Option<Source>,
+    memory_scroll: ScrollHandle,
+    return_to: Option<Uuid>,
     draft: Option<Draft>,
     deleting: Option<Uuid>,
     pending: Option<Uuid>,
@@ -19,7 +21,25 @@ pub(super) struct Panel {
     notice: Option<&'static str>,
 }
 
+#[derive(Clone, Copy)]
+enum Evidence {
+    Support,
+    Counterexample,
+    Correction,
+}
+
+impl Evidence {
+    fn records(self, item: &Memory) -> &[Record] {
+        match self {
+            Self::Support => &item.sources,
+            Self::Counterexample => &item.counterexamples,
+            Self::Correction => item.correction.as_slice(),
+        }
+    }
+}
+
 struct Source {
+    memory: Option<(Uuid, Evidence)>,
     event: Uuid,
     session: Option<Uuid>,
     origin: Origin,
@@ -40,7 +60,7 @@ enum Action {
     Close,
     Search,
     Show(bool),
-    OpenSource(Uuid),
+    OpenSource(Uuid, Option<(Uuid, Evidence)>),
     BackFromSource,
     New,
     Edit(Uuid),
@@ -101,19 +121,21 @@ impl Panel {
         self.records = true;
     }
 
-    fn get_source_for_event(&self, event: Uuid) -> Option<Source> {
+    fn get_source_for_event(
+        &self,
+        event: Uuid,
+        memory: Option<(Uuid, Evidence)>,
+    ) -> Option<Source> {
         let page = self.page.as_ref()?;
-        let record = page
-            .records
+        let records = match memory {
+            None => page.records.as_slice(),
+            Some((id, role)) => role.records(self.item(id)?),
+        };
+        let record = records
             .iter()
-            .chain(page.memories.iter().flat_map(|item| {
-                item.sources
-                    .iter()
-                    .chain(&item.counterexamples)
-                    .chain(&item.correction)
-            }))
             .find(|r| r.event_ref == event && r.has_source_link(page.retrieval))?;
         Some(Source {
+            memory,
             event,
             session: record.session_ref,
             origin: record.origin.clone(),
@@ -126,6 +148,8 @@ impl Panel {
         self.pending = None;
         self.page = None;
         self.source = None;
+        self.return_to = None;
+        self.memory_scroll = ScrollHandle::new();
         self.deleting = None;
     }
 
@@ -180,6 +204,8 @@ impl Desktop {
                     page: None,
                     records: false,
                     source: None,
+                    memory_scroll: ScrollHandle::new(),
+                    return_to: None,
                     draft: None,
                     deleting: None,
                     pending: None,
@@ -354,7 +380,20 @@ impl Desktop {
                             m.query.clear();
                             m.search.update(cx, |field, cx| field.set_text("", cx));
                         }
+                        let returning = m.page.is_none();
                         m.page = page;
+                        if let Some(id) = m.return_to {
+                            if let Some(index) = m.page.as_ref().and_then(|p| {
+                                p.memories.iter().position(|item| item.record_ref == id)
+                            }) {
+                                if returning {
+                                    m.memory_scroll.scroll_to_top_of_item(index);
+                                }
+                            } else {
+                                m.return_to = None;
+                                m.notice = Some("原版本已不在当前结果中，请重新核对。");
+                            }
+                        }
                         m.deleting = m.deleting.filter(|id| m.item(*id).is_some());
                     }
                     Err(error) => {
@@ -405,14 +444,16 @@ impl Desktop {
                 m.clear_search_results();
                 self.request_memory(None, window, cx);
             }
-            OpenSource(event) => {
-                if let Some(source) = m.get_source_for_event(event) {
+            OpenSource(event, memory) => {
+                if let Some(source) = m.get_source_for_event(event, memory) {
                     m.source = Some(source);
                     self.poll_recall_source(window, cx);
                 }
             }
             BackFromSource => {
+                let target = m.source.as_ref().and_then(|s| s.memory);
                 m.clear_search_results();
+                m.return_to = target.map(|(id, _)| id);
                 window.focus(&m.search.read(cx).focus().clone(), cx);
                 self.request_memory(None, window, cx);
             }

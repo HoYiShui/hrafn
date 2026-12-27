@@ -19,6 +19,8 @@ const session = { session_ref: trade, name: 'BTC 复盘', activity };
 const source = { event_ref: randomUUID(), session_ref: trade, origin: 'http', text: '突破后等收盘确认。', received_at_ms: Date.now(), partial: true };
 const counter = { ...source, event_ref: randomUUID(), session_ref: null, origin: 'telegram', text: '上次突破没有等到收盘。', partial: false };
 const old = { ...source, event_ref: randomUUID(), text: '已经过期的搜索结果' };
+const correction = { ...source, event_ref: randomUUID(), session_ref: null, text: '这次等两次确认。' };
+const original = { ...correction, text: `请纠正突破那条记忆。${correction.text}只适用于当天。`, partial: false };
 let memories = [], visible = true, conflict = false, hold = false, denied = false;
 let release, navigation = 0;
 const writes = [], queries = [];
@@ -28,6 +30,10 @@ const server = createServer(async (req, res) => {
   function send(data, status = 200) {
     res.writeHead(status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ schema_version: 1, ...data }));
+  }
+  if (req.url === `/v1/personal/memory/source?event_ref=${correction.event_ref}`) {
+    assert.equal(req.method, 'GET');
+    return denied ? send({}, 403) : send(original);
   }
   if (url.pathname === '/v1/personal/memory') {
     if (denied) return send({}, 403);
@@ -48,7 +54,7 @@ const server = createServer(async (req, res) => {
     writes.push(edit);
     const receipt = { record_ref: randomUUID(), revision: (edit.expected_revision ?? 0) + 1 };
     if (conflict) {
-      memories = [{ ...memories[0], ...receipt, text: '另一窗口已改为等待两次确认。' }];
+      memories = [{ ...memories[0], ...receipt, text: '这次突破等两次确认。', correction, created_at_ms: Date.now() }];
       conflict = false;
       return send({ error: { code: 'REVISION_CONFLICT' } }, 409);
     }
@@ -118,6 +124,11 @@ try {
   await run(click('confirm'), 'wait,450', `no-button,memory-edit-${second}`, 'shot,06-conflict');
   assert.deepEqual(writes[2], { action: 'delete', record_ref: second, expected_revision: 2 });
   const latest = memories[0].record_ref;
+  await run(click(`source-${latest}-correction-${correction.event_ref}`));
+  await until(s => s.memory?.source?.text === original.text);
+  await run('shot,06-correction', click('source-back'));
+  await until(s => !s.memory?.source && s.memory?.page?.memories[0]?.[0] === latest);
+  await run('shot,06-return');
   await run(click(`delete-${latest}`), click('confirm'), 'wait,450', `no-button,memory-edit-${latest}`, 'shot,07-deleted');
   assert.deepEqual(writes[3], { action: 'delete', record_ref: latest, expected_revision: 3 });
   await run(click('records'), click(cite));
