@@ -379,10 +379,7 @@ impl Desktop {
     }
 
     fn select_session(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index == self.current
-            || self.is_navigation_revoked(index)
-            || (self.sessions[index].is_personal() && self.personal != Some(index))
-        {
+        if index == self.current || self.is_navigation_revoked(index) {
             return;
         }
         self.source = Default::default();
@@ -597,6 +594,11 @@ impl Desktop {
 
     fn send(&mut self, window: &Window, cx: &mut Context<Self>) {
         let index = self.current;
+        if self.is_shared_personal_archive(index) {
+            self.sessions[index].error = Some("将此会话恢复为主会话后即可发送草稿".into());
+            cx.notify();
+            return;
+        }
         let layout = self.workspace.layout(window.viewport_size().width);
         let s = &mut self.sessions[index];
         if !s.continuity.can_edit() || !s.ready || s.field.read(cx).edits().1 {

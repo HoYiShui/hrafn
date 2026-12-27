@@ -120,6 +120,7 @@ impl Client {
         pub(crate) fn local_replay_client(port: u16) -> Self {
             Self {
                 personal: false,
+                personal_conversations: false,
                 port,
                 agent: ureq::Agent::new_with_config(
                     ureq::Agent::config_builder()

@@ -254,7 +254,7 @@ impl Desktop {
             })
             .child(list)
             .when_some(
-                self.navigation.error.or(self.discovery_error.as_deref()),
+                self.navigation.error.or(self.navigation.personal_change_error.as_deref()).or(self.discovery_error.as_deref()),
                 |body, error| {
                     body.child(
                         div()
@@ -269,7 +269,9 @@ impl Desktop {
             .when(
                 self.sessions[self.current].remote.is_none() || all,
                 |body| {
-                    let note = if all {
+                    let note = if self.is_shared_personal_archive(self.current) {
+                        "已归档 · 草稿保留在本机"
+                    } else if all {
                         "当前会话已在本机归档"
                     } else {
                         "本地练习 · 示例对话退出后清空"
@@ -284,6 +286,26 @@ impl Desktop {
                     )
                 },
             )
+            .when(self.sessions[self.current].remote.as_ref().is_some_and(|(client, _)| client.personal_conversations)
+                && !self.is_navigation_revoked(self.current) && self.personal.is_some(), |body| {
+                let label = if self.navigation.personal_change_pending {
+                    "正在更换主会话…"
+                } else if all {
+                    "恢复为主会话"
+                } else {
+                    "归档并新建主会话"
+                };
+                body.child(button(p, "personal-change-main", false)
+                    .mx(px(8.))
+                    .mb(px(5.))
+                    .h(px(28.))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .tab_index(0)
+                    .focus_ring(cx)
+                    .child(label)
+                    .on_click(cx.listener(|app, _, window, cx| app.change_personal_main(window, cx))))
+            })
             .child(self.session_filters(&groups, window, cx))
             .child(footer)
     }
@@ -445,7 +467,7 @@ impl Desktop {
         let current = self.current == index;
         let cursor = self.navigation.cursor == Some(index);
         let name = self.navigation_title(index).to_owned();
-        let unread = session.watch.current_unread_count();
+        let unread = self.get_navigation_unread_count(index);
         let favorite = self.navigation_metadata(index).is_some_and(|e| e.favorite);
         let category = self
             .navigation_metadata(index)
@@ -465,7 +487,11 @@ impl Desktop {
         }
         if unread > 0 {
             status_line = status_line.child(status(format!("{} 未读", unread.min(99)), p.accent));
-            detail.push(format!("{unread} 条 Watch 未读"));
+            detail.push(if session.is_personal() {
+                "有未读消息".to_owned()
+            } else {
+                format!("{unread} 条 Watch 未读")
+            });
         }
         if let Some(category) = category {
             status_line = status_line.child(
@@ -531,7 +557,7 @@ impl Desktop {
                     })
                     .when(!current && !cursor, |r| r.hover(|s| s.bg(rgb(p.hover))))
                     .child(
-                        (if session.is_personal() {
+                        (if self.personal == Some(index) {
                             button(p, "personal-session", false)
                                 .justify_start()
                                 .pr_0()

@@ -381,40 +381,13 @@ impl Desktop {
                     }
                     session.navigation_activity = item.activity;
                 }
-                // Keep stable indices for in-flight reads. A changed General UUID
-                // gets its own conversation, draft and receipt queue.
-                let previous = app.personal;
-                app.personal = sessions.personal.map(|item| {
-                    let index = app
-                        .sessions
-                        .iter()
-                        .position(|s| {
-                            s.remote.as_ref().is_some_and(|(source, id)| {
-                                source.personal
-                                    && source.port == client.port
-                                    && *id == item.session_ref
-                            })
-                        })
-                        .unwrap_or_else(|| {
-                            let index = app.sessions.len();
-                            app.add_session(
-                                item.name.clone(),
-                                SessionOrigin::Online(client.personal_client(), item.session_ref),
-                                window,
-                                cx,
-                            );
-                            index
-                        });
-                    app.update_navigation_access(index, true, cx);
-                    let session = &mut app.sessions[index];
-                    session.name = item.name;
-                    session.navigation_activity = item.activity;
-                    index
-                });
-                if let Some(old) = previous.filter(|old| Some(*old) != app.personal) {
-                    app.invalidate_source(window, cx);
-                    app.update_navigation_access(old, false, cx);
-                }
+                app.update_personal_navigation(
+                    &client,
+                    sessions.personal,
+                    sessions.personal_archives,
+                    window,
+                    cx,
+                );
                 app.relocate_revoked_session(window, cx);
                 app.restore_configured_personal(window, cx);
                 app.poll_memory(window, cx);
@@ -439,6 +412,72 @@ impl Desktop {
             });
         })
         .detach();
+    }
+
+    fn update_personal_navigation(
+        &mut self,
+        client: &Client,
+        main: Option<crate::api::SessionListing>,
+        archives: Option<Vec<crate::api::SessionListing>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shared = archives.is_some();
+        let previous = self.personal;
+        let previous_count = self.sessions.len();
+        let mut main_index = None;
+        let mut visible = std::collections::HashSet::new();
+        for (primary, item) in main
+            .into_iter()
+            .map(|item| (true, item))
+            .chain(archives.into_iter().flatten().map(|item| (false, item)))
+        {
+            let found = self.sessions.iter().position(|session| {
+                session.remote.as_ref().is_some_and(|(source, id)| {
+                    source.personal && source.port == client.port && *id == item.session_ref
+                })
+            });
+            let index = found.unwrap_or_else(|| {
+                let index = self.sessions.len();
+                self.add_session(
+                    item.name.clone(),
+                    SessionOrigin::Online(client.personal_client(shared), item.session_ref),
+                    window,
+                    cx,
+                );
+                index
+            });
+            if !visible.insert(index) {
+                continue;
+            }
+            self.update_navigation_access(index, true, cx);
+            let session = &mut self.sessions[index];
+            session.remote.as_mut().unwrap().0.personal_conversations = shared;
+            session.name = item.name;
+            session.navigation_activity = item.activity;
+            if primary {
+                main_index = Some(index);
+            }
+        }
+        self.personal = main_index;
+        for index in 0..previous_count {
+            if !visible.contains(&index)
+                && self.sessions[index]
+                    .remote
+                    .as_ref()
+                    .is_some_and(|(source, _)| source.personal && source.port == client.port)
+            {
+                self.update_navigation_access(index, false, cx);
+            }
+        }
+        if previous.is_some() && previous != main_index {
+            self.invalidate_source(window, cx);
+            if previous == Some(self.current)
+                && let Some(index) = main_index
+            {
+                self.open_navigation_session(index, window, cx);
+            }
+        }
     }
 
     pub(super) fn start_refresh(&self, window: &Window, cx: &mut Context<Self>) {
@@ -802,10 +841,13 @@ impl Desktop {
         let Some((client, id)) = s.remote.clone() else {
             return;
         };
-        if s.history_loading || (client.personal && self.personal != Some(index)) {
+        if s.history_loading
+            || (client.personal && !client.personal_conversations && self.personal != Some(index))
+        {
             return;
         }
         s.history_loading = true;
+        let personal_conversations = client.personal_conversations;
         let known = s.conversation.newest_history_seq;
         let access_generation = s.result_poll.access_generation;
         let observation = s.conversation.begin_read();
@@ -853,7 +895,9 @@ impl Desktop {
                             s.memory = None;
                             s.memory_binding_epoch = latest.binding_epoch;
                         }
-                        s.name.clone_from(&latest.name);
+                        if !personal_conversations {
+                            s.name.clone_from(&latest.name);
+                        }
                         let reconnecting = s.history_error.take().is_some();
                         let reference_read = s.conversation.reference.get_target_in_history(&pages);
                         let refreshed_cursor = pages.last().and_then(|page| page.next_before);
@@ -886,6 +930,13 @@ impl Desktop {
                         }
                         if reconnecting && app.current == index {
                             s.conversation.recheck_visible_results();
+                        }
+                        if personal_conversations
+                            && before.is_none()
+                            && app.current == index
+                            && let Some(seq) = s.conversation.newest_history_seq
+                        {
+                            app.mark_personal_conversation_read(index, seq);
                         }
                         app.reconcile_history_receipts(index, cx);
                         if !was_ready {

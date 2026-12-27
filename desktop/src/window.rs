@@ -64,9 +64,11 @@ macro_rules! window_replay_fixture {
                     "chart-focus" => assert_eq!(self.workspace.is_chart_focused(), detail == "on"),
                     "status" => {
                         let (index, flags) = detail.split_once(',').unwrap();
-                        let session = &self.sessions[index.parse::<usize>().unwrap()];
+                        let index = index.parse::<usize>().unwrap();
+                        let session = &self.sessions[index];
                         let activity = session.navigation_activity;
-                        assert_eq!(format!("{},{},{}", activity.running, activity.awaiting_confirmation, session.watch.unread_count()), flags);
+                        let unread = if session.is_personal() { self.get_navigation_unread_count(index) } else { session.watch.unread_count() };
+                        assert_eq!(format!("{},{},{}", activity.running, activity.awaiting_confirmation, unread), flags);
                     }
                     _ => panic!("unknown navigation assertion {command}"),
                 }
@@ -151,7 +153,8 @@ macro_rules! window_replay_fixture {
                 let mut state = serde_json::json!({
                     "initial_discovery": self.initial_discovery, "copied": copied,
                     "index": self.current, "ready": s.ready, "loading": s.market_loading,
-                    "personal": self.personal, "active_scope": s.navigation_id,
+                    "personal": self.personal, "active_scope": if s.is_personal() { "general" } else { &s.navigation_id },
+                    "active_conversation": s.remote.as_ref().map(|(_, id)| id),
                     "pending_results": s.conversation.messages.iter().filter(|m| m.state.is_pending()).count(),
                     "history": s.history_chart.is_some(), "chart": chart,
                     "history_chart_error": s.history_chart.as_ref().and_then(|history| history.error.as_deref()),

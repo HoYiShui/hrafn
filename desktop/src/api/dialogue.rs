@@ -171,6 +171,8 @@ pub struct SessionActivity {
     pub awaiting_confirmation: bool,
     #[serde(default)]
     pub dialogue_only: bool,
+    #[serde(default)]
+    pub latest_message_seq: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -181,6 +183,7 @@ pub struct SessionList {
     #[serde(default)]
     pub market_studies: bool,
     pub personal: Option<SessionListing>,
+    pub personal_archives: Option<Vec<SessionListing>>,
     pub sessions: Vec<SessionListing>,
 }
 
@@ -364,15 +367,18 @@ impl MessageState {
 }
 
 impl Client {
-    pub fn personal_client(&self) -> Self {
+    pub fn personal_client(&self, personal_conversations: bool) -> Self {
         Self {
             personal: true,
+            personal_conversations,
             ..self.clone()
         }
     }
 
     pub(crate) fn scope(&self, session: Uuid) -> String {
-        if self.personal {
+        if self.personal_conversations {
+            format!("personal:{session}")
+        } else if self.personal {
             "general".into()
         } else {
             format!("session:{session}")
@@ -412,6 +418,9 @@ impl Client {
         } else {
             format!("/v1/sessions/{session}/messages?limit={PAGE_SIZE}")
         };
+        if self.personal_conversations {
+            path.push_str(&format!("&conversation={session}"));
+        }
         if let Some(before) = before {
             path.push_str(&format!("&before={before}"));
         }
@@ -456,6 +465,29 @@ impl Client {
             return Err(String::from("Invalid Hrafn dialogue page").into());
         }
         Ok(page)
+    }
+
+    pub(crate) fn change_personal_main(
+        &self,
+        archive: Uuid,
+        restore: Option<Uuid>,
+    ) -> Result<(), String> {
+        let body = restore.map_or_else(
+            || serde_json::json!({ "archive": archive }),
+            |restore| serde_json::json!({ "archive": archive, "restore": restore }),
+        );
+        let response = self
+            .agent
+            .post(format!("{}/v1/personal/main", self.base))
+            .header(header::AUTHORIZATION, self.authorization.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .send(body.to_string().as_bytes())
+            .map_err(request_error)?;
+        match response.status() {
+            StatusCode::OK => Ok(()),
+            StatusCode::CONFLICT => Err("个人主会话已在另一端更换，请重试".into()),
+            status => Err(status_error(status)),
+        }
     }
 
     pub fn get_discussion_candles(
@@ -506,7 +538,11 @@ impl Client {
             }
             Ok(response) => {
                 let status = response.status();
-                let error = status_error(status);
+                let error = if self.personal_conversations && status == StatusCode::CONFLICT {
+                    "个人主会话状态已变化，请刷新会话后重试".into()
+                } else {
+                    status_error(status)
+                };
                 if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
                     return SendOutcome::Rejected(error);
                 }
@@ -810,6 +846,7 @@ mod tests {
         );
         let client = Client {
             personal: false,
+            personal_conversations: false,
             agent,
             base,
             port: address.port(),
@@ -1380,7 +1417,7 @@ mod tests {
                 .session_ref,
             id
         );
-        let personal = client.personal_client();
+        let personal = client.personal_client(false);
         assert!(personal.get_session_messages(Uuid::new_v4(), None).is_err());
         assert!(personal.get_session_messages(id, Some(3)).is_ok());
         assert!(matches!(

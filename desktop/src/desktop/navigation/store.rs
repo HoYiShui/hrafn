@@ -18,6 +18,8 @@ pub(super) struct SessionMetadata {
     pub group: Option<String>,
     pub archived: bool,
     pub latest_activity_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub personal_read_seq: Option<i64>,
 }
 
 #[derive(Deserialize, Serialize)]

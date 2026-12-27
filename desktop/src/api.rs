@@ -30,7 +30,7 @@ pub(crate) use dialogue::{
 };
 pub use dialogue::{
     DialogueMessage, Discussion, MessageResult, MessageState, Receipt, SendOutcome,
-    SessionActivity, SessionPage, SessionReadError,
+    SessionActivity, SessionListing, SessionPage, SessionReadError,
 };
 pub use progress::{
     ProgressStage, ReplyPreview, ResultProtocol, ResultRead, SessionProgress, ToolProgress,
@@ -45,6 +45,7 @@ const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 #[derive(Clone)]
 pub struct Client {
     pub(crate) personal: bool,
+    pub(crate) personal_conversations: bool,
     agent: ureq::Agent,
     base: String,
     pub port: u16,
@@ -95,6 +96,7 @@ impl Client {
         Ok(Some((
             Self {
                 personal: false,
+                personal_conversations: false,
                 agent,
                 base: format!("http://127.0.0.1:{port}"),
                 port,

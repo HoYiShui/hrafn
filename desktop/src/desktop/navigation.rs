@@ -84,6 +84,8 @@ pub(super) struct Navigation {
     filter: Filter,
     creating_group: bool,
     pending_personal: Option<uuid::Uuid>,
+    personal_change_pending: bool,
+    personal_change_error: Option<String>,
     revoked: std::collections::HashSet<usize>,
     store: Option<NavigationStore>,
     data: NavigationState,
@@ -160,6 +162,8 @@ impl Navigation {
             filter: Filter::All,
             creating_group: false,
             pending_personal: None,
+            personal_change_pending: false,
+            personal_change_error: None,
             revoked: Default::default(),
             observed_query: String::new(),
             rename_field,
@@ -272,10 +276,14 @@ impl Desktop {
     ) {
         if let Some(saved) = self.navigation.pending_personal.take()
             && let Some(index) = self.personal
-            && self.sessions[index]
+            && (self.sessions[index]
                 .remote
                 .as_ref()
                 .is_some_and(|(_, id)| *id == saved)
+                || self.sessions.iter().enumerate().any(|(archived, session)| {
+                    self.is_shared_personal_archive(archived)
+                        && session.remote.as_ref().is_some_and(|(_, id)| *id == saved)
+                }))
             && !self.is_session_navigation_open()
             && !self.sessions[self.current]
                 .field
@@ -289,6 +297,15 @@ impl Desktop {
 
     pub(super) fn get_startup_session(&self, port: u16) -> Option<usize> {
         let saved = self.navigation.data.last_open.get(&port);
+        if self.sessions.iter().enumerate().any(|(index, session)| {
+            self.is_shared_personal_archive(index)
+                && session
+                    .remote
+                    .as_ref()
+                    .is_some_and(|(client, id)| client.port == port && saved == Some(id))
+        }) {
+            return self.personal;
+        }
         let visible = self.list_navigation_sessions(false, "");
         // Only restore identities returned in the initial discovery. Never reopen by title or list position.
         let mut fallback = None;
@@ -329,9 +346,80 @@ impl Desktop {
         self.navigation.searching || self.navigation.renaming.is_some()
     }
 
+    pub(super) fn is_shared_personal_archive(&self, index: usize) -> bool {
+        self.personal.is_some()
+            && self.personal != Some(index)
+            && !self.is_navigation_revoked(index)
+            && self.sessions[index]
+                .remote
+                .as_ref()
+                .is_some_and(|(client, _)| client.personal_conversations)
+    }
+
     pub(super) fn is_session_archived(&self, index: usize) -> bool {
-        self.navigation_metadata(index)
-            .is_some_and(|entry| entry.archived)
+        if self.sessions[index].is_personal() {
+            self.is_shared_personal_archive(index)
+        } else {
+            self.navigation_metadata(index)
+                .is_some_and(|entry| entry.archived)
+        }
+    }
+
+    pub(super) fn get_navigation_unread_count(&self, index: usize) -> usize {
+        let session = &self.sessions[index];
+        if session.is_personal() {
+            let read = self
+                .navigation_metadata(index)
+                .and_then(|entry| entry.personal_read_seq);
+            usize::from(session.navigation_activity.latest_message_seq > read)
+        } else {
+            session.watch.current_unread_count()
+        }
+    }
+
+    pub(super) fn mark_personal_conversation_read(&mut self, index: usize, seq: i64) {
+        if self
+            .navigation_metadata(index)
+            .and_then(|entry| entry.personal_read_seq)
+            < Some(seq)
+        {
+            let key = self.navigation_key(index).into_owned();
+            self.navigation.update_session(&key, |entry| {
+                entry.personal_read_seq = entry.personal_read_seq.max(Some(seq))
+            });
+        }
+    }
+
+    fn change_personal_main(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some((client, archive)) = self
+            .personal
+            .and_then(|index| self.sessions[index].remote.clone())
+        else {
+            return;
+        };
+        if !client.personal_conversations || self.navigation.personal_change_pending {
+            return;
+        }
+        let restore = self.sessions[self.current]
+            .remote
+            .as_ref()
+            .map(|(_, id)| *id)
+            .filter(|id| *id != archive);
+        self.navigation.personal_change_pending = true;
+        self.navigation.personal_change_error = None;
+        let task =
+            cx.background_spawn(async move { client.change_personal_main(archive, restore) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.navigation.personal_change_pending = false;
+                app.navigation.personal_change_error = result.err();
+                app.refresh_navigation_sessions(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn is_navigation_revoked(&self, index: usize) -> bool {
@@ -406,12 +494,16 @@ impl Desktop {
             .filter_map(|(index, session)| {
                 if self.is_navigation_revoked(index)
                     || (session.is_personal()
-                        && (self.personal != Some(index) || archived || terms.is_empty()))
+                        && if archived {
+                            !self.is_shared_personal_archive(index)
+                        } else {
+                            self.personal != Some(index) || terms.is_empty()
+                        })
                 {
                     return None;
                 }
                 let entry = self.navigation_metadata(index);
-                if entry.is_some_and(|entry| entry.archived) != archived {
+                if self.is_session_archived(index) != archived {
                     return None;
                 }
                 if !terms.is_empty() {
@@ -481,7 +573,7 @@ impl Desktop {
             Filter::All => true,
             Filter::Favorites => entry.is_some_and(|e| e.favorite),
             Filter::Pinned => entry.is_some_and(|e| e.pinned),
-            Filter::Unread => session.watch.current_unread_count() > 0,
+            Filter::Unread => self.get_navigation_unread_count(index) > 0,
             Filter::Running => session.navigation_activity.running,
             Filter::Awaiting => session.navigation_activity.awaiting_confirmation,
             Filter::Ungrouped => group.is_none(),
@@ -629,7 +721,7 @@ impl Desktop {
         }
     }
 
-    fn open_navigation_session(
+    pub(super) fn open_navigation_session(
         &mut self,
         index: usize,
         window: &mut Window,

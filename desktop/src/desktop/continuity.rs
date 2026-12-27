@@ -598,7 +598,7 @@ impl Desktop {
         let Some(state) = s.continuity.online_mut() else {
             return;
         };
-        if (client.personal && self.personal != Some(index))
+        if (client.personal && !client.personal_conversations && self.personal != Some(index))
             || (s.result_poll.access_generation > 0 && !s.ready)
             || state.checking_receipts
             || state.data.pending.is_empty()
