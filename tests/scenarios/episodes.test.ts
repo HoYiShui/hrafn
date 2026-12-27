@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
@@ -11,6 +12,7 @@ import { session_facts } from "../../src/contracts/facts.js";
 import { history_fill } from "../../src/contracts/session-history.js";
 import { create_core_fixture_for_tests, replay_order_review_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { replay_order_item_review_for_tests } from "./order-item-review-desktop.js";
+import { replay_decision_chart_for_tests } from "./decision-chart-desktop.js";
 import { create_simulator_for_tests } from "./simulator/fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
 import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
@@ -157,6 +159,122 @@ async function create_market_session_for_tests(t: TestContext, options: { entry?
   return { app, db, core, simulator, session_ref, version_ref, send, command, confirm, episodes, recaps, order, trade, fill_approved,
     halve_shorts, intent, refresh };
 }
+
+test("decision chart restores the Personal episode's approved source across Core restart", { timeout: 65_000 }, async t => {
+  const frames = process.env.HRAFN_DECISION_CHART_FRAMES;
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID(),
+    ...(frames && { HRAFN_MARKET: "hyperliquid" }) };
+  const f = await create_market_session_for_tests(t, { core_env: tools });
+  const interval = 900_000;
+  const chart_at = Math.floor(Date.now() / interval) * interval - 5 * interval;
+  const original = "原判断：15 分钟图下探后重新收回，按该区域核对入场。";
+  const request_text = "按引用的判断开 BTC 空仓，请展示订单。";
+  const late = "后补判断：复盘才看到的解释";
+  const identity = { instrument: "BTC", interval: "15m", as_of_ms: chart_at };
+  const chart_viewport = { ...identity, visible_from_ms: chart_at - 12 * interval, visible_to_ms: chart_at + interval };
+  const candle_url = `/v1/market/candles?instrument=BTC&interval=15m&limit=100&as_of_ms=${chart_at}`;
+  const candle_response = z.object({ status: z.literal("current"), candles: z.array(z.object({ close_time_ms: z.int(), low: z.string() })) });
+  const chart_candles = frames ? candle_response.parse(await (await f.app.api(candle_url)).json()).candles : undefined;
+  const price = chart_candles?.at(-1)?.low.replace(/(\.\d*?[1-9])0+$|\.0+$/u, "$1") ?? "50000";
+  const annotations = [{ kind: "horizontal_line", start_ms: chart_at - 3 * interval, price }];
+  const discussion = { ...identity, venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", annotations };
+  const { account_ref: _account, binding_ref: _binding, ...intent } = f.order("BTC", "0.02", "increase").items[0]!;
+  let drafted = false;
+  let link: string | undefined;
+  const model = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const request = Buffer.concat(chunks).toString();
+    const draft = !drafted && request.includes(request_text);
+    drafted ||= draft;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model: "synthetic-decision-chart",
+      stop_reason: draft ? "tool_use" : "end_turn", usage: { input_tokens: 20, output_tokens: 10 },
+      content: draft ? [{ type: "tool_use", id: "decision-chart-draft", name: "create_proposal", input: { items: [{ kind: "order", intent }] } }]
+        : [{ type: "text", text: link ? `[打开原图复盘](${link})` : "已记录原判断。" }] }));
+  });
+  model.listen(0, "127.0.0.1");
+  await once(model, "listening");
+  const address = model.address();
+  assert.ok(address && typeof address !== "string");
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: f.app.db, HOME: dirname(f.app.db),
+    TEST_MODEL: "synthetic-decision-chart", TEST_MODEL_KEY: randomUUID(), TEST_MODEL_URL: `http://127.0.0.1:${address.port}` });
+  t.after(async () => { agent.child.kill("SIGTERM"); model.close(); model.closeAllConnections(); await agent.finished; });
+  await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
+  const source = await f.app.api(`/v1/messages?scope=session:${f.session_ref}`, { method: "POST", id: randomUUID(),
+    body: { text: original, discussion, chart_context: chart_viewport } });
+  assert.equal(source.status, 201, await source.clone().text());
+  const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await source.json());
+  const run_status = f.db.prepare("SELECT status,error_json FROM agent_runs WHERE id=(SELECT run_id FROM inbox_events WHERE id=?)");
+  await wait_for_for_tests(() => run_status.get(event_ref)?.status === "succeeded", 8000);
+  const request_with_citation = `${request_text}\n\n> 引用你的历史问题（仅作上下文）\n> ${original}\n> 原图引用 ${event_ref}`;
+  const order_request = await f.app.api(`/v1/messages?scope=session:${f.session_ref}`, { method: "POST", id: randomUUID(),
+    body: { text: request_with_citation } });
+  assert.equal(order_request.status, 201);
+  const { event_ref: order_request_ref } = z.object({ event_ref: z.uuid() }).parse(await order_request.json());
+  const draft = () => f.db.prepare("SELECT result_json FROM tool_calls WHERE tool_name='create_proposal' AND status='succeeded'").get();
+  await wait_for_for_tests(() => !!draft(), 10_000).catch(cause => {
+    const run = run_status.get(order_request_ref);
+    const calls = f.db.prepare("SELECT tool_name,status,error_json FROM tool_calls WHERE input_id=?").all(order_request_ref);
+    throw new Error(`No chart proposal ${JSON.stringify({ run, calls, drafted })}`, { cause });
+  });
+  const view = z.object(order_publication.shape).parse(JSON.parse(z.string().parse(draft()?.result_json)));
+  const approved = await f.command(view.approve);
+  assert.equal(approved.state, "approved");
+  const decision_ref = z.uuid().parse(approved.decision_ref);
+  const approval_ms = z.int().parse(f.db.prepare("SELECT created_at FROM proposal_decisions WHERE id=?").get(decision_ref)?.created_at);
+  const later = await f.app.api(`/v1/messages?scope=session:${f.session_ref}`, { method: "POST", id: randomUUID(), body: { text: late } });
+  assert.equal(later.status, 201);
+  const item_ref = z.uuid().parse(view.approve.args.item_refs[0]);
+  const { episode_ref } = await f.fill_approved(item_ref, "BTC", "0.02", "increase");
+  const review_path = `/v1/sessions/${f.session_ref}/review`;
+  const blind_path = `${review_path}?as_of_ms=${approval_ms}`;
+  const through_ms = Date.now();
+  const full_path = `${review_path}?as_of_ms=${through_ms}`;
+  const personal = entry_review.extend({ schema_version: z.literal(1) })
+    .parse(await (await f.app.api(`/v1/personal/entry-review?through_ms=${through_ms}`)).json());
+  link = personal.comparisons.find(row => row.episode_ref === episode_ref)?.review_url;
+  assert.ok(link);
+  const row = z.looseObject({ kind: z.string(), text: z.string(), refs: z.record(z.string(), z.string()),
+    known_at_ms: z.int(), discussion: z.unknown().optional(), chart_viewport: z.unknown().optional(), mode: z.string().optional() });
+  const snapshot = z.object({ timeline: z.array(row) });
+  const blind = snapshot.parse(await (await f.app.api(blind_path)).json());
+  const full = snapshot.parse(await (await f.app.api(full_path)).json());
+  const episode = snapshot.parse(await (await f.app.api(link)).json());
+  for (const page of [blind, full, episode]) {
+    const message = page.timeline.find(row => row.kind === "discussion" && row.refs.event_ref === event_ref && row.text === original);
+    assert.deepEqual(message?.discussion, discussion);
+    assert.deepEqual(message?.chart_viewport, chart_viewport);
+    assert.equal(page.timeline.find(row => row.refs.event_ref === order_request_ref && row.text === request_with_citation)?.refs.chart_source_ref, event_ref);
+    assert.ok(page.timeline.some(row => row.kind === "system_version" && row.refs.version_ref === f.version_ref));
+    assert.ok(page.timeline.some(row => row.kind === "decision" && row.refs.decision_ref === decision_ref));
+  }
+  assert.ok(blind.timeline.every(row => row.known_at_ms <= approval_ms && row.kind !== "fill" && row.text !== late));
+  assert.ok(full.timeline.some(row => row.text === late));
+  const fill = episode.timeline.find(row => row.kind === "fill" && row.refs.decision_ref === decision_ref);
+  assert.equal(fill?.mode, "simulated");
+  assert.ok(fill?.refs.fill_ref);
+  if (frames) {
+    const id = randomUUID();
+    assert.equal((await f.app.api("/v1/messages?scope=general", { method: "POST", id, body: { text: "打开这笔模拟成交的原图" } })).status, 201);
+    const reply = f.db.prepare("SELECT 1 FROM outbox_messages WHERE status='sent' AND instr(content_json, '打开原图复盘')>0");
+    await wait_for_for_tests(() => !!reply.get(), 8000);
+  }
+  f.core.child.kill("SIGTERM");
+  assert.equal((await f.core.finished).status, 0);
+  const restarted = await f.app.start({ ...f.send, ...tools });
+  assert.deepEqual(snapshot.parse(await (await f.app.api(blind_path)).json()), blind);
+  assert.deepEqual(snapshot.parse(await (await f.app.api(link)).json()), episode);
+  if (frames) await replay_decision_chart_for_tests(f.app, frames, {
+    session: f.session_ref, chart_at, approval_ms, link, original, annotations, chart_viewport,
+    fill: fill.text, last_before: chart_candles?.at(-1)?.close_time_ms,
+  });
+  assert.equal((await f.simulator.inspect()).receipts.length, 1);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json->>'$.channel' <> 'http'").get()?.n, 0);
+  t.diagnostic(JSON.stringify({ session_ref: f.session_ref, event_ref, decision_ref, version_ref: f.version_ref,
+    episode_ref, fill_ref: fill.refs.fill_ref, chart_at, approval_ms, through_ms, core_pids: [f.core.child.pid, restarted.child.pid] }));
+});
 
 test("Personal entry review separates approval from simulated execution and excludes evidence added between them", async t => {
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };

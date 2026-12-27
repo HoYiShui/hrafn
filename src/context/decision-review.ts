@@ -8,6 +8,7 @@ import { order_intent } from "../contracts/order-proposals.js";
 import { list_order_reviews, get_order_position_basis } from "./order-review.js";
 import { list_order_item_reviews } from "./order-item-review.js";
 import { system_content } from "../contracts/session.js";
+import { chart_context, is_same_chart_market } from "../contracts/session-dialogue.js";
 import { client_result_columns, client_result_input, client_result_joins } from "../runtime/client-scopes.js";
 import { define_operation } from "../store/db-operation.js";
 import type { DbValue } from "../store/db-protocol.js";
@@ -66,17 +67,33 @@ function list_review_versions({ db, session, cutoff, timeline }: Review, pinned:
 function list_review_dialogue({ db, session, cutoff, timeline }: Review) {
   const current = create_session_reply_reader(db, session);
   const rows = db.prepare(`SELECT e.id event_ref,e.received_at,e.seq,e.payload_json->>'$.text' input_text,
+    CASE WHEN e.processing_json->>'kind' IS NOT 'withdrawn_text' THEN e.payload_json->'$.chart_context' END chart_json,
+    e.processing_json->>'$.kind' IS NOT 'withdrawn_text' chart_allowed,
     (${client_result_input}) eligible,o.target_snapshot_json->>'$.channel' channel,${client_result_columns}
     FROM conversation_scopes c JOIN inbox_events e ON c.id=e.scope_id ${client_result_joins}
     WHERE c.session_id=:session AND e.received_at<=:cutoff AND ${client_dialogue_input}
       AND NOT EXISTS (SELECT 1 FROM study_analyses sa WHERE sa.event_ref=e.id) ORDER BY e.seq`)
     .all({ session, cutoff, principal: client_principal });
+  const chart_sources = new Set<string>();
   for (const row of rows) {
     const event_ref = String(row.event_ref);
     const at_ms = Number(row.received_at);
-    const text = restore_user_message(String(row.input_text)).text;
-    if (text) timeline.push({ kind: "discussion", role: "user", text, episode_ref: null,
-      refs: { event_ref }, seq: row.seq, at_ms, known_at_ms: at_ms });
+    const { text, discussion } = restore_user_message(String(row.input_text));
+    const attachment = row.chart_allowed && discussion && discussion.as_of_ms <= at_ms ? discussion : undefined;
+    const viewport = typeof row.chart_json === "string" ? chart_context.safeParse(JSON.parse(row.chart_json)).data : undefined;
+    const chart = attachment && viewport && viewport.as_of_ms === attachment.as_of_ms && is_same_chart_market(viewport, attachment)
+      ? viewport : undefined;
+    if (text) {
+      // Desktop's Quote action puts the chart citation in the ordinary order request.
+      // Resolve it only among earlier, currently readable inputs in this Session.
+      const cited = new Set([...text.matchAll(/^> 原图引用 ([0-9a-f-]{36})$/gmu)].map(match => match[1]));
+      const [source] = cited;
+      const chart_source_ref = row.chart_allowed && cited.size === 1 && source && chart_sources.has(source) ? source : undefined;
+      timeline.push({ kind: "discussion", role: "user", text, episode_ref: null,
+        refs: { event_ref, ...(chart_source_ref && { chart_source_ref }) }, seq: row.seq, at_ms, known_at_ms: at_ms,
+        ...(attachment && { discussion: attachment }), ...(chart && { chart_viewport: chart }) });
+      if (attachment) chart_sources.add(event_ref);
+    }
     if (row.eligible && row.channel === "http" && row.status === "sent" && row.delivery === "api_available"
       && typeof row.finished_at === "number" && row.finished_at <= cutoff && typeof row.text === "string" && current(event_ref)) {
       timeline.push({ kind: "discussion", role: "assistant", text: row.text, episode_ref: null,
@@ -308,8 +325,9 @@ export const get_decision_review = define_operation("read", request, (db, { sess
     targets.add(episode_ref);
     linked.set(refs.item_ref, targets);
   }
-  // A sealed view can include several items. Follow only its source event,
-  // never neighbouring messages or another fill that happens to share an item.
+  // Follow the sealed view's source and its explicit chart citation.
+  const chart_citations = new Map(review.timeline.flatMap(({ kind, role, refs }) =>
+    kind === "discussion" && role === "user" && refs.event_ref && refs.chart_source_ref ? [[refs.event_ref, refs.chart_source_ref]] : []));
   const events = new Map<string, Set<string>>();
   const version_items = new Set<string>();
   for (const entry of review.timeline) {
@@ -318,7 +336,8 @@ export const get_decision_review = define_operation("read", request, (db, { sess
     if (entry.kind !== "proposal" && entry.kind !== "decision") continue;
     const targets = entry.episode_ref ? [entry.episode_ref] : [...(linked.get(item_ref!) ?? [])];
     if (targets.length === 1) entry.episode_ref = targets[0]!;
-    for (const source_ref of [event_ref, entry.refs.source_event_ref]) {
+    const source = entry.refs.source_event_ref;
+    for (const source_ref of [event_ref, source, source && chart_citations.get(source)]) {
       if (!source_ref) continue;
       const related = events.get(source_ref) ?? new Set<string>();
       for (const target of targets) related.add(target);
