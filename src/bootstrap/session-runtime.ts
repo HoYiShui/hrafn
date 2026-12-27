@@ -256,7 +256,8 @@ export async function start_session_runtime(database: string, sources: FactSourc
         ?? (is_market_tool(args.request.tool_name) ? market_tool.parse(args.request) : undefined);
       const market_result = market_request && await public_market.read_market(market_request, signal);
       const research_result = args.request.tool_name === "web_search" || args.request.tool_name === "web_fetch"
-        || args.request.tool_name === "compare_perpetuals" || args.request.tool_name === "get_order_book" || args.request.tool_name === "get_bitcoin_blocks"
+        || args.request.tool_name === "compare_perpetuals" || args.request.tool_name === "get_bitcoin_blocks"
+        || args.request.tool_name === "get_order_book" || args.request.tool_name === "get_spot_order_book"
         ? await read_public_research(args.request, signal) : undefined;
       return with_session_entry(args.request.host.scope.session_ref,
         () => db.execute("commit_session_tool", { ...args, ...order_mode, market_result, research_result }, signal));

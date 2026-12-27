@@ -7,7 +7,31 @@ HRAFN_TEST_PUBLIC_MARKET=1 mise exec -- node --import tsx --test tests/contracts
 mise exec -- pnpm exec tsc --noEmit --strict --skipLibCheck --exactOptionalPropertyTypes --noUncheckedIndexedAccess --target ES2024 --module NodeNext --types node src/bootstrap/session-runtime.ts src/runtime/session-progress.ts tests/scenarios/public-market.test.ts tests/contracts/public-{research,market}.test.ts
 ```
 
-本轮 12 项通过，定向类型检查通过。以下 JSON Lines 来自同一轮模型收到的四条回执。重跑时数值、顺序和时间随市场变化。
+## Binance 现货与 Bybit 永续
+
+在 `feat/night17-spot` 工作树中重跑双来源和离线 Session 测试。
+
+```sh
+HRAFN_TEST_PUBLIC_MARKET=1 mise exec -- node --import tsx --test tests/scenarios/public-market.test.ts
+mise exec -- node --import tsx --test tests/contracts/public-market.test.ts tests/contracts/conversation.test.ts
+mise exec -- node --import tsx --test --test-name-pattern='spot depth call' tests/recovery/session-access.test.ts
+```
+
+2026-12-27 的 Session 联网测试以本地模型夹具驱动。Agent 通过 `tool_search` 找到两种方法，Core 分别读取 BTCUSDT 盘口并持久化模型收到的回执。两份回执均为五档买盘和五档卖盘，价格为 USDT，数量为 BTC，买价降序，卖价升序。以下两笔读取都晚于输入指定的 `2026-02-06T01:00:00Z`（北京时间 09:00）。
+
+| 来源 | 买一价格 × 数量 | 卖一价格 × 数量 | 价差（USDT） | 快照生成 UTC | 抓取 UTC |
+| --- | --- | --- | --- | --- | --- |
+| Binance 现货 | `49972.11000000 × 3.58041000` | `49972.12000000 × 4.00607000` | `0.01` | 未知，更新编号 `106132278509` | `15:35:36.613` |
+| Bybit USDT 永续 | `49950.00 × 1.886` | `49950.10 × 2.808` | `0.1` | `15:35:39.921`，撮合引擎 `15:35:39.918` | `15:35:38.190` |
+
+- Binance 只读官方 Market Data Only API。先匹配现货代码，再请求深度。盘口回执保留原始十进制字符串，按买一和卖一计算报价币价差。任一侧无档位时价差未知。快照生成时刻和来源相对截止均为 `null`，抓取相对截止为 `true`。[Binance 深度端点](https://data-api.binance.vision/api/v3/depth?symbol=BTCUSDT&limit=5)
+- Bybit 保留交易所时间与本地抓取时间。本次两者都晚于截止，且来源时钟领先本地抓取时钟。回执中的档位是两次独立观察，可用于描述当前挂单。U10 所述历史收盘、大单是否成交、价位是否一直被守住仍需当时的独立来源。[Bybit 深度端点](https://api.bybit.com/v5/market/orderbook?category=linear&symbol=BTCUSDT&limit=5)
+- 离线 Session 场景验证 Binance HTTP 503 返回 `source_unavailable`，成功和失败回执都落库。下一轮读回的 Session Memory 源自用户原话，保留场所、现货口径、截止及未核实状态。Core 拒绝在归因输入的工具目录外注册现货调用。
+- 原联网场景的截止断言在续做时复跑通过，扩展场景也核对了原 Bybit 跨币比较、盘口、未上市代码和 Blockstream 路径。公开行情实测证明了这些读取成功。Astra 的自主选择、答复与记忆归因留待主会话对照。
+
+## 原永续与链上实测
+
+原有 12 项通过，定向类型检查通过。以下 JSON Lines 来自同一轮模型收到的四条回执。重跑时数值、顺序和时间随市场变化。
 
 ## 读取口径与失败分析
 

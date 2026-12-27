@@ -5,6 +5,12 @@ import { build_session_model_tools } from "../../src/agent/prompt/session-tools.
 import { get_session_tool_args_json } from "../../src/contracts/conversation.js";
 import { search_research_tools } from "../../src/contracts/tool-search.js";
 
+const spot_tickers_url = "https://data-api.binance.vision/api/v3/ticker/price";
+const spot_depth_url = "https://data-api.binance.vision/api/v3/depth";
+const spot_tool = "get_spot_order_book";
+const spot_book = { lastUpdateId: 106131825752, bids: [["1.000000000000000000001", "2.000000000000000000031"], ["0.999", "3.50"]],
+  asks: [["1.000000000000000000002", "0.40"], ["1.001", "8.200"]] };
+
 const signal = new AbortController().signal;
 const known_at_ms = Date.UTC(2100, 0, 1);
 const btc = { symbol: "BTCUSDT", deliveryTime: "0", price24hPcnt: "0.010000000000000000000001", fundingRate: "0",
@@ -22,7 +28,21 @@ test("discovery exposes market schemas only on offered turns and rejects free-fo
     assert.ok(search_research_tools(JSON.stringify({ tools }), { query })?.matches.includes(name));
     assert.ok(!build_session_model_tools("http_watch", true).some(tool => tool.name === name));
   }
+  for (const mode of ["discussion", "answer", "http", "telegram"] as const) {
+    const request = JSON.stringify({ tools: build_session_model_tools(mode, false) });
+    assert.deepEqual(search_research_tools(request, { query: "Binance 现货 买一" }), { matches: [spot_tool] });
+    assert.deepEqual(search_research_tools(request, { query: "Bybit 永续 盘口深度" }), { matches: ["get_order_book"] });
+  }
+  for (const mode of ["attribute", "http_watch", "telegram_watch", "fixed_watch"] as const) {
+    assert.ok(!build_session_model_tools(mode, true).some(tool => tool.name === spot_tool));
+  }
+  assert.deepEqual(search_research_tools(JSON.stringify({ tools: tools.filter(tool => tool.name !== spot_tool) }),
+    { query: "Binance 现货" }), { matches: [] });
   assert.throws(() => get_session_tool_args_json("get_order_book", { symbol: "BTCUSDT&private=true" }));
+  for (const args of [{ symbol: "BTCUSDT&private=true" }, { symbol: "BTCUSDT", url: "https://localhost/" },
+    { symbol: "BTCUSDT", source: "bybit_linear" }, { symbol: "BTCUSDT", known_at_ms: 0.5 }]) {
+    assert.throws(() => get_session_tool_args_json(spot_tool, args));
+  }
   assert.throws(() => get_session_tool_args_json("get_bitcoin_blocks", { url: "https://localhost/" }));
   assert.throws(() => get_session_tool_args_json("compare_perpetuals", { symbols: [] }));
 });
@@ -61,13 +81,78 @@ test("only listed symbols reach depth, mismatches and invalid quantities fail wi
     const value = await read_public_research({ tool_name, args: { symbol: btc.symbol } }, signal,
       async url => url.includes("tickers") ? build_feed_for_tests(btc) : JSON.stringify({ ...envelope, result }));
     if (result === book) {
-      assert.ok("bids" in value && value.matching_engine_at_ms === null);
+      assert.ok(value.research_tool === tool_name && "bids" in value && value.matching_engine_at_ms === null);
       assert.deepEqual(value.bids, book.b);
     } else assert.ok("error" in value && value.error === "invalid_response");
   }
   const failure = await read_public_research(request, signal, async () => { throw new Error("private diagnostic"); });
   assert.ok("error" in failure && failure.error === "source_unavailable" && !JSON.stringify(failure).includes("private"));
   await assert.rejects(read_public_research(request, AbortSignal.abort()), { name: "AbortError" });
+});
+
+test("Binance spot retains exact levels and spread with an unknown source time on either side of a cutoff", async t => {
+  const symbol = "ETHBTC";
+  const retrieved_at_ms = Date.UTC(2026, 1, 6, 9);
+  t.mock.method(Date, "now", () => retrieved_at_ms);
+  for (const known_at_ms of [retrieved_at_ms - 1, retrieved_at_ms, undefined]) {
+    const urls: string[] = [];
+    const result = await read_public_research({ tool_name: spot_tool, args: { symbol, known_at_ms } }, signal, async url => {
+      urls.push(url);
+      return JSON.stringify(url === spot_tickers_url ? [{ symbol }] : { ...spot_book, time: retrieved_at_ms - 1000 });
+    });
+    assert.deepEqual(urls, [spot_tickers_url, `${spot_depth_url}?symbol=ETHBTC&limit=5`]);
+    assert.deepEqual(result, { research_tool: spot_tool, source: "binance_spot", symbol, url: urls[1], retrieved_at_ms,
+      known_at_ms: known_at_ms ?? null, observed_after_cutoff: known_at_ms === retrieved_at_ms - 1, source_after_cutoff: null,
+      generated_at_ms: null, last_update_id: spot_book.lastUpdateId, bids: spot_book.bids, asks: spot_book.asks,
+      spread_quote: "0.000000000000000000001", untrusted: true });
+  }
+});
+
+test("Binance spot encodes a listed Unicode pair and preserves an empty side as a gap", async () => {
+  const symbol = "币安人生USDT";
+  const urls: string[] = [];
+  const result = await read_public_research({ tool_name: spot_tool, args: { symbol } }, signal, async url => {
+    urls.push(url);
+    return JSON.stringify(url === spot_tickers_url ? [{ symbol }] : { ...spot_book, asks: [] });
+  });
+  assert.deepEqual(urls, [spot_tickers_url, `${spot_depth_url}?symbol=${encodeURIComponent(symbol)}&limit=5`]);
+  assert.ok(result.research_tool === spot_tool && "bids" in result);
+  assert.deepEqual(result.bids, spot_book.bids);
+  assert.deepEqual(result.asks, []);
+  assert.equal(result.spread_quote, null);
+});
+
+test("Binance spot failures are typed and no unknown symbol or fallback venue reaches the network", async t => {
+  const symbol = "BTCUSDT";
+  const request = { tool_name: spot_tool, args: { symbol } } as const;
+  const listing = JSON.stringify([{ symbol }]);
+  async function read_depth_for_tests(body: object) {
+    return read_public_research(request, signal, async url => url === spot_tickers_url ? listing : JSON.stringify(body));
+  }
+  const urls: string[] = [];
+  const gap = await read_public_research({ ...request, args: { symbol: "UNLISTEDTESTUSDT" } }, signal, async url => {
+    urls.push(url);
+    return listing;
+  });
+  assert.deepEqual(urls, [spot_tickers_url]);
+  assert.ok("error" in gap && gap.error === "symbol_unavailable" && gap.url === spot_tickers_url);
+  for (const payload of [{ ...spot_book, lastUpdateId: null }, { ...spot_book, bids: [...spot_book.bids].reverse() },
+    { ...spot_book, asks: [...spot_book.asks].reverse() }, { ...spot_book, asks: [["0.99", "1"]] },
+    { ...spot_book, asks: [["2", "0"]] }, { ...spot_book, asks: [[1.01, "1"]] }]) {
+    const invalid = await read_depth_for_tests(payload);
+    assert.ok("error" in invalid && invalid.error === "invalid_response" && invalid.url.startsWith(spot_depth_url));
+  }
+  const failure = await read_public_research(request, signal, async url => {
+    if (url === spot_tickers_url) return listing;
+    assert.equal(url, `${spot_depth_url}?symbol=BTCUSDT&limit=5`);
+    throw new Error("private diagnostic");
+  });
+  assert.ok(failure.research_tool === spot_tool && "error" in failure && failure.error === "source_unavailable" && failure.url.startsWith(spot_depth_url));
+  assert.doesNotMatch(JSON.stringify(failure), /private diagnostic/);
+  await assert.rejects(read_public_research(request, AbortSignal.abort()), { name: "AbortError" });
+  t.mock.method(AbortSignal, "timeout", () => AbortSignal.abort(new DOMException("Timed out", "TimeoutError")));
+  const timeout = await read_public_research(request, signal, async () => assert.fail("expired before source read"));
+  assert.ok("error" in timeout && timeout.error === "timeout");
 });
 
 test("Bitcoin header seconds do not imply the snapshot was available at cutoff", async () => {

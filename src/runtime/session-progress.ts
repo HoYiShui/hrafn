@@ -16,7 +16,8 @@ import { session_preview_binding } from "./session-preview.js";
 
 const visible_tools = {
   compare_perpetuals: "比较公开永续合约行情",
-  get_order_book: "查询公开盘口深度",
+  get_order_book: "查询 Bybit 永续盘口深度",
+  get_spot_order_book: "查询 Binance 现货盘口深度",
   get_bitcoin_blocks: "查询比特币区块统计",
   ...web_source_labels,
   load_skill: "加载交易研究方法",

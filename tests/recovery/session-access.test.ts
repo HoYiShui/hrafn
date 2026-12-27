@@ -1184,6 +1184,15 @@ test("Session access rechecks the whole saved request before recovering a pendin
 });
 
 const history_tool = (name: string, input: object = {}, id = name) => ({ type: "tool_use", id, name, input });
+
+test("Core refuses a spot depth call outside the bound research catalog", t => {
+  const app = setup_for_tests(t, undefined, true, "http");
+  const input_ref = app.send("api-operator", "/attribute {}", "http");
+  const claim = app.claim();
+  const batch = app.reply(claim, [history_tool("get_spot_order_book", { symbol: "BTCUSDT" })]);
+  assert.throws(() => app.register(claim, batch, 0), /Research tool unavailable for this input/);
+  assert.deepEqual(app.db.prepare("SELECT tool_name FROM tool_calls WHERE input_id=?").all(input_ref), []);
+});
 const history_text = (text: string) => ({ type: "text", text });
 type HistoryFixture = ReturnType<typeof setup_for_tests>;
 

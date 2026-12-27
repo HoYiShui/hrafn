@@ -15,7 +15,8 @@ const search_tool: ModelTool = {
 
 const when_to_use = {
   compare_perpetuals: "Compare public perpetuals in one response. Check intervals before comparing rates. Nulls and missing symbols are gaps. Later retrieval is hindsight.",
-  get_order_book: "Inspect visible depth at generation time. A later snapshot cannot reconstruct an earlier book.",
+  get_order_book: "Inspect Bybit USDT perpetual depth at generation time. A later snapshot cannot reconstruct an earlier book.",
+  get_spot_order_book: "Inspect Binance spot bids (descending) and asks (ascending). Cite the pair, source and retrieval time. Snapshot time is unknown. For a comparison, read Bybit perpetuals separately and preserve the two sources and times. A current book cannot verify a historical level or a fill.",
   get_bitcoin_blocks: "Check recent Bitcoin activity. Block header time does not establish availability at a decision cutoff.",
   web_search: "Find recent public announcements or incidents by source and English keywords. Use boc for Bank of Canada policy rate releases and ecb for ECB press releases and monetary policy statements with Q&A. Use kraken or coinbase for the corresponding venue's status feed. Pass the decision cutoff and check whether a match came from current incident updates.",
   web_fetch: "Verify the exact source URL from a search hit and retain the same cutoff. Check freshness.availability, body coverage and whether another page is available.",

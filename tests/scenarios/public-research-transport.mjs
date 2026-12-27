@@ -23,6 +23,16 @@ const coinbase_record = { id: "example12345", name: "Funding delays", started_at
   incident_updates: [{ created_at: "2025-01-01T19:15:00Z", updated_at: "2025-01-01T19:15:00Z", body: "Funding update in list" }] };
 const coinbase_failed_id = "example12346";
 const coinbase_failed_url = `${coinbase_api}/${coinbase_failed_id}.json`;
+const binance = process.env.HRAFN_TEST_RESEARCH_SOURCE === "binance_spot";
+const binance_api = "https://data-api.binance.vision/api/v3";
+const binance_depth = `${binance_api}/depth`;
+const binance_failed_url = `${binance_depth}?symbol=ETHBTC&limit=5`;
+const binance_responses = new Map([
+  [`${binance_api}/ticker/price`, [{ symbol: "BTCUSDT" }, { symbol: "ETHBTC" }]],
+  [`${binance_depth}?symbol=BTCUSDT&limit=5`, { lastUpdateId: 41,
+    bids: [["61000.01000000", "1.00000000"]], asks: [["61000.02000000", "2.00000000"]] }],
+  [binance_failed_url, { message: "Controlled unavailable spot depth" }],
+]);
 const coinbase_responses = new Map([
   [`${coinbase_api}.json`, { incidents: [coinbase_record, { ...coinbase_record, id: coinbase_failed_id }] }],
   [`${coinbase_api}/${coinbase_record.id}.json`, { incident: { ...coinbase_record,
@@ -36,7 +46,8 @@ https.get = (url, options, callback) => {
   queueMicrotask(async () => {
     const target = String(url);
     const is_feed = target === feed;
-    const body = coinbase ? JSON.stringify(coinbase_responses.get(target)) ?? null
+    const body = binance ? JSON.stringify(binance_responses.get(target)) ?? null
+      : coinbase ? JSON.stringify(coinbase_responses.get(target)) ?? null
       : is_feed ? `<rss><channel>${[release, malformed].map(link => `<item><title>${title}</title><link>${link}</link><pubDate>${pub_date}</pubDate></item>`).join("")}</channel></rss>`
       : target === release ? article
       : target === malformed ? "<html><body>Missing article</body></html>" : null;
@@ -51,8 +62,8 @@ https.get = (url, options, callback) => {
     }
     console.log(JSON.stringify({ kind: "research_fixture_read", url: target }));
     const response = Readable.from([Buffer.from(body)]);
-    response.statusCode = coinbase && target === coinbase_failed_url ? 503 : 200;
-    response.headers = { "content-type": coinbase ? "application/json" : is_feed ? "application/rss+xml" : "text/html" };
+    response.statusCode = (coinbase && target === coinbase_failed_url) || (binance && target === binance_failed_url) ? 503 : 200;
+    response.headers = { "content-type": coinbase || binance ? "application/json" : is_feed ? "application/rss+xml" : "text/html" };
     callback(response);
   });
   return request;
