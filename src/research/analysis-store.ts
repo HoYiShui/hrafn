@@ -14,6 +14,7 @@ const run = target.extend({ run_ref: z.uuid() });
 const question = z.string().max(4096).refine(s => !!s.trim() && s.isWellFormed() && !s.includes("\0"));
 export const personal_source = z.strictObject({ personal_ref: z.uuid(), source_ref: z.union([z.uuid(), z.literal("today")]) });
 export const analysis_change = z.strictObject({ revision: target.shape.revision, run_ref: z.uuid(),
+  expected_run_ref: z.uuid().nullable().optional(),
   personal: personal_source.extend({ expected_run_ref: z.uuid().nullable() }).optional(),
   action: z.enum(["start", "cancel"]), question: question.optional() }).refine(c => c.action !== "start" || !!c.question);
 const row = z.object({ ...run.shape, question, status: z.enum(["queued", "generating", "running", "completed", "failed", "cancelled"]),
@@ -38,7 +39,12 @@ function get_public_analysis(db: DatabaseSync, current: Analysis | null) {
     if (!reply || reply === "pending") return null;
   }
   const { run_ref, revision, question, status, code, result_json, error } = current;
-  return { run_ref, revision, question, status, code, result: result_json ? JSON.parse(result_json) : null, error };
+  // Page by immutable run identity. Never load an unbounded set of reports into one response.
+  const previous = db.prepare(`SELECT run_ref FROM study_analyses WHERE task_ref=? AND revision=?
+    AND rowid < (SELECT rowid FROM study_analyses WHERE run_ref=?) ORDER BY rowid DESC LIMIT 1`)
+    .get(current.task_ref, revision, run_ref);
+  return { run_ref, revision, previous_run_ref: previous?.run_ref ?? null, question, status, code,
+    result: result_json ? JSON.parse(result_json) : null, error };
 }
 
 function get_study(db: DatabaseSync, { session_ref, task_ref, revision }: Target, include_artifact = false) {
@@ -89,10 +95,14 @@ function can_delegate_study(db: DatabaseSync, key: Target, source: z.infer<typeo
 }
 
 export const analysis_operations = {
-  read_study_analysis: define_operation("read", target.extend({ personal: personal_source.optional() }), (db, key) => {
+  read_study_analysis: define_operation("read", target.extend({ personal: personal_source.optional(), run_ref: z.uuid().optional() }), (db, key) => {
     const source = get_study(db, key);
     if (!source || (key.personal && !can_delegate_study(db, key, key.personal))) return;
-    return { ...(key.personal && { study: source.study }), analysis: get_public_analysis(db, get_latest(db, key)) };
+    const selected = key.run_ref ? db.prepare(`${select} WHERE a.task_ref=? AND a.revision=? AND a.run_ref=?`)
+      .get(key.task_ref, key.revision, key.run_ref) : get_latest(db, key);
+    const analysis = selected ? get_public_analysis(db, row.parse(selected)) : null;
+    if (key.run_ref && !analysis) return;
+    return { ...(key.personal && { study: source.study }), analysis };
   }),
   change_study_analysis: define_operation("write", z.strictObject({ session_ref: z.uuid(), task_ref: z.uuid(),
     change: analysis_change, enabled: z.boolean() }), (db, { session_ref, task_ref, change, enabled }) => {
@@ -111,7 +121,8 @@ export const analysis_operations = {
       const previous = row.parse(db.prepare(`${select} WHERE a.run_ref=?`).get(run_ref));
       return { analysis: get_public_analysis(db, previous), cancelled: undefined };
     }
-    if (!prior && change.personal && (current?.run_ref ?? null) !== change.personal.expected_run_ref) return "conflict" as const;
+    if (!prior && [change.expected_run_ref, change.personal?.expected_run_ref].some(expected =>
+      expected !== undefined && expected !== (current?.run_ref ?? null))) return "conflict" as const;
     let cancelled;
     if (action === "cancel") {
       if (!prior) return "conflict" as const;

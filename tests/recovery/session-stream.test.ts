@@ -832,7 +832,16 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   const status = () => db.prepare("SELECT status FROM study_analyses ORDER BY rowid DESC LIMIT 1").get()?.status;
   await wait_for_for_tests(() => status() === "failed");
   assert.partialDeepStrictEqual(await (await read()).json(), { analysis: { code: null, result: null } });
-  const final = { ...start, run_ref: randomUUID(), question: "改成只计总数" };
+  const history = (id: string, revision = 2) => app.api(`${path}?revision=${revision}&run_ref=${id}`);
+  assert.equal((await history("bad")).status, 400);
+  assert.equal((await history(start.run_ref, 1)).status, 404);
+  assert.equal((await history(randomUUID())).status, 404);
+  assert.partialDeepStrictEqual(await (await history(start.run_ref)).json(), { analysis: {
+    question: start.question, status: "cancelled", previous_run_ref: null } });
+  const failed = await (await history(retry.run_ref)).json();
+  assert.partialDeepStrictEqual(failed, { analysis: { status: "failed", question: retry.question,
+    previous_run_ref: start.run_ref, error: "未能提取分析代码。请调整问题，要求只返回一个完整的 Python 代码块。" } });
+  const final = { ...start, run_ref: randomUUID(), question: "改成只计总数", expected_run_ref: retry.run_ref };
   assert.equal((await post(final)).status, 200);
   const response = await next(5);
   assert.partialDeepStrictEqual(await (await post(start)).json(), { analysis: { run_ref: start.run_ref, status: "cancelled" } });
@@ -887,13 +896,44 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   const replacement = { ...start, run_ref: randomUUID() };
   assert.partialDeepStrictEqual(await (await post(replacement)).json(), { analysis: { code: null, result: null, status: "queued" } });
   const replaced = await next(live ? 7 : 6);
-  const updated = { ...replacement, run_ref: randomUUID(), question: "只统计完整样本" };
+  const updated = { ...replacement, run_ref: randomUUID(), expected_run_ref: replacement.run_ref,
+    question: "只统计完整样本，每三根 K 线为一组，不重叠" };
   assert.equal((await post(updated)).status, 200);
   await wait_for_for_tests(() => replaced.destroyed);
   assert.partialDeepStrictEqual(await (await post(replacement)).json(), { analysis: { status: "cancelled" } });
   assert.deepEqual(await (await post(final)).json(), result);
-  const revoked = await next(live ? 8 : 7);
-  assert.partialDeepStrictEqual(await (await read()).json(), { analysis: { run_ref: updated.run_ref, result: null } });
+  for (const expected_run_ref of [null, final.run_ref, replacement.run_ref]) {
+    assert.equal((await post({ ...updated, run_ref: randomUUID(), expected_run_ref })).status, 409);
+  }
+  assert.deepEqual(await (await history(final.run_ref)).json(), result);
+  assert.deepEqual(await (await history(retry.run_ref)).json(), failed);
+  const previous = `${path}?revision=2&run_ref=${final.run_ref}&personal_ref=${personal_ref}&source_ref=`;
+  assert.partialDeepStrictEqual(await (await app.api(previous + source_ref)).json(), result);
+  assert.equal((await app.api(previous + randomUUID())).status, 404);
+  const revoke_ref = live ? randomUUID() : updated.run_ref;
+  if (live) {
+    const revised = 'import sys,json\nprint(json.dumps({"complete_samples":len(json.load(sys.stdin)["series"][0]["bars"])//3}))\n';
+    answer(await next(8), "```python\n" + revised + "```");
+    await wait_for_for_tests(() => status() === "completed", 15000);
+    const latest = await (await read()).json();
+    assert.partialDeepStrictEqual(latest, { analysis: { run_ref: updated.run_ref,
+      previous_run_ref: replacement.run_ref, question: updated.question, code: revised,
+      result: { result: { complete_samples: 7 }, source: { task_ref, revision: 2 } } } });
+    const digest = z.hash("sha256");
+    const provenance = z.object({ analysis: z.object({ result: z.object({ source: z.object({ evidence_sha256: digest }),
+      input_sha256: digest, script_sha256: digest, sha256: digest }) }) });
+    const original = provenance.parse(result).analysis.result;
+    const current = provenance.parse(latest).analysis.result;
+    assert.deepEqual(current.source, original.source);
+    assert.equal(current.input_sha256, original.input_sha256);
+    assert.notEqual(current.script_sha256, original.script_sha256);
+    assert.notEqual(current.sha256, original.sha256);
+    t.diagnostic("Verified 21 bars and 7 non-overlapping triples with identical evidence and distinct scripts and reports");
+    assert.deepEqual(await (await history(final.run_ref)).json(), result);
+    assert.equal((await post({ ...updated, run_ref: revoke_ref, expected_run_ref: updated.run_ref })).status, 200);
+  }
+  const revoked = await next(live ? 9 : 7);
+  assert.partialDeepStrictEqual(await (await read()).json(), { analysis: { run_ref: revoke_ref, result: null } });
   db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), session_ref);
   answer(revoked, "```python\n" + code + "```");
   assert.equal((await read()).status, 404);
@@ -901,7 +941,9 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   assert.equal((await delegated()).status, 404);
   assert.equal((await post({ ...start, personal, run_ref: randomUUID() })).status, 404);
   await wait_for_for_tests(() => status() === "cancelled");
-  assert.equal(db.prepare("SELECT code FROM study_analyses WHERE run_ref=?").get(updated.run_ref)?.code, null);
+  assert.equal((await history(final.run_ref)).status, 404);
+  assert.equal((await app.api(previous + source_ref)).status, 404);
+  assert.equal(db.prepare("SELECT code FROM study_analyses WHERE run_ref=?").get(revoke_ref)?.code, null);
 });
 
 test("Personal HTTP studies follow progress and stop disclosing results after Session archival", { timeout: 35000 }, async t => {

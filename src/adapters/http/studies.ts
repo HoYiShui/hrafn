@@ -25,8 +25,9 @@ export async function route_studies(db: Database, request: ApiRequest, runner: S
     if (method === "GET") {
       const revision = integer.safeParse(search_params.get("revision")).data;
       const personal = personal_source.safeParse({ personal_ref: search_params.get("personal_ref"), source_ref: search_params.get("source_ref") }).data;
-      if (!revision || search_params.size !== (personal ? 3 : 1)) reject_http(400, "INVALID_QUERY");
-      const body = await db.execute("read_study_analysis", { session_ref, task_ref, revision, personal }, signal);
+      const run_ref = z.uuid().safeParse(search_params.get("run_ref")).data;
+      if (!revision || search_params.size !== (personal ? 3 : 1) + Number(!!run_ref)) reject_http(400, "INVALID_QUERY");
+      const body = await db.execute("read_study_analysis", { session_ref, task_ref, revision, personal, run_ref }, signal);
       if (!body) reject_http(404, "NOT_FOUND");
       return { status: 200, body };
     }

@@ -101,25 +101,32 @@ export class AnalysisRunner {
         }, signal), signal);
         return;
       }
-      error = "原会话未返回匹配的最终 Python 代码块。";
+      error = "无法核对原会话的最终回复。请检查会话状态后重跑。";
       let reply = await read();
       while (reply === "pending" && started_at && Date.now() - started_at < 300_000) {
         await setTimeout(750, undefined, { signal });
         reply = await read();
       }
-      if (!reply || reply === "pending") throw new Error();
+      if (reply === "pending") {
+        error = "等待原会话生成代码超过 5 分钟。请稍后重跑。";
+        throw new Error();
+      }
+      if (!reply) throw new Error();
       const { text } = reply;
+      error = "未能提取分析代码。请调整问题，要求只返回一个完整的 Python 代码块。";
       const { code } = z.strictObject({ code: z.string().min(1) })
         .parse(await invoke_python({ action: "parse", reply, event_ref }, signal));
+      error = "分析代码或来源与原会话记录不符，已停止执行。";
       if (status === "generating") {
         if (!await advance({ status: "running", code, text })) throw new Error();
       } else if (current.code !== code) throw new Error();
-      error = "研究证据、Linux 隔离执行或 JSON 报告校验失败。";
       const check = await read();
       if (!check || check === "pending" || check.text !== text || !evidence_sha256) throw new Error();
+      error = "未取得隔离执行报告。请检查研究证据和 Linux 环境，确认代码在 10 秒内只输出一个 JSON 对象。";
       const worker_sha256 = sha256(readFileSync(worker));
       const envelope = z.strictObject({ body: z.string(), sha256: z.hash("sha256") })
         .parse(await invoke_python({ action: "execute", ...key, backend, code, response, evidence_sha256 }, signal));
+      error = "报告格式、数值或来源校验失败。请核对研究版本和代码后重跑。";
       if (sha256(envelope.body) !== envelope.sha256) throw new Error();
       const report = JSON.parse(envelope.body, (_key, value) => {
         if (typeof value === "number" && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) {
