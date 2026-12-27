@@ -52,6 +52,7 @@ pub(crate) struct WebItem {
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct WebFreshness {
+    pub event_at_ms: Option<i64>,
     pub publication_claims: Vec<PublicationClaim>,
     pub publication_conflict: bool,
     pub update_conflict: bool,

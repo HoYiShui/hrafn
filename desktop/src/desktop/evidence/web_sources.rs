@@ -265,6 +265,7 @@ fn render_observation(p: &'static Palette, observation: &WebObservation) -> Div 
         "boc" => "加拿大央行 Bank of Canada",
         "fed" => "美联储 Federal Reserve",
         "kraken" => "Kraken",
+        "coinbase" => "Coinbase",
         name => name,
     };
     let cutoff = observation.known_at_ms.map_or_else(
@@ -300,7 +301,8 @@ fn render_web_item(p: &'static Palette, call: Uuid, i: usize, item: &WebItem) ->
                         "fed_release_header"
                         | "ecb_page_publication_date"
                         | "boc_page_publication_date" => "原文",
-                        "kraken_incident_created_at" => "事件记录",
+                        "kraken_incident_created_at" | "coinbase_incident_created_at" => "事件列表",
+                        "coinbase_incident_detail_created_at" => "事件详情",
                         _ => "来源记录",
                     };
                     let date = claim
@@ -319,11 +321,12 @@ fn render_web_item(p: &'static Palette, call: Uuid, i: usize, item: &WebItem) ->
         .or(claims)
         .unwrap_or_else(|| "未知".into());
     let availability = match freshness.map(|facts| facts.availability.as_str()) {
-        Some("observed_by_cutoff") => "截止前或当时已观察",
-        Some("publication_after_cutoff") => "发布晚于截止",
-        Some("no_cutoff") => "未指定截止",
-        _ if item.publication == "no_cutoff" => "未指定截止",
-        _ => "截止时可见性未验证",
+        Some("observed_by_cutoff") => " · 截止前或当时已观察",
+        Some("publication_after_cutoff") if item.publication == "after_cutoff" => "",
+        Some("publication_after_cutoff") => " · 发布晚于截止",
+        Some("no_cutoff") => "",
+        _ if item.publication == "no_cutoff" => "",
+        _ => " · 截止时可见性未验证",
     };
     div()
         .min_w_0()
@@ -339,10 +342,14 @@ fn render_web_item(p: &'static Palette, call: Uuid, i: usize, item: &WebItem) ->
             format!("source-copy-{call}-{i}"),
             &item.url,
         ))
+        .when_some(
+            freshness.and_then(|facts| facts.event_at_ms),
+            |panel, start| panel.child(evidence_meta(p, format!("事件开始 {}", utc(start)))),
+        )
         .child(evidence_meta(
             p,
             format!(
-                "发布 {publication} · {} · {availability}",
+                "发布 {publication} · {}{availability}",
                 cutoff_timing(&item.publication)
             ),
         ))
