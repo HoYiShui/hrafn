@@ -1202,6 +1202,10 @@ for (const scenario of [
   const initial_writes = f.writes.length;
   f.delay_reads_for_tests(scenario.latency);
   const started_at = Date.now();
+  // Keep two seconds of exchange lag at approval. Core startup is outside the measured read round.
+  if (scenario.effect === "reduce" || scenario.effect === "unified") {
+    info.clearinghouseState = { ...z.looseObject({ time: z.number() }).parse(info.clearinghouseState), time: started_at - 2000 };
+  }
   try {
     assert.equal((await f.approve(proposal)).state, "approved");
     await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > initial_writes, 18_000);
@@ -1223,6 +1227,26 @@ for (const scenario of [
   assert.ok(request.expires_at_ms - request.nonce > 1000);
   assert.ok(request.expires_at_ms <= facts.observed_at + 10_000);
   assert.ok(request.nonce - facts.observed_at < 8000, "leave room for signing and the separate cancel read");
+});
+
+test("Testnet bounded preflight postpones a unified approval that loses its signing margin during reads", { timeout: 25_000 }, async t => {
+  const info = unified_info_for_tests();
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false, info });
+  const proposal = await f.place();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  f.delay_reads_for_tests(1900);
+  // Eight reads at concurrency three take at least three rounds. A 3.5 s old account
+  // is initially fresh but cannot leave a full second for signing inside the 10 s window.
+  info.clearinghouseState.time = Date.now() - 3500;
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > 0, 18_000);
+  assert.equal(f.delayed_reads.length, 8);
+  assert.ok(f.peak_reads >= 2 && f.peak_reads <= 3);
+  assert.ok(Date.now() - info.clearinghouseState.time >= 9000);
+  assert.equal(f.did_delay(ref), true);
+  assert.equal(f.nonce(), undefined);
+  assert.deepEqual(f.attempts(), []);
+  assert.deepEqual(f.writes, []);
 });
 
 test("Testnet unified collateral exactly covers the approved notional and persists its basis", { timeout: 15_000 }, async t => {
