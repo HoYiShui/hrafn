@@ -1,7 +1,8 @@
 import { skill, skill_edit } from "../../contracts/research.js";
 import { entry_window } from "../../contracts/entry-review.js";
-import { memory_edit, memory_query } from "../../contracts/personal-memory.js";
+import { memory_edit, memory_query, personal_recall_path, personal_source_path, recall_query } from "../../contracts/personal-memory.js";
 import { resolve_personal_binding } from "../../context/personal.js";
+import { rank_recall_candidates } from "../../context/personal-ranking.js";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
@@ -75,7 +76,7 @@ async function get_session_history_page(sessions: SessionRuntime, request: ApiRe
 
 export async function route_api_request(
   db: Database, request: ApiRequest, poll: TelegramPollStatus, sessions: SessionRuntime, cursor_key: string, telegram?: TelegramAccess,
-  previews?: SessionPreviews, generations?: SessionGenerations, binding?: [string, string, string],
+  previews?: SessionPreviews, generations?: SessionGenerations, binding?: [string, string, string], embedding_socket?: string,
 ): Promise<ApiResponse> {
   const { method, pathname, has_query, search_params, signal } = request;
   const personal = resolve_personal_binding(binding, telegram);
@@ -128,7 +129,17 @@ export async function route_api_request(
     }
     return { status: 200, body: await db.execute("review_entries", query.data, signal) };
   }
-  if (pathname === "/v1/personal/memory/source" && method === "GET") {
+  if (pathname === personal_recall_path && method === "GET") {
+    const params = Object.fromEntries(search_params);
+    const query = recall_query.safeParse({ ...params, limit: params.limit === undefined ? undefined : Number(params.limit) });
+    if (!query.success || search_params.size !== Object.keys(params).length) reject_http(400, "INVALID_QUERY");
+    const args = { ...query.data, personal };
+    // Leave room within the HTTP deadline for the final authorized read and literal fallback.
+    const batch = embedding_socket && await db.execute("list_recall_candidates", args, signal);
+    const ranking = batch && embedding_socket ? await rank_recall_candidates(batch, embedding_socket, signal, 2200) : undefined;
+    return { status: 200, body: await db.execute("search_personal_recall", { ...args, ranked_candidates: ranking?.candidates }, signal) };
+  }
+  if (pathname === personal_source_path && method === "GET") {
     const ref = z.uuid().safeParse(search_params.get("event_ref"));
     if (!ref.success || search_params.size !== 1) reject_http(400, "INVALID_QUERY");
     const body = await db.execute("get_personal_source", { event_ref: ref.data, personal }, signal);

@@ -8,7 +8,7 @@ import { z } from "zod";
 import { api_principal } from "../../src/adapters/http/protocol.js";
 import { get_saved_personal_memory, personal_context_current } from "../../src/context/personal.js";
 import { list_personal_candidates } from "../../src/context/personal-memory.js";
-import { personal_memory } from "../../src/contracts/personal-memory.js";
+import { personal_memory, personal_recall, personal_recall_path } from "../../src/contracts/personal-memory.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests } from "./telegram-fixture.js";
 
@@ -57,6 +57,11 @@ test("Private trader memory follows the current revision, supporting and contrar
   async function search_for_tests(q = "") {
     return page.parse(await (await app.api(path + q)).json());
   }
+  async function recall_for_tests(q: string, limit = 20) {
+    const response = await app.api(`${personal_recall_path}?${new URLSearchParams({ q, limit: String(limit) })}`);
+    assert.equal(response.status, 200, await response.clone().text());
+    return personal_recall.extend({ schema_version: z.literal(1) }).parse(await response.json());
+  }
   const insert = db.prepare(`INSERT INTO inbox_events(id,scope_id,source,source_event_id,kind,seq,payload_json,principal_json,
     schema_version,received_at,semantic_status,processing_json,processed_at)
     VALUES (?,?, 'http',?,'user_message',?,?,?,1,1000,'processed','{"kind":"session"}',1000)`);
@@ -69,6 +74,10 @@ test("Private trader memory follows the current revision, supporting and contrar
     insert.run(randomUUID(), scope, randomUUID(), seq + 2, '{"text":"BTC foreign"}', '{"kind":"user","id":"foreign"}');
   }
   assert.equal((await app.api(path, { authorized: false })).status, 401);
+  assert.equal((await app.api(`${personal_recall_path}?q=BTC`, { authorized: false })).status, 401);
+  for (const suffix of ["", "?q=", "?q=BTC&q=other", "?q=BTC&user_id=42", "?q=BTC&limit=51"]) {
+    assert.equal((await app.api(personal_recall_path + suffix)).status, 400);
+  }
   assert.equal((await app.api(`${path}?q=BTC&q=other`)).status, 400);
   assert.equal((await app.api(`${path}?user_id=42`)).status, 400);
   const { records } = await search_for_tests("?q=btc");
@@ -81,6 +90,19 @@ test("Private trader memory follows the current revision, supporting and contrar
     counterexample_refs: [contrary.event_ref] };
   await edit_for_tests({ ...create, counterexample_refs: [randomUUID()] }, 404);
   const first = receipt.parse(await edit_for_tests(create));
+  const lexical = await recall_for_tests("btc");
+  assert.deepEqual(new Set(lexical.records.filter(item => item.matches.includes("literal")).map(item => item.event_ref)),
+    new Set([source.event_ref, contrary.event_ref]));
+  assert.doesNotMatch(JSON.stringify(lexical), /BTC foreign/);
+  const inference = lexical.memories.find(item => item.record_ref === first.record_ref)!;
+  assert.ok(inference.matches.includes("source") && inference.matches.includes("counterexample"));
+  assert.equal(inference.sources[0]?.event_ref, source.event_ref);
+  assert.equal(inference.counterexamples[0]?.event_ref, contrary.event_ref);
+  for (const item of [...inference.sources, ...inference.counterexamples]) {
+    assert.deepEqual(await (await app.api(item.source_path)).json(), { schema_version: 1,
+      ...records.find(record => record.event_ref === item.event_ref) });
+  }
+  assert.ok((await recall_for_tests("btc", 1)).more);
   const before = await ask_for_tests("BTC 成交了吗？");
   assert.match(before.request, /always-breakout/);
   assert.match(before.request, /BTC failed breakout/);
@@ -90,6 +112,10 @@ test("Private trader memory follows the current revision, supporting and contrar
   const next = receipt.parse(await edit_for_tests(replace));
   assert.equal(next.revision, 2);
   await edit_for_tests(replace, 409);
+  const revision = await recall_for_tests("BTC failed");
+  assert.ok(revision.memories.some(item => item.record_ref === next.record_ref && item.revision === 2
+    && item.matches.includes("counterexample") && item.text === "wait-for-close"));
+  assert.doesNotMatch(JSON.stringify(revision), /always-breakout/);
   assert.ok(!personal_context_current(db, before.event_ref, before.request));
   const item = (await search_for_tests("?q=wait-for-close")).memories[0]!;
   assert.deepEqual(item.sources, [source]);
@@ -99,6 +125,9 @@ test("Private trader memory follows the current revision, supporting and contrar
   assert.doesNotMatch(corrected.request, /always-breakout|private-answer-1/);
   await edit_for_tests({ action: "delete", record_ref: next.record_ref, expected_revision: 2 });
   assert.deepEqual((await search_for_tests()).memories, []);
+  const deleted = await recall_for_tests("BTC failed");
+  assert.deepEqual(deleted.memories, []);
+  assert.ok(deleted.records.some(item => item.event_ref === contrary.event_ref));
   assert.doesNotMatch((await ask_for_tests("BTC 复查")).request, /wait-for-close|always-breakout|private-answer-2/);
   tg.updates.push(telegram_message_for_tests(301, "forum-only-signal"));
   await wait_for_for_tests(() => tg.calls.some(call => call.method === "sendMessage"), 8000);
@@ -111,6 +140,9 @@ test("Private trader memory follows the current revision, supporting and contrar
   assert.equal((await app.api(`${forum_url}&event_ref=${forum.event_ref}`)).status, 400);
   const linked = { action: "create", kind: "preference", text: "paired-preference", source_refs: [forum.event_ref] };
   await edit_for_tests(linked);
+  const forum_hit = await recall_for_tests("forum-only-signal");
+  assert.equal(forum_hit.records.find(item => item.event_ref === forum.event_ref)?.source_path, forum_url);
+  assert.ok(forum_hit.memories.some(item => item.text === "paired-preference" && item.matches.includes("source")));
   tg.updates.push(telegram_message_for_tests(302, "偏好"));
   await wait_for_for_tests(() => tg.calls.filter(call => call.method === "sendMessage").length === 2, 8000);
   assert.doesNotMatch(requests.at(-1)!, /personal_memory|paired-preference|private-answer-3/);
@@ -121,6 +153,7 @@ test("Private trader memory follows the current revision, supporting and contrar
   await bound.finished;
   await app.start(env);
   assert.equal((await app.api(forum_url)).status, 404);
+  assert.doesNotMatch(JSON.stringify(await recall_for_tests("forum-only-signal")), /forum-only-signal|paired-preference/);
   const candidates = list_personal_candidates(db, paired.event_ref)!;
   assert.ok(candidates.candidates.some(item => item.ref === source.event_ref));
   assert.doesNotMatch(JSON.stringify(candidates), /BTC foreign|forum-only-signal|paired-preference|always-breakout|wait-for-close/);
@@ -158,6 +191,19 @@ test("Private trader memory follows the current revision, supporting and contrar
   }
   const query = "我常提前入场吗？";
   assert.ok(originals.every(text => ![...query].some(char => text.includes(char))));
+  const recall = await recall_for_tests(query);
+  assert.equal(recall.retrieval, socket ? "literal_and_sentence_embedding" : "literal");
+  assert.deepEqual(recall.records.filter(item => refs.includes(item.event_ref)).map(item => item.event_ref).sort(),
+    socket ? [...refs].sort() : []);
+  if (socket) {
+    for (const [i, ref] of refs.entries()) {
+      const hit = recall.records.find(item => item.event_ref === ref)!;
+      assert.deepEqual(hit.matches, ["semantic"]);
+      assert.equal(hit.session_ref, [source.session_ref, contrary.session_ref][i]);
+      assert.deepEqual(await (await app.api(hit.source_path)).json(), { schema_version: 1, event_ref: ref,
+        session_ref: hit.session_ref, origin: "http", text: originals[i], received_at_ms: hit.received_at_ms, partial: false });
+    }
+  }
   const result = await ask_for_tests(query);
   const snapshot = get_saved_personal_memory(result.request)!;
   assert.equal(snapshot.retrieval, socket ? "literal_and_sentence_embedding" : "literal");
@@ -173,13 +219,17 @@ test("Private trader memory follows the current revision, supporting and contrar
     assert.ok(personal_context_current(db, result.event_ref, result.request));
     assert.ok(!personal_context_current(db, result.event_ref, result.request.replace(originals[0]!, "fabricated")));
   }
-  const long_text = "原始交易记录".repeat(100) + "未截断的尾注";
+  const long_text = "原始交易记录".repeat(100) + "未截断的尾注 [Ä.X]";
   const scope = db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(source.session_ref)!.id!;
   const seq = Number(db.prepare("SELECT max(seq) n FROM inbox_events WHERE scope_id=?").get(scope)?.n);
   const long_ref = randomUUID();
   insert.run(long_ref, scope, randomUUID(), seq + 1, JSON.stringify({ text: long_text }), JSON.stringify(api_principal));
   assert.equal((await search_for_tests("?q=原始交易记录")).records[0]?.partial, true);
-  const full = await app.api(`${path}/source?event_ref=${long_ref}`);
+  const tail_hit = (await recall_for_tests("未截断的尾注 [ä.x]")).records.find(item => item.event_ref === long_ref)!;
+  assert.ok(tail_hit.matches.includes("literal"));
+  assert.equal(tail_hit.partial, true);
+  assert.ok(tail_hit.text.endsWith("未截断的尾注 [Ä.X]"));
+  const full = await app.api(tail_hit.source_path);
   assert.deepEqual(z.object({ text: z.string(), partial: z.boolean() }).parse(await full.json()), { text: long_text, partial: false });
   const timed = receipt.parse(await edit_for_tests({ ...create, text: "temporary-attribution", expires_at_ms: Date.now() + 30000 }));
   const timed_input = await ask_for_tests("temporary-attribution");

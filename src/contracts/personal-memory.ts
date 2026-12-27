@@ -13,6 +13,9 @@ export const memory_edit = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("delete"), ...target }),
 ]);
 export const memory_query = z.strictObject({ q: text.optional(), limit: z.int().min(1).max(50).default(20) });
+export const recall_query = memory_query.extend({ q: text });
+export const personal_recall_path = "/v1/personal/recall";
+export const personal_source_path = "/v1/personal/memory/source";
 export const memory_record = z.strictObject({ event_ref: z.uuid(), session_ref: z.uuid().nullable(),
   origin: z.enum(["http", "telegram"]), text: z.string(), received_at_ms: z.int(), partial: z.boolean() });
 export const personal_memory = z.strictObject({
@@ -22,3 +25,16 @@ export const personal_memory = z.strictObject({
   records: z.array(memory_record), more: z.boolean(), entry_review: entry_review.optional(),
 });
 export type PersonalMemory = z.infer<typeof personal_memory>;
+
+const recall_source = memory_record.extend({ source_path: z.string() });
+export const personal_recall = z.strictObject({
+  retrieval: personal_memory.shape.retrieval.unwrap(),
+  records: z.array(recall_source.extend({ matches: z.array(z.enum(["literal", "semantic"])) })),
+  memories: z.array(personal_memory.shape.memories.element.extend({
+    matches: z.array(z.enum(["literal", "semantic", "source", "counterexample"])),
+    sources: z.array(recall_source),
+    counterexamples: z.array(recall_source),
+  })),
+  more: z.boolean(),
+});
+export type PersonalRecall = z.infer<typeof personal_recall>;

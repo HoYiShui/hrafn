@@ -1,15 +1,24 @@
-import type { PersonalCandidates, PersonalRanking } from "./personal-ranking.js";
+import type { PersonalCandidates, PersonalRanking, RecallCandidates } from "./personal-ranking.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { restore_user_message } from "../adapters/http/protocol.js";
 import { personal_binding, type PersonalBinding } from "../contracts/personal.js";
-import { memory_edit, memory_query, memory_record, type PersonalMemory } from "../contracts/personal-memory.js";
+import { memory_edit, memory_query, memory_record, personal_source_path, recall_query,
+  type PersonalMemory, type PersonalRecall } from "../contracts/personal-memory.js";
 import { define_operation } from "../store/db-operation.js";
 import { get_entry_review, get_entry_window } from "./entry-review.js";
 import { get_dialogue_access } from "./dialogue-access.js";
 import { get_personal_access, get_saved_personal_memory, is_personal_input } from "./personal.js";
+
+type MemoryRecord = PersonalMemory["records"][number];
+
+function build_excerpt(source: MemoryRecord, index: number): MemoryRecord {
+  const start = Math.max(0, index - 80);
+  const text = source.text.slice(start, start + 480).toWellFormed();
+  return { ...source, text, partial: text !== source.text };
+}
 
 // Search only the author's own words. A Session grant alone never grants its other participants' inputs.
 function create_record_reader(db: DatabaseSync, binding?: PersonalBinding) {
@@ -22,19 +31,21 @@ function create_record_reader(db: DatabaseSync, binding?: PersonalBinding) {
     LEFT JOIN trading_sessions s ON s.id=c.session_id LEFT JOIN trading_systems t ON t.id=s.system_id
     WHERE e.semantic_status IN ('processed','resolved','needs_clarification')
       AND e.processing_json->>'$.kind' IS NOT 'withdrawn_text'
+      AND e.processing_json->>'$.resolution.kind' IS NOT 'withdrawn_text'
       AND NOT EXISTS (SELECT 1 FROM study_analyses sa WHERE sa.event_ref=e.id)
       AND ((${general.filter}) OR (c.kind='session' AND s.status='active' AND t.status<>'archived'
         AND (${session.input}) AND (e.source<>'http' OR json_type(e.payload_json,'$.target') IS NULL)))`;
   const by_id = db.prepare(`${records} AND e.id=:ref`);
-  function get_record(row: ReturnType<typeof by_id.get>, terms: string[] = []) {
+  function get_original(row: ReturnType<typeof by_id.get>) {
     if (!row || typeof row.text !== "string") return;
-    const text = row.origin === "http" ? restore_user_message(row.text).text : row.text;
-    if (!text) return;
-    const index = terms.length ? terms.map(term => text.toLowerCase().indexOf(term)).find(i => i >= 0) : 0;
-    if (index === undefined) return;
-    const start = Math.max(0, index - 80);
-    const excerpt = text.slice(start, start + 480).toWellFormed();
-    return memory_record.parse({ ...row, text: excerpt, partial: excerpt !== text });
+    const original = row.origin === "http" ? restore_user_message(row.text) : { text: row.text, discussion_only: false };
+    if (original.text && !original.discussion_only) return memory_record.parse({ ...row, text: original.text, partial: false });
+  }
+  function get_record(row: ReturnType<typeof by_id.get>, terms: string[] = []) {
+    const original = get_original(row);
+    if (!original) return;
+    const index = terms.length ? terms.map(term => original.text.toLowerCase().indexOf(term)).find(i => i >= 0) : 0;
+    if (index !== undefined) return build_excerpt(original, index);
   }
   function list_sources(refs: string[]) {
     const sources = [];
@@ -57,18 +68,26 @@ function create_record_reader(db: DatabaseSync, binding?: PersonalBinding) {
     }
     return matches;
   }
+  function search_full_text(query: RegExp, limit: number) {
+    const matches = [];
+    const rows = db.prepare(`${records} ORDER BY e.received_at DESC,e.id DESC`).iterate(params);
+    for (const row of rows) {
+      const original = get_original(row);
+      const match = original && query.exec(original.text);
+      if (match) matches.push(build_excerpt(original, match.index));
+      if (matches.length > limit) break;
+    }
+    return matches;
+  }
   function get_source(ref: string) {
-    const row = by_id.get({ ...params, ref });
-    if (!row || typeof row.text !== "string") return;
-    const text = row.origin === "http" ? restore_user_message(row.text).text : row.text;
-    if (text) return memory_record.parse({ ...row, text, partial: false });
+    return get_original(by_id.get({ ...params, ref }));
   }
   function is_current_record(saved: PersonalMemory["records"][number]) {
     const source = get_source(saved.event_ref);
     return !!source && !!saved.text && source.text.includes(saved.text)
       && isDeepStrictEqual(saved, { ...source, text: saved.text, partial: saved.text !== source.text });
   }
-  return { list_sources, search_records, get_source, is_current_record };
+  return { list_sources, search_records, search_full_text, get_source, is_current_record };
 }
 
 const current_memory = `SELECT r.id record_ref,r.revision,r.content_json,r.created_at created_at_ms
@@ -106,18 +125,24 @@ function list_memory(db: DatabaseSync, binding: PersonalBinding | undefined, ter
   return { memories: memories.slice(0, limit), records: records.slice(0, limit), more: memories.length > limit || records.length > limit };
 }
 
+function list_recall_candidates(db: DatabaseSync, query: string, binding?: PersonalBinding, active?: string): RecallCandidates {
+  const reader = create_record_reader(db, binding);
+  const records = reader.search_records([], 96, active);
+  const candidates = records.slice(0, 96).map(({ event_ref, text }) => ({ ref: event_ref, text }));
+  let memories = 0;
+  for (const row of db.prepare(`${current_memory} ORDER BY r.created_at DESC,r.rowid DESC`).iterate()) {
+    const item = get_memory(row, reader);
+    if (!item) continue;
+    if (++memories > 32) break;
+    candidates.push({ ref: item.record_ref, text: item.text });
+  }
+  return { query, candidates, more: records.length > 96 || memories > 32 };
+}
+
 export function list_personal_candidates(db: DatabaseSync, input_ref: string, binding?: PersonalBinding): PersonalCandidates | null {
   if (!is_personal_input(db, input_ref)) return null;
   const query = String(db.prepare("SELECT payload_json->>'$.text' text FROM inbox_events WHERE id=?").get(input_ref)?.text);
-  const reader = create_record_reader(db, binding);
-  const records = reader.search_records([], 96, input_ref);
-  const candidates = records.slice(0, 96).map(({ event_ref, text }) => ({ ref: event_ref, text }));
-  const rows = db.prepare(`${current_memory} ORDER BY r.created_at DESC,r.rowid DESC LIMIT 33`).all();
-  for (const row of rows.slice(0, 32)) {
-    const item = get_memory(row, reader);
-    if (item) candidates.push({ ref: item.record_ref, text: item.text });
-  }
-  return { input_ref, query, candidates, more: records.length > 96 || rows.length > 32 };
+  return { input_ref, ...list_recall_candidates(db, query, binding, input_ref) };
 }
 
 function merge_matches<T>(literal: T[], ranked: T[], key: (value: T) => string) {
@@ -191,8 +216,65 @@ export function can_read_personal_memory(db: DatabaseSync, saved: PersonalMemory
   }) && saved.records.every(reader.is_current_record);
 }
 
+function link_source(source: MemoryRecord) {
+  return { ...source, source_path: `${personal_source_path}?event_ref=${source.event_ref}` };
+}
+
 const personal = personal_binding.optional();
+const recall_request = recall_query.extend({ personal });
+const search_request = recall_request.extend({
+  ranked_candidates: z.array(z.strictObject({ ref: z.uuid(), text: z.string().max(1000) })).max(128).optional(),
+});
+
+// Reopen ranked candidates inside this read transaction. Compare the scored text and use only current grants and revisions.
+function search_personal_recall(db: DatabaseSync, { q, limit, personal, ranked_candidates }: z.infer<typeof search_request>): PersonalRecall {
+  const query = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu");
+  const reader = create_record_reader(db, personal);
+  const ranked = new Map(ranked_candidates?.map(({ ref, text }) => [ref, text]));
+  const literal = reader.search_full_text(query, limit);
+  const literal_refs = new Set(literal.map(item => item.event_ref));
+  const semantic: MemoryRecord[] = [];
+  for (const [ref, text] of ranked) {
+    const original = reader.get_source(ref);
+    if (!original || build_excerpt(original, 0).text !== text) continue;
+    const match = query.exec(original.text);
+    if (match) literal_refs.add(ref);
+    semantic.push(build_excerpt(original, match?.index ?? 0));
+  }
+  const semantic_refs = new Set(semantic.map(item => item.event_ref));
+  const records = merge_matches(literal, semantic, item => item.event_ref).map(item => {
+    const matches: PersonalRecall["records"][number]["matches"] = [];
+    if (literal_refs.has(item.event_ref)) matches.push("literal");
+    if (semantic_refs.has(item.event_ref)) matches.push("semantic");
+    return { ...link_source(item), matches };
+  });
+
+  function matches_source({ event_ref }: MemoryRecord) {
+    if (semantic_refs.has(event_ref)) return true;
+    const original = reader.get_source(event_ref);
+    return !!original && query.test(original.text);
+  }
+  const memories: PersonalRecall["memories"] = [];
+  for (const row of db.prepare(`${current_memory} ORDER BY r.created_at DESC,r.rowid DESC`).iterate()) {
+    const item = get_memory(row, reader);
+    if (!item) continue;
+    const matches: PersonalRecall["memories"][number]["matches"] = [];
+    if (query.test(item.text)) matches.push("literal");
+    if (ranked.get(item.record_ref) === item.text) matches.push("semantic");
+    if (item.sources.some(matches_source)) matches.push("source");
+    if (item.counterexamples.some(matches_source)) matches.push("counterexample");
+    if (!matches.length) continue;
+    memories.push({ ...item, matches, sources: item.sources.map(link_source), counterexamples: item.counterexamples.map(link_source) });
+    if (memories.length > limit) break;
+  }
+  return { retrieval: ranked_candidates ? "literal_and_sentence_embedding" : "literal", records: records.slice(0, limit),
+    memories: memories.slice(0, limit), more: records.length > limit || memories.length > limit };
+}
+
 export const personal_memory_operations = {
+  list_recall_candidates: define_operation("read", recall_request, (db, { q, personal }) =>
+    list_recall_candidates(db, q, personal)),
+  search_personal_recall: define_operation("read", search_request, search_personal_recall),
   get_personal_source: define_operation("read", z.strictObject({ personal, event_ref: z.uuid() }), (db, { personal, event_ref }) =>
     create_record_reader(db, personal).get_source(event_ref) ?? null),
   list_personal_memory: define_operation("read", memory_query.extend({ personal }), (db, { personal, q, limit }) =>

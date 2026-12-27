@@ -109,7 +109,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
         if (request.pathname === market_live_path) return route_market_live(live_market, request);
         if (request.pathname === market_candles_path) return route_market_candles(request);
         return route_api_request(db, request, telegram.poll_status, sessions, api_auth, telegram.access, previews, generations,
-          config.HRAFN_PERSONAL_TELEGRAM);
+          config.HRAFN_PERSONAL_TELEGRAM, config.HRAFN_PERSONAL_EMBEDDING_SOCKET);
       }, shutdown.signal) : undefined;
       const tasks: Promise<void>[] = [];
       using model_db = config.TOOL_RUNTIME_PORT ? new DatabaseSync(path, { timeout: 100 }) : undefined;
