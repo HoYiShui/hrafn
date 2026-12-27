@@ -1,5 +1,5 @@
 import { personal_memory, type PersonalMemory } from "../contracts/personal-memory.js";
-import { can_read_personal_memory } from "./personal-memory.js";
+import { can_read_personal_memory, can_read_personal_memory_sources } from "./personal-memory.js";
 import { get_dialogue_metadata, get_shared_questions } from "./paired-dialogue.js";
 import { personal_study_source, personal_study_summary, type PersonalStudySummary, type StudySource } from "../contracts/study.js";
 import { are_study_reads_current, can_read_studies, list_personal_studies } from "../research/tasks.js";
@@ -165,7 +165,13 @@ export function can_read_personal_reply(db: DatabaseSync, event_ref: string, bin
   const studies = get_saved_studies(request);
   if (studies && !can_read_studies(db, studies)) return false;
   const envelope = get_active_envelope(request);
-  if (!envelope || typeof envelope !== "object" || !("personal_history" in envelope)) return true;
+  if (!envelope || typeof envelope !== "object") return true;
+  if ("personal_memory" in envelope) {
+    const memory = personal_memory.safeParse(envelope.personal_memory);
+    // A historical answer can describe an older revision while its original sources remain readable.
+    if (!memory.success || !can_read_personal_memory_sources(db, memory.data, binding)) return false;
+  }
+  if (!("personal_history" in envelope)) return true;
   const saved = personal_turns.safeParse(envelope.personal_history);
   if (!saved.success) return false;
   const sources = saved.data.filter(turn => turn.origin === "telegram");

@@ -282,6 +282,14 @@ export function can_read_personal_memory(db: DatabaseSync, saved: PersonalMemory
   }) && saved.records.every(reader.is_current_record);
 }
 
+export function can_read_personal_memory_sources(db: DatabaseSync, saved: PersonalMemory, binding?: PersonalBinding) {
+  const reader = create_record_reader(db, binding);
+  return saved.records.every(reader.is_current_record) && saved.memories.every(item =>
+    isDeepStrictEqual(item.sources, reader.list_sources(item.sources.map(source => source.event_ref)))
+    && isDeepStrictEqual(item.counterexamples, reader.list_sources(item.counterexamples.map(source => source.event_ref)))
+    && (!item.correction || reader.is_current_record(item.correction)));
+}
+
 function link_source(source: MemoryRecord) {
   return { ...source, source_path: `${personal_source_path}?event_ref=${source.event_ref}` };
 }

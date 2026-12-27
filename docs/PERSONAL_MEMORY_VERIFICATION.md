@@ -59,6 +59,21 @@ mise exec -- pnpm typecheck
 
 若在另外获准的隔离环境跑下节 Astra 试验，每个 General 阶段后可向第三个私有 TradingSession 发带相同检索词的新问题。按该输入的 `event_ref` 对照 `model_calls.request_json` 中的 System Prompt 与 `messages[0].content`。模型选择刷新时，再对照该输入的 `build_session_context` 调用、`result_json.context_json` 与下一轮 `request_json.messages`。先确认两边的修订号、反例和纠正引文，再判断模型是否准确解释范围。并发请求和压缩产物重读仍用上面的受控场景复现。
 
+## Night 17 支持来源撤权复验
+
+在独立工作树用临时 SQLite 和独立端口重放。Core 和 Agent 都退出后，测试只归档临时库中的两场来源会话，然后用原临时库启动两个新进程。
+
+```sh
+mise exec -- node --import tsx --test tests/scenarios/trader-memory.test.ts
+```
+
+1. 第一场 TradingSession 先提交支持原话，Memory API 据此建立第 1 版 `inference`。第二场读取首轮模型请求和下一轮中的 `build_session_context` 结果，两处均有支持原话，反例为空。General 此时也可引用该原话。
+2. 第二场给出反例，另一场给出独立反例。Memory API 把两条反例关联到第 2 版。General 收到明确纠正后，通过 `record_general_input_processing` 写入第 3 版 `judgment`，保留两条反例与逐字纠正。独立的长期显示偏好仍为 `preference`。并发旧调用得到 `item_not_applicable`，旧版本写入返回 `409`。
+3. 实际重启后，两个归档来源的入口返回 `404`。仍授权的反例、纠正和独立偏好原话通过 Recall 的来源链接返回 `200`，包含全文。Recall、新 TradingSession 首轮请求、SQLite 工具回执及下一轮模型消息均省去依赖撤权来源的笔记与原话，仍有独立的 `preference`。按旧推断原文查 Recall，记忆列表为空。依赖旧推断的压缩产物也无法按引用重读。订单尝试与成交都是零。
+4. `6fe3142` 上，新请求已省去撤权来源，但 `GET /v1/results/<id>?scope=general` 仍返回旧回答中的原话。修复后，结果查询与 `/v1/personal/messages` 均隐藏这类旧回答。来源仍可读时，纠正确认可以按原请求读取。
+
+Loopback 夹具记录真实工具回执与模型入参。Astra 是否独立选对工具、版本和分类，沿用下节单独验证。
+
 ## 隔离 Omarchy 上请求 Astra
 
 使用独立工作树、空 SQLite、独立 `HRAFN_CONFIG_DIR`、新 API 和工具端口及令牌。在干净的进程环境中按 [Core 与 Agent 启动配置](../src/bootstrap/README.md#进程边界)启动 `mise exec -- pnpm dev --roles=core,agent`。仅设置本次测试的 [Messages Provider 和完整 Astra 模型 ID](../src/cli/README.md#select-a-messages-model)。保持 Telegram、交易所与执行接入关闭。以下消息都是合成文本，用 Desktop 私有 Personal Session 或 `POST /v1/messages?scope=general` 发送。每个 HTTP 输入使用独立 `Idempotency-Key`，等 `GET /v1/results/<request-id>?scope=general` 获得结果后再继续。

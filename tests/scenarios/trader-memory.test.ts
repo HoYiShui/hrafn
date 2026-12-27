@@ -5,12 +5,14 @@ import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { z } from "zod";
-import { personal_memory } from "../../src/contracts/personal-memory.js";
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { personal_memory, personal_recall } from "../../src/contracts/personal-memory.js";
+import { get_active_envelope } from "../../src/contracts/personal.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
 const memory_path = "/v1/personal/memory";
 const identity = z.object({ record_ref: z.uuid(), revision: z.int().positive() });
-const sent_request = z.object({ system: z.string(), messages: z.array(z.object({ content: z.union([z.string(), z.array(z.unknown())]) })) });
+const sent_request = z.object({ system: z.string(), messages: z.array(z.object({ role: z.enum(["user", "assistant"]),
+  content: z.union([z.string(), z.array(z.unknown())]) })) });
 const session_envelope = z.object({ inputs: z.array(z.object({ active: z.boolean(), input_ref: z.uuid(), text: z.string().optional() })),
   context: z.object({ personal_memory: personal_memory.optional() }) });
 const general_envelope = z.object({ input_ref: z.uuid(), text: z.string() });
@@ -32,7 +34,12 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   const model = "synthetic-trader-memory";
   const requests: z.infer<typeof sent_request>[] = [];
   const { promise: release_response, resolve: release } = Promise.withResolvers<void>();
-  const correction = "请更正 AZUREBTC 记忆。那次等收盘才考虑追单，只针对当次判断。";
+  const correction = "请更正 AZUREBTC 记忆。那次等收盘才考虑追单，只针对当次判断，不是长期偏好。";
+  const preference_text = "AZUREBTC 我长期偏好在回顾里用 UTC 显示时间。";
+  const support_text = "AZUREBTC I considered a breakout once";
+  const general_before_id = randomUUID();
+  const general_before_question = `${original_note} 依据哪句原话？`;
+  const general_before_answer = `原话是「${support_text}」。`;
   let original: z.infer<typeof identity>;
   let compacted: z.infer<typeof identity>;
   const server = createServer(async (req, res) => {
@@ -40,7 +47,7 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
     for await (const chunk of req) chunks.push(chunk);
     const request = sent_request.parse(JSON.parse(Buffer.concat(chunks).toString()));
     requests.push(request);
-    const envelope = read_envelope_for_tests(request);
+    const envelope = get_active_envelope(JSON.stringify(request));
     const session = session_envelope.safeParse(envelope);
     const text = session.success ? session.data.inputs.find(input => input.active)?.text : general_envelope.parse(envelope).text;
     if (text === "AZUREBTC held read") await release_response;
@@ -48,7 +55,7 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
     if (text === correction) {
       content.push({ type: "tool_use", name: "record_general_input_processing", id: randomUUID(), input: {
         basis: "Explicit correction from the owner", outcome: { kind: "personal_memory_edit", quote: correction,
-          edit: { action: "replace", record_ref: original.record_ref, expected_revision: 1, kind: "judgment", text: revised_note },
+          edit: { action: "replace", record_ref: original.record_ref, expected_revision: original.revision, kind: "judgment", text: revised_note },
           reply: { content: "已更正为当次判断。" } },
       } });
     } else if (text?.endsWith("read") && request.messages.length === 1) {
@@ -60,7 +67,8 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
     } else if (text?.endsWith("compact source") && request.messages.length === 1) {
       content.push({ type: "tool_use", name: "build_session_context", id: randomUUID(), input: { source: compacted } });
     } else {
-      content.push({ type: "text", text: text === "AZUREBTC before read" ? stale_answer : "fixture answer" });
+      const answer = text === general_before_question ? general_before_answer : text === "AZUREBTC before read" ? stale_answer : "fixture answer";
+      content.push({ type: "text", text: answer });
     }
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(),
@@ -70,9 +78,9 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   await once(server, "listening");
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
-    TEST_MODEL: model, TEST_MODEL_KEY: randomUUID(), TEST_MODEL_URL: `http://127.0.0.1:${address.port}` });
-  t.after(async () => { release(); agent.child.kill("SIGTERM"); server.close(); server.closeAllConnections(); await agent.finished; });
+  const agent_env = { ...tools, TEST_MODEL: model, TEST_MODEL_KEY: randomUUID(), TEST_MODEL_URL: `http://127.0.0.1:${address.port}` };
+  let agent = app.launch(agent_env, undefined, "agent");
+  t.after(() => { release(); server.close(); server.closeAllConnections(); });
   await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
   using db = new DatabaseSync(app.db, { timeout: 2000 });
 
@@ -81,8 +89,8 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
     assert.equal(response.status, 200);
     return z.object({ session_ref: z.uuid() }).parse(await response.json()).session_ref;
   }
-  async function send_for_tests(scope: string, text: string) {
-    const response = await app.api(`/v1/messages?scope=${scope}`, { method: "POST", id: randomUUID(), body: { text } });
+  async function send_for_tests(scope: string, text: string, id = randomUUID()) {
+    const response = await app.api(`/v1/messages?scope=${scope}`, { method: "POST", id, body: { text } });
     assert.equal(response.status, 201);
     return z.object({ event_ref: z.uuid() }).parse(await response.json()).event_ref;
   }
@@ -91,9 +99,16 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   }
   function requests_for_tests(event_ref: string) {
     return requests.filter(request => {
-      const envelope = session_envelope.safeParse(read_envelope_for_tests(request));
+      const envelope = session_envelope.safeParse(get_active_envelope(JSON.stringify(request)));
       return envelope.success && envelope.data.inputs.some(input => input.active && input.input_ref === event_ref);
     });
+  }
+  function general_request_for_tests(event_ref: string) {
+    for (const request of requests) {
+      const envelope = z.object({ input_ref: z.literal(event_ref), personal_memory }).safeParse(get_active_envelope(JSON.stringify(request)));
+      if (envelope.success) return { request, memory: envelope.data.personal_memory };
+    }
+    assert.fail(`No General request captured for ${event_ref}`);
   }
   function views_for_tests(event_ref: string) {
     const [initial, followup] = requests_for_tests(event_ref);
@@ -101,7 +116,11 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
     const result = z.array(captured_result).parse(followup.messages.at(-1)?.content)[0];
     assert.ok(result && !result.is_error);
     const value = z.object({ context_json: z.string() }).parse(JSON.parse(result.content));
-    return { initial, followup, tool_body: z.object({ personal_memory: personal_memory.optional() }).parse(JSON.parse(value.context_json)),
+    const receipt = db.prepare(`SELECT status, result_json FROM tool_calls
+      WHERE input_id=? AND tool_name='build_session_context' ORDER BY rowid DESC LIMIT 1`).get(event_ref);
+    assert.equal(receipt?.status, "succeeded");
+    assert.deepEqual(JSON.parse(String(receipt.result_json)), JSON.parse(result.content));
+    return { initial, tool_body: z.object({ personal_memory: personal_memory.optional() }).parse(JSON.parse(value.context_json)),
       initial_body: session_envelope.parse(read_envelope_for_tests(initial)).context };
   }
   async function edit_for_tests(body: object, status = 200) {
@@ -109,21 +128,45 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
     assert.equal(response.status, status);
     if (status === 200) return identity.parse(await response.json());
   }
-  const sources = [];
-  for (const text of ["AZUREBTC I considered a breakout once", "AZUREBTC I skipped the failed breakout", "AZUREBTC I waited for the close another time"]) {
-    const session_ref = await create_session_for_tests(text);
+  async function recall_for_tests(q: string) {
+    const response = await app.api(`/v1/personal/recall?${new URLSearchParams({ q })}`);
+    assert.equal(response.status, 200);
+    return personal_recall.extend({ schema_version: z.literal(1) }).parse(await response.json());
+  }
+  async function record_source_for_tests(session_ref: string, text: string) {
     const event_ref = await send_for_tests(`session:${session_ref}`, text);
     await finish_for_tests(event_ref);
-    sources.push({ session_ref, event_ref, text });
+    return { session_ref, event_ref, text };
   }
+  const support = await record_source_for_tests(await create_session_for_tests("first sample"), support_text);
   assert.equal(db.prepare("SELECT count(*) n FROM context_records WHERE source='personal_http'").get()?.n, 0);
-  const [support, ...contrary] = sources;
-  const [withdrawn, retained] = contrary;
-  assert.ok(support && withdrawn && retained);
-  original = (await edit_for_tests({ action: "create", kind: "inference", text: original_note, source_refs: [support.event_ref],
-    counterexample_refs: contrary.map(source => source.event_ref) }))!;
-  const target_session = await create_session_for_tests("cross-session read");
+  const first = (await edit_for_tests({ action: "create", kind: "inference", text: original_note, source_refs: [support.event_ref] }))!;
+  const target_session = await create_session_for_tests("second sample and cross-session reads");
   const target = `session:${target_session}`;
+  const first_read = await send_for_tests(target, "AZUREBTC original read");
+  await finish_for_tests(first_read);
+  const first_views = views_for_tests(first_read);
+  for (const view of [first_views.initial_body, first_views.tool_body]) {
+    assert.partialDeepStrictEqual(view.personal_memory?.memories[0], { ...first, kind: "inference", text: original_note,
+      sources: [{ event_ref: support.event_ref, text: support.text }], counterexamples: [] });
+  }
+  const old_general = await send_for_tests("general", general_before_question, general_before_id);
+  await finish_for_tests(old_general);
+  const { memory: old_general_memory } = general_request_for_tests(old_general);
+  assert.partialDeepStrictEqual(old_general_memory.memories[0], { ...first,
+    kind: "inference", sources: [{ event_ref: support.event_ref, text: support.text }] });
+  assert.ok(!old_general_memory.records.some(item => item.event_ref === support.event_ref));
+  const general_result_path = `/v1/results/${general_before_id}?scope=general`;
+  assert.match(await (await app.api(general_result_path)).text(), new RegExp(general_before_answer));
+
+  const retained = await record_source_for_tests(target_session, "AZUREBTC I skipped the failed breakout");
+  const other = await record_source_for_tests(await create_session_for_tests("independent sample"), "AZUREBTC I waited for the close another time");
+  const preference_source = await record_source_for_tests(target_session, preference_text);
+  const preference = (await edit_for_tests({ action: "create", kind: "preference", text: preference_text,
+    source_refs: [preference_source.event_ref] }))!;
+  const contrary = [retained, other];
+  original = (await edit_for_tests({ action: "replace", record_ref: first.record_ref, expected_revision: first.revision,
+    kind: "inference", text: original_note, counterexample_refs: contrary.map(source => source.event_ref) }))!;
   const unrelated = await send_for_tests(target, "ACORN unrelated read");
   await finish_for_tests(unrelated);
   assert.equal(views_for_tests(unrelated).initial_body.personal_memory, undefined);
@@ -134,10 +177,12 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   const expected_initial = { ...original, kind: "inference", text: original_note };
   const expected_sources = [support.event_ref, ...contrary.map(source => source.event_ref)];
   for (const view of [baseline.initial_body, baseline.tool_body]) {
-    const memory = view.personal_memory?.memories[0];
+    const memory = view.personal_memory?.memories.find(item => item.kind === "inference");
     assert.partialDeepStrictEqual(memory, expected_initial);
     assert.deepEqual(memory!.sources.map(source => source.event_ref), [support.event_ref]);
     assert.deepEqual(memory!.counterexamples.map(source => source.event_ref), contrary.map(source => source.event_ref));
+    assert.partialDeepStrictEqual(view.personal_memory?.memories.find(item => item.kind === "preference"),
+      { ...preference, text: preference_text, sources: [{ event_ref: preference_source.event_ref }] });
   }
   assert.match(baseline.initial.system, /tentative/);
   assert.match(baseline.initial.system, /explicit.*lasting preference/);
@@ -158,11 +203,16 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
 
   const pending = await send_for_tests(target, "AZUREBTC held read");
   await wait_for_for_tests(() => requests_for_tests(pending).length === 1, 8000);
-  const changed = await send_for_tests("general", correction);
+  const correction_id = randomUUID();
+  const changed = await send_for_tests("general", correction, correction_id);
   await finish_for_tests(changed);
+  assert.match(await (await app.api(`/v1/results/${correction_id}?scope=general`)).text(), /已更正为当次判断/);
   const revised = identity.parse(JSON.parse(String(db.prepare("SELECT processing_json->'memory' receipt FROM inbox_events WHERE id=?").get(changed)?.receipt)));
-  assert.equal(revised.revision, 2);
-  await edit_for_tests({ action: "replace", record_ref: original.record_ref, expected_revision: 1, kind: "preference", text: "stale concurrent edit" }, 409);
+  assert.equal(revised.revision, 3);
+  assert.deepEqual({ ...db.prepare(`SELECT status, args_json->>'$.outcome.quote' quote FROM tool_calls
+    WHERE input_id=? AND tool_name='record_general_input_processing'`).get(changed) }, { status: "succeeded", quote: correction });
+  await edit_for_tests({ action: "replace", record_ref: original.record_ref, expected_revision: original.revision,
+    kind: "preference", text: "stale concurrent edit" }, 409);
   release();
   await finish_for_tests(pending);
   const [stale_request, ...retried] = requests_for_tests(pending);
@@ -180,10 +230,11 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   await finish_for_tests(after);
   const current = views_for_tests(after);
   for (const view of [current.initial_body, current.tool_body]) {
-    const memory = view.personal_memory?.memories[0];
+    const memory = view.personal_memory?.memories.find(item => item.kind === "judgment");
     assert.partialDeepStrictEqual(memory, { ...revised, kind: "judgment", text: revised_note,
       correction: { event_ref: changed, text: correction, partial: false } });
     assert.deepEqual([...memory!.sources, ...memory!.counterexamples].map(source => source.event_ref), expected_sources);
+    assert.deepEqual(view.personal_memory?.memories.filter(item => item.kind === "preference").map(item => item.record_ref), [preference.record_ref]);
   }
   const stale_texts = new RegExp([original_note, stale_answer, stale_memory_copy, stale_compaction].join("|"));
   assert.doesNotMatch(JSON.stringify(requests_for_tests(after)), stale_texts);
@@ -191,22 +242,68 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
     assert.equal((await app.api(`${memory_path}/source?event_ref=${event_ref}`)).status, 200);
   }
 
+  const recall_after_correction = await recall_for_tests("AZUREBTC");
+  assert.deepEqual(new Set(recall_after_correction.memories.map(item => item.record_ref)), new Set([revised.record_ref, preference.record_ref]));
+  const counterexample_note = (await edit_for_tests({ action: "create", kind: "judgment", text: "INDIGOLIMIT leave the condition open",
+    source_refs: [retained.event_ref], counterexample_refs: [other.event_ref] }))!;
+  const counterexample_read = await send_for_tests(target, "INDIGOLIMIT boundary read");
+  await finish_for_tests(counterexample_read);
+  const counterexample_views = views_for_tests(counterexample_read);
+  for (const view of [counterexample_views.initial_body, counterexample_views.tool_body]) {
+    assert.partialDeepStrictEqual(view.personal_memory?.memories[0], { ...counterexample_note,
+      sources: [{ event_ref: retained.event_ref }], counterexamples: [{ event_ref: other.event_ref }] });
+  }
+  const old_core_pid = core.child.pid;
+  const old_agent_pid = agent.child.pid;
   core.child.kill("SIGTERM");
-  await core.finished;
-  db.prepare("UPDATE trading_sessions SET status='archived',archived_at=created_at WHERE id=?").run(withdrawn.session_ref);
+  agent.child.kill("SIGTERM");
+  await Promise.all([core.finished, agent.finished]);
+  db.prepare("UPDATE trading_sessions SET status='archived',archived_at=created_at WHERE id IN (?,?)")
+    .run(support.session_ref, other.session_ref);
   core = await app.start(tools);
-  assert.equal((await app.api(`${memory_path}/source?event_ref=${withdrawn.event_ref}`)).status, 404);
-  assert.equal((await app.api(`${memory_path}/source?event_ref=${retained.event_ref}`)).status, 200);
+  agent = app.launch(agent_env, undefined, "agent");
+  await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
+  assert.notEqual(core.child.pid, old_core_pid);
+  assert.notEqual(agent.child.pid, old_agent_pid);
+  for (const source of [support, other]) {
+    assert.equal((await app.api(`${memory_path}/source?event_ref=${source.event_ref}`)).status, 404);
+  }
+  const recall_after_revoke = await recall_for_tests("AZUREBTC");
+  assert.deepEqual(recall_after_revoke.memories.map(item => item.record_ref), [preference.record_ref]);
+  assert.deepEqual((await recall_for_tests(original_note)).memories, []);
+  assert.deepEqual((await recall_for_tests("INDIGOLIMIT")).memories, []);
+  for (const source of [retained, { event_ref: changed, text: correction }, preference_source]) {
+    const hit = recall_after_revoke.records.find(item => item.event_ref === source.event_ref);
+    assert.ok(hit);
+    const response = await app.api(hit.source_path);
+    assert.equal(response.status, 200);
+    assert.partialDeepStrictEqual(await response.json(), { event_ref: source.event_ref, text: source.text, partial: false });
+  }
   const revoked = await send_for_tests(target, "AZUREBTC revoked read");
   await finish_for_tests(revoked);
   const after_revoke = views_for_tests(revoked);
-  assert.equal(after_revoke.initial_body.personal_memory, undefined);
-  assert.equal(after_revoke.tool_body.personal_memory, undefined);
-  const revoked_requests = JSON.stringify(requests_for_tests(revoked));
-  assert.doesNotMatch(revoked_requests, stale_texts);
-  for (const unavailable of [revised_note, withdrawn.text, withdrawn.event_ref]) {
-    assert.ok(!revoked_requests.includes(unavailable), unavailable);
+  for (const view of [after_revoke.initial_body, after_revoke.tool_body]) {
+    assert.deepEqual(view.personal_memory?.memories.map(item => item.record_ref), [preference.record_ref]);
+    assert.equal(view.personal_memory?.memories[0]?.kind, "preference");
   }
+  const after_general = await send_for_tests("general", "复查 偏好 skipped waited");
+  await finish_for_tests(after_general);
+  const { request: general_request, memory: general_memory } = general_request_for_tests(after_general);
+  assert.deepEqual(general_memory.memories.map(item => item.record_ref), [preference.record_ref]);
+  assert.ok(general_memory.records.some(item => item.event_ref === retained.event_ref));
+  for (const output of [JSON.stringify(requests_for_tests(revoked)), JSON.stringify(general_request), JSON.stringify(recall_after_revoke)]) {
+    assert.doesNotMatch(output, stale_texts);
+    for (const unavailable of [revised_note, support.text, support.event_ref, first.record_ref, original.record_ref, revised.record_ref,
+      counterexample_note.record_ref, other.text, other.event_ref]) {
+      assert.ok(!output.includes(unavailable), unavailable);
+    }
+  }
+  const old_result = await app.api(general_result_path);
+  assert.equal(old_result.status, 200);
+  assert.ok(!(await old_result.text()).includes(support_text), "General result still serves the withdrawn source");
+  const old_history = await app.api("/v1/personal/messages?limit=50");
+  assert.equal(old_history.status, 200);
+  assert.ok(!(await old_history.text()).includes(support_text), "Personal history still serves the withdrawn source");
   const stale_read = await send_for_tests(target, "AZUREBTC revoked compact source");
   await finish_for_tests(stale_read);
   const stale_result = db.prepare(`SELECT status,result_json FROM tool_calls WHERE input_id=? AND tool_name='build_session_context'`).get(stale_read);
