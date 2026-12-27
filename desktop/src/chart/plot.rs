@@ -274,6 +274,7 @@ impl Chart {
 
     window_replay_fixture!(
         inspect,
+        #[cfg(feature = "replay-gpu")]
         pub(crate) fn candle_points_for_tests(&self) -> Vec<(i64, f32, f32)> {
             let axes = self.axes();
             let y = (axes.price.range.0 + axes.price.range.1) / 2.;
@@ -369,6 +370,7 @@ impl Chart {
 
     window_replay_fixture!(
         inspect,
+        #[cfg(feature = "replay-gpu")]
         pub(crate) fn cursor_reading_for_tests(&self) -> serde_json::Value {
             self.reading(self.axes())
                 .map_or(serde_json::Value::Null, |reading| {
