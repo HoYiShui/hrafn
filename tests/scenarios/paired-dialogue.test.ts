@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
@@ -10,8 +12,23 @@ import { personal_context_current } from "../../src/context/personal.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
 
+const reference_frames = process.env.HRAFN_DIALOGUE_REFERENCE_FRAMES;
+
+async function replay_reference_for_tests(app: Awaited<ReturnType<typeof create_core_fixture_for_tests>>,
+  scope: string, part: "question" | "reply", original: string, reference: string, ...audience: string[]) {
+  if (!reference_frames) return;
+  const folder = resolve(reference_frames, `${scope === "general" ? "personal" : "topic"}-${part}`);
+  const child = spawn(process.execPath, ["scripts/replay-dialogue-references.mjs", folder, scope, part, original, reference, ...audience], {
+    cwd: resolve(import.meta.dirname, "../../desktop"), stdio: "inherit", signal: AbortSignal.timeout(40_000),
+    env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, API_PORT: String(app.port), API_AUTH_TOKEN: app.token,
+      HRAFN_REFERENCE_CAPTURE_WINDOW: process.env.HRAFN_REFERENCE_CAPTURE_WINDOW },
+  });
+  const [code, signal] = await once(child, "exit");
+  assert.equal(code, 0, String(signal));
+}
+
 for (const general of [true, false]) test(`paired ${general ? "General" : "Topic"} keeps the original speaker, audience and reply through reconnect`,
-  { timeout: 45_000 }, async t => {
+  { timeout: reference_frames ? 115_000 : 45_000 }, async t => {
     const app = await create_core_fixture_for_tests(t);
     const tg = await create_telegram_fixture_for_tests(t);
     const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
@@ -127,6 +144,8 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     assert.deepEqual(before.messages.at(-1)?.reply_to, parent);
     assert.equal(before.messages[2]?.audience, "forum");
     assert.ok(!current(db, before.messages.at(-1)!.event_ref, requests[4]!));
+    await replay_reference_for_tests(app, scope, "reply", origin.id, before.messages.at(-1)!.event_ref,
+      before.messages[2]!.event_ref, local_ref);
     core.child.kill("SIGTERM");
     await core.finished;
     const restarted = await app.start(paired);
@@ -154,6 +173,8 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     assert.doesNotMatch(pending, /answer-7/);
     assert.deepEqual(JSON.parse(pending).messages.at(-1).reply_to, { event_ref: origin.id, part: "question" });
     assert.match(requests[6]!, /shared-marker/);
+    const pending_ref = z.uuid().parse(JSON.parse(pending).messages.at(-1).event_ref);
+    await replay_reference_for_tests(app, scope, "question", origin.id, pending_ref);
     restarted.child.kill("SIGTERM");
     await restarted.finished;
     tg.hooks.delete("sendMessage");
