@@ -458,7 +458,11 @@ impl Desktop {
                     .text_color(rgb(if masked { p.accent } else { p.muted }))
                     .child(format!(
                         "{} · {} UTC",
-                        if masked { "未来已遮住" } else { "截至" },
+                        match (decision_chart.is_some(), masked) {
+                            (true, true) => "盲判 · 批准时间",
+                            (false, true) => "未来已遮住",
+                            (_, false) => "截至",
+                        },
                         time(shown_cutoff)
                     )),
             )

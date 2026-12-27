@@ -250,7 +250,7 @@ impl DecisionChart {
                     .max_h(px(200.))
                     .overflow_y_scroll()
                     .child(div().text_color(rgb(p.muted)).child(market))
-                    .child(div().child(format!("原判断 · {}", evidence.source)))
+                    .child(div().child(format!("附图原话 · {}", evidence.source)))
                     .child(div().child(format!("批准计划 · {}", evidence.decision)))
                     .child(div().child(evidence.version.clone()))
                     .when_some(evidence.execution.clone(), |d, execution| {
