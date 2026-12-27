@@ -20,7 +20,8 @@ import { is_watch_chart_result_current, list_watch_chart_evidence } from "../wat
 import { build_market_watch_display_for_model } from "../watch/close-display.js";
 import { build_candle_display_for_model } from "./market-display.js";
 import { build_session_prompt, type SessionPromptMode } from "./prompt/session.js";
-import { build_session_model_tools } from "./prompt/session-tools.js";
+import { list_research_tools } from "../contracts/tool-search.js";
+import { build_session_model_tools, build_tool_search_display } from "./prompt/session-tools.js";
 
 const stale_registration = z.strictObject({ kind: z.literal("rejected"), reason: z.literal("item_not_applicable") });
 
@@ -47,7 +48,16 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const attachment = discussion && restore_user_message(active_input.text).discussion;
   const verified_adjustments = attachment && attachment.adjustments?.length
     ? get_verified_adjustments(db, active, attachment, create_session_reply_reader(db, session_ref)) : undefined;
+  const mode: SessionPromptMode = market_observation ? http_market_watch ? "http_watch" : "telegram_watch"
+    : active_input?.kind !== "user_message" ? "fixed_watch"
+    : discussion_only ? "answer" : discussion ? "discussion"
+    : active_input.channel === "http" && is_fact_attribution_input(active_input.text) ? "attribute" : active_input.channel;
+  const has_study_selection = mode === "discussion" && list_market_study_selections(db, watch_input, Date.now()).length > 0;
+  const tools = build_session_model_tools(mode, chart_evidence.length > 0, undefined, has_study_selection)
+    .filter(tool => tool.name !== "read_market_studies" || get_owned_study_input(db, watch_input)?.semantic_status === "pending");
+  const research_tools = list_research_tools(tools);
   const context = { ...build_session_context(db, session_ref, scope_ref, active),
+    ...(research_tools.length && { research_tools }),
     ...(verified_adjustments && { verified_adjustments }),
     ...(registrations.length && { watch_registrations: registrations.slice(0, 32) }),
     ...(get_input_memory_failure(db, active) && { memory_save_failed: true }) };
@@ -67,16 +77,16 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     const request_json = z.string().parse(row.request_json);
     const current = is_model_session_context_current(db, session_ref, active, request_json, { model_call_ref });
     if (market_observation && !current) continue;
-    const { content, tools } = parse_session_reply(String(row.response_json));
+    const { content, tools: calls } = parse_session_reply(String(row.response_json));
     // The host completes text-only replies internally. If the input is still active,
     // regenerate from the current snapshot without replaying the rejected draft or receipt.
     if (!content.some(block => block.type === "tool_use")) continue;
-    const has_memory = tools.some(tool => tool.tool_name === "record_memory");
+    const has_memory = calls.some(tool => tool.tool_name === "record_memory");
     const watch_context_current = current || is_model_session_context_current(db, session_ref, active, request_json,
       { model_call_ref, include_watch_cancellations: true });
     if (!watch_context_current && !has_memory) continue;
     const refs = z.array(z.object({ tool_use_id: z.string(), tool_call_ref: z.uuid() })).parse(JSON.parse(String(row.tool_call_refs_json)));
-    const results = tools.map((tool, index) => {
+    const results = calls.map((tool, index) => {
       const ref = refs[index];
       if (ref?.tool_use_id !== tool.tool_use_id) throw new Error("Lost Session tool binding");
       const saved = db.prepare(`SELECT t.status,coalesce(c.result_json,t.result_json,t.error_json) result FROM tool_calls t
@@ -86,6 +96,9 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
         WHERE t.id=? AND t.model_call_id=? AND t.tool_name=? AND t.args_json=? AND t.input_id=? AND t.status IN ('succeeded','failed')`)
         .get(ref.tool_call_ref, model_call_ref, tool.tool_name, tool.args_json, active);
       let content = z.string().parse(saved?.result);
+      if (saved?.status === "succeeded" && tool.tool_name === "tool_search") {
+        content = JSON.stringify(build_tool_search_display(JSON.parse(content), tools));
+      }
       if (saved?.status === "succeeded" && is_market_tool(tool.tool_name)) {
         const result = parse_market_result(market_tool.parse({ tool_name: tool.tool_name, args: JSON.parse(tool.args_json) }), JSON.parse(content));
         if (result.kind === "candles") {
@@ -98,7 +111,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     });
     if (current && (!has_memory || row.version_ref === context.system.version_ref) && results.every((result, index) => {
       const saved: unknown = JSON.parse(result.content);
-      const tool = tools[index];
+      const tool = calls[index];
       if (!result.is_error && tool?.tool_name === "register_watch"
         && !registered_watches.has(watch_registration_receipt.parse(saved).watch_ref)) return false;
       if (market_observation && !result.is_error && tool?.tool_name === "get_proposal_view"
@@ -139,7 +152,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     messages.push({ role: "assistant", content: cancellation_uses }, { role: "user", content: cancellation_results });
     // Keep the rejection fact in the fresh context without replaying the stale registration arguments.
     for (const [index, result] of results.entries()) {
-      if (!result.is_error || tools[index]?.tool_name !== "register_watch") continue;
+      if (!result.is_error || calls[index]?.tool_name !== "register_watch") continue;
       const rejection = stale_registration.safeParse(JSON.parse(result.content));
       if (rejection.success) watch_registration_failures.push({ tool_use_id: result.tool_use_id, reason: rejection.data.reason });
     }
@@ -147,13 +160,6 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const model_inputs = chart_evidence.length ? inputs.map(input => input.active ? { ...input, chart_evidence } : input) : inputs;
   messages.unshift({ role: "user", content: JSON.stringify({ inputs: model_inputs, context: { ...context,
     ...(watch_registration_failures.length && { watch_registration_failures }) }, basis }) });
-  const mode: SessionPromptMode = market_observation ? http_market_watch ? "http_watch" : "telegram_watch"
-    : active_input?.kind !== "user_message" ? "fixed_watch"
-    : discussion_only ? "answer" : discussion ? "discussion"
-    : active_input.channel === "http" && is_fact_attribution_input(active_input.text) ? "attribute" : active_input.channel;
-  const has_study_selection = mode === "discussion" && list_market_study_selections(db, watch_input, Date.now()).length > 0;
-  const tools = build_session_model_tools(mode, chart_evidence.length > 0, undefined, has_study_selection)
-    .filter(tool => tool.name !== "read_market_studies" || get_owned_study_input(db, watch_input)?.semantic_status === "pending");
   const instructions = build_session_prompt({ mode, tools, preferences,
     has_discussion_history: context.history.some(input => !!input.discussion),
     has_watch_feedback: Object.hasOwn(context, "watch_feedback") });

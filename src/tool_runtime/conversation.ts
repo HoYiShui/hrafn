@@ -12,6 +12,7 @@ import { is_chart_tool } from "../contracts/chart.js";
 import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, is_telegram_session_tool, requires_http_input, session_access, session_access_request, session_receipt,
   session_request, session_work, type SessionTool } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result, public_market_result } from "../contracts/market.js";
+import { search_research_tools } from "../contracts/tool-search.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
 import { get_session_active, is_session_batch_revoked, list_session_candidates } from "../runtime/session-queue.js";
@@ -351,6 +352,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
         || tool_name === "record_order_confirmation"
         ? apply_order_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true, testnet: args.testnet } }, request,
           { claim, model_call_ref, snapshot, finish: finish_order_input })
+        : request.tool_name === "tool_search" ? search_research_tools(z.string().parse(row.request_json), request.args)
         : is_market_tool(tool_name) ? parse_market_result(market_tool.parse(request), args.market_result)
           : apply_session_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true } }, request, args.market_result)
       : null;

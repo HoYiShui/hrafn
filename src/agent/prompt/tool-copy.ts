@@ -102,7 +102,7 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
   read_market_studies: { description: "Read the latest revision of up to three recent historical studies in this Session with {}, or one study by task_ref.", fields: {
     task_ref: "Optional exact task UUID from a receipt or earlier result, including older studies.",
   } },
-  start_market_study: { description: "Request one background historical study for the active user's explicit request. The receipt confirms acceptance only. Results arrive separately.", fields: {
+  start_market_study: { description: "Request one background historical study for the active user's explicit request. Each instrument matches its own path over the selected bar times. Outcomes are fixed at 24 hours and 7 days after each match closes. The study ends at the last selected bar close, not the chart snapshot. The receipt confirms acceptance only. Results arrive separately.", fields: {
     annotation_index: "Zero-based index in the active discussion.annotations including non-rectangles. Select a rectangle with closed bars.",
     instruments: "One to three distinct comparison instruments from BTC, ETH and SOL.",
     lookback_days: "Whole days of historical data to study, from 7 through 365.",

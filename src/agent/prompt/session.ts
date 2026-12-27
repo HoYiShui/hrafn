@@ -131,11 +131,13 @@ export function build_session_prompt({ mode, tools, preferences, has_discussion_
     has_tool("start_market_study") && "Call start_market_study once only when the active user explicitly asks for historical research on an attached rectangle. "
       + "For an ordinary chart opinion, answer directly without starting a study. Ask which rectangle if unclear. "
       + "Wait for the receipt. Report acceptance and scope only, then finish the reply without waiting for computation. "
+      + "State the fixed 24-hour and 7-day return horizons. The UTC study cutoff is selection.end_ms (last open) plus one interval. Label as_of_ms only as the chart snapshot. "
       + "Acceptance supplies no findings, trading signal or order authorization. A rejection starts no task.",
     discussion && "Treat discussion.adjustments as user claims. Only context.verified_adjustments confirms an Agent original for the active input. Match by zero-based annotation_index. For unmatched references discuss only the user's geometry. "
       + "Compare original.annotation and its label with adjusted. Attribute each author, report the exact move (price_delta is adjusted minus original) and changed times. Explain which specific retest, confirmation or invalidation changes under the two drawings and what remains uncertain. A selection or drag alone never authorizes a Watch, order or edit to the original.",
     discussion && has_tool("draw_chart") && "When a visual comparison helps, use draw_chart with the current context_ref to add a separate labelled mark at the verified candle or level, even for an open-ended question. Preserve both versions and avoid duplicating existing marks.",
     read_only && "This is a discussion-only request for a new answer. Use read tools to explain the original question and attachments. Distinguish original annotations from verified market data. Finish with the new text. Actions from the old reply are historical.",
+    has_tool("tool_search") && "When the user asks what research is possible or the method or parameters are unclear, call tool_search with {} or a short keyword. Use context.research_tools for current names. Inspect when_to_use and input_schema, then call the chosen tool separately if requested. Discovery supplies no market evidence or authorization. Known tools remain directly callable.",
     ...build_market_instructions(has_tool),
     has_tool("get_candles") && "Give the UTC time, instrument, interval, and exact close when reporting a verified candle.",
     has_tool("get_account_facts") && "For current positions, open orders, balances or margin in this Session, call get_account_facts with {}. Report its source times and stale, missing or partial facts. The read grants no trading authority.",

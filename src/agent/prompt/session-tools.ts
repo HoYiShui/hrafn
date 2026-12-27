@@ -1,8 +1,38 @@
+import { z } from "zod";
+import { list_research_tools, tool_search_args, tool_search_result } from "../../contracts/tool-search.js";
+import { ema20_instructions } from "../market-display.js";
 import { is_chart_tool } from "../../contracts/chart.js";
 import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, is_telegram_session_tool, requires_http_input, session_tools } from "../../contracts/conversation.js";
 import type { SessionPromptMode } from "./session.js";
 import { describe_model_tool, watch_chart_copy } from "./tool-copy.js";
 import { get_model_memory_capabilities, get_schema_object, get_schema_variant, type ModelTool } from "./tool-schema.js";
+
+const { $schema, ...search_fields } = z.toJSONSchema(tool_search_args, { target: "draft-7" });
+const search_tool: ModelTool = {
+  name: "tool_search", input_schema: { ...search_fields, type: "object" },
+  description: "Find available trading research methods, when to use them and their exact input schemas. Browse with {} if a keyword misses. This read runs no research. Call a matching tool by name in a subsequent turn.",
+};
+
+const when_to_use = {
+  get_candles: "Check historical closes or volume at a UTC cutoff. Page backward using the earliest returned open as the next cutoff." + ema20_instructions,
+  get_market_snapshot: "Check current pricing or funding. A snapshot cannot reconstruct an earlier order book.",
+  get_chart_context: "Verify a chart selection against closed bars at its cutoff. Compare wick touches with closes.",
+  start_market_study: "Only for explicit requests to compare an attached rectangle with historical paths. Choose price alone or include volume. Acceptance gives no findings.",
+  read_market_studies: "Follow up on a previous study. Match the selected range and instrument, then use completed samples only.",
+  search_context: "Trace a past claim by literal phrase and verify its source revision before comparing it with new evidence.",
+  list_episodes: "Locate an earlier TradingEpisode and its pinned SystemVersion before reviewing the decision.",
+  get_episode: "Inspect the evidence for one identified TradingEpisode under its original rules.",
+  read_recap: "Review ended TradingEpisodes. Omit episode_refs for the latest ended one.",
+};
+
+// Keep the original hit set across recovery, but expose only schemas still offered on this turn.
+export function build_tool_search_display(saved: unknown, tools: readonly ModelTool[]) {
+  const { matches } = tool_search_result.parse(saved);
+  return { matches: matches.flatMap(name => {
+    const tool = tools.find(candidate => candidate.name === name);
+    return tool ? [{ ...tool, when_to_use: when_to_use[name] }] : [];
+  }) };
+}
 
 function is_session_model_tool(name: string, mode: SessionPromptMode, has_chart_evidence: boolean) {
   if (is_telegram_session_tool(name)) return mode === "telegram";
@@ -64,7 +94,7 @@ export function build_session_model_tools(mode: SessionPromptMode, has_chart_evi
   const eligible = catalog.filter(tool => tool.name === "start_market_study" ? mode === "discussion" && has_study_selection
     : is_session_model_tool(tool.name, mode, has_chart_evidence));
   const memory = get_model_memory_capabilities(eligible.find(tool => tool.name === "record_memory")?.input_schema);
-  return eligible.flatMap(tool => {
+  const tools = eligible.flatMap(tool => {
     const selected = mode === "http_watch" && tool.name === "draw_chart" ? build_watch_chart_tool(tool)
       : tool.name === "record_input_processing" && mode !== "http" && mode !== "telegram" ? build_completion_tool(tool, mode)
       : describe_model_tool(tool);
@@ -80,4 +110,6 @@ export function build_session_model_tools(mode: SessionPromptMode, has_chart_evi
     }
     return [{ ...selected, description: [selected.description, ...guidance].join(" ") }];
   });
+  if (list_research_tools(tools).length) tools.push(search_tool);
+  return tools;
 }

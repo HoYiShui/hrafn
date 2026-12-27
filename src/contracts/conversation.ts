@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { tool_search_args, tool_search_result } from "./tool-search.js";
 import { chart_catalog, chart_context_result, chart_drawing_result, is_chart_tool } from "./chart.js";
 import { evidence } from "./evidence.js";
 import { assistant_blocks, completion, general_access_request, general_work, parse_complete_message, response } from "./general.js";
@@ -210,6 +211,7 @@ function command<N extends keyof typeof catalog>(name: N) {
   return envelope.extend({ tool_name: z.literal(name), args });
 }
 export const session_request = z.discriminatedUnion("tool_name", [
+  envelope.extend({ tool_name: z.literal("tool_search"), args: tool_search_args }),
   command("get_session_options"), command("get_account_facts"), command("read_recap"), command("present_session_proposal"),
   command("get_candles"), command("get_market_snapshot"),
   command("start_market_study"), command("read_market_studies"),
@@ -226,6 +228,7 @@ export const watch_registration_receipt = z.strictObject({ watch_ref: z.uuid(), 
 export const record_evidence_receipt = reference.extend({ affected_sessions: z.array(z.strictObject({ session_ref: z.uuid(), input_ref: z.uuid(),
   notification: z.strictObject({ kind: z.literal("queued"), message_ref: z.uuid() }) })).max(1) });
 const result = z.union([
+  tool_search_result,
   z.strictObject({ session_data: z.record(z.string(), z.json()) }),
   proposal_message.extend({ state: z.literal("presented"), view_ref: z.uuid() }),
   public_market_result, chart_context_result, chart_drawing_result, market_study_receipt, market_studies_result,
@@ -244,12 +247,13 @@ const result = z.union([
 ]);
 const accepted = z.strictObject({ kind: z.literal("accepted"), value: result });
 export const session_receipt = z.strictObject({ schema_version: z.literal(1), kind: z.literal("session_tool"),
-  tool_name: z.enum(Object.keys(catalog)), tool_call_ref: z.uuid(), input_ref: z.uuid(),
+  tool_name: z.enum([...Object.keys(catalog), "tool_search"]), tool_call_ref: z.uuid(), input_ref: z.uuid(),
   outcome: z.union([accepted, z.strictObject({ kind: z.literal("duplicate"), canonical_tool_call_ref: z.uuid(), result: accepted }),
     z.strictObject({ kind: z.literal("rejected"), reason: z.enum(["invalid_reference", "item_not_applicable", "input_not_eligible"]) })]) })
   .refine(({ tool_name, tool_call_ref, outcome, input_ref }) => {
     if (outcome.kind === "rejected") return true;
     const { value } = outcome.kind === "duplicate" ? outcome.result : outcome;
+    if ("matches" in value || tool_name === "tool_search") return "matches" in value && tool_name === "tool_search";
     if ("studies" in value || tool_name === "read_market_studies") return "studies" in value && tool_name === "read_market_studies";
     if ("task_ref" in value) return tool_name === "start_market_study" && value.task_ref === input_ref;
     if (tool_name === "start_market_study") return false;

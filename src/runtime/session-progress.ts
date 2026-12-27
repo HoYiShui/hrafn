@@ -14,6 +14,7 @@ import { client_scope_operations } from "./client-scopes.js";
 import { session_preview_binding } from "./session-preview.js";
 
 const visible_tools = {
+  tool_search: "查找研究方法与参数",
   get_health_status: "检查服务状态",
   get_candles: "查询 K 线",
   get_market_snapshot: "查询市场快照",
