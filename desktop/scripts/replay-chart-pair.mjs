@@ -19,6 +19,18 @@ const drawing = 'button,水平线 · 单击标出支撑或阻力';
 const slot = (time, step) => Math.floor(time/step)*step;
 const at = (action, point) => `${action},${point[1]},${point[2]}`;
 const clean = ({chart}) => chart?.user_marks === 0 && chart.discussion === null;
+const before = ({interval, startTime}) => ({interval, startTime:startTime-100*intervals[interval], endTime:startTime-1});
+const same_window = (left, right) => right && left.interval===right.interval &&
+  left.startTime===right.startTime && left.endTime===right.endTime;
+
+function fixture_bar(coin, interval, time) {
+  const step = intervals[interval];
+  const phase = time / step;
+  const open = Math.round(50900 + 920*Math.sin(phase/13) + 280*Math.sin(phase/3));
+  const close = open + 145*Math.round(Math.sin(phase*1.13)) + 21;
+  return {s:coin, i:interval, t:time, T:time+step-1, o:String(open), c:String(close),
+    h:String(Math.max(open,close)+54), l:String(Math.min(open,close)-71), v:String(4+phase%11)};
+}
 
 async function start_pair_core_for_tests(t, root) {
   const upstream = globalThis.fetch;
@@ -27,28 +39,69 @@ async function start_pair_core_for_tests(t, root) {
   await once(socket, 'listening');
   const requests = [];
   let failSnapshot = false;
+  let failWarmup = true;
+  let firstWarmup;
+  let snapshotWarmup;
+  let heldWarmup;
+  let streamOnline = false;
   const gap = slot(Date.now(), 4*hour) - 32*hour;
   let release;
   const slow = new Promise(resolve => { release = resolve; });
   let held = false;
   let overtaken = false;
   const publicMarket = process.env.HRAFN_PAIR_PUBLIC_MARKET === '1';
-  t.mock.method(globalThis, 'WebSocket', class extends NativeWebSocket {
-    constructor(url) {
-      assert.equal(url, 'wss://api.hyperliquid.xyz/ws');
-      super(`ws://127.0.0.1:${socket.address().port}`);
+  if (!publicMarket) {
+    t.mock.method(globalThis, 'WebSocket', class extends NativeWebSocket {
+      constructor(url) {
+        assert.equal(url, 'wss://api.hyperliquid.xyz/ws');
+        super(`ws://127.0.0.1:${socket.address().port}`);
+      }
+    });
+  }
+  function publish_fixture_candle(client, {coin, interval}) {
+    const time = slot(Date.now(),intervals[interval]);
+    client.send(JSON.stringify({channel:'candle', data:fixture_bar(coin,interval,time)}));
+  }
+  socket.on('connection', client => {
+    if (!streamOnline) {
+      client.terminate();
+      return;
     }
+    const subscriptions = new Map();
+    const heartbeat = setInterval(() => {
+      for (const subscription of subscriptions.values()) publish_fixture_candle(client,subscription);
+    },1000);
+    client.on('close', () => clearInterval(heartbeat));
+    client.on('message', bytes => {
+      const {method, subscription} = JSON.parse(bytes);
+      if (method==='ping') client.send(JSON.stringify({channel:'pong'}));
+      if (method==='subscribe') {
+        subscriptions.set(`${subscription.coin}:${subscription.interval}`,subscription);
+        publish_fixture_candle(client,subscription);
+      } else if (method==='unsubscribe') {
+        subscriptions.delete(`${subscription.coin}:${subscription.interval}`);
+      }
+    });
   });
-  socket.on('connection', through => through.on('message', bytes => {
-    if (JSON.parse(bytes).method === 'ping') through.send(JSON.stringify({channel:'pong'}));
-  }));
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(url, 'https://api.hyperliquid.xyz/info');
     const {type, req} = JSON.parse(String(options.body));
     assert.equal(type, 'candleSnapshot');
     const {coin, interval, startTime, endTime} = req;
     assert.equal(coin, 'BTC');
-    requests.push({interval, startTime, endTime});
+    const window = {interval, startTime, endTime};
+    requests.push(window);
+    if (interval==='1h' && !firstWarmup) firstWarmup = before(window);
+    let omitFirst = false;
+    if (same_window(window,firstWarmup)) {
+      if (failWarmup) throw new TypeError('fixture upstream disconnected');
+      if (heldWarmup && !heldWarmup.started) {
+        heldWarmup.started = true;
+        omitFirst = heldWarmup.omitFirst;
+        await heldWarmup.read;
+      }
+    }
+    if (same_window(window,snapshotWarmup)) throw new TypeError('fixture history upstream disconnected');
     if (interval === '4h' && !held) {
       held = true;
       await slow;
@@ -59,12 +112,8 @@ async function start_pair_core_for_tests(t, root) {
     const step = intervals[interval];
     const bars = [];
     for (let time = startTime; time <= endTime; time += step) {
-      if (interval === '4h' && time === gap) continue;
-      const phase = time / step;
-      const open = Math.round(50900 + 920*Math.sin(phase/13) + 280*Math.sin(phase/3));
-      const close = open + 145*Math.round(Math.sin(phase*1.13)) + 21;
-      bars.push({s:coin, i:interval, t:time, T:time+step-1, o:String(open), c:String(close),
-        h:String(Math.max(open,close)+54), l:String(Math.min(open,close)-71), v:String(4+phase%11)});
+      if ((interval === '4h' && time === gap) || (omitFirst && time === startTime)) continue;
+      bars.push(fixture_bar(coin,interval,time));
     }
     return Response.json(bars);
   });
@@ -78,6 +127,7 @@ async function start_pair_core_for_tests(t, root) {
   void core.catch(() => {});
   t.after(async () => {
     release();
+    heldWarmup?.release();
     process.emit('disconnect');
     try { await core; }
     finally {
@@ -102,7 +152,15 @@ async function start_pair_core_for_tests(t, root) {
     await delay(60);
   }
   return {port, token, api, gap, requests, publicMarket, release, held:()=>held, overtaken:()=>overtaken,
-    set_snapshot_failure_for_tests:enabled=>{failSnapshot=enabled;}};
+    hourly_warmup_for_tests:()=>firstWarmup,
+    restore_upstream_for_tests:()=>{failWarmup=false; streamOnline=true;},
+    hold_warmup_for_tests:(omitFirst=false)=>{
+      const {promise, resolve} = Promise.withResolvers();
+      heldWarmup = {read:promise, release:resolve, started:false, omitFirst};
+      return heldWarmup;
+    },
+    set_snapshot_failure_for_tests:enabled=>{failSnapshot=enabled;},
+    set_snapshot_warmup_failure_for_tests:window=>{snapshotWarmup=window;}};
 }
 
 function start_pair_window_for_tests(t, root, core, sessions, name) {
@@ -150,7 +208,10 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
   const sessions = [first.session_ref,second.session_ref];
   const {dispatch, inspect, until, stop} = start_pair_window_for_tests(t,root,core,sessions,'frames');
   dispatch('resize,1184,784');
-  await until(s=>s.index===0 && s.chart?.interval_ms===hour,'initial hourly chart');
+  const initial = await until(s=>s.index===0 && s.chart?.interval_ms===hour,'initial hourly chart');
+  assert.equal(initial.chart.bars,100);
+  assert.equal(initial.chart.ema_group[3],null);
+  assert.equal(initial.chart.warmup,'EMA104 预热不足（0/104 根连续 K 线） · 历史行情读取失败');
   dispatch('button,chart-pair');
   await wait_for_for_tests(core.held,12_000);
   dispatch('button,chart-pair-1-15m');
@@ -194,7 +255,74 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
   const local = await until(s=>s.pair?.active.marks===1,'independent hourly mark');
   assert.equal(local.pair.active.attached,0);
   assert.deepEqual(local.chart.discussion,attachment);
-  dispatch('shot,04-attachment-owner','button,trade-replay');
+  dispatch('shot,04-attachment-owner');
+  const failedWindow = core.hourly_warmup_for_tests();
+  if (!core.publicMarket) {
+    assert.equal(local.pair.active.live_label,'实时行情暂不可用');
+    const offset = core.requests.length;
+    dispatch('button,retry-warmup-1h');
+    await wait_for_for_tests(()=>core.requests.length>offset,8_000);
+    const failedAgain = await until(s=>s.chart?.warmup && !s.chart.warmup_loading,'retry while upstream is offline');
+    assert.equal(failedAgain.chart.ema_group[3],null);
+    assert.deepEqual(core.requests.slice(offset).find(r=>r.interval==='1h'),failedWindow);
+  }
+  core.restore_upstream_for_tests();
+  if (!core.publicMarket) {
+    await until(s=>s.pair.active.live_label==='实时 · 形成中','live stream recovers independently');
+    const switchedChart = core.hold_warmup_for_tests(true);
+    dispatch('button,retry-warmup-1h');
+    await wait_for_for_tests(()=>switchedChart.started,8_000);
+    dispatch('button,chart-pair-0-15m');
+    await until(s=>s.pair?.active.interval_ms===hour/4,'switch intervals during an older-page read');
+    dispatch('button,chart-pair-0-1h');
+    await until(s=>s.pair?.active.interval_ms===hour,'return to the hourly chart');
+    switchedChart.release();
+    const stillPartial = await until(s=>!s.chart.warmup_loading,'discard warmup result from the removed hourly panel');
+    assert.equal(stillPartial.chart.ema_group[3],null);
+    assert.deepEqual(stillPartial.chart.discussion,attachment);
+
+    const switchedSession = core.hold_warmup_for_tests(true);
+    dispatch('button,retry-warmup-1h');
+    await wait_for_for_tests(()=>switchedSession.started,8_000);
+    dispatch('button,restore-layout','button,session-open-1');
+    await until(s=>s.index===1,'switch sessions during an older-page read');
+    switchedSession.release();
+    const isolated = await until(s=>s.index===1 && clean(s),'load the independent session');
+    assert.equal(isolated.pair,undefined);
+    dispatch('button,session-open-0');
+    await until(s=>s.index===0 && s.pair?.active.interval_ms===hour,'return to the first session');
+    dispatch('button,focus-chart');
+    const returned = await until(s=>s.workspace.chart_focused && !s.chart.warmup_loading,'discard read from the prior session view');
+    assert.equal(returned.chart.ema_group[3],null);
+    assert.deepEqual(returned.chart.discussion,attachment);
+  }
+  const recovering = core.hold_warmup_for_tests();
+  const offset = core.requests.length;
+  dispatch('button,retry-warmup-1h');
+  await wait_for_for_tests(()=>recovering.started,8_000);
+  const pending = await until(s=>s.pair?.active.warmup_loading,'active hourly warmup retry');
+  const cursor = pending.pair.active.points.find(([ms])=>ms===linked[0]);
+  assert(cursor);
+  dispatch(at('move',cursor));
+  const beforeRecovery = await until(s=>s.pair?.companion.linked_candle_ms===slot(cursor[0],4*hour),'linked during retry');
+  assert.equal(beforeRecovery.chart.ema_group[3],null);
+  assert.deepEqual(core.requests.slice(offset).find(r=>r.interval==='1h'),failedWindow);
+  dispatch('shot,04b-warmup-pending');
+  recovering.release();
+  const recovered = await until(s=>s.chart?.ema_group[3]!=null && s.chart.warmup===null,'hourly EMA104 recovers');
+  assert.equal(recovered.chart.bars,400);
+  assert.equal(recovered.chart.last_ms,initial.chart.last_ms);
+  assert(recovered.chart.ordered);
+  assert.equal(recovered.chart.as_of_ms,beforeRecovery.chart.as_of_ms);
+  assert.deepEqual(recovered.chart.visible,beforeRecovery.chart.visible);
+  assert.deepEqual(recovered.chart.annotations,local.chart.annotations);
+  assert.deepEqual(recovered.chart.discussion,attachment);
+  assert.equal(recovered.pair.companion.linked_candle_ms,beforeRecovery.pair.companion.linked_candle_ms);
+  assert.equal(recovered.pair.companion.pointer_ms,cursor[0]);
+  assert.equal(recovered.pair.companion.ema104,beforeRecovery.pair.companion.ema104);
+  console.log('Recovered the original hourly window', failedWindow, 'EMA104',recovered.chart.ema_group[3],
+    'live',recovered.pair.active.live_label);
+  dispatch('shot,04c-warmup-recovered','button,trade-replay');
   let replay = await until(s=>s.trade_replay && s.pair?.companion.points.length>0,'dual replay');
   const cutoff = replay.pair.active.as_of_ms;
   function assert_cutoff_for_tests(pair) {
@@ -227,11 +355,31 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
     const failedRequest = core.requests.findLast(r=>r.interval==='4h');
     dispatch('shot,05b-history-error');
     core.set_snapshot_failure_for_tests(false);
+    const snapshotWarmup = before(failedRequest);
+    if (!core.publicMarket) core.set_snapshot_warmup_failure_for_tests(snapshotWarmup);
     const offset = core.requests.length;
     dispatch('button,retry-snapshot');
     snapshot = await until(s=>s.history && s.chart?.history_mark,'retry the same history snapshot');
     assert.deepEqual(core.requests.slice(offset).find(r=>r.interval==='4h'),failedRequest);
     console.log('Recovered original 4h request', failedRequest);
+    if (!core.publicMarket) {
+      assert.match(snapshot.chart.warmup,/历史行情读取失败/);
+      assert.equal(snapshot.chart.ema_group[3],null);
+      dispatch('shot,05c-history-partial');
+      core.set_snapshot_warmup_failure_for_tests(undefined);
+      const offset = core.requests.length;
+      dispatch('button,retry-warmup-4h');
+      const refreshed = await until(s=>s.history && s.chart?.bars>snapshot.chart.bars && !s.chart.warmup_loading,
+        'backfill the already loaded snapshot without replacing it');
+      assert.deepEqual(core.requests.slice(offset).find(r=>r.interval==='4h'),snapshotWarmup);
+      assert.equal(refreshed.chart.as_of_ms,snapshot.chart.as_of_ms);
+      assert.equal(refreshed.chart.last_ms,snapshot.chart.last_ms);
+      assert.deepEqual(refreshed.chart.visible,snapshot.chart.visible);
+      assert.deepEqual(refreshed.chart.history_mark,snapshot.chart.history_mark);
+      // This fixture has a real gap near the annotation. Older pages cannot seed EMA through it.
+      assert.equal(refreshed.chart.ema_group[3],null);
+      snapshot = refreshed;
+    }
   }
   assert.equal(snapshot.chart.interval_ms,4*hour);
   assert.equal(snapshot.chart.as_of_ms,attachment.as_of_ms);

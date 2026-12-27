@@ -103,7 +103,9 @@ impl Chart {
                     .max(visible_bars.min(96.) * interval_ms);
                 return (end - width, end);
             }
-            let count = self.bars.len() + usize::from(self.forming.is_some());
+            // Adding older warmup candles must keep the current time axis under the crosshair.
+            let count =
+                self.bars.len() - self.warmup_backfill_count + usize::from(self.forming.is_some());
             let right_bars = (visible_bars.min(count as f64) * 0.15).max(0.5);
             let end = if self.replaying {
                 self.as_of_ms as f64

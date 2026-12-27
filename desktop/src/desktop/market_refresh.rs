@@ -33,6 +33,13 @@ struct ChartRead {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+struct WarmupTarget {
+    index: usize,
+    access_generation: u64,
+    market_generation: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum MarketPage {
     Older(CandlePage),
     Forward(CandlePage),
@@ -106,12 +113,13 @@ impl MarketStream {
                 return;
             }
             Err(_) => {
-                if self
-                    .status
-                    .is_some_and(|status| status != LiveCandleStatus::Disabled)
-                {
-                    self.status = Some(LiveCandleStatus::Stale);
-                }
+                self.status = Some(match self.status {
+                    Some(LiveCandleStatus::Disabled) => LiveCandleStatus::Disabled,
+                    Some(LiveCandleStatus::Live | LiveCandleStatus::Stale) => {
+                        LiveCandleStatus::Stale
+                    }
+                    _ => LiveCandleStatus::Unavailable,
+                });
                 self.latest = None;
                 return;
             }
@@ -196,7 +204,7 @@ impl MarketStream {
                 if bars.is_empty() {
                     self.older_unavailable = true;
                 } else {
-                    self.older_before_ms = page.start_ms;
+                    self.older_before_ms = self.older_before_ms.min(page.start_ms);
                 }
                 return;
             }
@@ -336,6 +344,110 @@ impl Session {
 }
 
 impl Desktop {
+    fn warmup_target(
+        &self,
+        entity: &Entity<Chart>,
+        key: ChartKey,
+        cx: &App,
+    ) -> Option<WarmupTarget> {
+        let index = self.current;
+        let session = &self.sessions[index];
+        if self.trade_replay.is_some() || session.remote.is_none() {
+            return None;
+        }
+        let market_generation = if let Some(snapshot) = &session.history_chart {
+            (snapshot.chart.as_ref() == Some(entity)).then_some(())?;
+            None
+        } else {
+            let active = session.active_market_key(cx)?;
+            let cached = session.market.charts.get(&key)?;
+            ((active == key || session.pair_key(cx) == Some(key)) && cached.entity == *entity)
+                .then_some(())?;
+            Some(cached.reads.generation)
+        };
+        Some(WarmupTarget {
+            index,
+            access_generation: session.result_poll.access_generation,
+            market_generation,
+        })
+    }
+
+    pub(in crate::desktop) fn retry_candle_warmup(
+        &mut self,
+        entity: &Entity<Chart>,
+        cx: &mut Context<Self>,
+    ) {
+        let chart = entity.read(cx);
+        let (Some(key), Some(read)) = (
+            chart.market_key(),
+            chart.warmup.and_then(|warmup| warmup.retry),
+        ) else {
+            return;
+        };
+        if chart.warmup_loading {
+            return;
+        }
+        let Some(target) = self.warmup_target(entity, key, cx) else {
+            return;
+        };
+        let client = self.sessions[target.index]
+            .remote
+            .as_ref()
+            .unwrap()
+            .0
+            .clone();
+        entity.update(cx, |chart, cx| {
+            chart.warmup_loading = true;
+            cx.notify();
+        });
+        let entity = entity.downgrade();
+        let task = cx.background_spawn(async move { client.get_candle_warmup(key, read) });
+        cx.spawn(async move |this, cx| {
+            let mut pages = Some(task.await);
+            loop {
+                let done = this.update(cx, |app, cx| {
+                    let Some(entity) = entity.upgrade() else {
+                        return true;
+                    };
+                    let current = app.warmup_target(&entity, key, cx) == Some(target);
+                    if current && !entity.read(cx).can_apply_candle_warmup() {
+                        return false;
+                    }
+                    if current {
+                        let pages = pages.take().expect("completed warmup read");
+                        if target.market_generation.is_some() {
+                            let cached = app.sessions[target.index]
+                                .market
+                                .charts
+                                .get_mut(&key)
+                                .unwrap();
+                            if pages.older_before_ms < cached.stream.older_before_ms {
+                                cached.stream.older_before_ms = pages.older_before_ms;
+                                cached.stream.older_unavailable = false;
+                                cached.stream.older_failed = false;
+                            }
+                        }
+                        entity.update(cx, |chart, _| chart.apply_candle_warmup(pages));
+                    }
+                    entity.update(cx, |chart, cx| {
+                        chart.warmup_loading = false;
+                        cx.notify();
+                    });
+                    cx.notify();
+                    true
+                });
+                if done.unwrap_or(true) {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn start_market_refresh(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
@@ -384,9 +496,11 @@ impl Desktop {
         Self::apply_market_forming(cached, old_label, cx);
         let chart = cached.entity.read(cx);
         let page = if cached.reads.page.is_none() && chart.can_update_market() {
-            cached
-                .stream
-                .next_page(key.interval, chart.should_load_older_market(), now)
+            cached.stream.next_page(
+                key.interval,
+                !chart.warmup_loading && chart.should_load_older_market(),
+                now,
+            )
         } else {
             None
         };

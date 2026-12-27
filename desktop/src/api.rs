@@ -23,7 +23,9 @@ pub(crate) mod today;
 pub(crate) mod watch;
 pub(crate) mod web_sources;
 pub use candles::{CandleHistory, Interval};
-pub(crate) use candles::{CandlePage, ChartKey, LiveCandle, LiveCandleStatus};
+pub(crate) use candles::{
+    CandlePage, CandleWarmup, ChartKey, LiveCandle, LiveCandleStatus, WarmupPages,
+};
 pub(crate) use dialogue::{
     ChartContext, ChartDrawing, DialogueAudience, DialogueEvidence, DialoguePart,
     DialogueReference, DialogueSource, MessageOrigin,

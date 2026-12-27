@@ -197,6 +197,46 @@ fn candle_warning(c: &Chart, close: i64, window_cutoff_ms: i64) -> Option<&'stat
 }
 
 impl Desktop {
+    pub(in crate::desktop) fn candle_warmup_notice(
+        &self,
+        entity: &Entity<Chart>,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let chart = entity.read(cx);
+        let warmup = chart.warmup?;
+        let p = Palette::get(cx);
+        let message = if chart.warmup_loading {
+            "正在补载指标预热…".to_owned()
+        } else {
+            warmup.label()
+        };
+        let mut notice = row()
+            .min_h(px(30.))
+            .flex_shrink_0()
+            .gap(px(6.))
+            .px(px(6.))
+            .py(px(3.))
+            .bg(rgb(p.warning_fill))
+            .text_size(px(12.))
+            .text_color(rgb(p.warning))
+            .child(div().min_w_0().flex_1().child(message));
+        if warmup.retry.is_some() && !chart.warmup_loading {
+            let interval = chart.market_key()?.interval;
+            let entity = entity.clone();
+            notice = notice.child(
+                button(p, format!("retry-warmup-{}", interval.label()), true)
+                    .flex_shrink_0()
+                    .h(px(24.))
+                    .px(px(6.))
+                    .child("重试预热")
+                    .on_click(
+                        cx.listener(move |app, _, _, cx| app.retry_candle_warmup(&entity, cx)),
+                    ),
+            );
+        }
+        Some(notice)
+    }
+
     pub(super) fn chart_studio(&self, width: Pixels, cx: &Context<Self>) -> AnyElement {
         let p = Palette::get(cx);
         let s = &self.sessions[self.current];
@@ -590,6 +630,9 @@ impl Desktop {
                         .children(warning.map(|s| div().flex_shrink_0().child(s)))
                         .children(issue.map(|s| div().min_w_0().child(s.to_owned()))),
                 )
+            })
+            .when(!paired, |container| {
+                container.children(self.candle_warmup_notice(entity, cx))
             })
             .child(foot)
             .child(self.fill_review(entity, false, cx))

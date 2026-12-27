@@ -93,7 +93,8 @@ macro_rules! window_replay_fixture {
                     .or_else(|| s.visible_chart());
                 let chart = visible.map(|entity| {
                     let c = entity.read(cx);
-                    serde_json::json!({
+                    #[allow(unused_mut)]
+                    let mut state = serde_json::json!({
                         "sample_window": c.sample_window,
                         "instrument": c.instrument.label(),
                         "interval_ms": c.interval_ms,
@@ -140,7 +141,13 @@ macro_rules! window_replay_fixture {
                         "fills": c.fills.page.fills.iter().map(|f| (f.fill_ref, f.executed_at_ms, &f.price)).collect::<Vec<_>>(),
                         "selected_fill": c.fills.selected,
                         "fills_unavailable": c.fills.unavailable,
-                    })
+                    });
+                    #[cfg(feature = "replay-gpu")]
+                    {
+                        state["warmup"] = serde_json::json!(c.warmup.map(|warmup| warmup.label()));
+                        state["warmup_loading"] = serde_json::json!(c.warmup_loading);
+                    }
+                    state
                 });
                 let reference = serde_json::json!({
                     "reference_notice": s.conversation.reference.notice(),
@@ -206,6 +213,10 @@ macro_rules! window_replay_fixture {
                                 "marks": chart.drawings.marks.len(), "attached": chart.drawings.attached.len(),
                                 "pointer_ms": chart.linked_cursor.map(|(_, ms)| ms),
                                 "linked_candle_ms": chart.linked_candle_ms(),
+                                "warmup": chart.warmup.map(|warmup| warmup.label()),
+                                "warmup_loading": chart.warmup_loading,
+                                "ema104": chart.last_ema_group().and_then(|values| values[3]),
+                                "live_label": (!chart.replaying).then(|| s.market_chart_labels(chart).0).flatten(),
                                 "visible": chart.visible_range_ms(), "points": chart.candle_points_for_tests(),
                             })
                         };

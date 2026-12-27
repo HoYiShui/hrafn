@@ -241,6 +241,9 @@ impl Desktop {
         let active_interval = active.read(cx).market_key()?.interval;
         let other = pair.other(active_interval)?;
         let companion = session.companion_chart(cx);
+        let has_warmup_notice = std::iter::once(active)
+            .chain(companion)
+            .any(|entity| entity.read(cx).warmup.is_some());
         let p = Palette::get(cx);
         let mut plots = row().size_full().items_stretch().gap(px(4.));
         if width < px(850.) {
@@ -316,13 +319,18 @@ impl Desktop {
                 .border_color(rgb(if operating { p.accent } else { p.border }))
                 .child(head);
             if let Some(entity) = entity {
-                panel = panel.child(
-                    div().relative().flex_1().min_h_0().overflow_hidden().child(
-                        entity
-                            .clone()
-                            .cached(StyleRefinement::default().size_full()),
-                    ),
-                );
+                panel = panel
+                    .child(
+                        div().relative().flex_1().min_h_0().overflow_hidden().child(
+                            entity
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        ),
+                    )
+                    .children(has_warmup_notice.then(|| {
+                        self.candle_warmup_notice(entity, cx)
+                            .unwrap_or_else(|| div().h(px(30.)).flex_shrink_0())
+                    }));
             } else {
                 let status = session
                     .market

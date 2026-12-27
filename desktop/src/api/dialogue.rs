@@ -1106,7 +1106,7 @@ mod tests {
                 .get_discussion_candles(&discussion, discussion.annotations[0])
                 .unwrap();
             assert_eq!(history.as_of_ms, cutoff);
-            assert_eq!(history.warmup_warning, None);
+            assert_eq!(history.warmup, None);
             assert_eq!(history.bars.len(), 400);
             assert_eq!(
                 history.bars[160].time.as_millisecond(),
@@ -1303,7 +1303,7 @@ mod tests {
             history.bars.last().unwrap().time.as_millisecond() + hour,
             end
         );
-        assert!(history.warmup_warning.is_some());
+        assert!(history.warmup.is_some());
         worker.join().unwrap();
     }
 
@@ -1313,26 +1313,50 @@ mod tests {
         let cutoff = 1_798_192_812_345;
         let end = cutoff - cutoff % interval.ms();
         let earlier = end - 100 * interval.ms();
+        let second = earlier - 100 * interval.ms();
+        let third = second - 100 * interval.ms();
+        let key = ChartKey::new(Instrument::Btc, interval);
+        let unavailable = |cutoff| {
+            (
+                candle_page_for_tests(interval, cutoff, 100, false).0,
+                "503 Service Unavailable",
+                json!({"error":"UNAVAILABLE"}),
+            )
+        };
         let (client, worker) = api_for_tests(vec![
             candle_page_for_tests(interval, cutoff, 100, true),
-            (
-                format!(
-                    "/v1/market/candles?instrument=BTC&interval=15m&limit=100&as_of_ms={earlier}"
-                ),
-                "400 Bad Request",
-                json!({"error":"INVALID_QUERY"}),
-            ),
+            unavailable(earlier),
+            candle_page_for_tests(interval, earlier, 100, false),
+            unavailable(second),
+            candle_page_for_tests(interval, second, 100, false),
+            candle_page_for_tests(interval, third, 100, false),
             candle_page_for_tests(Interval::H1, cutoff, 100, false),
         ]);
-        let history = client
-            .candle_history(ChartKey::new(Instrument::Btc, interval), None)
-            .unwrap();
+        let history = client.candle_history(key, None).unwrap();
         assert_eq!(history.as_of_ms, cutoff);
         assert_eq!(history.bars.len(), 100);
         assert_eq!(history.bars[0].time.as_millisecond(), earlier);
         assert_eq!(history.bars[99].time.as_millisecond(), end - interval.ms());
-        let warning = history.warmup_warning.unwrap();
-        assert!(warning.contains("EMA104") && warning.contains("HTTP 400"));
+        let warmup = history.warmup.unwrap();
+        assert_eq!(
+            warmup.label(),
+            "EMA104 预热不足（0/104 根连续 K 线） · 历史行情读取失败"
+        );
+        let mut chart = crate::chart::Chart::from_candle_history(key, history);
+        let recovered = client.get_candle_warmup(key, warmup.retry.unwrap());
+        assert_eq!(recovered.older_before_ms, second);
+        chart.apply_candle_warmup(recovered);
+        assert_eq!(chart.bars.len(), 200);
+        let recovered = client.get_candle_warmup(key, chart.warmup.unwrap().retry.unwrap());
+        assert_eq!(recovered.older_before_ms, end - 400 * interval.ms());
+        chart.apply_candle_warmup(recovered);
+        assert_eq!(chart.warmup, None);
+        assert_eq!(chart.bars.len(), 400);
+        assert_eq!(chart.as_of_ms, cutoff);
+        assert_eq!(
+            chart.bars.last().unwrap().time.as_millisecond(),
+            end - interval.ms()
+        );
         assert_eq!(
             client
                 .candle_page(ChartKey::default(), Some(cutoff), CANDLE_COUNT)
@@ -1370,7 +1394,9 @@ mod tests {
             history.bars[159].time.as_millisecond(),
             end - 240 * duration
         );
-        assert!(history.warmup_warning.unwrap().contains("0/104"));
+        let warmup = history.warmup.unwrap();
+        assert!(warmup.label().contains("0/104"));
+        assert!(warmup.retry.is_none());
         assert_eq!(
             client
                 .candle_history(ChartKey::new(Instrument::Btc, interval), Some(cutoff))

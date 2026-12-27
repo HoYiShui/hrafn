@@ -1,6 +1,6 @@
 use crate::{
     annotation::{Annotation, Instrument},
-    api::{CandleHistory, ChartContext, ChartKey, Client, Discussion, Interval, SessionSource},
+    api::{ChartContext, ChartKey, Client, Discussion, Interval, SessionSource},
     chart::Chart,
     palette::Palette,
 };
@@ -602,17 +602,14 @@ impl Desktop {
                     return;
                 };
                 match response {
-                    Ok(CandleHistory {
-                        bars,
-                        as_of_ms: window_cutoff_ms,
-                        warmup_warning,
-                    }) => {
-                        let mut chart = Chart::new_market_chart(key, bars, snapshot.as_of_ms);
+                    Ok(history) => {
+                        snapshot.window_cutoff_ms = history.as_of_ms;
+                        let mut chart = Chart::from_candle_history(key, history);
+                        chart.as_of_ms = snapshot.as_of_ms;
                         chart.history_original = original;
                         chart.locate(mark);
-                        snapshot.window_cutoff_ms = window_cutoff_ms;
                         snapshot.chart = Some(Self::create_chart(chart, None, cx));
-                        snapshot.error = warmup_warning;
+                        snapshot.error = None;
                     }
                     Err(error) => {
                         snapshot.error = Some(error);

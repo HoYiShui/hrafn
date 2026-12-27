@@ -1,5 +1,5 @@
 use super::*;
-use crate::api::{CandleHistory, SessionPage, SessionReadError};
+use crate::api::{SessionPage, SessionReadError};
 use std::{collections::HashMap, time::Duration};
 
 #[path = "market_refresh.rs"]
@@ -28,7 +28,6 @@ struct MarketRequest {
 
 struct CachedChart {
     entity: Entity<Chart>,
-    warmup_warning: Option<String>,
     restored: bool,
     stream: MarketStream,
     reads: MarketReads,
@@ -41,7 +40,6 @@ impl Market {
             market.key,
             CachedChart {
                 entity: chart.clone(),
-                warmup_warning: None,
                 restored: true,
                 stream: MarketStream::new(0, 0),
                 reads: MarketReads::default(),
@@ -181,11 +179,21 @@ impl Session {
         if let Some(previous) = previous
             && let Some(pair) = &mut self.market.pair
         {
+            if previous != key
+                && (previous.instrument != key.instrument
+                    || pair.other(previous.interval) != Some(key.interval))
+            {
+                for (&cached_key, cached) in &mut self.market.charts {
+                    if cached_key == previous || cached_key.instrument != key.instrument {
+                        cached.reads.invalidate();
+                    }
+                }
+            }
             pair.replace(previous.interval, key.interval);
         }
         self.market.preview = Some(key);
         let cached = self.market.charts.get_mut(&key).expect("cached chart");
-        self.market_error.clone_from(&cached.warmup_warning);
+        self.market_error = None;
         if !self.ready || !self.continuity.can_edit() || self.chart.as_ref() == Some(&cached.entity)
         {
             return false;
@@ -254,11 +262,7 @@ impl Session {
         if self.market_error.as_deref() == Some(SWITCH_WITH_ATTACHMENTS)
             && self.draft_discussion(cx).is_none()
         {
-            self.market_error = self
-                .market
-                .charts
-                .get(&self.market.key)
-                .and_then(|cached| cached.warmup_warning.clone());
+            self.market_error = None;
         }
     }
 }
@@ -647,7 +651,6 @@ impl Desktop {
         let Some((client, _)) = s.remote.clone() else {
             s.market.charts.entry(key).or_insert_with(|| CachedChart {
                 entity: Self::create_chart(Chart::market_example(key), Some(index), cx),
-                warmup_warning: None,
                 restored: true,
                 stream: MarketStream::new(0, 0),
                 reads: MarketReads::default(),
@@ -695,15 +698,8 @@ impl Desktop {
                 }
                 s.market_loading = false;
                 match response {
-                    Ok((
-                        CandleHistory {
-                            bars,
-                            as_of_ms,
-                            warmup_warning,
-                        },
-                        older_before_ms,
-                    )) => {
-                        let mut chart = Chart::new_market_chart(key, bars, as_of_ms);
+                    Ok((history, older_before_ms)) => {
+                        let mut chart = Chart::from_candle_history(key, history);
                         chart.can_edit_drawings = false;
                         let stream = MarketStream::new(older_before_ms, chart.last_closed_ms());
                         let entity = Self::create_chart(chart, Some(index), cx);
@@ -711,7 +707,6 @@ impl Desktop {
                             key,
                             CachedChart {
                                 entity,
-                                warmup_warning,
                                 restored: false,
                                 stream,
                                 reads: MarketReads::default(),
@@ -769,7 +764,6 @@ impl Desktop {
                 CachedChart {
                     entity,
                     restored: true,
-                    warmup_warning: None,
                     stream: MarketStream::new(0, 0),
                     reads: MarketReads::default(),
                 },
@@ -803,8 +797,7 @@ impl Desktop {
                 }
                 match result {
                     Ok((history, older_before_ms)) => {
-                        let mut chart =
-                            Chart::new_market_chart(key, history.bars, history.as_of_ms);
+                        let mut chart = Chart::from_candle_history(key, history);
                         let stream = MarketStream::new(older_before_ms, chart.last_closed_ms());
                         session.restore_live_chart(&mut chart);
                         let entity = Self::create_chart(chart, Some(index), cx);
@@ -812,7 +805,6 @@ impl Desktop {
                             key,
                             CachedChart {
                                 entity,
-                                warmup_warning: history.warmup_warning,
                                 restored: true,
                                 stream,
                                 reads: MarketReads::default(),

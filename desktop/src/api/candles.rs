@@ -69,7 +69,83 @@ impl ChartKey {
 pub struct CandleHistory {
     pub bars: Vec<Candle>,
     pub as_of_ms: i64,
-    pub warmup_warning: Option<String>,
+    pub(crate) warmup: Option<CandleWarmup>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WarmupRead {
+    as_of_ms: i64,
+    before_ms: i64,
+}
+
+#[derive(Debug)]
+pub(crate) struct WarmupPages {
+    pub bars: Vec<Candle>,
+    pub older_before_ms: i64,
+    pub retry: Option<WarmupRead>,
+    failure: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CandleWarmup {
+    pub retry: Option<WarmupRead>,
+    as_of_ms: i64,
+    contiguous: usize,
+}
+
+impl CandleWarmup {
+    pub(crate) fn from_bars(
+        interval: Interval,
+        bars: &[Candle],
+        as_of_ms: i64,
+        retry: Option<WarmupRead>,
+    ) -> Option<Self> {
+        let duration = interval.ms();
+        let close_boundary = as_of_ms.div_euclid(duration) * duration;
+        let visible_from_ms = (close_boundary - duration * VISIBLE_BAR_COUNT as i64).max(0);
+        let visible_start = bars.partition_point(|bar| bar.time.as_millisecond() < visible_from_ms);
+        // Count real consecutive candles leading into the original visible window.
+        let contiguous = bars.get(visible_start).map_or(0, |first_visible| {
+            let first_visible_open = first_visible.time.as_millisecond();
+            if first_visible_open >= close_boundary {
+                return 0;
+            }
+            bars[..visible_start]
+                .iter()
+                .rev()
+                .zip(1..)
+                .take_while(|(bar, i)| {
+                    bar.time.as_millisecond() == first_visible_open - duration * i
+                })
+                .count()
+        });
+        (contiguous < EMA_PERIOD).then_some(Self {
+            retry,
+            as_of_ms,
+            contiguous,
+        })
+    }
+
+    pub(crate) fn update(
+        self,
+        interval: Interval,
+        bars: &[Candle],
+        retry: Option<WarmupRead>,
+    ) -> Option<Self> {
+        Self::from_bars(interval, bars, self.as_of_ms, retry)
+    }
+
+    pub(crate) fn label(self) -> String {
+        let reason = if self.retry.is_some() {
+            "历史行情读取失败"
+        } else {
+            "更早行情不足或有缺口"
+        };
+        format!(
+            "EMA104 预热不足（{}/{EMA_PERIOD} 根连续 K 线） · {reason}",
+            self.contiguous
+        )
+    }
 }
 
 impl Client {
@@ -125,10 +201,45 @@ impl Client {
         let duration = key.interval.ms();
         // Page by the requested window boundary even when the service reports gaps.
         let close_boundary = as_of_ms - as_of_ms % duration;
-        let mut page_end = (close_boundary - duration * CANDLE_COUNT as i64).max(0);
-        let visible_from_ms = (close_boundary - duration * VISIBLE_BAR_COUNT as i64).max(0);
+        let before_ms = (close_boundary - duration * CANDLE_COUNT as i64).max(0);
+        let WarmupPages {
+            mut bars,
+            older_before_ms,
+            retry,
+            failure,
+        } = self.get_candle_warmup(
+            key,
+            WarmupRead {
+                as_of_ms,
+                before_ms,
+            },
+        );
+        bars.extend(latest);
+        if bars.is_empty() {
+            return Err(failure.unwrap_or_else(|| {
+                format!(
+                    "No closed {} candles at this cutoff",
+                    key.instrument.label()
+                )
+            }));
+        }
+        let warmup = CandleWarmup::from_bars(key.interval, &bars, as_of_ms, retry);
+        Ok((
+            CandleHistory {
+                bars,
+                as_of_ms,
+                warmup,
+            },
+            older_before_ms,
+        ))
+    }
+
+    pub(crate) fn get_candle_warmup(&self, key: ChartKey, read: WarmupRead) -> WarmupPages {
+        let duration = key.interval.ms();
+        let close_boundary = read.as_of_ms.div_euclid(duration) * duration;
         let history_from_ms = (close_boundary - duration * HISTORY_BAR_COUNT as i64).max(0);
-        let mut pages = vec![latest];
+        let mut page_end = read.before_ms;
+        let mut pages = Vec::new();
         let mut failure = None;
         while page_end > history_from_ms {
             let limit = (((page_end - history_from_ms) / duration) as usize).min(CANDLE_COUNT);
@@ -143,40 +254,15 @@ impl Client {
                 }
             }
         }
-        let bars: Vec<_> = pages.into_iter().rev().flatten().collect();
-        if bars.is_empty() {
-            return Err(failure.unwrap_or_else(|| {
-                format!(
-                    "No closed {} candles at this cutoff",
-                    key.instrument.label()
-                )
-            }));
+        WarmupPages {
+            bars: pages.into_iter().rev().flatten().collect(),
+            older_before_ms: page_end,
+            retry: failure.as_ref().map(|_| WarmupRead {
+                before_ms: page_end,
+                ..read
+            }),
+            failure,
         }
-        let visible_start = bars.partition_point(|bar| bar.time.as_millisecond() < visible_from_ms);
-        // The EMA calculation restarts at gaps, so only count bars leading into the visible window.
-        let contiguous = bars.get(visible_start).map_or(0, |first_visible| {
-            let first_visible_open = first_visible.time.as_millisecond();
-            bars[..visible_start]
-                .iter()
-                .rev()
-                .zip(1..)
-                .take_while(|(bar, i)| {
-                    bar.time.as_millisecond() == first_visible_open - duration * i
-                })
-                .count()
-        });
-        let warmup_warning = (contiguous < EMA_PERIOD).then(|| {
-            let reason = failure.as_deref().unwrap_or("更早行情不足或有缺口");
-            format!("EMA104 预热不足（{contiguous}/{EMA_PERIOD} 根连续 K 线） · {reason}")
-        });
-        Ok((
-            CandleHistory {
-                bars,
-                as_of_ms,
-                warmup_warning,
-            },
-            page_end,
-        ))
     }
 
     pub(crate) fn get_candle_page(

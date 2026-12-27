@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     annotation::Instrument,
-    api::{ChartKey, Interval},
+    api::{CandleHistory, ChartKey, Interval, WarmupPages},
 };
 
 impl Chart {
@@ -17,6 +17,31 @@ impl Chart {
         chart.instrument = key.instrument;
         chart.interval_ms = key.interval.ms();
         chart
+    }
+
+    pub(crate) fn from_candle_history(key: ChartKey, history: CandleHistory) -> Self {
+        let mut chart = Self::new_market_chart(key, history.bars, history.as_of_ms);
+        chart.warmup = history.warmup;
+        chart
+    }
+
+    pub(crate) fn can_apply_candle_warmup(&self) -> bool {
+        self.drag.is_none()
+    }
+
+    pub(crate) fn apply_candle_warmup(&mut self, mut pages: WarmupPages) {
+        // Keep already loaded candles, including any reconciled while the read was in flight.
+        pages.bars.retain(|bar| {
+            self.bars
+                .binary_search_by_key(&bar.time, |bar| bar.time)
+                .is_err()
+        });
+        self.warmup_backfill_count += pages.bars.len();
+        self.merge_candle_slots(pages.bars);
+        if let Some(warmup) = self.warmup {
+            let interval = self.market_key().expect("market chart").interval;
+            self.warmup = warmup.update(interval, &self.bars, pages.retry);
+        }
     }
 
     pub(crate) fn market_example(key: ChartKey) -> Self {
@@ -92,10 +117,33 @@ impl Chart {
         bars: Vec<Candle>,
         draft_cutoff: Option<i64>,
     ) -> bool {
-        if !self.can_update_market() || bars.is_empty() {
+        if !self.can_update_market() {
             return false;
         }
         let previous_close = self.last_closed_ms();
+        if !self.merge_candle_slots(bars) {
+            return false;
+        }
+        let close = self.last_closed_ms();
+        if close > previous_close && close > self.as_of_ms {
+            if self.drawings.draft_as_of_ms.is_none() {
+                self.drawings.draft_as_of_ms = draft_cutoff;
+            }
+            self.as_of_ms = close;
+        }
+        if self
+            .forming
+            .is_some_and(|bar| bar.time.as_millisecond() < close)
+        {
+            self.forming = None;
+        }
+        true
+    }
+
+    fn merge_candle_slots(&mut self, bars: Vec<Candle>) -> bool {
+        if bars.is_empty() {
+            return false;
+        }
         let first = self.bars.partition_point(|b| b.time < bars[0].time);
         let last = self
             .bars
@@ -116,19 +164,6 @@ impl Chart {
             return false;
         }
         self.bars.splice(first..last, merged);
-        let close = self.last_closed_ms();
-        if close > previous_close && close > self.as_of_ms {
-            if self.drawings.draft_as_of_ms.is_none() {
-                self.drawings.draft_as_of_ms = draft_cutoff;
-            }
-            self.as_of_ms = close;
-        }
-        if self
-            .forming
-            .is_some_and(|bar| bar.time.as_millisecond() < close)
-        {
-            self.forming = None;
-        }
         true
     }
 

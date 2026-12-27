@@ -103,6 +103,9 @@ pub struct Chart {
     controls: drawing_controls::DrawingControls,
     pub(crate) can_edit_drawings: bool,
     pub(crate) linked_cursor: Option<(gpui::EntityId, i64)>,
+    pub(crate) warmup: Option<crate::api::CandleWarmup>,
+    pub(crate) warmup_loading: bool,
+    warmup_backfill_count: usize,
 }
 
 impl Chart {
@@ -139,6 +142,9 @@ impl Chart {
             controls: drawing_controls::DrawingControls::default(),
             can_edit_drawings: true,
             linked_cursor: None,
+            warmup: None,
+            warmup_loading: false,
+            warmup_backfill_count: 0,
         }
     }
     pub fn example() -> Self {
@@ -359,6 +365,7 @@ impl Chart {
 
     pub fn reset(&mut self) {
         self.cancel();
+        self.warmup_backfill_count = 0;
         if let Some(mark) = self.history {
             self.locate(mark);
         } else {
