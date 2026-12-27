@@ -1,7 +1,8 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import { Decimal } from "decimal.js";
 import { z } from "zod";
 import { chart_drawing, chart_drawing_result, type ChartDrawing } from "../contracts/chart.js";
-import type { ChartMarket } from "../contracts/session-dialogue.js";
+import { is_same_chart_market, type ChartAnnotation, type ChartMarket, type DiscussionAttachment } from "../contracts/session-dialogue.js";
 
 const drawing_writes = `t.tool_name IN ('draw_chart','update_drawing','remove_drawing') AND t.status='succeeded'
   AND t.canonical_call_id IS NULL AND t.host_call_id=t.id`;
@@ -58,6 +59,40 @@ export function get_owned_chart_drawing(db: DatabaseSync, input_ref: string, dra
     WHERE a.id=? AND d.value->>'$.drawing_ref'=? AND d.value->>'$.revision'<=? ${drawing_history})
     SELECT * FROM revisions WHERE latest=1`).get(input_ref, drawing_ref, through_revision);
   return row ? parse_readable_drawing(row, is_input_readable) : undefined;
+}
+
+function get_price_deltas(original: ChartAnnotation, adjusted: ChartAnnotation) {
+  function delta(before: string, after: string) {
+    // Integer annotations have no significant-digit limit. Allow four fractional places and a carry.
+    const Price = Decimal.clone({ precision: Math.max(before.length, after.length) + 5 });
+    return new Price(after).minus(before).toFixed();
+  }
+  if ("direction" in original || "direction" in adjusted) {
+    if ("direction" in original && "direction" in adjusted) return {
+      entry: delta(original.entry, adjusted.entry), take_profit: delta(original.take_profit, adjusted.take_profit),
+      stop_loss: delta(original.stop_loss, adjusted.stop_loss),
+    };
+    return;
+  }
+  if (original.kind === "horizontal_line" || adjusted.kind === "horizontal_line") {
+    if (original.kind === "horizontal_line" && adjusted.kind === "horizontal_line") return { price: delta(original.price, adjusted.price) };
+    return;
+  }
+  if (original.kind === adjusted.kind) return {
+    start_price: delta(original.start_price, adjusted.start_price), end_price: delta(original.end_price, adjusted.end_price),
+  };
+}
+
+export function get_verified_adjustments(db: DatabaseSync, input_ref: string, discussion: DiscussionAttachment,
+  is_reply_current: (ref: string) => boolean) {
+  const readable = create_chart_reply_reader(db, input_ref, is_reply_current);
+  return discussion.adjustments?.flatMap(({ annotation_index, drawing_ref, revision }) => {
+    const adjusted = discussion.annotations[annotation_index];
+    const original = get_owned_chart_drawing(db, input_ref, drawing_ref, ref => ref !== input_ref && readable(ref));
+    if (!adjusted || !original || original.removed || original.revision !== revision || !is_same_chart_market(original, discussion)) return [];
+    const price_delta = get_price_deltas(original.annotation, adjusted);
+    return price_delta ? [{ annotation_index, original_author: "agent", original, adjusted_author: "user", adjusted, price_delta }] : [];
+  }) ?? [];
 }
 
 export function list_owned_chart_drawings(db: DatabaseSync, input_ref: string, { instrument, interval }: ChartMarket, offset: number,

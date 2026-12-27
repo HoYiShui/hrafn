@@ -10,6 +10,7 @@ import { history_fill } from "../../src/contracts/session-history.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_simulator_for_tests } from "./simulator/fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
+import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
 
 const system = { kind: "system_version", content: { trading_logic: "synthetic shorts",
   entry_exit_conditions: "explicit orders", position_management: "take half, then close" } };
@@ -50,10 +51,9 @@ async function create_market_session_for_tests(t: TestContext, options: { entry?
 
   let session_ref: string;
   if (options.telegram) {
-    options.telegram.updates.push(telegram_message_for_tests(1, "/session Synthetic shorts", { thread: topic_id }));
-    const created = () => db.prepare("SELECT id FROM trading_sessions WHERE route_json->>'channel'='telegram'").get();
-    await wait_for_for_tests(() => !!created());
-    session_ref = z.uuid().parse(created()?.id);
+    const name = "Synthetic shorts";
+    const created = record_topic_intent_for_tests(app.db, 1, name, { kind: "create", args: { name } });
+    session_ref = z.object({ result: z.object({ session_ref: z.uuid() }) }).parse(JSON.parse(created)).result.session_ref;
   } else {
     const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "Synthetic shorts" } });
     session_ref = z.object({ session_ref: z.uuid() }).parse(await created.json()).session_ref;

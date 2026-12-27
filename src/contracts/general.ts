@@ -1,3 +1,6 @@
+import { personal_study_summary } from "./study.js";
+import { personal_watch_summary } from "./personal-watch.js";
+import { personal_turns } from "./personal.js";
 import { z } from "zod";
 import { candles_result, is_market_tool, market_catalog, market_snapshot_result, market_tool, parse_market_result,
   type MarketResultByName } from "./market.js";
@@ -62,7 +65,9 @@ export const tool_receipt = z.discriminatedUnion("tool_name", [
 
 export const general_access = general_work.extend({
   schema_version: z.literal(1), kind: z.literal("general_access"), input_ref: input_ref.nullable(), allowed: z.boolean(),
-  receipts: z.array(tool_receipt).max(32),
+  receipts: z.array(tool_receipt).max(32), personal_history: personal_turns.optional(),
+  study_summary: personal_study_summary.optional(),
+  watch_summary: personal_watch_summary.optional(),
 });
 
 export const general_access_response = general_access.extend({ core_instance: z.uuidv4() });

@@ -7,8 +7,8 @@ import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { order_publication, type OrderSelection } from "../../src/contracts/order-proposals.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
-import { create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
-  topic_id, user_id } from "../scenarios/telegram-fixture.js";
+import { create_telegram_fixture_for_tests } from "../scenarios/telegram-fixture.js";
+import { build_topic_callback_for_tests, seed_topic_session_for_tests } from "../scenarios/topic-confirmation-fixture.js";
 
 const model = "synthetic-order-feedback";
 const object = z.looseObject({});
@@ -58,9 +58,7 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
     assert.equal(db.prepare("SELECT count(*) count FROM order_attempts").get()?.count, 0);
     db.close();
   });
-  tg.updates.push(telegram_message_for_tests(1, "/session order feedback", { thread: topic_id }));
-  await wait_for_for_tests(() => !!db.prepare("SELECT id FROM trading_sessions").get());
-  const session = z.uuid().parse(db.prepare("SELECT id FROM trading_sessions").get()?.id);
+  const session = seed_topic_session_for_tests(app.db, "order-feedback");
   const scope = `?scope=session:${session}`;
   async function command(body: object, id = randomUUID().toString()) {
     const response = await app.api(`/v1/sessions/${session}`, { method: "POST", body, id });
@@ -121,20 +119,8 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
         usage: { input_tokens: 42, output_tokens: 12 } }));
     } };
   }
-  function native_feedback(source: "choose" | "button", update: number, action: string, ordinal: number) {
-    if (source === "choose") {
-      const choose = telegram_message_for_tests(update, `/choose ${action} ${ordinal}`, { thread: topic_id });
-      const reply = { ...choose, message: { ...choose.message, reply_to_message: {
-        chat: choose.message.chat, message_id: remote, is_topic_message: true, message_thread_id: topic_id,
-        from: { id: 781, is_bot: true }, date: 1, text: "已展示订单",
-      } } };
-      tg.updates.push(reply);
-    } else {
-      const callback = telegram_callback_for_tests(update, user_id);
-      callback.callback_query.data = `session:${action}:${view_ref}:${ordinal}`;
-      callback.callback_query.message.message_id = remote;
-      tg.updates.push(callback);
-    }
+  function native_feedback(update: number, action: string, ordinal: number) {
+    tg.updates.push(build_topic_callback_for_tests(tg, update, remote, `session:${action}:${view_ref}:${ordinal}`));
   }
   const native_row = db.prepare("SELECT semantic_status,processing_json FROM inbox_events WHERE source LIKE 'telegram:%' AND source_event_id=?");
   const progress = db.prepare("SELECT semantic_status,run_id,resolved_by_event_id,resolution_json FROM inbox_events WHERE id=?");
@@ -265,14 +251,14 @@ for (const effect of ["none", "verified", "unverified"] as const) {
 }
 
 const structured_cases = [
-  { source: "choose", action: "defer", matches: true },
-  { source: "choose", action: "reject", matches: true },
+  { source: "button", action: "defer", matches: true },
+  { source: "button", action: "reject", matches: false },
   { source: "button", action: "reject", matches: true },
   { source: "http", action: "defer", matches: true },
   { source: "http", action: "reject", matches: true },
   { source: "http", action: "reject", matches: false },
   { source: "button", action: "approve", matches: true },
-  { source: "choose", action: "approve", matches: true },
+  { source: "button", action: "approve", matches: false },
 ] as const;
 
 for (const { source, action, matches } of structured_cases) {
@@ -290,7 +276,7 @@ for (const { source, action, matches } of structured_cases) {
     if (source === "http") {
       refused = await f.command(selection, id);
     } else {
-      f.native_feedback(source, Number(id), action, matches ? 1 : 2);
+      f.native_feedback(Number(id), action, matches ? 1 : 2);
       await wait_for_for_tests(() => !!f.native_row.get(id)?.processing_json);
       native_before = f.native_row.get(id);
       assert.equal(native_before?.semantic_status, "processed");

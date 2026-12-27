@@ -1,5 +1,8 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
+import { Decimal } from "decimal.js";
+import { restore_user_message } from "../adapters/http/protocol.js";
+import { price_cross_trigger } from "../contracts/watch.js";
 import { source_version } from "../contracts/facts.js";
 import { market_watch_sample } from "../contracts/market-watch.js";
 import { history_episode } from "../contracts/session-history.js";
@@ -12,8 +15,25 @@ import { get_episode_evidence_content, has_readable_recap_body } from "./episode
 export const desktop_history_collections = new Set(["watches", "follow_up", "execution_notifications", "episodes"]);
 type Row = Record<string, SQLOutputValue>;
 
+// Link only to the user's own, immutable submission. A current chart, an Agent drawing
+// with the same price or a nearby message cannot establish which level the user meant.
+function get_watch_chart_line(input_text: string, trigger_json: SQLOutputValue | undefined) {
+  if (typeof trigger_json !== "string") return;
+  const trigger = price_cross_trigger.safeParse(JSON.parse(trigger_json)).data;
+  if (!trigger) return;
+  const discussion = restore_user_message(input_text).discussion;
+  if (!discussion || discussion.instrument !== trigger.instrument) return;
+  const matches = discussion.annotations.flatMap((mark, annotation_index) => {
+    if (!("kind" in mark) || mark.kind !== "horizontal_line" || !new Decimal(trigger.price).eq(mark.price)) return [];
+    return [{ annotation_index, instrument: discussion.instrument, interval: discussion.interval,
+      as_of_ms: discussion.as_of_ms, start_ms: mark.start_ms, price: mark.price, direction: trigger.direction }];
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: string) {
   const watch = db.prepare(`SELECT w.registration_json->>'$.input_ref' origin_ref,w.intent_json->'basis' basis,
+      w.intent_json->'$.trigger' trigger_json,
       w.episode_id episode_ref,${applicable} applicable,s.checked_slot_ms checked_slot_ms
     FROM watches w LEFT JOIN market_watch_state s ON s.watch_id=w.id WHERE w.id=? AND w.session_id=?`).get(watch_ref, session_ref);
   if (typeof watch?.origin_ref !== "string") return;
@@ -28,7 +48,9 @@ function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: stri
     const sources = z.array(source_version).safeParse(JSON.parse(watch.basis));
     if (!sources.success || !sources.data.every(ref => get_readable_record(db, session_ref, ref, input_ref))) return;
   }
-  return { ...(origin && { origin: { event_ref: origin.event_ref, seq: origin.seq } }), episode_ref: watch.episode_ref,
+  const chart_line = origin && get_watch_chart_line(origin.input_text, watch.trigger_json);
+  return { ...(origin && { origin: { event_ref: origin.event_ref, seq: origin.seq } }), ...(chart_line && { chart_line }),
+    episode_ref: watch.episode_ref,
     checked_slot_ms: watch.checked_slot_ms, applicable: watch.applicable === 1 };
 }
 
@@ -47,6 +69,27 @@ const follow_up_event = z.object({ kind: z.string(), watch_ref: z.uuid().optiona
   observed_at_ms: z.int().optional(), acquired_at_ms: z.int().optional(),
   checks: z.array(z.object({ watch_ref: z.uuid(), disposition: z.enum(["triggered", "baseline", "no_crossing", "cooldown", "unknown"]).optional(),
     sample: z.unknown() })).optional() });
+
+export function project_topic_price_alert(db: DatabaseSync, session_ref: string, payload_json: string) {
+  const event = follow_up_event.safeParse(JSON.parse(payload_json)).data;
+  if (event?.kind !== "market_observation") return;
+  const { checks, ...identity } = event;
+  // The caller selects only delivered samples. Never project a Topic reply, its
+  // drawings, other participants' watches, or the rest of a batched event.
+  const matches = (checks ?? []).flatMap(check => {
+    if (check.disposition !== "triggered") return [];
+    const sample = market_watch_sample.safeParse(check.sample).data;
+    if (sample?.status !== "current" || sample.kind !== "best_bid") return [];
+    const source = get_watch_source(db, session_ref, check.watch_ref);
+    if (!source?.origin || source.chart_line?.instrument !== sample.instrument) return [];
+    const { kind, status, price, instrument, observed_at_ms, source_time_ms } = sample;
+    return [{ origin: source.origin, check: { watch_ref: check.watch_ref, disposition: check.disposition,
+      sample: { kind, status, price, instrument, observed_at_ms, source_time_ms } } }];
+  });
+  if (!matches.length) return;
+  return { kind: identity.kind, slot_ms: identity.slot_ms, observed_at_ms: identity.observed_at_ms,
+    acquired_at_ms: identity.acquired_at_ms, checks: matches.map(m => m.check), sources: matches.map(m => m.origin) };
+}
 
 export function project_desktop_follow_up(db: DatabaseSync, session_ref: string, row: Row, payload_json: string) {
   // Use the original published HTTP send. Queued, muted, and Telegram bodies are private to their delivery paths.

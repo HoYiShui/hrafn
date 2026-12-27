@@ -1,3 +1,4 @@
+import { resolve_personal_binding } from "../../context/personal.js";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
@@ -54,14 +55,15 @@ function parse_history_cursor(cursor: string, session_ref: string, key: string, 
   return parsed.data;
 }
 
-async function get_session_history_page(sessions: SessionRuntime, request: ApiRequest, session_ref: string, key: string) {
+async function get_session_history_page(sessions: SessionRuntime, request: ApiRequest, session_ref: string, key: string,
+  personal?: { source: string; chat_id: string; user_id: string }) {
   const { search_params, signal } = request;
   const limit = session_history_limit.safeParse(search_params.get("limit"));
   const cursor_text = search_params.get("cursor");
   const desktop = search_params.get("desktop") === "1";
   if (!limit.success || search_params.size !== 1 + Number(cursor_text !== null) + Number(desktop)) reject_http(400, "INVALID_QUERY");
   const cursor = cursor_text === null ? undefined : parse_history_cursor(cursor_text, session_ref, key, desktop);
-  const result = await sessions.history_page({ session_ref, limit: limit.data, cursor, ...(desktop && { desktop: true }) }, signal);
+  const result = await sessions.history_page({ session_ref, limit: limit.data, cursor, ...(desktop && { desktop: true, personal }) }, signal);
   if (result.kind === "not_found") reject_http(404, "NOT_FOUND");
   if (result.kind === "item_too_large") reject_http(413, "SESSION_HISTORY_ITEM_TOO_LARGE");
   const next = result.body.next_cursor;
@@ -70,9 +72,10 @@ async function get_session_history_page(sessions: SessionRuntime, request: ApiRe
 
 export async function route_api_request(
   db: Database, request: ApiRequest, poll: TelegramPollStatus, sessions: SessionRuntime, cursor_key: string, telegram?: TelegramAccess,
-  previews?: SessionPreviews, generations?: SessionGenerations,
+  previews?: SessionPreviews, generations?: SessionGenerations, binding?: [string, string, string],
 ): Promise<ApiResponse> {
   const { method, pathname, has_query, search_params, signal } = request;
+  const personal = resolve_personal_binding(binding, telegram);
   const account_read = /^\/v1\/accounts\/([^/]+)\/read-authorization$/.exec(pathname);
   if (account_read && !has_query) {
     const ref = z.uuid().safeParse(account_read[1]);
@@ -92,10 +95,24 @@ export async function route_api_request(
       return { status: 200, body: result };
     }
   }
+  if (pathname === "/v1/personal/overview" && method === "GET") {
+    if (has_query) reject_http(400, "INVALID_QUERY");
+    return { status: 200, body: await db.execute("get_personal_overview", {}, signal) };
+  }
+  if (pathname === "/v1/personal/messages" && method === "GET") {
+    const before = search_params.get("before") ?? undefined;
+    const query = session_messages_query.safeParse({ limit: search_params.get("limit"), before });
+    if (!query.success || search_params.size !== 1 + Number(before !== undefined)) reject_http(400, "INVALID_QUERY");
+    const body = await db.execute("get_personal_messages", { ...query.data, personal }, signal);
+    if (body === "item_too_large") reject_http(413, "SESSION_MESSAGE_TOO_LARGE");
+    if (!body) reject_http(404, "NOT_FOUND");
+    return { status: 200, body };
+  }
   if (pathname === "/v1/sessions" && method === "GET") {
-    if (!has_query) return { status: 200, body: await db.execute("list_client_sessions", undefined, signal) };
+    if (!has_query) return { status: 200, body: await db.execute("list_client_sessions", personal, signal) };
     if (search_params.size !== 1 || search_params.get("navigation") !== "1") reject_http(400, "INVALID_QUERY");
-    return { status: 200, body: await db.execute("list_client_session_navigation", sessions.order_mode, signal) };
+    const navigation = await db.execute("list_client_session_navigation", { ...sessions.order_mode, personal }, signal);
+    return { status: 200, body: { ...navigation, watch_layer: true, market_studies: true } };
   }
   const stop = /^\/v1\/sessions\/([^/]+)\/messages\/stop$/.exec(pathname);
   if (stop && method === "POST" && !has_query) {
@@ -127,7 +144,7 @@ export async function route_api_request(
     const before = search_params.get("before") ?? undefined;
     const query = session_messages_query.safeParse({ limit: search_params.get("limit"), before });
     if (!query.success || search_params.size !== 1 + Number(before !== undefined)) reject_http(400, "INVALID_QUERY");
-    const body = await db.execute("get_session_messages", { session_ref: ref.data, ...query.data, ...sessions.order_mode }, signal);
+    const body = await db.execute("get_session_messages", { session_ref: ref.data, ...query.data, ...sessions.order_mode, personal }, signal);
     if (body === "item_too_large") reject_http(413, "SESSION_MESSAGE_TOO_LARGE");
     if (!body) reject_http(404, "NOT_FOUND");
     return { status: 200, body };
@@ -172,7 +189,7 @@ export async function route_api_request(
     const parsed = z.uuid().safeParse(pathname.slice("/v1/sessions/".length));
     if (!parsed.success) reject_http(404, "NOT_FOUND");
     if (method === "GET") {
-      if (has_query) return get_session_history_page(sessions, request, parsed.data, cursor_key);
+      if (has_query) return get_session_history_page(sessions, request, parsed.data, cursor_key, personal);
       const history = await sessions.history(parsed.data, signal);
       if (!history) reject_http(404, "NOT_FOUND");
       return { status: 200, body: history };
@@ -210,7 +227,7 @@ export async function route_api_request(
   const progress = search_params.get("progress");
   if (!selector.success || search_params.size !== Number(search_params.has("scope")) + Number(telegram_user !== null) + Number(progress !== null)
       || (is_send && telegram_user !== null)
-      || (progress !== null && (!is_result || progress !== "1" || telegram_user !== null || selector.data === "general"))) {
+      || (progress !== null && (!is_result || progress !== "1" || telegram_user !== null || !search_params.has("scope")))) {
     reject_http(400, "INVALID_SCOPE");
   }
   const id = is_send ? get_request_id(request) : pathname.slice(prefix.length);
@@ -245,6 +262,7 @@ export async function route_api_request(
     if (progress === "1") {
       const active = previews?.get(outcome.event_ref);
       const snapshot = await db.execute("get_session_progress", { ...args, preview_binding: active?.binding,
+        ...(scope.kind === "general" && { general: true, personal }),
         telegram: active && telegram ? { source: telegram.source, users: [...telegram.users], chats: [...telegram.chats] } : null,
       }, signal);
       if (active && !snapshot?.preview_allowed) previews?.remove(outcome.event_ref, active);

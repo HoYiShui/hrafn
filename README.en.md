@@ -16,7 +16,7 @@ On Hyperliquid Testnet, we placed and cancelled a resting order, opened a positi
 - **Market and account data.** Enable [public market data](docs/HL_MARKET.md) to query closed candles and snapshots for BTC, ETH, and SOL. Positions and open orders require separate [read access](docs/READ_ONLY_FACTS.md) and an [account binding](docs/SESSION_BINDINGS.md).
 - **Market watches and reviews.** Set a [Watch](docs/SESSION_WATCH.md) for a price crossing or a candle close. Hrafn evaluates simultaneous closes together in each session and can stay silent. With Testnet notifications enabled, verified fills, margin cancellations, and rejected protective orders still generate separate alerts. A deferred proposal only reopens for discussion.
 - **Order decisions.** Approve, reject, or defer individual items in an [order proposal](docs/ORDER_PROPOSALS.md). Try the [local simulator](docs/SIMULATED_EXECUTION.md) first and check the results in the original topic.
-- **Trading recaps.** One episode can span several markets. Hrafn generates a recap once it verifies that all positions have closed. Send `/recap` in the original topic or [compare several episodes](docs/TRADING_EPISODES.md).
+- **Trading recaps.** One episode can span several markets. Hrafn generates a recap once it verifies that all positions have closed. Ask for the latest recap in the original topic or [compare several episodes](docs/TRADING_EPISODES.md).
 
 ## Quick start
 
@@ -39,7 +39,7 @@ To investigate a missing reminder, run `mise exec -- .cursor/skills/verify-hrafn
 
 Use the [credential CLI](src/cli/README.md#manage-business-credentials) to add a Messages Provider in Core and select a model. For [Magpie](https://github.com/yetone/magpie) on Omarchy, use the local base URL (typically `http://127.0.0.1:3425`) and the complete model ID including the Remote prefix. Magpie can forward over Tailscale to the Mac. Direct HTTPS Providers use the same Adapter.
 
-To send your own messages, [configure the database, tool service, and model authentication](src/bootstrap/README.md). Set up [Telegram](src/adapters/telegram/README.md) or the [CLI](docs/SESSION_CONVERSATION.md#在本机发送一条合成消息), then run `mise exec -- pnpm dev --roles=core,agent`. On Telegram, send `/session Pullback` in an authorized topic to start a session.
+To send your own messages, [configure the database, tool service, and model authentication](src/bootstrap/README.md). Set up [Telegram](src/adapters/telegram/README.md) or the [CLI](docs/SESSION_CONVERSATION.md#在本机发送一条合成消息), then run `mise exec -- pnpm dev --roles=core,agent`. In an authorized Telegram forum, send a standalone text in a new regular topic to create a Session and start the conversation. General is global. Review proposed changes and tap the buttons on the original card.
 
 ## Architecture
 

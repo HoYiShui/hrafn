@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import type { TelegramClient } from "../../src/adapters/telegram/client.js";
 import { poll_telegram, type TelegramPollStatus } from "../../src/adapters/telegram/poll.js";
 import { start_session_runtime } from "../../src/bootstrap/session-runtime.js";
+import { get_pending_text_notice } from "../../src/runtime/session-text.js";
 import { run_outbox } from "../../src/delivery/outbox-worker.js";
 import { open_database, type Database } from "../../src/store/db.js";
 
@@ -39,8 +40,8 @@ async function open_delivery_database_for_tests(t: TestContext) {
 }
 
 function telegram_message_for_tests(update_id: number, chat: number, thread: number, is_topic_message = true) {
-  return { update_id, message: { chat: { id: chat, is_forum: true }, message_thread_id: thread, is_topic_message,
-    date: 1, from: { id: 7, is_bot: false }, text: "/hrafn_receipt" } };
+  return { update_id, message: { message_id: update_id, chat: { id: chat, is_forum: true }, message_thread_id: thread, is_topic_message,
+    date: 1, from: { id: 7, is_bot: false }, text: "请确认收到消息" } };
 }
 
 function telegram_callback_for_tests(update_id: number, user: number, chat = -100, is_topic_message = true) {
@@ -83,28 +84,39 @@ test("Telegram reconnects at the committed offset and routes only the authorized
   assert.deepEqual(offsets, [undefined, 11, 11, 17]);
   assert.equal(status.connected, true);
   assert.ok(status.last_poll_at);
+  const other_chat = { ...target, chat_id: "-200" };
+  const other_topic = { ...target, topic: { kind: "topic", topic_id: "43" } };
+  const scope = (route: object) => sql.prepare(`SELECT c.id FROM conversation_scopes c JOIN trading_sessions s
+    ON s.id=c.session_id WHERE s.route_json=?`).get(JSON.stringify(route))?.id;
+  const chat_scope = scope(other_chat), topic_scope = scope(other_topic);
+  assert.equal(new Set([scope_ref, "general", chat_scope, topic_scope]).size, 4);
   assert.deepEqual(sql.prepare(`SELECT source_event_id, kind, scope_id, json_extract(payload_json,'$.target') AS target
     FROM inbox_events ORDER BY source_event_id`).all().map(row => ({ ...row })), [
     { source_event_id: "10", kind: "user_message", scope_id: scope_ref, target: JSON.stringify(target) },
+    { source_event_id: "13", kind: "user_message", scope_id: chat_scope, target: JSON.stringify(other_chat) },
+    { source_event_id: "14", kind: "user_message", scope_id: topic_scope, target: JSON.stringify(other_topic) },
     { source_event_id: "15", kind: "user_message", scope_id: "general", target: JSON.stringify(general_target) },
     { source_event_id: "16", kind: "user_callback", scope_id: scope_ref, target: JSON.stringify(target) },
   ]);
   const button = sql.prepare("SELECT json_extract(payload_json,'$.operation') AS operation FROM inbox_events WHERE source_event_id='16'").get();
   assert.deepEqual(JSON.parse(String(button?.operation)), { kind: "button", session_ref, view_ref, decision: "approve", message_id: 13 });
-  assert.deepEqual(sql.prepare("SELECT scope_id, target_snapshot_json FROM outbox_messages ORDER BY scope_id DESC").all().map(row => ({ ...row })), [
-    { scope_id: "general", target_snapshot_json: JSON.stringify(general_target) },
+  assert.deepEqual(sql.prepare(`SELECT m.scope_id,m.target_snapshot_json FROM outbox_messages m
+    JOIN inbox_events e ON m.dedupe_key IN ('telegram:pending:'||e.id,'telegram:reply:'||e.id)
+    ORDER BY e.source_event_id`).all().map(row => ({ ...row })), [
     { scope_id: scope_ref, target_snapshot_json: JSON.stringify(target) },
+    { scope_id: chat_scope, target_snapshot_json: JSON.stringify(other_chat) },
+    { scope_id: topic_scope, target_snapshot_json: JSON.stringify(other_topic) },
     { scope_id: scope_ref, target_snapshot_json: JSON.stringify(target) },
   ]);
+  assert.equal(sql.prepare("SELECT count(*) n FROM outbox_messages").get()?.n, 4);
 });
 
 async function record_topic_receipt_for_tests(db: Database, source_event_id: string) {
-  const receipt = await db.execute("record_telegram_command", { command: "receipt", target, request: {
+  const receipt = await db.execute("record_topic_text", {
     authorization: { source: access.source, scope_ref, principal: { kind: "user", id: "7" } },
-    event: { source_event_id, kind: "user_message", payload_json: JSON.stringify({ text: "/hrafn_receipt", target }) },
-    received_at: Date.now(),
-  } });
-  assert.equal(receipt.kind, "accepted");
+    target, source_event_id, text: "请确认收到消息", received_at: Date.now() - 3000,
+  });
+  assert.ok(receipt && receipt.kind === "accepted");
   return receipt.event_ref;
 }
 
@@ -130,7 +142,7 @@ test("a lost Topic send receipt stays unknown across Outbox recovery while an ex
   }
   const read_delivery = sql.prepare(`SELECT scope_id,target_snapshot_json,status,attempts,result_remote_message_id,
     json_extract(delivery_result_json,'$.kind') AS outcome FROM outbox_messages WHERE dedupe_key=?`);
-  const lost_key = `telegram:reply:${lost}`;
+  const lost_key = `telegram:pending:${lost}`;
   await send_once_for_tests({ kind: "unknown" });
   const unknown = { scope_id: scope_ref, target_snapshot_json: JSON.stringify(target), status: "response_lost", attempts: 1,
     result_remote_message_id: null, outcome: "response_lost" };
@@ -140,7 +152,7 @@ test("a lost Topic send receipt stays unknown across Outbox recovery while an ex
   assert.equal(await db.execute("has_due_outbox_message", Date.now()), false);
 
   const retry = await record_topic_receipt_for_tests(db, "retry");
-  const retry_key = `telegram:reply:${retry}`;
+  const retry_key = `telegram:pending:${retry}`;
   await send_once_for_tests({ kind: "rejected", retry_after_ms: 1_000 });
   assert.deepEqual({ ...read_delivery.get(retry_key) }, { ...unknown, status: "queued", outcome: "rejected" });
   assert.equal(await db.execute("has_due_outbox_message", Date.now()), false);
@@ -149,8 +161,9 @@ test("a lost Topic send receipt stays unknown across Outbox recovery while an ex
   await send_once_for_tests({ kind: "ok", value: { chat: { id: -100 }, message_thread_id: 42, message_id: 81 } });
   assert.deepEqual({ ...read_delivery.get(retry_key) }, { ...unknown, status: "sent", attempts: 2, result_remote_message_id: "81", outcome: "sent" });
   assert.deepEqual({ ...read_delivery.get(lost_key) }, unknown);
-  assert.deepEqual(sends, ["lost", "retry", "retry"].map(id => ({
-    chat_id: "-100", message_thread_id: 42, text: `Received. Request ID: -100:${id}`,
+  assert.deepEqual(sends, [lost, retry, retry].map(id => ({
+    chat_id: "-100", message_thread_id: 42, text: get_pending_text_notice("telegram", id),
+    reply_markup: { inline_keyboard: [[{ text: "确认放弃这条消息", callback_data: `recover:withdraw_text:${id}` }]] },
   })));
 });
 

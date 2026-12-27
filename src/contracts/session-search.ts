@@ -29,6 +29,7 @@ export function is_session_history_tool(name: string): name is SessionHistoryQue
 }
 
 export function is_session_read_tool(name: string) {
-  return name === "build_session_context" || name === "get_proposal_view" || name === "get_chart_context"
+  return name === "read_market_studies" || name === "build_session_context" || name === "get_proposal_view" || name === "get_chart_context"
+    || name === "get_session_options" || name === "get_account_facts" || name === "read_recap"
     || is_session_history_tool(name) || is_market_tool(name);
 }

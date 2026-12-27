@@ -1,3 +1,4 @@
+import { http_personal_input_owner, personal_context_current, resolve_personal_binding } from "../context/personal.js";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -46,7 +47,8 @@ export async function test_provider_model(directory: string, selection: ModelSel
 }
 
 export async function route_model_invocation(db: DatabaseSync, directory: string, http: ApiRequest,
-  core_instance: string, api_enabled: boolean, generations: SessionGenerations, telegram?: TelegramAccess, previews?: SessionPreviews) {
+  core_instance: string, api_enabled: boolean, generations: SessionGenerations, telegram?: TelegramAccess, previews?: SessionPreviews,
+  paired?: [string, string, string]) {
   if (http.method !== "POST" || http.has_query) reject_http(404, "NOT_FOUND");
   const parsed = invocation.safeParse(await http.read_json());
   if (!parsed.success) reject_http(400, "INVALID_MODEL_CALL");
@@ -62,11 +64,15 @@ export async function route_model_invocation(db: DatabaseSync, directory: string
     const result = run_transaction(db, "write", 1, undefined, () => {
       const call = get_pending_model_call(db, claim, model_call_ref);
       const work = { scope, run_ref, claim_generation };
+      const personal = resolve_personal_binding(paired, telegram);
       const access = scope.kind === "session"
         ? conversation_operations.get_session_access.run(db, { work, ...channels, core_instance })
-        : general_operations.get_general_access.run(db, { work, ...channels });
+        : general_operations.get_general_access.run(db, { work, ...channels, personal });
       if (!access.allowed || !access.input_ref || access.input_ref !== call.input.active_input_ref ||
         !isDeepStrictEqual(call.input.visible_input_refs, access.kind === "session_access" ? access.visible_input_refs : [access.input_ref])) {
+        reject_http(403, "MODEL_DENIED");
+      }
+      if (scope.kind === "general" && !personal_context_current(db, access.input_ref, call.request_json, personal)) {
         reject_http(403, "MODEL_DENIED");
       }
       const row = db.prepare("SELECT binding_json FROM run_model_bindings WHERE run_id=?").get(run_ref);
@@ -76,11 +82,12 @@ export async function route_model_invocation(db: DatabaseSync, directory: string
           (scope.kind !== "session" || scope.session_ref !== binding.scope.session_ref))) reject_http(403, "MODEL_DENIED");
       if (get_effective_model_config(db).kind === "disabled") return unavailable;
       const now = verify_run_claim(db, claim);
-      if (scope.kind === "session" && has_model_stream_dispatch(db, run_ref, call.step_ref)) {
+      if (has_model_stream_dispatch(db, run_ref, call.step_ref)) {
         return { kind: "response_lost" } as const;
       }
       const input_ref = access.input_ref;
-      if (scope.kind === "session" && api_enabled && db.prepare(`SELECT 1 ${http_session_input_owner}
+      const owner = scope.kind === "session" ? http_session_input_owner : http_personal_input_owner;
+      if ((scope.kind === "session" || previews) && api_enabled && db.prepare(`SELECT 1 ${owner}
         AND e.id=? AND e.scope_id=? AND e.run_id=? AND e.semantic_status='pending'`)
         .get(JSON.stringify(api_principal), input_ref, scope.scope_ref, run_ref)) {
         const selection = binding.selection;
@@ -96,7 +103,7 @@ export async function route_model_invocation(db: DatabaseSync, directory: string
         return () => generations.run(input_ref, async stop => {
           const preview = previews?.start(input_ref, { claim: { ...claim, scope }, model_call_ref });
           const signal = AbortSignal.any([http.signal, stop]);
-          try { return await send_messages(target, selection, call.request_json, "session", signal, preview?.publish); }
+          try { return await send_messages(target, selection, call.request_json, scope.kind, signal, preview?.publish); }
           finally { preview?.close(); }
         });
       }

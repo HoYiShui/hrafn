@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { Decimal } from "decimal.js";
-import { candle_interval_ms } from "../contracts/market.js";
+import { book_stale_after_ms, candle_interval_ms } from "../contracts/market.js";
 import { market_watch_candle_count, market_watch_query, market_watch_sample, market_watch_slot_ms as slot_ms,
   parse_watch_bid, parse_watch_candle, parse_watch_candle_read, type MarketWatchSample, type MarketWatchSource } from "../contracts/market-watch.js";
 import { instant, market_watch_source, observation, positive_price, type price_cross_trigger } from "../contracts/watch.js";
@@ -12,7 +12,7 @@ import { applicable } from "./lifecycle.js";
 
 // Allow the exchange to publish the bar while keeping the query cutoff at the close.
 const publication_delay_ms = 10_000;
-const book_stale_after_ms = 30_000;
+export const market_request_timeout_ms = 5_000;
 const scan = z.strictObject({ slot: instant.refine(value => value % slot_ms === 0) });
 const ticket = z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), previous_slot: instant.nullable(), query: market_watch_query });
 type Ticket = z.infer<typeof ticket>;
@@ -47,7 +47,7 @@ function get_due_check(watch: Watch, slot: number) {
   return { query, trigger, purpose, condition, skipped_slots: (as_of_ms - since) / duration - 1 };
 }
 
-function get_query_key(query: Ticket["query"]) {
+export function get_query_key(query: Ticket["query"]) {
   return `${query.instrument}:${query.kind === "candle_close" ? query.interval : query.kind}:${query.as_of_ms}`;
 }
 
@@ -65,7 +65,7 @@ export async function read_market_watch_samples(source: MarketWatchSource | unde
     else if (!source) sample = { status: "unknown", reason: "source_unavailable" };
     else {
       const { instrument, as_of_ms } = query;
-      const request_signal = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+      const request_signal = AbortSignal.any([signal, AbortSignal.timeout(market_request_timeout_ms)]);
       try {
         sample = query.kind === "candle_close"
           ? parse_watch_candle_read(query, await source.get_candles({ instrument, interval: query.interval,

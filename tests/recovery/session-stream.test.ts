@@ -8,8 +8,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { read_messages_stream } from "../../src/adapters/llm/messages-stream.js";
 import { step_operations } from "../../src/agent/loop.js";
+import { is_model_session_context_current } from "../../src/context/conversation.js";
+import { personal_context_current } from "../../src/context/personal.js";
 import { chart_context_result, chart_drawing, chart_drawing_result } from "../../src/contracts/chart.js";
 import { get_session_tool_args_json, session_receipt } from "../../src/contracts/conversation.js";
+import { personal_study_summary } from "../../src/contracts/study.js";
+import { study_operations } from "../../src/research/tasks.js";
 import { run_claim } from "../../src/runtime/run_lifecycle.js";
 import { SessionPreviews, session_preview_binding } from "../../src/runtime/session-preview.js";
 import { open_database } from "../../src/store/db.js";
@@ -302,7 +306,27 @@ test("Session chart tools through SSE persist scoped revisions and project reada
   const first = initial[0]!;
   const target = { drawing_ref: first.drawing_ref, expected_revision: first.revision };
 
-  const other = await fixture.create("Another chart Session", "chart-other");
+  const adjusted = { ...line, price: "0.1241", start_ms: start_ms + bar };
+  const rectangle = { kind: "rectangle", start_ms, end_ms: cutoff, start_price: "0.125", end_price: "0.123" };
+  const adjustment = { annotation_index: 1, drawing_ref: first.drawing_ref, revision: first.revision };
+  const discussion = { venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", instrument: "SOL",
+    interval: viewport.interval, as_of_ms: cutoff, annotations: [rectangle, adjusted], adjustments: [adjustment] };
+  const question = { text: "这里你怎么看", discussion };
+  async function read_discussion_request() {
+    await fixture.next(turn);
+    const request = model_request.parse(JSON.parse(fixture.requests[turn]!.request));
+    assert.match(request.system, /rectangle as the selection/);
+    assert.match(request.system, /price_delta is adjusted minus original/);
+    assert.match(request.system, /retest, confirmation or invalidation/);
+    assert.match(request.system, /use draw_chart/);
+    for (const name of ["get_chart_context", "get_candles", "draw_chart"]) assert.ok(request.tools.some(tool => tool.name === name));
+    const content = z.string().parse(request.messages[0]?.content);
+    return { content, verified: JSON.parse(content).context.verified_adjustments };
+  }
+  const other = await fixture.create("Another chart Session", "chart-other", question);
+  const foreign = await read_discussion_request();
+  assert.deepEqual(foreign.verified, []);
+  assert.doesNotMatch(foreign.content, /支撑|0\.1234"/);
   await send_tools(command("other-context", "get_chart_context", { instrument: "SOL", interval: viewport.interval }));
   const other_context = chart_context_result.parse(await get_receipt("other-context"));
   assert.deepEqual(other_context.drawings, []);
@@ -311,6 +335,48 @@ test("Session chart tools through SSE persist scoped revisions and project reada
   await finish();
   assert.equal((await wait_for_snapshot(other.read, result => result.state === "reply")).chart_drawings, undefined);
 
+  for (const [id, mismatch] of [
+    ["other-interval", { ...discussion, interval: "1h" }],
+    ["other-instrument", { ...discussion, instrument: "BTC", annotations: [{ ...line, price: "90000" }],
+      adjustments: [{ ...adjustment, annotation_index: 0 }] }],
+    ["wrong-version", { ...discussion, adjustments: [{ ...adjustment, revision: 2 }] }],
+    ["wrong-shape", { ...discussion, adjustments: [{ ...adjustment, annotation_index: 0 }] }],
+  ] as const) {
+    const read = await follow_up(id, { ...question, discussion: mismatch });
+    assert.deepEqual((await read_discussion_request()).verified, [], id);
+    await finish();
+    await wait_for_snapshot(read, result => result.state === "reply");
+  }
+  const compare = await follow_up("chart-compare", { ...question, chart_context: viewport });
+  const comparison = await read_discussion_request();
+  assert.deepEqual(comparison.verified, [{ annotation_index: 1, original_author: "agent", original: first,
+    adjusted_author: "user", adjusted, price_delta: { price: "0.0007" } }]);
+  assert.ok(JSON.parse(comparison.content).inputs.find((value: { active: boolean }) => value.active).text.includes(JSON.stringify(rectangle)));
+  await send_tools(command("selection", "get_chart_context", {}));
+  const selection = chart_context_result.parse(await get_receipt("selection"));
+  assert.deepEqual(selection.chart_context, viewport);
+  assert.deepEqual(selection.drawings, initial);
+  assert.equal(selection.candles.as_of_ms, cutoff);
+  const protected_target = { ...target, context_ref: selection.context_ref };
+  await send_tools(command("overwrite", "update_drawing", { ...protected_target, annotation: adjusted }),
+    command("delete-source", "remove_drawing", protected_target));
+  assert.deepEqual(await get_receipt("overwrite"), invalid_reference);
+  assert.deepEqual(await get_receipt("delete-source"), invalid_reference);
+  await send_tools(command("mark-selection", "draw_chart", { context_ref: selection.context_ref,
+    drawings: [{ label: "回踩比较", annotation: { ...line, price: "0.1239" } }] }));
+  const marks = chart_drawing_result.parse(await get_receipt("mark-selection")).chart_drawings;
+  assert.equal(marks.length, 1);
+  assert.notEqual(marks[0]?.drawing_ref, first.drawing_ref);
+  await finish();
+  const compared = await wait_for_snapshot(compare, result => result.state === "reply");
+  assert.deepEqual(compared.chart_drawings, marks);
+  // Isolate the source dependency from recent history and the get_chart_context receipt.
+  const adjustment_only = JSON.stringify({ messages: [{ role: "user", content: JSON.stringify({
+    context: { verified_adjustments: comparison.verified },
+  }) }] });
+  const is_source_current = () => is_model_session_context_current(fixture.db, input.session_ref, compared.event_ref, adjustment_only);
+  assert.equal(is_source_current(), true);
+  assert.equal(fixture.db.prepare("SELECT count(*) n FROM watches").get()?.n, 0);
   const edit = await follow_up("chart-edit", { text: "chart-edit", chart_context: viewport });
   await send_tools(command("edit-context", "get_chart_context", {}),
   command("eth-context", "get_chart_context", { instrument: "ETH", as_of_ms: cutoff }),
@@ -319,7 +385,7 @@ test("Session chart tools through SSE persist scoped revisions and project reada
   const edit_context = chart_context_result.parse(await get_receipt("edit-context"));
   const eth = chart_context_result.parse(await get_receipt("eth-context"));
   const hourly = chart_context_result.parse(await get_receipt("hourly-context"));
-  assert.deepEqual(edit_context.drawings, initial);
+  assert.deepEqual(edit_context.drawings, [...marks, ...initial]);
   assert.equal(eth.chart_context.instrument, "ETH");
   assert.equal(eth.candles.instrument, "ETH");
   assert.equal(eth.chart_context.interval, viewport.interval);
@@ -355,7 +421,13 @@ test("Session chart tools through SSE persist scoped revisions and project reada
     assert.equal(response.status, 200);
     return z.object({ messages: z.array(z.object({ request_id: z.string(), result: project })) }).parse(await response.json()).messages;
   }
-  assert.deepEqual((await history()).map(message => message.result.chart_drawings), [initial, [revised, removed]]);
+  assert.deepEqual((await history()).flatMap(message => message.result.chart_drawings ?? []), [...initial, ...marks, revised, removed]);
+  assert.equal(is_source_current(), true);
+  assert.equal((await compare()).state, "reply");
+  const stale = await follow_up("chart-stale", question);
+  assert.deepEqual((await read_discussion_request()).verified, []);
+  await finish();
+  await wait_for_snapshot(stale, result => result.state === "reply");
   function revoke_reply(request_id: string) {
     const revoked = fixture.db.prepare(`SELECT e.run_id,t.model_call_id FROM inbox_events a JOIN inbox_events e ON e.scope_id=a.scope_id
       JOIN tool_calls t ON t.id=e.processing_json->>'$.tool_call_ref' WHERE a.id=? AND e.source_event_id=?`).get(input.event_ref, request_id);
@@ -369,7 +441,7 @@ test("Session chart tools through SSE persist scoped revisions and project reada
   const after_revocation = await follow_up("chart-after-revocation");
   await send_tools(command("revoked-context", "get_chart_context", { instrument: "SOL", interval: viewport.interval }));
   const revoked_context = chart_context_result.parse(await get_receipt("revoked-context"));
-  assert.deepEqual(revoked_context.drawings, initial.slice(1));
+  assert.deepEqual(revoked_context.drawings, [...marks, ...initial.slice(1)]);
   await send_tools(command("revoked-edit", "update_drawing", { ...target, context_ref: revoked_context.context_ref, label: "回退" }));
   assert.deepEqual(await get_receipt("revoked-edit"), invalid_reference);
   await finish();
@@ -377,7 +449,17 @@ test("Session chart tools through SSE persist scoped revisions and project reada
   revoke_reply(id);
   assert.equal((await input.read()).chart_drawings, undefined);
   assert.equal(project.parse(await (await fixture.app.api(input.legacy)).json()).chart_drawings, undefined);
-  assert.deepEqual((await history()).map(message => message.result.chart_drawings), [undefined, undefined, undefined]);
+  const revoked_comparison = await follow_up("chart-revoked-comparison", question);
+  const withheld = await read_discussion_request();
+  assert.deepEqual(withheld.verified, []);
+  assert.doesNotMatch(withheld.content, /支撑|回踩比较|0\.1234"/);
+  await finish();
+  await wait_for_snapshot(revoked_comparison, result => result.state === "reply");
+  const messages = await history();
+  assert.equal((await compare()).text, "当前无法查看这条回复。请重新查询。");
+  assert.equal(is_source_current(), false);
+  assert.equal(messages.length, 10);
+  assert.ok(messages.every(message => message.result.chart_drawings === undefined));
   assert.equal(fixture.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   assert.equal(fixture.db.prepare("SELECT count(*) n FROM proposal_decisions").get()?.n, 0);
   assert.equal(fixture.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
@@ -502,6 +584,253 @@ test("ordinary Session text grows before the Messages stop and reconnects to one
   const json = await wait_for_snapshot(other.read, s => s.state === "reply");
   assert.equal(json.text, "正常 JSON 回复");
   assert.equal(json.progress.preview, undefined);
+});
+
+for (const interrupt of [false, true]) {
+  test(`Personal HTTP progress binds live text to its receipt and clears previews (interrupt=${interrupt})`, { timeout: 35_000 }, async t => {
+    const { app, next, restart, requests, db } = await setup(t);
+    const id = randomUUID();
+    const base = `/v1/results/${id}?scope=general`;
+    const body = { text: "检查服务状态，回复当前情况。" };
+    const send = () => app.api("/v1/messages?scope=general", { method: "POST", id, body });
+    const accepted = z.object({ event_ref: z.uuid() }).parse(await (await send()).json());
+    async function read() {
+      const response = await app.api(base + "&progress=1");
+      assert.equal(response.status, 200);
+      const raw = await response.text();
+      assert.doesNotMatch(raw, /market_data|args_json|response_json|request_json|"args"|"input"|"result_json"|watch_summary|personal_history/);
+      const snapshot = reply.parse(JSON.parse(raw));
+      assert.equal(snapshot.event_ref, accepted.event_ref);
+      assert.equal(snapshot.progress.can_stop, undefined);
+      return snapshot;
+    }
+    const tool = await next(0);
+    begin(tool);
+    tool.end(message_start() + block_start(0, { type: "tool_use", id: "health", name: "get_health_status", input: {} })
+      + block_delta(0, { type: "input_json_delta", partial_json: "{}" }) + block_stop(0) + stop("tool_use"));
+    const response = await next(1);
+    begin(response);
+    response.write(start_text() + text_delta(0, "服务状态"));
+    const first = await wait_for_snapshot(read, s => s.progress.preview?.text === "服务状态");
+    assert.equal(first.progress.tools.length, 1);
+    assert.partialDeepStrictEqual(first.progress.tools[0], { label: "检查服务状态", tool_name: "get_health_status", status: "succeeded" });
+    for (const { request } of requests) {
+      const { messages, system } = z.object({ messages: z.array(z.object({ content: z.unknown() })), system: z.unknown() }).parse(JSON.parse(request));
+      assert.deepEqual(JSON.parse(z.string().parse(messages[0]?.content)), { active: true, input_ref: accepted.event_ref,
+        text: body.text, study_summary: { studies: [], more: [] }, watch_summary: { observations: [], more: false } });
+      assert.match(JSON.stringify(system), /including zero, as within that scope/);
+    }
+    assert.equal((await app.api(base + "&progress=1", { authorized: false })).status, 401);
+    assert.equal((await app.api(base + "&progress=1&telegram_user_id=42")).status, 400);
+    assert.equal((await app.api(base.replace("general", `session:${randomUUID()}`) + "&progress=1")).status, 404);
+    assert.equal((await (await app.api(base)).json() as Record<string, unknown>).progress, undefined);
+    if (interrupt) {
+      await restart();
+      const lost = await wait_for_snapshot(read, s => s.state !== "pending");
+      assert.equal(lost.state, "failed");
+      assert.equal(lost.progress.preview, undefined);
+      assert.equal(lost.text, undefined);
+    } else {
+      const connection = new AbortController();
+      const poll = fetch(`http://127.0.0.1:${app.port}${base}&progress=1`, { headers: { Authorization: `Bearer ${app.token}` }, signal: connection.signal });
+      connection.abort();
+      await assert.rejects(poll, { name: "AbortError" });
+      response.write(text_delta(0, "正常。"));
+      const resumed = await wait_for_snapshot(read, s => s.progress.preview?.text === "服务状态正常。");
+      assert.equal(resumed.progress.preview?.attempt, first.progress.preview?.attempt);
+      assert.ok(resumed.progress.preview!.revision > first.progress.preview!.revision);
+      response.end(block_stop(0) + stop());
+      const final = await wait_for_snapshot(read, s => s.state === "reply");
+      assert.equal(final.text, "服务状态正常。");
+      assert.equal(final.progress.stage, "completed");
+      assert.equal(final.progress.preview, undefined);
+      assert.equal(final.progress.tools.length, 1);
+      await restart("SIGTERM");
+      assert.deepEqual(await read(), final);
+    }
+    assert.equal((await (await send()).json() as { event_ref: string }).event_ref, accepted.event_ref);
+    assert.equal(requests.length, 2);
+    assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  });
+}
+
+test("Personal HTTP studies follow progress and stop disclosing results after Session archival", { timeout: 35000 }, async t => {
+  const { app, create, next, requests, db } = await setup(t);
+  const end_ms = Date.UTC(2025, 1, 1);
+  const start_ms = end_ms - 7_200_000;
+  const as_of_ms = end_ms + 3_600_000;
+  const session = await create("Synthetic study", randomUUID(), { text: "private-trade-question", discussion: {
+    venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", instrument: "ETH", interval: "1h", as_of_ms,
+    annotations: [{ kind: "rectangle", start_ms, end_ms, start_price: "2987.1", end_price: "3021.2" }] } });
+  const { session_ref, event_ref: task_ref } = session;
+  const options = { instruments: ["BTC"], lookback_days: 90, include_volume: true };
+  const tool = await next(0);
+  begin(tool);
+  tool.end(message_start() + block_start(0, { type: "tool_use", id: "study", name: "start_market_study", input: {} })
+    + block_delta(0, { type: "input_json_delta", partial_json: JSON.stringify({ ...options, annotation_index: 0 }) })
+    + block_stop(0) + stop("tool_use"));
+  function answer(response: ServerResponse, text: string) {
+    begin(response);
+    response.end(start_text() + text_delta(0, text) + block_stop(0) + stop());
+  }
+  answer(await next(1), "private-trade-reply");
+  await wait_for_snapshot(session.read, s => s.state === "reply");
+  // The offline runner fails without market access. Drive the retry locally, without waking it.
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM market_studies").get()?.status === "failed");
+  study_operations.change_market_study.run(db, { session_ref, task_ref, change: { action: "retry", expected_revision: 1 } });
+  assert.equal(study_operations.next_market_study.run(db, undefined)?.study.revision, 2);
+  async function ask(index: number) {
+    const id = randomUUID();
+    const sent = await app.api("/v1/messages?scope=general", { method: "POST", id, body: { text: "有哪些正在进行和已完成的选区研究？" } });
+    assert.equal(sent.status, 201);
+    const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await sent.json());
+    const response = await next(index);
+    const raw = requests[index]!.request;
+    assert.doesNotMatch(raw, /private-trade|private-artifact|2987\.1|annotation_index|start_market_study|read_market_studies|record_order_confirmation/);
+    const envelope = JSON.parse(JSON.parse(raw).messages.at(-1).content);
+    assert.equal(envelope.input_ref, event_ref);
+    const summary = personal_study_summary.parse(envelope.study_summary);
+    const read = async () => reply.parse(await (await app.api(`/v1/results/${id}?scope=general&progress=1`)).json());
+    return { response, read, summary, raw, event_ref };
+  }
+  const running = await ask(2);
+  assert.equal(running.summary.studies.length, 1);
+  assert.partialDeepStrictEqual(running.summary.studies[0], { ...options, session_ref, task_ref, revision: 2, status: "running",
+    chart_instrument: "ETH", interval: "1h", start_ms, end_ms, as_of_ms });
+  const summary = "相似样本 17 个，24 小时上涨 9 个";
+  assert.ok(study_operations.advance_market_study.run(db, { task_ref, revision: 2, status: "completed", completed_pages: 2,
+    total_pages: 2, summary, artifact_json: '{"raw":"private-artifact"}' }));
+  assert.ok(personal_context_current(db, running.event_ref, running.raw));
+  begin(running.response);
+  running.response.end(message_start() + block_start(0, { type: "tool_use", id: "health", name: "get_health_status", input: {} })
+    + block_stop(0) + stop("tool_use"));
+  const follow_up = await next(3);
+  assert.deepEqual(JSON.parse(JSON.parse(requests[3]!.request).messages[0].content).study_summary, running.summary);
+  answer(follow_up, "研究快照仍在运行");
+  await wait_for_snapshot(running.read, s => s.state === "reply");
+  const done = await ask(4);
+  assert.partialDeepStrictEqual(done.summary.studies[0], { task_ref, session_ref, summary, status: "completed", revision: 2 });
+  const unrelated = randomUUID();
+  answer(done.response, `${summary}，来源 ${task_ref}，重复 ${task_ref}，未知 ${unrelated}`);
+  await wait_for_snapshot(done.read, s => s.state === "reply");
+  const links = async () => {
+    const response = await app.api("/v1/personal/messages?limit=10");
+    assert.equal(response.status, 200);
+    const page = z.object({ messages: z.array(z.object({ event_ref: z.string(), study_links: z.array(z.unknown()).optional() })) })
+      .parse(await response.json());
+    assert.ok(page.messages.some(m => m.event_ref === done.event_ref));
+    return page.messages.filter(m => m.study_links);
+  };
+  assert.deepEqual(await links(), [{ event_ref: done.event_ref, study_links: [
+    { session_ref, task_ref, revision: 2, instruments: options.instruments, interval: "1h", start_ms, end_ms },
+  ] }]);
+  const held = await ask(5);
+  begin(held.response);
+  held.response.write(start_text() + text_delta(0, summary));
+  await wait_for_snapshot(held.read, s => !!s.progress.preview);
+  db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), session_ref);
+  assert.ok(!personal_context_current(db, held.event_ref, held.raw));
+  assert.deepEqual(await links(), []);
+  assert.equal((await held.read()).progress.preview, undefined);
+  held.response.end(block_stop(0) + stop());
+  assert.equal((await wait_for_snapshot(held.read, s => s.state !== "pending")).state, "failed");
+  const revoked = await ask(6);
+  assert.deepEqual(revoked.summary, { studies: [], more: [] });
+  assert.doesNotMatch(revoked.raw, /相似样本 17|研究快照仍在运行/);
+  answer(revoked.response, "当前可读范围内没有研究");
+  await wait_for_snapshot(revoked.read, s => s.state === "reply");
+});
+
+test("Personal limits readable watches and revokes live text when the source Session is archived", { timeout: 35000 }, async t => {
+  const { app, create, next, requests, db } = await setup(t);
+  const id = randomUUID();
+  const session = await create("Synthetic observations", id, { text: "private-trade-question" });
+  const trade = await next(0);
+  begin(trade);
+  trade.end(start_text() + text_delta(0, "private-trade-reply") + block_stop(0) + stop());
+  await wait_for_snapshot(session.read, s => s.state === "reply");
+  async function command_for_tests(body: object) {
+    const response = await app.api(`/v1/sessions/${session.session_ref}`, { method: "POST", id: randomUUID(), body });
+    const result = z.looseObject({}).parse(await response.json());
+    assert.equal(response.status, 200, JSON.stringify(result));
+    return result;
+  }
+  const proposal = await command_for_tests({ kind: "system_version", content: { trading_logic: "private-trade-logic",
+    entry_exit_conditions: "Synthetic conditions", position_management: "Synthetic management" } });
+  const version = await command_for_tests(z.looseObject({}).parse(proposal.approve));
+  const refs: string[] = [];
+  async function register_for_tests() {
+    const result = await command_for_tests({ kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
+      system_version_ref: version.version_ref, scope: { kind: "session", session_ref: session.session_ref }, purpose: "private-trade-purpose",
+      trigger: { kind: "price_cross", price: String(48000 + refs.length), instrument: "BTC", direction: "down", cooldown_ms: 0 } } } });
+    refs.push(z.uuid().parse(result.watch_ref));
+  }
+  // The offline registration worker changes both revision and capability. Isolate page movement from that change.
+  const wait_for_registration = () => wait_for_for_tests(() => db.prepare(`SELECT count(*) n FROM watches
+    WHERE status='interrupted' AND capability_status='unavailable'`).get()?.n === refs.length);
+  for (let i = 0; i < 12; i++) await register_for_tests();
+  await wait_for_registration();
+  const post = (key: string) => app.api("/v1/messages?scope=general", { method: "POST", id: key, body: { text: "有哪些可读观察？" } });
+  const conflict = await post(id);
+  assert.equal(conflict.status, 409);
+  assert.deepEqual(await conflict.json(), { schema_version: 1, error: { code: "IDEMPOTENCY_CONFLICT" } });
+  const key = randomUUID();
+  const send = await post(key);
+  assert.equal(send.status, 201);
+  const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await send.json());
+  assert.notEqual(event_ref, session.event_ref);
+  function summary_for_tests(index: number) {
+    const raw = requests[index]!.request;
+    assert.doesNotMatch(raw, /private-trade/);
+    const { messages } = z.object({ messages: z.array(z.object({ content: z.unknown() })) }).parse(JSON.parse(raw));
+    return z.object({ input_ref: z.literal(event_ref), watch_summary: z.object({ more: z.boolean(),
+      observations: z.array(z.object({ watch_ref: z.uuid() })) }) }).parse(JSON.parse(z.string().parse(messages[0]?.content))).watch_summary;
+  }
+  const tool = await next(1);
+  const exact = summary_for_tests(1);
+  assert.equal(exact.more, false);
+  assert.deepEqual(exact.observations.map(o => o.watch_ref).sort(), [...refs].sort());
+  await register_for_tests();
+  await wait_for_registration();
+  assert.ok(personal_context_current(db, event_ref, requests[1]!.request));
+  assert.ok(!personal_context_current(db, session.event_ref, requests[1]!.request));
+  begin(tool);
+  tool.end(message_start() + block_start(0, { type: "tool_use", id: "snapshot", name: "get_market_snapshot", input: {} })
+    + block_delta(0, { type: "input_json_delta", partial_json: '{"instrument":"SOL"}' }) + block_stop(0) + stop("tool_use"));
+  const response = await next(2);
+  const capped = summary_for_tests(2);
+  assert.equal(capped.more, true);
+  const newest = db.prepare("SELECT id FROM watches ORDER BY created_at DESC,id LIMIT 12").all().map(row => row.id);
+  assert.equal(capped.observations.length, 12);
+  assert.deepEqual(capped.observations.map(o => o.watch_ref), newest);
+  assert.match(requests[2]!.request, /"instrument":"SOL"/);
+  const personal_page = await app.api("/v1/personal/messages?limit=50");
+  assert.equal(personal_page.status, 200);
+  const page = await personal_page.text();
+  assert.match(page, new RegExp(event_ref));
+  assert.doesNotMatch(page, /private-trade|SOL|watch_summary|instrument/);
+  const read = async () => {
+    const result = await app.api(`/v1/results/${key}?scope=general&progress=1`);
+    assert.equal(result.status, 200);
+    const raw = await result.text();
+    assert.doesNotMatch(raw, /private-trade|watch_summary|market_data|SOL|instrument|not_connected|args_json|result_json/);
+    const snapshot = reply.parse(JSON.parse(raw));
+    assert.equal(snapshot.event_ref, event_ref);
+    return snapshot;
+  };
+  begin(response);
+  response.write(start_text() + text_delta(0, "可读观察"));
+  await wait_for_snapshot(read, s => !!s.progress.preview);
+  db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), session.session_ref);
+  assert.ok(!personal_context_current(db, event_ref, requests[1]!.request));
+  assert.ok(!personal_context_current(db, event_ref, requests[2]!.request));
+  response.write(text_delta(0, "后续内容"));
+  assert.equal((await read()).progress.preview, undefined);
+  response.end(block_stop(0) + stop());
+  const final = await wait_for_snapshot(read, s => s.state !== "pending");
+  assert.equal(final.state, "failed");
+  assert.equal(final.text, undefined);
+  assert.equal(requests.length, 3);
 });
 
 test("tool input fragments never become preview or visible tool progress for internal completion", async t => {

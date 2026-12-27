@@ -9,11 +9,12 @@ import { record_discussion, memory_operations } from "../context/discussion.js";
 import { record_evidence } from "../context/evidence.js";
 import { fact_operations } from "../context/facts.js";
 import { get_session_history, get_session_history_page } from "../context/session.js";
-import { create_session, decision, demo_account, refuse_session_command, session_command, session_confirmation,
-  type Session, type SessionInput, type SessionResult } from "../contracts/session.js";
-import { mark_scope, mark_signal } from "../contracts/watch.js";
+import { create_session, decision, refuse_session_command, session_command, session_confirmation,
+  type SessionInput, type SessionResult } from "../contracts/session.js";
+import { start_session } from "../runtime/start-session.js";
 import { finish_idle_session_driver } from "../runtime/ingress.js";
-import { close_session_text } from "../runtime/session-text.js";
+import { close_session_text, close_telegram_text, get_telegram_recovery } from "../runtime/session-text.js";
+import { apply_telegram_form_if_present } from "./telegram-forms.js";
 import { define_operation } from "../store/db-operation.js";
 import { can_accept_telegram, get_telegram_permission } from "../store/telegram-config.js";
 import { replay_session_mark } from "../watch/replay.js";
@@ -24,7 +25,7 @@ import { invalidate_orders_for_unbinding, present_order_proposal, read_http_prop
 import { enqueue_proposal_message, get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { apply_watch_command, registration_operations } from "../watch/lifecycle.js";
 import { account_read_operations } from "../trading/account-read.js";
-import { binding_identity, get_topic_binding_status, has_demo_account, list_closing_bindings, release_binding } from "../trading/bindings.js";
+import { binding_identity, get_binding_account_label, get_topic_binding_status, list_closing_bindings, release_binding } from "../trading/bindings.js";
 import { present_session_proposal, record_session_confirmation } from "../trading/session-proposals.js";
 
 import { conversation_operations } from "./conversation.js";
@@ -43,40 +44,14 @@ const operation = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("invalid_recap"), session_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("button"), session_ref: z.uuid(), view_ref: z.uuid(), decision,
     message_id: z.int().positive(), ordinal: z.int().min(1).max(8).optional() }),
-  z.strictObject({ kind: z.literal("order_selection"), session_ref: z.uuid(), decision,
-    message_id: z.int().positive(), ordinals: z.array(z.int().min(1).max(8)).min(1).max(8)
-      .refine(values => new Set(values).size === values.length) }),
+  z.strictObject({ kind: z.literal("recovery"), session_ref: z.uuid(), input_ref: z.uuid(),
+    action: z.enum(["withdraw_text", "finish_text"]), message_id: z.int().positive() }),
 ]);
 const request = z.strictObject({ origin, operation, request_id, now: z.int().nonnegative() });
 const session = z.object({ session_ref: z.uuid(), scope_ref: z.uuid(), system_ref: z.uuid(), version_ref: z.uuid().nullable() });
 const named_session = session.extend({ name: z.string() });
 type Target = z.infer<typeof session_target>;
 export type SessionRequest = z.input<typeof request>;
-
-function start_session(db: DatabaseSync, name: string, route: Target, now: number): Session {
-  const system_ref = randomUUID();
-  const session_ref = randomUUID();
-  const scope_ref = randomUUID();
-  db.prepare("INSERT INTO trading_systems (id,name,status,created_at,updated_at) VALUES (?,?,'draft',?,?)")
-    .run(system_ref, name, now, now);
-  db.prepare(`INSERT INTO trading_sessions (id,system_id,status,route_json,schema_version,created_at)
-    VALUES (?,?,'active',?,1,?)`).run(session_ref, system_ref, JSON.stringify(route), now);
-  db.prepare("INSERT INTO conversation_scopes (id,kind,session_id,created_at) VALUES (?,'session',?,?)")
-    .run(scope_ref, session_ref, now);
-  for (const account of demo_account.options) {
-    db.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,
-      capabilities_json,read_authorization_json,schema_version,created_at)
-      VALUES (?,'backpack','synthetic',?,'disabled','{}','{}',1,?) ON CONFLICT DO NOTHING`).run(account, account, now);
-    if (!has_demo_account(db, account)) throw new Error("Synthetic account identity collision");
-    const facts = account === "demo-open" ? { positions: [{ market: "DEMO", quantity: "1" }],
-      open_orders: [{ market: "DEMO", quantity: "0.25" }] } : { positions: [], open_orders: [] };
-    db.prepare(`INSERT INTO context_records (id,kind,account_id,scope_json,source,revision,content_json,schema_version,observed_at,created_at)
-      SELECT ?,'observation',?,'{}','synthetic',1,?,1,?,? WHERE NOT EXISTS (SELECT 1 FROM context_records
-        WHERE account_id=? AND source='synthetic' AND kind='observation')`)
-      .run(randomUUID(), account, JSON.stringify(facts), now, now, account);
-  }
-  return { system_ref, session_ref, scope_ref, version_ref: null };
-}
 
 function get_active_session_for_topic(db: DatabaseSync, route: Target) {
   if (route.channel !== "telegram" || route.topic.kind !== "topic") return null;
@@ -111,25 +86,25 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: z.
   route: Target, source: string): SessionResult | ReturnType<typeof get_topic_binding_status> | ReturnType<typeof replay_session_mark> {
   if (action.kind === "binding_status") return get_topic_binding_status(db, input.session_ref);
   if (action.kind === "create") {
-    const hint = route.channel === "telegram" ? "\n发送 /bind demo-open 或 /bind demo-empty。发送 /binding 查看当前绑定和解绑方式。" : "";
-    return { state: "created", text: `已建立 ${action.args.name}，Session ${input.session_ref}。\n请选择哪个合成账户用于此会话？demo-empty 为空，demo-open 已有持仓和挂单。可先确认系统，绑定另行确认。${hint}` };
+    return { state: "created", text: `已建立 ${action.args.name}，Session ${input.session_ref}。\n请选择哪个合成账户用于此会话？demo-empty 为空，demo-open 已有持仓和挂单。可先确认系统，绑定另行确认。` };
   }
-  if (action.kind === "invalid") return refuse_session_command("invalid_command", "格式有误，请检查 /system、/bind、/unbind 或 /withdraw 的参数。用 /binding 查询本话题，无需参数。放弃误发文本须指定一个输入编号。");
-  if (action.kind === "invalid_recap") return refuse_session_command("invalid_command",
-    "请发送 /recap 查看最近已结束轮次，或在 /recap 后附上 1 至 10 个不同的轮次 UUID，以空格分隔。");
-  if (action.kind === "invalid_discussion") return refuse_session_command("invalid_command",
-    "未记录观点。请发送 /discuss 正文，或 /discuss 提醒编号 正文。正文限单行 1 至 300 字。");
-  if (action.kind === "invalid_watch") return refuse_session_command("invalid_watch",
-    `未登记，请检查 /watch 的 JSON。${mark_scope}。trigger 使用 {"kind":"mark_replay","signal":"${mark_signal}"}，省略 condition。其他来源可选 unsupported，按时复查可选 review。`);
-  if (action.kind === "button" || action.kind === "order_selection") {
+  if (action.kind === "invalid") return refuse_session_command("invalid_command", "请说明你想在本话题中做什么。");
+  if (action.kind === "invalid_recap") return refuse_session_command("invalid_command", "请说明想复盘哪些轮次，或直接查看最近已结束的轮次。");
+  if (action.kind === "invalid_discussion") return refuse_session_command("invalid_command", "未记录观点。请用单行 1 至 300 字描述观点。");
+  if (action.kind === "invalid_watch") return refuse_session_command("invalid_watch", "未登记。请说明要观察的条件或复查时间。");
+  if (action.kind === "recovery") return close_telegram_text(db, input, source, JSON.stringify(route), action);
+  if (action.kind === "button") {
+    if (route.channel !== "telegram") return refuse_session_command("invalid_display", "请在原话题操作。");
+    const form = apply_telegram_form_if_present(db, input, action, route, source);
+    if (form) return form;
     const row = get_delivered_topic_proposal(db, { scope_ref: input.scope_ref, source, remote_id: String(action.message_id),
       target_json: JSON.stringify(route) });
-    if (route.channel !== "telegram" || row?.kind !== "original" || (action.kind === "button" && row.view_ref !== action.view_ref)) {
-      return refuse_session_command("invalid_display", "请使用本话题中已送达的原展示。");
+    if (row?.kind !== "original" || row.view_ref !== action.view_ref) {
+      return refuse_session_command("invalid_display", "请使用本话题里的原确认卡。");
     }
     const original = JSON.parse(row.display_json).approve;
     const order = order_confirmation.safeParse(original);
-    const ordinals = action.kind === "order_selection" ? action.ordinals : action.ordinal === undefined ? [] : [action.ordinal];
+    const ordinals = action.ordinal === undefined ? [] : [action.ordinal];
     if (order.success) {
       const refs = order.data.args.item_refs;
       const selected = ordinals.length ? ordinals.map(ordinal => refs[ordinal - 1]) : refs;
@@ -202,18 +177,20 @@ export const session_operations = {
     const row = db.prepare(`INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,payload_json,
       principal_json,schema_version,received_at,semantic_status) VALUES (?,?,?,?,?,
       (SELECT coalesce(max(seq),0)+1 FROM inbox_events WHERE scope_id=?),?,?,1,?,'pending') RETURNING seq`)
-      .get(input_ref, active.scope_ref, source, request_id, operation.kind === "button" || (operation.kind === "command"
+      .get(input_ref, active.scope_ref, source, request_id, operation.kind === "button" || operation.kind === "recovery" || (operation.kind === "command"
         && "args" in operation.command && "decision" in operation.command.args) ? "user_callback" : "user_message", active.scope_ref, payload, user, now);
     const input = { ...active, input_ref, now, channel: origin.channel, seq: z.int().parse(row?.seq), simulate: args.simulate === true, testnet: args.testnet };
     const result = existing
-      ? refuse_session_command("session_exists", `本话题已存在 Session：${existing.name}（${existing.session_ref}）。发送 /binding 查看当前绑定和解绑方式。`)
+      ? refuse_session_command("session_exists", `本话题已存在 Session：${existing.name}（${existing.session_ref}）。`)
       : apply_session_command(db, input, operation, route, source);
     if (result.state === "closing") invalidate_orders_for_unbinding(db, result.binding_ref, active.session_ref, now);
     const order = result.state === "presented" && result.approve.kind === "record_order_confirmation" ? result.approve.args : null;
     const destination = order ? get_order_display_target(db, active.session_ref) : route;
     const message_ref = enqueue_proposal_message(db, input, destination, `${route.channel}:reply:${input_ref}`, result.text,
       result.state === "presented" ? result.approve.args.view_ref : undefined,
-      order?.item_refs.map((_, index) => String(index + 1)));
+      order?.item_refs.map((_, index) => String(index + 1)),
+      route.channel === "telegram" && result.state === "refused" && result.pending_input_ref
+        ? get_telegram_recovery(db, result.pending_input_ref) : undefined);
     const json = JSON.stringify({ kind: "session_command", message_ref, result: { session_ref: active.session_ref,
       system_ref: active.system_ref, input_ref, ...result } });
     db.prepare("UPDATE inbox_events SET semantic_status='processed',processed_at=?,processing_json=? WHERE id=?")
@@ -236,6 +213,7 @@ export const session_operations = {
     if (!result) return null;
     const route = session_target.parse(JSON.parse(result.payload_json).target);
     return enqueue_session_reply(db, result.scope_ref, route, `binding:closed:${result.item}`, result.at,
-      `已释放 ${binding.account_ref} 第 ${binding.generation} 代绑定 ${binding.binding_ref}。持仓和挂单保留，重新绑定需要另行确认。`);
+      route.channel === "telegram" ? `已释放 ${get_binding_account_label(db, binding.account_ref)}（第 ${binding.generation} 次绑定）。持仓和挂单保留，重新绑定需要另行确认。`
+        : `已释放 ${binding.account_ref} 第 ${binding.generation} 代绑定 ${binding.binding_ref}。持仓和挂单保留，重新绑定需要另行确认。`);
   }),
 };

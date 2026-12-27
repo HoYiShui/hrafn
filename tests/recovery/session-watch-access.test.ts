@@ -32,7 +32,7 @@ async function setup_watch_for_tests(t: TestContext, channel: "http" | "telegram
   t.after(() => { shutdown.abort(); db.close(); directory.remove(); });
   await initialize_connection(db, 1000);
   const telegram = { source: "telegram:123", users: ["42"], chats: ["-321"] };
-  const topic = { channel: "telegram", source: telegram.source, user_id: "42", raw: "/session review",
+  const topic = { channel: "telegram", source: telegram.source, user_id: "42", raw: "开始定期复查",
     target: { channel: "telegram", chat_id: "-321", topic: { kind: "topic", topic_id: "7" } } };
   const core = { api_enabled: true, telegram, core_instance: start_core_instance(path, shutdown.signal) };
   async function restart() {

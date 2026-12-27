@@ -77,6 +77,8 @@ const schemas = {
     CONFIG_AUTH_TOKEN: api_token.optional(),
     DISPLAY_TZ: z.string().refine(is_display_time_zone).default("Asia/Shanghai"),
     ...telegram_delivery_fields,
+    HRAFN_PERSONAL_TELEGRAM: z.string().transform(value => value.split(":"))
+      .pipe(z.tuple([telegram_user_id, telegram_chat_id, telegram_user_id])).optional(),
     TELEGRAM_HEALTH_CHAT_ID: telegram_chat_id.optional(),
     TELEGRAM_HEALTH_TOPIC_ID: telegram_topic_id.optional(),
     TELEGRAM_PINNED_STATUS: z.stringbool({ truthy: ["true"], falsy: ["false"] }).default(true),

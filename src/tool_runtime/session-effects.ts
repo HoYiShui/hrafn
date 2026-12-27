@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { restore_user_message } from "../adapters/http/protocol.js";
-import type { SessionTool } from "../contracts/conversation.js";
+import { is_telegram_session_tool, requires_http_input, type SessionTool } from "../contracts/conversation.js";
+import { read_session_recap } from "../context/active-recap.js";
+import { get_stored_session_account_facts } from "../context/facts.js";
+import { health_operations } from "../delivery/health.js";
+import { can_bind_account, get_binding_account_label, get_topic_binding_status } from "../trading/bindings.js";
+import { list_attribution_facts } from "../trading/fact-attribution.js";
+import { list_telegram_drafts, present_telegram_card } from "./telegram-forms.js";
 import { is_watch_feedback_allowed } from "../context/watch-feedback.js";
 import { evidence } from "../contracts/evidence.js";
 import { source_version } from "../contracts/facts.js";
@@ -18,6 +24,8 @@ import { are_ordinary_reminders_enabled, build_reminder_delivery } from "../deli
 import { record_fact_attribution } from "../trading/fact-attribution.js";
 import { build_market_watch_close_label } from "../watch/close-display.js";
 import { apply_watch_command } from "../watch/lifecycle.js";
+import { list_current_studies, study_operations } from "../research/tasks.js";
+import { get_owned_study_input, list_market_study_selections } from "../context/market-study.js";
 import { apply_chart_tool, build_watch_chart_drawings } from "./chart.js";
 
 export type SessionOrigin = { input: SessionInput; target: TelegramTarget | { channel: "http" } }
@@ -157,7 +165,46 @@ function record_memory(db: DatabaseSync, input: SessionInput, { args, host }: Ex
 export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, request: SessionTool, market_result?: unknown) {
   const { input, kind } = origin;
   const { session_ref, version_ref, scope_ref, input_ref, now } = input;
+  if (input.channel === "telegram" && requires_http_input(request.tool_name)) return null;
+  if (is_telegram_session_tool(request.tool_name) && (kind !== "user" || input.channel !== "telegram")) return null;
   switch (request.tool_name) {
+    case "get_session_options": {
+      const accounts = db.prepare(`SELECT id FROM accounts ORDER BY created_at,id`).all().flatMap(({ id }) =>
+        typeof id === "string" && can_bind_account(db, id) ? [{ account_ref: id, label: get_binding_account_label(db, id) }] : []);
+      const deferred = db.prepare(`SELECT DISTINCT i.proposal_id proposal_ref,v.display_json->>'text' summary FROM proposal_items i
+        JOIN proposal_view_items m ON m.item_id=i.id JOIN proposal_views v ON v.id=m.view_id AND v.sealed_at IS NOT NULL
+        WHERE i.session_id=? AND i.status='deferred' AND i.kind<>'discussion_timer'
+          AND NOT EXISTS (SELECT 1 FROM proposal_views n WHERE n.proposal_id=v.proposal_id AND n.revision>v.revision)
+        ORDER BY v.sealed_at DESC LIMIT 10`).all(session_ref);
+      const { pin } = health_operations.get_delivery_status.run(db, undefined);
+      const health = { core: "ready", current_message_received: true, health_pin: pin && { enabled: pin.enabled,
+        revision: pin.revision, pending: pin.pending.length, failed: pin.failures.length } };
+      return { session_data: { health, accounts, binding: get_topic_binding_status(db, session_ref), deferred,
+        drafts: list_telegram_drafts(db, input), facts: list_attribution_facts(db, input) } };
+    }
+    case "get_account_facts": return { session_data: { account: get_stored_session_account_facts(db, session_ref) } };
+    case "read_recap": {
+      const refs = request.args.episode_refs;
+      return { session_data: read_session_recap(db, input, refs && refs.length > 1 ? { kind: "read_recap", episode_refs: refs }
+        : { kind: "read_recap", episode_ref: refs?.[0] }) };
+    }
+    case "present_session_proposal": return origin.target.channel === "telegram" && !get_input_memory_failure(db, input_ref)
+      ? present_telegram_card(db, input, origin.target, request) : null;
+    case "read_market_studies": {
+      if (kind !== "user" || input.channel !== "http" || get_owned_study_input(db, input)?.semantic_status !== "pending") return null;
+      const { task_ref } = request.args;
+      if (!task_ref) return { studies: list_current_studies(db, session_ref, 3).map(row => row.study) };
+      const task = study_operations.read_market_study.run(db, { session_ref, task_ref });
+      return { studies: task ? [task.study] : [] };
+    }
+    case "start_market_study": {
+      // Identical retries already resolve to the canonical call. Reject a second effect in the commit transaction.
+      if (kind !== "user" || input.channel !== "http" || db.prepare(`SELECT 1 FROM tool_calls WHERE input_id=?
+        AND tool_name='start_market_study' AND status='succeeded' AND canonical_call_id IS NULL`).get(input_ref)) return null;
+      const selection = list_market_study_selections(db, input, input.now)
+        .find(item => item.annotation_index === request.args.annotation_index);
+      return selection ? { task_ref: input_ref, status: "accepted", selection } : null;
+    }
     case "draw_chart":
       if (kind === "market_watch") return build_watch_chart_drawings(db, input, request.args);
       return kind === "user" ? apply_chart_tool(db, input, request, market_result) : null;

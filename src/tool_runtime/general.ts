@@ -1,3 +1,6 @@
+import { get_personal_watch_summary } from "../context/personal-watch.js";
+import { personal_binding } from "../contracts/personal.js";
+import { get_personal_study_summary, get_personal_turns, personal_context_current } from "../context/personal.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -12,7 +15,7 @@ import type { TelegramTarget } from "../contracts/protocols.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
 import { define_operation } from "../store/db-operation.js";
 
-const channels = z.strictObject({ api_enabled: z.boolean(),
+const channels = z.strictObject({ api_enabled: z.boolean(), personal: personal_binding.optional(),
   telegram: z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable() });
 const invocation = channels.extend({ request: general_request });
 const commit_request = invocation.extend({ market_result: public_market_result.optional(), market_enabled: z.boolean().optional() });
@@ -37,7 +40,6 @@ function get_authorized_target(db: DatabaseSync, { api_enabled, telegram }: z.in
   }
   if (telegram && row?.source === telegram.source && telegram.users.includes(user.id)) {
     const event = (row.kind === "user_callback" ? callback : message).parse(payload);
-    if ("text" in event && ["/health", "/hrafn_receipt"].includes(event.text)) throw new Error("Deterministic command");
     if (event.target.topic.kind === "general" && telegram.chats.includes(event.target.chat_id)) return event.target;
   }
   return null;
@@ -52,14 +54,24 @@ function verify_general_work(db: DatabaseSync, host: z.infer<typeof general_work
 function get_general_access(db: DatabaseSync, args: z.infer<typeof access_request>) {
   const { bound_inputs_only, ...work } = args.work;
   const { claim } = verify_general_work(db, work);
-  const current = db.prepare(`SELECT json_extract(c.state_json,'$.active_input_ref') AS id,s.run_id,m.status
+  const current = db.prepare(`SELECT json_extract(c.state_json,'$.active_input_ref') AS id,s.run_id,m.status,m.request_json
     FROM agent_steps s JOIN model_calls m ON m.step_id=s.id JOIN checkpoints c ON c.id=m.input_checkpoint_id
     WHERE s.run_id=? AND s.status='running' AND m.provider='anthropic' ORDER BY c.sequence DESC LIMIT 1`)
-    .get(work.run_ref) ?? db.prepare(`SELECT id,run_id FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
+    .get(work.run_ref) ?? db.prepare(`SELECT e.id,e.run_id,
+      (SELECT m.request_json FROM checkpoints c JOIN model_calls m ON m.input_checkpoint_id=c.id
+        WHERE c.run_id=e.run_id AND c.state_json->>'active_input_ref'=e.id AND m.status='succeeded'
+        ORDER BY c.sequence DESC LIMIT 1) AS previous_request
+      FROM inbox_events e WHERE scope_id=? AND semantic_status='pending'
       AND (run_id=? OR (?=0 AND run_id IS NULL)) ORDER BY seq LIMIT 1`)
     .get(work.scope.scope_ref, work.run_ref, Number(bound_inputs_only ?? false));
   const input_ref = general_access.shape.input_ref.parse(current?.id ?? null);
-  const allowed = input_ref !== null && !!get_authorized_target(db, args, work, input_ref, current?.run_id === null ? null : work.run_ref);
+  const authorized = input_ref !== null && !!get_authorized_target(db, args, work, input_ref, current?.run_id === null ? null : work.run_ref)
+    && (typeof current?.request_json !== "string" || personal_context_current(db, input_ref, current.request_json, args.personal));
+  const study_summary = authorized && input_ref
+    ? get_personal_study_summary(db, input_ref, current?.request_json ?? current?.previous_request) : undefined;
+  const allowed = authorized && study_summary !== null;
+  const history = allowed && input_ref ? get_personal_turns(db, input_ref, args.personal, study_summary) : undefined;
+  const watch_summary = allowed && input_ref ? get_personal_watch_summary(db, input_ref) : undefined;
   const receipts = [];
   if (allowed && current?.status === "succeeded") {
     const batch = get_pending_tool_batch(db, claim);
@@ -73,7 +85,8 @@ function get_general_access(db: DatabaseSync, args: z.infer<typeof access_reques
       receipts.push(build_tool_receipt(request, row.result, row.canonical_call_id));
     }
   }
-  return general_access.parse({ ...work, schema_version: 1, kind: "general_access", input_ref, allowed, receipts });
+  return general_access.parse({ ...work, schema_version: 1, kind: "general_access", input_ref, allowed, receipts,
+    ...(study_summary && { study_summary }), ...(history && { personal_history: history }), ...(watch_summary && { watch_summary }) });
 }
 
 function verify_invocation(db: DatabaseSync, args: Invocation) {
@@ -86,6 +99,10 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
     || call.tool_name !== tool_name || call.args_json !== json) throw new Error("Unbound tool request");
   const target = get_authorized_target(db, args, host, host.input_ref, host.run_ref);
   if (!target) throw new Error("Unauthorized input");
+  const request = db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(host.model_call_ref);
+  if (!personal_context_current(db, host.input_ref, z.string().parse(request?.request_json), args.personal)) {
+    throw new Error("Personal context is no longer readable");
+  }
   return { now, step: batch.step_ref, target, claim };
 }
 

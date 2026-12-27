@@ -6,6 +6,7 @@ import { telegram_target } from "../adapters/telegram/protocol.js";
 import { market_watch_reply, market_watch_source } from "../contracts/watch.js";
 import { can_accept_telegram } from "../store/telegram-config.js";
 import { applicable, current_follow_up, current_market_watch } from "../watch/lifecycle.js";
+import { list_close_crossings } from "./watch-crossings.js";
 
 const feedback_quote = z.string().min(1).max(300).refine(quote => !!quote.trim() && quote.isWellFormed());
 export const watch_feedback = z.strictObject({ watch_ref: z.uuid(), expected_revision: z.int().positive(), quote: feedback_quote });
@@ -15,7 +16,7 @@ const input_row = z.object({ scope_id: z.uuid(), route_json: z.string(), seq: z.
   owner_source: z.string(), owner_id: z.string() });
 const observation_row = z.object({ watch_ref: z.uuid(), system_version_ref: z.uuid(), revision: z.int().positive() });
 const check_ref = z.object({ watch_ref: z.uuid(), system_version_ref: z.uuid(), record_ref: z.uuid(),
-  query: z.object({ as_of_ms: z.int().nonnegative() }) });
+  query: z.object({ as_of_ms: z.int().nonnegative(), kind: z.string().optional(), instrument: z.string().optional() }) });
 const feedback_ref = z.object({ record_ref: z.uuid(), revision: z.int().positive(), input_ref: z.uuid(), quote: feedback_quote,
   follow_up_ref: z.uuid().optional() });
 const previous_result = z.object({ input_ref: z.uuid(), record_ref: z.uuid(), as_of_ms: z.int(), recorded_at_ms: z.int(),
@@ -23,7 +24,8 @@ const previous_result = z.object({ input_ref: z.uuid(), record_ref: z.uuid(), as
   message_ref: z.uuid().optional(), reason: z.enum(["no_action_required", "already_addressed"]).optional(),
   event_detail: z.unknown().optional() });
 const observation_feedback = z.object({ watch_ref: z.uuid(), system_version_ref: z.uuid(), check_ref: z.uuid().optional(),
-  feedback: z.array(feedback_ref).max(5), previous_results: z.array(previous_result).max(6) });
+  feedback: z.array(feedback_ref).max(5), previous_results: z.array(previous_result).max(6),
+  latest_crossings_per_watch: z.array(z.unknown()).optional() });
 const feedback_context = z.array(observation_feedback);
 type Observation = z.infer<typeof observation_row>;
 type Input = z.infer<typeof input_row>;
@@ -269,8 +271,13 @@ export function build_watch_feedback_context(db: DatabaseSync, session: string, 
     if (!active.market_input && !feedback.length) continue;
     const previous_results = active.fixed_watch_ref ? [] : list_watch_results(db, session, active, watch, check?.query.as_of_ms ?? active.received_at,
       reader.is_request_current, view, saved?.previous_results);
-    if (feedback.length || previous_results.length) projected.push({ watch_ref: watch.watch_ref, system_version_ref: watch.system_version_ref,
-      ...(check && { check_ref: check.record_ref }), feedback, previous_results });
+    const crossings = check?.query.kind === "candle_close" && (!pinned || saved?.latest_crossings_per_watch)
+      && checks.some(entry => entry.query.kind === "price_cross" && entry.query.instrument === check.query.instrument
+        && entry.system_version_ref === watch.system_version_ref)
+      ? list_close_crossings(db, session, active.payload_json, check.record_ref) : [];
+    if (feedback.length || previous_results.length || crossings.length) projected.push({ watch_ref: watch.watch_ref,
+      system_version_ref: watch.system_version_ref, ...(check && { check_ref: check.record_ref }), feedback, previous_results,
+      ...(crossings.length && { latest_crossings_per_watch: crossings }) });
     if (active.owner_input && projected.length === 12) break;
   }
   return projected;

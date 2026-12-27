@@ -98,45 +98,27 @@ curl --noproxy '*' -fsS -H "Authorization: Bearer $API_AUTH_TOKEN" "$base/$path0
 
 `mise exec -- node --import tsx --test tests/scenarios/session-telegram.test.ts` 启动独立 core 和回环 Bot API。测试使用合成用户、聊天白名单和一次性鉴权值，捕获 core 发给回环服务的 `sendMessage`，再用消息 ID 和按钮数据回放点击。
 
-回放从已授权 Topic 发 `/session 回撤观察` 开始。core 保存聊天及 Topic 到持久 Session 的路由，并回复账户选择提示。在同一 Topic 再发一条 `/session`，core 在原 Session 保存第二条命令并回复该 Session 已存在。原名称和路由保留，同一更新重投只返回原回执。
+在授权的新普通 Topic 发“我想观察回撤，先帮我看看有哪些账户可选”。首条独立文本自动创建 Session，后续对话沿用它。系统和绑定分别提出，例如“按趋势回撤建立系统，回撤时观察，仓位分批管理”和“绑定 demo-open”。补充缺少的信息，在各自的卡片上核对后点「确认」「拒绝」或「暂缓」。想换账户就直接说“改为 demo-empty”，等新卡再决定。General 不能确认。
 
-`/system {"trading_logic":"趋势回撤","entry_exit_conditions":"观察回撤","position_management":"分批"}` 展示系统，`/bind demo-open` 展示绑定，`/unbind <binding_ref>` 展示解绑。分别点击确认、拒绝或暂缓。仅接受本 Topic 中原展示的按钮。General 没有确认权。
-
-误发普通文本后，若提示给出 `/withdraw <input_ref>`，原发送者核实后可在原 Topic 发送该命令。另一名白名单用户不能代为放弃。`/withdraw all` 无效。若提示已有记录，先[核对结果再结束讨论](SESSION_CONVERSATION.md#处理被拒绝的确认)。处理完毕后，核对展示，再次点击确认。重投旧点击保留原拒绝。
+误发、回复中断或确认被拒绝时，由原发送者在原 Topic 按[恢复提示](SESSION_CONVERSATION.md#处理被拒绝的确认)操作。处理完毕后重新核对并点击，重投旧点击保留原拒绝。
 
 ### 找回绑定并解绑
 
-绑定后没有收到成功通知时，在创建 Session 的原 Topic 发送 `/binding`。创建会话、重复创建和再次点击已处理的绑定展示都会提示这个入口。已有 Session 的 Topic 也可发送不带参数的 `/unbind` 或 `/session`。这三条命令只查询当前状态，均不会产生待处理文本或批准操作。
+没有收到成功通知时，在原 Topic 问“这个会话现在绑定了哪个账户？”。这是一次新的对话，请等回复后再决定。
 
 | 查询结果 | 下一步 |
 | --- | --- |
-| `active` | 核对合成账户和代次。复制回复中的整行 `/unbind <binding_ref>` 发回原 Topic。在新的解绑展示上核对账户、代次、绑定编号和影响，再点击「确认」。 |
-| `closing` | 原绑定仍占用。等待释放通知，或稍后重新发送 `/binding`。 |
-| 未绑定 | 本会话当前没有占用账户。如需绑定，发送 `/bind demo-open` 或 `/bind demo-empty` 并单独确认。 |
-
-以下是回环中的恢复对话节选。`<ref>` 代表同一个合成绑定编号。
-
-```text
-用户    再次点击已批准的绑定展示
-core    本展示已处理。发送 /binding 查看本话题当前绑定和解绑方式。
-用户    /binding
-core    本话题当前绑定 demo-open 第 1 代（active）。发送下行命令查看解绑展示，单独确认后才会解绑。
-        /unbind <ref>
-用户    /unbind <ref>
-core    解除 demo-open 第 1 代绑定 <ref>。
-用户    在解绑展示上点击「确认」
-core    已释放 demo-open 第 1 代绑定 <ref>。持仓和挂单保留，重新绑定需要另行确认。
-```
-
-旧版本已将裸 `/unbind` 记为普通文本时，升级保留该输入。如果它阻止确认，原发送者按提示处理，再核对展示并确认。查询不会替用户放弃历史输入。
+| `active` | 说“解除当前账户绑定”。核对解绑卡上的账户、代次和影响，再点「确认」。解绑不会清仓或撤单。 |
+| `closing` | 原绑定仍占用。等待释放通知或稍后再问当前状态。 |
+| 未绑定 | 如需绑定，说出账户名称并单独确认。 |
 
 ## 运行边界和复测
 
 - [core 入口](../src/bootstrap/core.ts) 持有独占实例锁。[Session 运行时](../src/bootstrap/session-runtime.ts) 在准入前登记本地执行和重试，关闭时取消并等待全部退出。没有在途工作时，持锁的 core 用空登记集和原绑定身份记录停止证据。强杀后由重新取得锁的 core 恢复。取消不证明外部操作已撤销。
 - [Session 命令](../src/tool_runtime/session.ts) 只注册在 core 专用 Worker。认证身份和目标由入口提供。[确认事务](../src/trading/session-proposals.ts) 保存 Inbox、密封展示或决定、完整选择、业务结果和 Outbox。绑定在同一事务内完成，不存在批准后的异步抢占窗口。解绑在批准时关闭入场并排队，退出核验与释放另行提交。
 - [绑定检查](../src/trading/bindings.ts) 在意图中冻结账户代次、Session 绑定历史计数和两端占用。审批时重读，旧展示即使等到两端都空闲也不能跨代生效。[会话历史](../src/context/session.ts) 查询版本、原绑定与回执。空仓不会自动解绑，解除绑定不清仓、不撤单、不转移批准。
-- [Topic 命令](../src/adapters/telegram/session.ts) 只使用入口已授权的聊天、用户和本话题路由。`get_topic_binding_status` 只读本 Session 尚未释放的记录。每次新查询都保存独立回执。重投同一更新保留原结果。General 和其他话题不能借此指定目标 Session。
-- core 首发和重试 Session 用户回执前，按原 Inbox 核对当前机器人、用户白名单、聊天白名单、Session 和 Topic 路由。检查覆盖创建、重复创建、提案展示、拒绝、待处理文本提示和绑定状态。修改白名单后，重启 core 加载新配置。撤权、换机器人或迁移路由后，尚未发送的旧回执会停止投递。身份或路由检查失败时，core 将投递标为 `cancelled`，保留原输入、决定、正文和目标。已授权的查询仍可查回原命令回执。[Outbox 发送前检查](../src/delivery/outbox-store.ts)
+- [Topic 按钮](../src/adapters/telegram/session.ts) 只使用入口已授权的聊天、用户和本话题路由。重投同一更新保留原结果。General 和其他话题不能借此指定目标 Session。
+- core 首发和重试 Session 用户回执前，按原 Inbox 核对当前机器人、用户白名单、聊天白名单、Session 和 Topic 路由。检查覆盖提案展示、拒绝、待处理文本提示和绑定状态。修改白名单后，重启 core 加载新配置。撤权、换机器人或迁移路由后，尚未发送的旧回执会停止投递。身份或路由检查失败时，core 将投递标为 `cancelled`，保留原输入、决定、正文和目标。已授权的查询仍可查回原回执。[Outbox 发送前检查](../src/delivery/outbox-store.ts)
 - `active` 和 `closing` 回执要求当前绑定的编号、代次及状态与原回执一致。未绑定回执要求 Session 仍无账户占用。解绑完成通知记录已经发生的释放，允许在重新绑定后继续投递，并按目标聊天白名单检查。[绑定状态及释放回执](../src/trading/bindings.ts)
 - [投递循环](../src/delivery/outbox-worker.ts) 不跨网络持有事务。最后一次检查后，已经发出的请求无法撤回。`sendMessage` 结果为 `response_lost` 时保留未知状态，不自动重发。新查询不会改写原送达结果。
 - 07 的本机实测未覆盖 Session 模型对话、真实 Telegram 投递、公网运行或用户体验。[09b 对话手册](SESSION_CONVERSATION.md)说明普通文本的处理方式。08 接入真实账户观察，10 和 11 验证具体交易确认、发送资格、在途交易、重试和未决回执归并。强杀实验覆盖进程退出后的恢复，断电恢复未测试。

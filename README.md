@@ -16,7 +16,7 @@ Hyperliquid 测试网已实测挂单、撤单、开仓和减仓。旧版曾漏�
 - **行情与账户**　启用[公开行情](docs/HL_MARKET.md)后可查 BTC、ETH 和 SOL 的已收盘 K 线和市场快照。查看持仓与挂单还需要[账户读取授权](docs/READ_ONLY_FACTS.md)和[会话绑定](docs/SESSION_BINDINGS.md)。
 - **观察与复议**　用 [Watch](docs/SESSION_WATCH.md) 跟踪价位穿越或收盘。同一会话里同时收盘的周期合并评估，可以保持静默。开启测试网通知后，已核实的成交、保证金取消和保护单拒绝仍会独立通知。到期复议只重开讨论。
 - **逐项确认**　对同一份[订单提案](docs/ORDER_PROPOSALS.md)中的不同项分别批准、拒绝或暂缓。你可以先用[本机模拟器](docs/SIMULATED_EXECUTION.md)演练，随后在原话题查看结果。
-- **交易回顾**　一轮交易可以包含多个币种。Hrafn 核实所有仓位都已平仓后，会生成本轮回顾。在原话题发送 `/recap` 即可查看，也可以[对照多轮交易](docs/TRADING_EPISODES.md)。
+- **交易回顾**　一轮交易可以包含多个币种。Hrafn 核实所有仓位都已平仓后，会生成本轮回顾。在原话题问“最近结束的一轮交易表现如何？”，也可以[对照多轮交易](docs/TRADING_EPISODES.md)。
 
 ## 快速开始
 
@@ -41,7 +41,7 @@ mise exec -- .cursor/skills/verify-hrafn/verify episodes
 
 启动 Core 后，用[凭据 CLI](src/cli/README.md#manage-business-credentials) 添加 Messages Provider 并选模。Omarchy 上使用[本机 Magpie](https://github.com/yetone/magpie) 地址（通常为 `http://127.0.0.1:3425`），保留完整模型 ID 和 Remote 前缀。由 Magpie 沿原 Tailscale 路径转发到 Mac。直连 HTTPS 服务也使用同一个 Adapter。
 
-要自己发消息，先按[启动配置](src/bootstrap/README.md)设置数据库、工具通道和模型认证。选择 [Telegram](src/adapters/telegram/README.md) 或 [CLI](docs/SESSION_CONVERSATION.md#在本机发送一条合成消息) 并配置对应入口，再运行 `mise exec -- pnpm dev --roles=core,agent`。在已授权的 Telegram 话题发送 `/session 回撤观察` 即可创建会话。
+要自己发消息，先按[启动配置](src/bootstrap/README.md)设置数据库、工具通道和模型认证。选择 [Telegram](src/adapters/telegram/README.md) 或 [CLI](docs/SESSION_CONVERSATION.md#在本机发送一条合成消息) 并配置对应入口，再运行 `mise exec -- pnpm dev --roles=core,agent`。在已授权的新普通 Topic 直接发“帮我分析这次回撤”，首条普通文本会自动建立 Session 并开始对话。General 用于全局对话。需要确认时，核对后点[原卡片的按钮](docs/SESSION_CONVERSATION.md#在-telegram-继续讨论)。
 
 ## 架构
 

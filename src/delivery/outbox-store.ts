@@ -10,7 +10,7 @@ import { is_position_review_current, position_review_prefix } from "../context/p
 import { testnet_grants, testnet_read_access } from "../contracts/hl-testnet.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { failed_session_input, failed_session_input_ref } from "../runtime/session-queue.js";
-import { get_failed_text_notice, is_failed_text_notice_current, legacy_model_pause_notice, model_pause_notice } from "../runtime/session-text.js";
+import { get_failed_text_notice, get_telegram_recovery, is_failed_text_notice_current, legacy_model_pause_notice, model_pause_notice } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
 import { get_telegram_permission } from "../store/telegram-config.js";
 import { market_watch_reply } from "../contracts/watch.js";
@@ -21,7 +21,7 @@ import { effective_ordinary_reminders, muted_reminder_receipt, ordinary_reminder
 
 export const outbox_operation = z.enum(["send", "pin", "edit", "unpin"]);
 export const outbox_status = z.enum(["queued", "sending", "response_lost", "sent", "dead_letter", "cancelled"]);
-export const health_text = "Hrafn core health. For current status, send /health or query the authenticated API.";
+export const health_text = "想检查服务状态，直接在这里问「现在服务正常吗？」。";
 
 const id = z.string().min(1);
 const instant = z.int().nonnegative();
@@ -68,10 +68,12 @@ export function get_health_setting(db: DatabaseSync): HealthSettingRow | null {
 export function enqueue_message(db: DatabaseSync, args: {
   scope_id: string; key: string; target: TelegramTarget; text: string; now: number; next_attempt_at?: number; health_revision?: number;
 }): void {
+  const notice = /^telegram:(pending|failed):(.+)$/u.exec(args.key);
+  const recovery = notice?.[2] ? get_telegram_recovery(db, notice[2]) : undefined;
   db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,
     schema_version,status,next_attempt_at,created_at,health_revision)
     VALUES (?,?,?,?,?,1,'queued',?,?,?) ON CONFLICT(dedupe_key) DO NOTHING`).run(
-    randomUUID(), args.scope_id, args.key, JSON.stringify(args.target), JSON.stringify({ text: args.text }),
+    randomUUID(), args.scope_id, args.key, JSON.stringify(args.target), JSON.stringify({ text: args.text, recovery }),
     args.next_attempt_at ?? args.now, args.now, args.health_revision ?? null,
   );
 }
@@ -297,7 +299,7 @@ function has_committed_session_reply(db: DatabaseSync, message_ref: string, inpu
       AND t.canonical_call_id IS NULL AND t.claim_generation<=r.claim_generation
       AND ((t.tool_name='record_input_processing' AND (json_extract(t.result_json,'$.question_message_ref')=? OR EXISTS (
         SELECT 1 FROM json_each(t.result_json,'$.message_refs') ref WHERE ref.value=?)))
-        OR (t.tool_name IN ('create_proposal','replace_proposal_items','record_order_confirmation')
+        OR (t.tool_name IN ('create_proposal','replace_proposal_items','record_order_confirmation','present_session_proposal')
           AND json_extract(t.result_json,'$.message_ref')=?))`)
     .get(input_ref, message_ref, message_ref, message_ref);
 }
@@ -317,8 +319,10 @@ function is_market_watch_reply_current(db: DatabaseSync, claim: z.infer<typeof c
     && has_committed_session_reply(db, claim.id, input_ref) && is_session_reply_current(db, input_ref);
 }
 
-function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<typeof claim_authorization>, input_ref: string,
-  prefix: (typeof telegram_session_prefixes)[number]): boolean {
+type TelegramReplyAccess = Pick<z.infer<typeof claim_authorization>, "id" | "source" | "users" | "content_json" | "simulate" | "testnet">;
+
+export function is_telegram_session_reply_current(db: DatabaseSync, claim: TelegramReplyAccess, input_ref: string,
+  prefix: (typeof telegram_session_prefixes)[number] = telegram_reply): boolean {
   const row = db.prepare(`SELECT e.kind input_kind,json_extract(e.principal_json,'$.id') user_id,
       json_extract(e.processing_json,'$.kind') processing_kind,
       e.semantic_status,e.run_id,m.scope_id,m.target_snapshot_json,json_extract(e.payload_json,'$.reply_to') reply_to,
@@ -382,7 +386,7 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
   return true;
 }
 
-function is_order_message_current(db: DatabaseSync, claim: z.infer<typeof claim_authorization>, { require_recovery = false } = {}) {
+function is_order_message_current(db: DatabaseSync, claim: TelegramReplyAccess, { require_recovery = false } = {}) {
   const row = db.prepare(`SELECT json_extract(owner.principal_json,'$.id') owner_id,e.source,e.id input_ref,
     json_extract(e.principal_json,'$.id') user_id FROM outbox_messages m
     JOIN conversation_scopes c ON c.id=m.scope_id

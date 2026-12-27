@@ -2,12 +2,17 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { is_discussion_input, restore_user_message } from "../adapters/http/protocol.js";
-import { parse_session_reply, session_assistant_content, session_context_args, watch_registration_receipt } from "../contracts/conversation.js";
+import { study_operations } from "../research/tasks.js";
+import { get_owned_study_input } from "./market-study.js";
+import { market_studies_result, parse_session_reply, session_assistant_content, session_context_args, watch_registration_receipt } from "../contracts/conversation.js";
 import { episode_evidence_source } from "../contracts/session-history.js";
 import type { SessionHistoryQuery } from "../contracts/session-search.js";
 import { market_watch_source } from "../contracts/watch.js";
 import { current_follow_up, current_watch_input } from "../watch/lifecycle.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
+import { list_attribution_facts } from "../trading/fact-attribution.js";
+import { get_stored_session_account_facts } from "./facts.js";
+import { read_episode_recap } from "./active-recap.js";
 import { chart_context, is_same_chart_market } from "../contracts/session-dialogue.js";
 import { chart_context_result, chart_drawing, type ChartDrawing } from "../contracts/chart.js";
 import { get_owned_chart_drawing, has_original_chart_reply, list_input_chart_drawings } from "./chart-drawings.js";
@@ -20,6 +25,7 @@ import { are_session_clarification_targets_current, get_clarification_effect_ref
 import { get_input_attribution_summary, list_input_watch_cancellations } from "./session-results.js";
 import { discussion_memory_copy, get_history_recall, get_recent_history, get_session_history_result,
   is_session_history_snapshot_current, list_input_watch_registrations, type HistoryReader, type WatchCancellationBatch } from "./session-search.js";
+import { get_reported_watch_layer } from "./watch-layer.js";
 import { get_previous_watch_chart } from "./watch-charts.js";
 import { create_delivered_watch_close_reader, get_watch_request_contexts, type LegacyWatchBatch, type WatchReadReceipt } from "./watch-closes.js";
 import { build_watch_feedback_context, is_watch_feedback_context_current, type WatchFeedbackReader } from "./watch-feedback.js";
@@ -395,7 +401,24 @@ function get_tool_context(result: unknown): unknown[] {
   const value = tool_context.safeParse(result);
   if (value.success) return [JSON.parse(value.data.context_json)];
   if (typeof result !== "object" || result === null) return [];
-  return ("kind" in result && result.kind === "chart_context") || "chart_drawings" in result ? [result] : [];
+  return ("kind" in result && result.kind === "chart_context") || "chart_drawings" in result || "session_data" in result || "studies" in result ? [result] : [];
+}
+
+function is_telegram_read_current(db: DatabaseSync, session_ref: string, data: unknown) {
+  if (!data || typeof data !== "object") return false;
+  if ("account" in data) return isDeepStrictEqual(data.account, get_stored_session_account_facts(db, session_ref));
+  if ("facts" in data && Array.isArray(data.facts) && data.facts.length) {
+    const current = list_attribution_facts(db, { session_ref, now: Date.now() });
+    if (!data.facts.every(saved => current.some(fact => isDeepStrictEqual(fact, saved)))) return false;
+  }
+  const recaps = "recaps" in data && Array.isArray(data.recaps) ? data.recaps : [data];
+  for (const recap of recaps) {
+    if (recap.state !== "recap_available") continue;
+    const scope_ref = db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id;
+    if (typeof scope_ref !== "string" || read_episode_recap(db, { session_ref, scope_ref }, recap.episode_ref,
+      recap.record_ref).state !== "recap_available") return false;
+  }
+  return true;
 }
 
 function get_model_contexts(request_json: string): unknown[] {
@@ -721,7 +744,26 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       return true;
     }
     if (typeof snapshot === "object" && snapshot !== null) {
+      if ("studies" in snapshot) {
+        const saved = market_studies_result.safeParse(snapshot);
+        const scope = db.prepare("SELECT scope_id FROM inbox_events WHERE id=?").get(active);
+        if (!saved.success || typeof scope?.scope_id !== "string" || !get_owned_study_input(db,
+          { input_ref: active, scope_ref: scope.scope_id, session_ref: session })) return false;
+        // Recheck source access at the cited revision. Progress can change after the timestamped read.
+        if (!saved.data.studies.every(({ task_ref, revision }) =>
+          study_operations.read_market_study.run(db, { session_ref: session, task_ref, revision }))) return false;
+        continue;
+      }
+      if ("session_data" in snapshot && !is_telegram_read_current(db, session, snapshot.session_data)) return false;
       let drawings: ChartDrawing[] | undefined;
+      if ("verified_adjustments" in snapshot) {
+        const saved = z.array(z.object({ original: chart_drawing })).safeParse(snapshot.verified_adjustments);
+        if (!saved.success) return false;
+        for (const { original } of saved.data) {
+          if (!isDeepStrictEqual(original, get_owned_chart_drawing(db, active, original.drawing_ref,
+            ref => ref !== active && has_chart_source(ref)))) return false;
+        }
+      }
       if ("kind" in snapshot && snapshot.kind === "chart_context") {
         const saved = chart_context_result.safeParse(snapshot);
         if (!saved.success) return false;
@@ -742,6 +784,9 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       }, batch, memory_successors, model_call_ref ? { historical, model_call_ref } : undefined);
     }
     if (!is_history_current(snapshot)) return false;
+    if (typeof snapshot === "object" && snapshot !== null && "reported_watch_layer" in snapshot
+      && !isDeepStrictEqual(snapshot.reported_watch_layer, get_reported_watch_layer(db, session, active,
+        ref => is_readable_session_reply_current(db, ref, reader)))) return false;
     if (typeof snapshot === "object" && snapshot !== null && "previous_watch_chart" in snapshot
       && !isDeepStrictEqual(snapshot.previous_watch_chart, get_previous_watch_chart(db, session, active,
         ref => is_readable_session_reply_current(db, ref, reader)))) return false;
@@ -1019,11 +1064,14 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
   const order_binding = db.prepare(`SELECT id binding_ref,account_id account_ref,binding_generation generation
     FROM account_bindings WHERE session_id=? AND status='active'`).get(session);
   const delivered_watch_closes = reader.get_watch_closes(active);
-  const previous_watch_chart = get_previous_watch_chart(db, session, active, ref => is_readable_session_reply_current(db, ref, reader));
+  const can_read_watch_reply = (ref: string) => is_readable_session_reply_current(db, ref, reader);
+  const previous_watch_chart = get_previous_watch_chart(db, session, active, can_read_watch_reply);
+  const reported_watch_layer = get_reported_watch_layer(db, session, active, can_read_watch_reply);
   const watch_feedback = build_watch_feedback_context(db, session, active, create_watch_feedback_reader(db, session, reader));
   return { system, ongoing_episode_version, records, watches, pending_items, clarifications, history, order_views, order_binding,
     history_projection: 1, ...(recent.truncated && { recent_history_truncated: true }), ...(history_recall && { history_recall }),
     ...(recent.turns.some(turn => turn.reply_unavailable) && { recent_reply_unavailable: true }),
+    ...(reported_watch_layer && { reported_watch_layer }),
     ...(previous_watch_chart && { previous_watch_chart }), ...(delivered_watch_closes && { delivered_watch_closes }),
     ...(watch_feedback.length && { watch_feedback }),
     ...build_episode_context(db, session, grants) };

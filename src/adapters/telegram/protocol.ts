@@ -50,6 +50,16 @@ export function parse_telegram_message_id(message: unknown): string | undefined 
   if (parsed.success) return String(parsed.data.message_id);
 }
 
+const topic_root = z.object({ reply_to_message: z.object({ message_id: native_id,
+  forum_topic_created: z.object({ name: z.string() }) }) });
+
+export function parse_telegram_topic_name(message: unknown, thread: string): string | undefined {
+  const parent = topic_root.safeParse(message);
+  if (parent.success && String(parent.data.reply_to_message.message_id) === thread) {
+    return parent.data.reply_to_message.forum_topic_created.name;
+  }
+}
+
 const native_callback = z.looseObject({
   message: native_message.extend({ from: native_reply_parent.shape.from, sender_chat: z.never().optional() })
     .refine((message) => !has_self_reported_authority(message)), from: native_user,

@@ -11,6 +11,7 @@ import { open_private_json } from "../../src/config/private-json.js";
 import { read_grant_view } from "../../src/contracts/account-read.js";
 import { session_confirmation } from "../../src/contracts/session.js";
 import { session_facts } from "../../src/contracts/facts.js";
+import { personal_overview } from "../../src/contracts/personal-overview.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 
 const response = session_facts.extend({ schema_version: z.literal(1) });
@@ -63,7 +64,9 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
   let time = Date.now() - 8000;
   let first = quantity;
   const book = () => `{"coin":"BTC","time":${time},"levels":[[{"px":"1.0000","sz":"3"}],[{"px":"2.0","sz":"1"}]]}`;
-  const state = (size: string) => `{"time":${time},"assetPositions":[{"position":{"coin":"SOL","szi":-${size}}}]}`;
+  let positions: object[] | undefined;
+  const state = (size: string) => `{"time":${time},"assetPositions":${positions ? JSON.stringify(positions)
+    : `[{"position":{"coin":"SOL","szi":-${size}}}]`}}`;
   server.on("request", async (req, res) => {
     assert.equal(req.url, "/info");
     let body = "";
@@ -137,6 +140,24 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
     return response.parse(JSON.parse(text));
   };
   const a = (await post("", { name: "A" })).session_ref, b = (await post("", { name: "B" })).session_ref;
+  const overview_path = "/v1/personal/overview";
+  const overview_response = personal_overview.extend({ schema_version: z.literal(1) });
+  const overview = async () => {
+    const before = reads;
+    const reply = await f.api(overview_path);
+    assert.equal(reply.status, 200);
+    assert.equal(reply.headers.get("cache-control"), "no-store");
+    const body = overview_response.parse(await reply.json());
+    assert.equal(reads, before);
+    return body.account_risk;
+  };
+  const risk = async (id: string) => (await overview()).find(row => row.session_ref === id);
+  assert.equal((await f.api(overview_path, { authorized: false })).status, 401);
+  for (const query of ["refresh=1", `session_ref=${a}`, "telegram_user_id=42"]) {
+    assert.equal((await f.api(`${overview_path}?${query}`)).status, 400);
+  }
+  assert.equal((await f.api(overview_path, { method: "POST", body: {} })).status, 404);
+  assert.deepEqual(await overview(), []);
   const unbound = await query(a, true);
   assert.equal(unbound.account.status, "unknown");
   assert.equal(unbound.market.status, "current");
@@ -156,6 +177,22 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
   assert.equal(row?.source_revision, `${time}000`);
   assert.equal(row?.observed_at, snapshot.account.observed_at_ms);
   assert.ok(String(row?.content_json).includes(quantity));
+  const current = { session_ref: a, status: "current", exchange: "hyperliquid", network: "replay",
+    observed_at_ms: snapshot.account.observed_at_ms, source_time_us: `${time}000`,
+    positions: { kind: "known", value: [{ market: "SOL", side: "short" }] } };
+  assert.deepEqual(await risk(a), current);
+  assert.deepEqual(await risk(b), { session_ref: b, status: "unknown" });
+  for (const invalid of [{ ...current, account_ref: ref }, { ...current, status: "stale" },
+    { ...current, status: "unknown" }, { ...current, positions: { kind: "known", value: [{ market: "SOL", side: "short", quantity }] } }]) {
+    assert.equal(personal_overview.safeParse({ account_risk: [invalid] }).success, false);
+  }
+  const fresh_time = time;
+  time -= 60000;
+  const stale = (await query(b, true)).account;
+  assert.equal(stale.status, "stale");
+  assert.deepEqual(await risk(b), { session_ref: b, status: "stale", exchange: "hyperliquid", network: "replay",
+    observed_at_ms: stale.observed_at_ms, source_time_us: `${time}000` });
+  time = fresh_time;
   const second = (await query(b, true)).account;
   assert.equal(second.status, "current");
   assert.equal(second.positions.kind, "known");
@@ -190,10 +227,12 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
     const before: number = reads;
     const denied = await query(a, true);
     assert.equal(denied.account.reason, "no_read_authorization");
+    assert.deepEqual((await overview()).map(row => row.session_ref), [b]);
     assert.equal(denied.market.status, "current");
     assert.equal(reads, before);
     revision = await change_grant("grant", withdrawn.revision);
     assert.equal(revision, withdrawn.revision + 1);
+    assert.deepEqual(await risk(a), { session_ref: a, status: "unknown" });
     assert.equal((await query(a)).account.reason, "not_observed");
     pending.shift()!.end(state(size));
     assert.equal((await in_flight).account.reason, "binding_or_grant_changed");
@@ -249,9 +288,39 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
   time++;
   assert.equal((await query(b, true)).account.status, "current");
 
+  for (const [rows, expected] of [
+    [[], { kind: "known", value: [] }],
+    [[{ position: { coin: "ETH", szi: "2" } }, {}], { kind: "partial", value: [{ market: "ETH", side: "long" }] }],
+  ] as const) {
+    positions = [...rows];
+    time++;
+    await query(b, true);
+    const item = await risk(b);
+    assert.equal(item?.status, "current");
+    assert.deepEqual(item.positions, expected);
+  }
+  positions = undefined;
+  // Even a matching binding and grant must not expose a record attributed to another session.
+  assert.equal((await risk(a))?.status, "current");
+  db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,source_revision,revision,content_json,
+    schema_version,observed_at,created_at) SELECT ?,kind,?,account_id,scope_json,source,source_revision,revision,
+    content_json,schema_version,observed_at,created_at FROM context_records WHERE id=?`).run(randomUUID(), b, fresh.source.record_ref);
+  assert.deepEqual(await risk(a), { session_ref: a, status: "unknown" });
   time = Date.now() + 1000;
   assert.equal((await query(a, true)).account.reason, "invalid_time");
   assert.equal((await query(a)).account.status, "unknown");
+  assert.deepEqual(await risk(a), { session_ref: a, status: "unknown" });
+  assert.equal((await risk(b))?.status, "current");
+  const route = db.prepare("SELECT route_json FROM trading_sessions WHERE id=?").get(b);
+  const update_route = db.prepare("UPDATE trading_sessions SET route_json=? WHERE id=?");
+  update_route.run(JSON.stringify({ channel: "telegram", chat_id: "-111", topic: { kind: "topic", topic_id: "20" } }), b);
+  assert.equal(await risk(b), undefined);
+  update_route.run(z.string().parse(route?.route_json), b);
+  assert.equal((await risk(b))?.status, "current");
+  db.prepare("UPDATE trading_sessions SET status='archived', archived_at=created_at WHERE id=?").run(b);
+  assert.equal(await risk(b), undefined);
+  db.prepare("UPDATE trading_systems SET status='archived' WHERE id=(SELECT system_id FROM trading_sessions WHERE id=?)").run(a);
+  assert.deepEqual(await overview(), []);
 });
 
 

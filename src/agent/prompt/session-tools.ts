@@ -1,10 +1,12 @@
 import { is_chart_tool } from "../../contracts/chart.js";
-import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, session_tools } from "../../contracts/conversation.js";
+import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, is_telegram_session_tool, requires_http_input, session_tools } from "../../contracts/conversation.js";
 import type { SessionPromptMode } from "./session.js";
 import { describe_model_tool, watch_chart_copy } from "./tool-copy.js";
 import { get_model_memory_capabilities, get_schema_object, get_schema_variant, type ModelTool } from "./tool-schema.js";
 
 function is_session_model_tool(name: string, mode: SessionPromptMode, has_chart_evidence: boolean) {
+  if (is_telegram_session_tool(name)) return mode === "telegram";
+  if (mode === "telegram" && requires_http_input(name)) return false;
   if (mode === "fixed_watch") return name === "record_input_processing";
   if (mode === "attribute") return name === "record_fact_attribution" || name === "record_input_processing";
   if (mode === "http_watch" || mode === "telegram_watch") return is_market_watch_tool(name, mode === "http_watch" && has_chart_evidence);
@@ -58,8 +60,9 @@ function build_completion_tool(tool: ModelTool, mode: SessionPromptMode): ModelT
 }
 
 export function build_session_model_tools(mode: SessionPromptMode, has_chart_evidence: boolean,
-  catalog: readonly ModelTool[] = session_tools): ModelTool[] {
-  const eligible = catalog.filter(tool => is_session_model_tool(tool.name, mode, has_chart_evidence));
+  catalog: readonly ModelTool[] = session_tools, has_study_selection = false): ModelTool[] {
+  const eligible = catalog.filter(tool => tool.name === "start_market_study" ? mode === "discussion" && has_study_selection
+    : is_session_model_tool(tool.name, mode, has_chart_evidence));
   const memory = get_model_memory_capabilities(eligible.find(tool => tool.name === "record_memory")?.input_schema);
   return eligible.flatMap(tool => {
     const selected = mode === "http_watch" && tool.name === "draw_chart" ? build_watch_chart_tool(tool)
@@ -72,7 +75,7 @@ export function build_session_model_tools(mode: SessionPromptMode, has_chart_evi
       if (memory.replace) guidance.push("Use the replace target with its current record reference and revision for a change to the same judgment.");
       if (memory.close) guidance.push("Use the close target with its current record reference and revision when the user retires the judgment.");
     }
-    if (memory.feedback && ["record_memory", "register_watch", "replace_watch", "cancel_watch"].includes(tool.name)) {
+    if (memory.feedback && ["record_memory", "register_watch", "replace_watch", "cancel_watch", "present_session_proposal"].includes(tool.name)) {
       guidance.push("For a change only to reporting frequency or relevance, use one record_memory call with watch_feedback and the user's exact words. Do not register, replace or cancel the observation for reporting feedback alone.");
     }
     return [{ ...selected, description: [selected.description, ...guidance].join(" ") }];

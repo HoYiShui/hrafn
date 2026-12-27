@@ -8,6 +8,7 @@ import { z } from "zod";
 import { telegram_config_path, telegram_config_preview, telegram_config_receipt, telegram_config_status,
   type TelegramChange } from "../../src/contracts/telegram-config.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { enqueue_telegram_reply_for_tests } from "./telegram-intent-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
 
 test("managed Telegram applies confirmed Topic routes and revokes ingress while disabled", { timeout: 30_000 }, async t => {
@@ -20,10 +21,11 @@ test("managed Telegram applies confirmed Topic routes and revokes ingress while 
   });
   await core.start({ ...telegram.env_for_database(core.db), CONFIG_AUTH_TOKEN: admin });
   using db = new DatabaseSync(core.db, { timeout: 2000 });
+  const session = randomUUID();
   db.exec(`INSERT INTO trading_systems (id,name,status,created_at,updated_at) VALUES ('system-one','Topic One','draft',1,1);
     INSERT INTO trading_sessions (id,system_id,status,route_json,schema_version,created_at)
-      VALUES ('session-one','system-one','active','{"channel":"http"}',1,1);
-    INSERT INTO conversation_scopes (id,kind,session_id,created_at) VALUES ('scope-one','session','session-one',1);`);
+      VALUES ('${session}','system-one','active','{"channel":"http"}',1,1);
+    INSERT INTO conversation_scopes (id,kind,session_id,created_at) VALUES ('scope-one','session','${session}',1);`);
 
   function request(path: string, body?: object, id?: string) {
     return fetch(`http://127.0.0.1:${core.port}${telegram_config_path}${path}`, {
@@ -77,31 +79,36 @@ test("managed Telegram applies confirmed Topic routes and revokes ingress while 
     assert.equal(status.desired_version, imported.desired_version);
     assert.equal(status.effective_version, imported.effective_version);
   }
-  const assignment = { action: "route", session_ref: "session-one", chat_id: String(chat_id), topic_id: String(topic_id) } as const;
+  const assignment = { action: "route", session_ref: session, chat_id: String(chat_id), topic_id: String(topic_id) } as const;
   assert.equal((await request("/preview", { ...assignment, topic_id: "1" })).status, 400);
   await change(assignment, "route-topic-one", 2);
 
   telegram.updates.push(
-    telegram_message_for_tests(10, "/hrafn_receipt"),
-    telegram_message_for_tests(11, "/hrafn_receipt", { thread: topic_id }),
-    telegram_message_for_tests(12, "/hrafn_receipt", { thread: topic_id + 1 }),
+    telegram_message_for_tests(10, "请确认收到消息"),
+    telegram_message_for_tests(11, "请确认收到消息", { thread: topic_id }),
+    telegram_message_for_tests(12, "请确认收到消息", { thread: topic_id + 1 }),
   );
   await wait_for_for_tests(() => telegram.calls.some(call => call.method === "getUpdates" && call.args.offset === 13));
-  await wait_for_for_tests(() => telegram.messages.size === 2);
+  await enqueue_telegram_reply_for_tests(core.db, 10);
+  await wait_for_for_tests(() => telegram.messages.size === 3);
+  const created = z.uuid().parse(db.prepare(`SELECT id FROM trading_sessions WHERE route_json->>'$.topic.topic_id'=?`)
+    .get(String(topic_id + 1))?.id);
   assert.deepEqual(db.prepare(`SELECT i.source_event_id,c.kind,c.session_id FROM inbox_events i
     JOIN conversation_scopes c ON c.id=i.scope_id ORDER BY i.source_event_id`).all().map(row => Object.values(row)),
-    [["10", "general", null], ["11", "session", "session-one"]]);
+    [["10", "general", null], ["11", "session", session], ["12", "session", created]]);
   const replies = [...telegram.messages.values()];
-  assert.equal(replies.find(message => message.text === `Received. Request ID: ${chat_id}:10`)?.message_thread_id, undefined);
-  assert.ok(replies.some(message => message.text === `Received. Request ID: ${chat_id}:10`));
-  assert.equal(replies.find(message => message.text === `Received. Request ID: ${chat_id}:11`)?.message_thread_id, topic_id);
+  assert.ok(replies.some(message => message.text === `请确认收到消息 · ${chat_id}:10` && message.message_thread_id === undefined));
+  for (const thread of [topic_id, topic_id + 1]) {
+    assert.ok(replies.some(message => message.message_thread_id === thread && String(message.text).includes("收到")));
+  }
 
   assert.equal((await change({ action: "disable" }, "disable-telegram", 3)).state, "disabled");
   const call_count = telegram.calls.length;
-  telegram.updates.push(telegram_message_for_tests(13, "/hrafn_receipt", { thread: topic_id }));
+  telegram.updates.push(telegram_message_for_tests(13, "请确认收到消息", { thread: topic_id }));
   assert.equal((await core.api("/v1/health")).status, 200);
   assert.equal(telegram.calls.length, call_count);
-  assert.equal(telegram.messages.size, 2);
+  assert.equal(telegram.messages.size, 3);
+  assert.equal(db.prepare("SELECT id FROM inbox_events WHERE source_event_id='13'").get(), undefined);
   assert.equal(db.prepare("SELECT COUNT(*) n FROM telegram_config_changes").get()?.n, 3);
 });
 
@@ -156,18 +163,20 @@ test("in-place Telegram rotation takes effect on the next poll and delivery", { 
   await wait_for_for_tests(() => first_poll);
   await rotate(rejected_token);
   await wait_for_for_tests(() => rejected_poll);
-  telegram.updates.push(telegram_message_for_tests(10, "/hrafn_receipt"));
+  telegram.updates.push(telegram_message_for_tests(10, "请确认收到消息"));
+  await enqueue_telegram_reply_for_tests(core.db, 10);
   await wait_for_for_tests(() => rejected_send && receipt()?.status === "dead_letter");
   assert.equal(JSON.parse(String(receipt()?.delivery_result_json)).reason, "remote_rejected");
 
   await rotate(corrected_token);
   telegram.updates.push(
     telegram_message_for_tests(11, `Echoed credential: ${corrected_token}`),
-    telegram_message_for_tests(12, "/hrafn_receipt"),
+    telegram_message_for_tests(12, "请确认收到消息"),
   );
+  await enqueue_telegram_reply_for_tests(core.db, 12);
   await wait_for_for_tests(() => corrected_poll && corrected_send && receipt()?.status === "sent");
   assert.deepEqual(db.prepare("SELECT source_event_id FROM inbox_events ORDER BY seq").all().map(row => row.source_event_id), ["10", "12"]);
-  assert.deepEqual([...telegram.messages.values()].map(message => message.text), [`Received. Request ID: ${chat_id}:12`]);
+  assert.deepEqual([...telegram.messages.values()].map(message => message.text), [`请确认收到消息 · ${chat_id}:12`]);
   for (const path of [core.db, `${core.db}-wal`]) {
     const persisted = readFileSync(path);
     assert.ok(secrets.every(secret => !persisted.includes(secret)));

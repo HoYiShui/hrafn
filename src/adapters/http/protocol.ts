@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { chart_context, discussion_attachment, is_same_chart_market, type DiscussionAttachment } from "../../contracts/session-dialogue.js";
+import { chart_context, discussion_attachment, is_same_chart_market, watch_layer, type DiscussionAttachment } from "../../contracts/session-dialogue.js";
 
 export const loopback = "127.0.0.1";
 export const api_port = z.string().regex(/^[0-9]+$/).transform(Number).pipe(z.int().min(1).max(65535));
@@ -49,7 +49,7 @@ export function restore_user_message(text: string): { text: string | null; discu
 
 const discussion_input = z.strictObject({ text: z.string().refine(text => is_discussion_input(text)
   && Buffer.byteLength(text) <= max_body_bytes) });
-const chart_metadata = { chart_context: chart_context.optional() };
+const chart_metadata = { chart_context: chart_context.optional(), watch_layer: watch_layer.optional() };
 const stored_discussion_input = discussion_input.extend(chart_metadata);
 export const session_user_message = z.union([user_message.extend(chart_metadata), stored_discussion_input]);
 export const post_user_message = z.union([
@@ -57,7 +57,7 @@ export const post_user_message = z.union([
   z.union([discussion_message.extend(chart_metadata), discussion_only_message.extend(chart_metadata)])
     .refine(({ chart_context, discussion }) => !chart_context || !discussion || is_same_chart_market(chart_context, discussion),
       { path: ["chart_context"], message: "Viewport and discussion must use the same instrument and interval" })
-    .transform(({ chart_context, ...message }): z.input<typeof stored_discussion_input> => ({
-      text: discussion_input_prefix + JSON.stringify(message), ...(chart_context && { chart_context }),
+    .transform(({ chart_context, watch_layer, ...message }): z.input<typeof stored_discussion_input> => ({
+      text: discussion_input_prefix + JSON.stringify(message), ...(chart_context && { chart_context }), ...(watch_layer && { watch_layer }),
     })).pipe(stored_discussion_input),
-]);
+]).refine(value => !value.watch_layer || !!value.chart_context, "Watch layer requires a chart viewport");

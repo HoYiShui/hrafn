@@ -21,7 +21,8 @@ import { create_fact_reader, list_fact_accounts, type FactSources } from "../too
 import type { session_operations, SessionRequest } from "../tool_runtime/session.js";
 import type { BindingIdentity } from "../trading/bindings.js";
 import type { MarketWatchSource } from "../contracts/market-watch.js";
-import { get_market_watch_slot, read_market_watch_samples } from "../watch/market.js";
+import { get_market_watch_slot } from "../watch/market.js";
+import { sample_with_late_closes } from "../watch/market-sampling.js";
 import { acquire_core_lock, resolve_core_database } from "./core-lock.js";
 
 type Execution = { controller: AbortController; done: Promise<void> };
@@ -281,7 +282,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
           const slot = get_market_watch_slot(Date.now());
           const tickets = await retry_database_while_busy(() => db.execute("list_due_market_watches", { slot }, signal), signal);
           if (tickets.length) {
-            const readings = await read_market_watch_samples(market_watch, tickets, slot, signal);
+            const readings = await sample_with_late_closes(market_watch, tickets, slot, signal);
             if (signal.aborted) return;
             await retry_database_while_busy(() => db.execute("record_market_watch_samples", {
               slot, tickets, readings, checked_at_ms: Date.now(),

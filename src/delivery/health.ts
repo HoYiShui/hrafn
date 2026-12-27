@@ -108,18 +108,4 @@ export const health_operations = {
     record_deterministic_input(db, receipt.event_ref, now, { kind: "health_setting", result });
     return { ...receipt, ...result, scope_ref };
   }),
-  record_telegram_command: define_operation("write", z.object({ request: ingress_operations.record_inbound_event.input,
-    target: telegram_target, command: z.enum(["receipt", "health"]) }), (db, { request, target, command }) => {
-    const receipt = ingress_operations.record_inbound_event.run(db, request);
-    if (receipt.kind !== "accepted") return receipt;
-    const event = db.prepare("SELECT semantic_status, run_id FROM inbox_events WHERE id=?").get(receipt.event_ref);
-    if (event?.semantic_status !== "pending" || event.run_id !== null) return receipt;
-    const now = request.received_at;
-    const pin = command === "health" ? get_delivery_status(db).pin : null;
-    const text = command === "receipt" ? `Received. Request ID: ${target.chat_id}:${request.event.source_event_id}`
-      : `Hrafn core ready. Health pin: ${pin ? `revision ${pin.revision}, desired ${pin.enabled ? "on" : "off"}, ${pin.pending.length} pending, ${pin.failures.length} failed` : "unconfigured"}.`;
-    enqueue_message(db, { scope_id: request.authorization.scope_ref, key: `telegram:reply:${receipt.event_ref}`, target, text, now });
-    record_deterministic_input(db, receipt.event_ref, now, { kind: "telegram_command", command });
-    return receipt;
-  }),
 };

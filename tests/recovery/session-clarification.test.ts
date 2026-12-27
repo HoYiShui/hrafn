@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { record_topic_intent_for_tests } from "../scenarios/telegram-intent-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "../scenarios/telegram-fixture.js";
 
 const model = "synthetic-session-clarification";
@@ -118,7 +119,7 @@ async function start_clarification_fixture_for_tests(t: TestContext, telegram?: 
     assert.deepEqual(content.map(item => item.tool_use_id), calls.map(call => call.id));
     return { response: continuation.response, results: content.map(item => JSON.parse(item.content)) };
   }
-  return { db, session, post, send, read, start_agent, restart_core, next_model_request, get_input,
+  return { db, database: fixture.db, session, post, send, read, start_agent, restart_core, next_model_request, get_input,
     wait_for_input, get_question, call_resolution };
 }
 
@@ -332,10 +333,9 @@ test("Session refuses replay to another sender in the Topic and to the same send
   const send = (id: number, input: string, user = user_id, thread = topic_id) =>
     telegram.updates.push(telegram_message_for_tests(id, input, { user, thread }));
   const get_topic_session = app.db.prepare("SELECT id FROM trading_sessions WHERE json_extract(route_json,'$.topic.topic_id')=?");
-  send(1, "/session Original Topic");
-  await wait_for_for_tests(() => !!get_topic_session.get(String(topic_id)));
-  send(2, "/session Another Topic", user_id, topic_id + 1);
-  await wait_for_for_tests(() => !!get_topic_session.get(String(topic_id + 1)));
+  record_topic_intent_for_tests(app.database, 1, "在这里核对绑定", { kind: "create", args: { name: "Original Topic" } });
+  record_topic_intent_for_tests(app.database, 2, "另开讨论", { kind: "create", args: { name: "Another Topic" } }, topic_id + 1);
+  assert.ok(get_topic_session.get(String(topic_id + 1)));
   const session = z.uuid().parse(get_topic_session.get(String(topic_id))?.id);
   await app.post(session, { kind: "account_bind", account_ref: "demo-empty" });
   const proposal_ref = z.uuid().parse(app.db.prepare("SELECT id FROM proposals WHERE session_id=?").get(session)?.id);

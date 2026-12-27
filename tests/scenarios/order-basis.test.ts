@@ -4,8 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
-import { create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
-  topic_id, user_id } from "./telegram-fixture.js";
+import { create_telegram_fixture_for_tests } from "./telegram-fixture.js";
+import { build_topic_callback_for_tests, seed_topic_session_for_tests } from "./topic-confirmation-fixture.js";
 
 const command = z.object({ kind: z.string(), args: z.looseObject({ view_ref: z.uuid() }) });
 const publication = z.object({ proposal_ref: z.uuid(), text: z.string(), approve: command.extend({
@@ -30,9 +30,7 @@ async function setup_orders_for_tests(t: TestContext, topic = false) {
   }
   let session: string;
   if (tg) {
-    tg.updates.push(telegram_message_for_tests(1, "/session order basis", { thread: topic_id }));
-    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM trading_sessions").get());
-    session = ref.parse(db.prepare("SELECT id FROM trading_sessions").get()?.id);
+    session = seed_topic_session_for_tests(app.db, "order basis");
   } else {
     session = ref.parse((await post("/v1/sessions", { name: "order basis" })).session_ref);
   }
@@ -168,7 +166,8 @@ test("retained decisions keep their members and basis without offering another a
   await t.test("retained statuses replace the former prompts", () => {
     assert.match(next.text, /1\. BTC[^\n]*已拒绝/u);
     assert.match(next.text, /2\. ETH[^\n]*已暂缓[^\n]*不可再次批准/u);
-    assert.doesNotMatch(next.text, /BTC 买入|ETH 买入/u);
+    assert.match(next.text, /可确认第 3 项。/u);
+    assert.doesNotMatch(next.text, /可确认第 [12]|\/choose/u);
     assert.match(next.text, /3\. SOL 买入/u);
   });
   const keyboard = z.object({ inline_keyboard: z.array(z.array(z.object({ callback_data: z.string() }))) });
@@ -185,13 +184,9 @@ test("retained decisions keep their members and basis without offering another a
   await t.test("Telegram gives only the actionable original ordinal a confirmation button", async () => {
     const { message, args, selection } = await delivery(view_ref);
     assert.deepEqual(selection, { order_labels: ["1", "2", "3"], actionable_order_labels: ["3"] });
-    const approve = keyboard.parse(args?.reply_markup).inline_keyboard.flat()
-      .map(button => button.callback_data).filter(data => data.startsWith("session:approve:"));
-    assert.deepEqual(approve, [`session:approve:${view_ref}:3`]);
-    const callback = telegram_callback_for_tests(2, user_id);
-    callback.callback_query.data = z.string().parse(approve[0]);
-    callback.callback_query.message.message_id = message;
-    tg.updates.push(callback);
+    const buttons = keyboard.parse(args?.reply_markup).inline_keyboard.flat().map(button => button.callback_data);
+    assert.deepEqual(buttons, ["approve", "reject", "defer"].map(action => `session:${action}:${view_ref}:3`));
+    tg.updates.push(build_topic_callback_for_tests(tg, 2, message, z.string().parse(buttons[0])));
     await wait_for_for_tests(() => f.jobs().some(job => job.item_id === available));
     assert.deepEqual(f.jobs(), [{ item_id: deferred, status: "cancelled" }, { item_id: available, status: "queued" }]);
   });

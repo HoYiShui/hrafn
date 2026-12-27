@@ -125,6 +125,8 @@ function get_account_facts(db: DatabaseSync, account: AccountScope, request: Fac
     AND (?=0 OR r.source_revision IS NOT NULL) ORDER BY r.rowid DESC LIMIT 1`);
   const last = stored.optional().parse(latest.get(account_ref, name, 0));
   const previous = last?.binding_ref === binding_ref && last.read_grant_revision === grant_revision ? last : undefined;
+  if (request.kind === "stored" && previous && (previous.session_ref !== session_ref || previous.generation !== generation
+    || previous.superseded || previous.created_at_ms > now)) return unavailable("not_observed");
   let sample = previous && content.parse(JSON.parse(previous.content_json));
   let source = previous && source_version.parse({ record_ref: previous.record_ref, revision: previous.revision });
   if (request.kind === "observed") {
@@ -159,6 +161,18 @@ function get_account_facts(db: DatabaseSync, account: AccountScope, request: Fac
     source, status, reason, balances: current ? data.balances : missing(reason), positions: current ? data.positions : missing(reason),
     margin: current ? data.margin : missing(reason), open_orders: current && !data.additional ? data.open_orders
       : missing(data.additional?.kind === "openOrders" ? "missing_source_time" : reason) });
+}
+
+export function get_stored_exchange_account_facts(db: DatabaseSync, session_ref: string) {
+  const account = get_scope(db, session_ref)?.account;
+  if (!account || account.demo) return unavailable("no_read_authorization");
+  return get_account_facts(db, account, { kind: "stored" });
+}
+
+export function get_stored_session_account_facts(db: DatabaseSync, session_ref: string) {
+  const account = get_scope(db, session_ref)?.account;
+  if (!account) return unavailable("no_active_binding");
+  return get_account_facts(db, account, account.demo ? { kind: "simulated" } : { kind: "stored" });
 }
 
 export function record_market(db: DatabaseSync, session_ref: string, sample: FactRequest["market"]) {

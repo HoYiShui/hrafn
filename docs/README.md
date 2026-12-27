@@ -1,6 +1,6 @@
 # 文档索引
 
-当前可运行 core 与 agent，通过 HTTP、CLI 和 Telegram 使用已接入的功能。General 和 Session 都支持模型对话。单独运行 core 仍能保存结构化讨论和发送固定提醒。各项本机回放、真实渠道联调和待验范围见[后端实施计划](BACKEND_PLAN.md)。
+当前可运行 core 与 agent，通过 HTTP、CLI 和 Telegram 使用已接入的功能。General 和 Session 都支持模型对话。授权用户在已授权的新普通 Topic 直接发第一条消息即可[创建 Session 并对话](SESSION_CONVERSATION.md#在-telegram-继续讨论)。General 用于全局对话。单独运行 core 仍能通过 HTTP 或 CLI 保存结构化讨论和发送固定提醒。各项本机回放、真实渠道联调和待验范围见[后端实施计划](BACKEND_PLAN.md)。
 
 ## 现行文档分工
 
@@ -9,6 +9,7 @@
 | [后端实施计划](BACKEND_PLAN.md) | 合入依赖、调试 CLI 和分项验收 | 分开记录代码交付与真实环境验证 |
 | [09 持续跟进操作手册](SESSION_WATCH.md) | Watch、固定提醒、复议和结构化讨论 | 已有本机回放与 Telegram 客户端退出联调，待用户评阅 |
 | [09b Session 对话与恢复](SESSION_CONVERSATION.md) | 原话题回复、CLI 收件与结果、失败恢复和澄清 | 验收进度见[实施计划](BACKEND_PLAN.md#09b-同一-session-自由对话) |
+| [图表选区研究](MARKET_STUDIES.md) | 选区取样、后台任务、结果回读、追加与取消 | Desktop 交易会话、真实行情、远端恢复及离线复算已验 |
 | [10 提案与独立批准](ORDER_PROPOSALS.md) | 封存展示、原 Topic 选择、API、CLI 与回放证据 | 本机合成回放通过，真实渠道与模型待验 |
 | [PRD](PRD.md) | 产品目标、范围、行为与验收要求 | 产品定义，不代表实现完成 |
 | [DomainModel](DomainModel.md) | 对象身份、生命周期、职责与跨对象约束 | 领域设计草稿 |

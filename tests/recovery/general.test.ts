@@ -372,6 +372,7 @@ for (const restart of ["core", "agent"]) {
     const instance = z.object({ core_instance: z.uuidv4() }).parse(decision);
     assert.deepEqual(decision, {
       schema_version: 1, kind: "general_access", ...instance, ...work, input_ref: ref, allowed: true, receipts: [saved],
+      study_summary: { studies: [], more: [] }, watch_summary: { observations: [], more: false },
     });
     const replay = await app.invoke(first);
     assert.deepEqual(await replay.json(), saved);
@@ -718,9 +719,11 @@ test("Telegram General delivers one reply and restricts result lookup to the ori
     telegram_message_for_tests(12, "blocked", { user: 44 }), telegram_message_for_tests(13, "connected?"));
   await app.start("core,agent", telegram.env_for_database(app.db));
   await wait_for_for_tests(() => telegram.messages.size === 3, 9000);
-  assert.equal(app.requests.length, 1);
-  assert.ok(!JSON.stringify(app.requests).includes("/health"));
-  assert.equal([...telegram.messages.values()].filter(message => message.text === answer).length, 1);
+  assert.equal(app.requests.length, 3);
+  assert.match(JSON.stringify(app.requests), /\/health/);
+  assert.match(JSON.stringify(app.requests), /\/hrafn_receipt/);
+  assert.doesNotMatch(JSON.stringify(app.requests), /"blocked"/);
+  assert.equal([...telegram.messages.values()].filter(message => message.text === answer).length, 3);
   const result = await app.cli(["result", "--request-id=-111:13", "--telegram-user", "42"]);
   assert.equal(result.status, 0, result.stderr);
   const response = JSON.parse(result.stdout);

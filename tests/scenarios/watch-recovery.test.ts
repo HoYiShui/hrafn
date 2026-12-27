@@ -7,20 +7,20 @@ import { outbox_operations } from "../../src/delivery/outbox-store.js";
 import { watch_operations } from "../../src/watch/events.js";
 import { registration_operations } from "../../src/watch/lifecycle.js";
 import { wait_for_for_tests } from "./core-fixture.js";
-import { telegram_callback_for_tests, user_id } from "./telegram-fixture.js";
+import { telegram_callback_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
 import { watch_topic_for_tests } from "./watch-fixture.js";
 
 const mark = { kind: "mark_replay", signal: "btc_hour_reclaim_previous_utc_day_low" };
 const live = "SELECT count(*) n FROM jobs WHERE kind='session_driver' AND status IN ('queued','running')";
 
-test("a Topic /discuss reference without text creates neither a discussion nor Memory", async t => {
+test("a Topic discussion reference without text creates neither a discussion nor Memory", async t => {
   const { db, message, register } = await watch_topic_for_tests(t);
   await register({ purpose: "复查", condition: "前低", trigger: { kind: "review", due_at_ms: Date.now() + 500 } });
   await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM inbox_events WHERE kind='watch'").get());
   const ref = z.uuid().parse(db.prepare("SELECT id FROM inbox_events WHERE kind='watch'").get()?.id);
-  message(2, `/discuss ${ref}`);
-  message(3, `/discuss  ${ref}   `);
-  message(4, "/discuss");
+  message(2, ref, { kind: "discuss", follow_up_ref: ref, text: "" });
+  message(3, `${ref}   `, { kind: "discuss", follow_up_ref: ref, text: "   " });
+  message(4, "记录观点", { kind: "discuss", text: "" });
   const replies = db.prepare(`SELECT json_extract(processing_json,'$.result.state') state FROM inbox_events
     WHERE source_event_id IN ('2','3','4') ORDER BY seq`);
   await wait_for_for_tests(() => replies.all().length === 3);
@@ -29,8 +29,8 @@ test("a Topic /discuss reference without text creates neither a discussion nor M
   assert.deepEqual(replies.all().map(row => row.state), ["refused", "refused", "refused"]);
   const status = db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?");
   assert.equal(status.get(ref)?.semantic_status, "pending");
-  message(5, `/discuss ${ref} 继续核对`);
-  message(6, "/discuss 独立观点");
+  message(5, "继续核对", { kind: "discuss", follow_up_ref: ref, text: "继续核对" });
+  message(6, "独立观点", { kind: "discuss", text: "独立观点" });
   const notes = db.prepare(`SELECT json_extract(content_json,'$.text') text FROM context_records
     WHERE kind='receipt' AND source='discussion' ORDER BY rowid`);
   await wait_for_for_tests(() => notes.all().length === 2);
@@ -46,8 +46,7 @@ test("Telegram 429 retries keep current Watch replies and cancellation receipts 
   const display = await post({ kind: "arrangement", arrangement: { judgment: "等待", capital: "本次", risk: "待议" } });
   const approval = z.object({ kind: z.string(), args: z.looseObject({}) }).parse(display.approve);
   const { proposal_ref } = await post({ ...approval, args: { ...approval.args, decision: "defer" } });
-  const watch = (id: number, command: object) => message(id, `/watch ${JSON.stringify(command)}`);
-  watch(2, { kind: "discussion_timer", proposal_ref, purpose: "复议", due_at_ms: Date.now() + 120_000, time_zone: "UTC" });
+  message(2, "提醒我复议", { kind: "discussion_timer", proposal_ref, purpose: "复议", due_at_ms: Date.now() + 120_000, time_zone: "UTC" });
   const card = db.prepare(`SELECT view_id,result_remote_message_id FROM outbox_messages
     WHERE view_id IS NOT NULL AND result_remote_message_id IS NOT NULL`);
   await wait_for_for_tests(() => !!card.get());
@@ -62,10 +61,11 @@ test("Telegram 429 retries keep current Watch replies and cancellation receipts 
     return true;
   });
   tg.updates.push(button);
+  await wait_for_for_tests(() => tg.calls.some(call => call.method === "getUpdates" && call.args.offset === 4));
   for (const [index, watch_ref] of [first, second, kept].entries()) {
-    watch(4 + index, { kind: "register_watch", args: { kind: "existing", watch_ref } });
+    message(4 + index, "检查原安排", { kind: "register_watch", args: { kind: "existing", watch_ref } });
   }
-  message(7, "/watches");
+  message(7, "列出当前观察", { kind: "list_watches" });
   const replies = db.prepare(`SELECT o.status,json_extract(e.processing_json,'$.result.state') state
     FROM outbox_messages o JOIN inbox_events e ON o.dedupe_key='telegram:reply:'||e.id
     WHERE e.source_event_id IN ('3','4','5','6','7','8') ORDER BY e.seq`);
@@ -73,7 +73,7 @@ test("Telegram 429 retries keep current Watch replies and cancellation receipts 
     && db.prepare("SELECT count(*) n FROM outbox_messages WHERE attempts=1 AND status='queued'").get()?.n === count;
   await wait_for_for_tests(() => queued(5));
   const args = { kind: "observation", expected_revision: 2, reason: "改变计划" };
-  watch(8, { kind: "cancel_watch", args: { ...args, watch_ref: first } });
+  message(8, "取消第一个观察", { kind: "cancel_watch", args: { ...args, watch_ref: first } });
   await wait_for_for_tests(() => queued(6));
   assert.equal((await post({ kind: "replace_watch", args: { ...args, watch_ref: second,
     draft: { ...draft, trigger: mark, purpose: "新安排" } } })).state, "registered");
@@ -103,7 +103,7 @@ test("a registration request receipt survives activation without reporting a sta
   const source = z.string().parse(origin?.source);
   const owner = randomUUID();
   session_operations.record_session_command.run(db, { now: Date.now(), request_id: "2", origin: { channel: "telegram",
-    source, user_id: String(user_id), target: JSON.parse(String(origin?.target)), raw: "/watch" },
+    source, user_id: String(user_id), target: JSON.parse(String(origin?.target)), raw: "复核" },
     operation: { kind: "command", session_ref, command: { kind: "register_watch", args: { kind: "create",
       draft: { ...draft, purpose: "复核", trigger: mark } } } } });
   const [pending] = registration_operations.list_pending_watches.run(db, undefined);
@@ -162,7 +162,22 @@ test("the first fresh bid can complete a degraded Watch and retain its recovery 
   const list = await post({ kind: "list_watches" });
   assert.doesNotMatch(String(list.text), /等待恢复|等待有效采样/u);
   assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE kind='watch'").get()?.n, 1);
-  assert.equal([...tg.messages.values()].filter(row => String(row.text).includes("/discuss ")).length, 1);
+  const notices = [...tg.messages.entries()].filter(([, row]) => String(row.text).includes("买一价 90，已低于 100"));
+  assert.equal(notices.length, 1);
+  assert.ok(notices[0]);
+  const [remote, notice] = notices[0];
+  assert.match(String(notice.text), /这是定时或条件提醒。直接回复这条消息就能继续讨论。/u);
+  assert.equal(notice.message_thread_id, topic_id);
+  await wait_for_for_tests(() => !!db.prepare(`SELECT 1 FROM outbox_messages WHERE dedupe_key LIKE 'follow:%'
+    AND status='sent' AND result_remote_message_id=?`).get(String(remote)));
+  const reply = telegram_message_for_tests(50, "继续讨论这个价格", { thread: topic_id });
+  const parent = { ...reply.message, message_id: remote, text: notice.text, from: { id: 781, is_bot: true } };
+  const update = { ...reply, message: { ...reply.message, reply_to_message: parent } };
+  tg.updates.push(update);
+  await wait_for_for_tests(() => tg.calls.some(call => call.args.offset === 51));
+  const linked = db.prepare(`SELECT payload_json FROM inbox_events WHERE source='telegram:781' AND source_event_id='50'
+    AND scope_id=(SELECT scope_id FROM inbox_events WHERE kind='watch')`).get();
+  assert.partialDeepStrictEqual(JSON.parse(z.string().parse(linked?.payload_json)), { reply_to: String(remote), text: reply.message.text });
 });
 
 test("book retries honor the registered market, freshness, ordering and the session version", async t => {

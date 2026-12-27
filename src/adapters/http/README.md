@@ -17,9 +17,29 @@
 
 `candle_close` 标注沿用该次收盘样本的周期，`as_of_ms` 是收盘边界，`annotation.start_ms` 是所选蜡烛的开盘时刻。`price_cross` 标注使用买一价来源时间作为截止，显示在对应的 15 分钟蜡烛上。未生成图形时省略 `chart_drawings`。无回复、静音或已失效的行情跟进不向桌面发布图形。固定提醒沿用原协议。[观察来源与跟进](../../../docs/SESSION_WATCH.md)
 
+## 个人助手与 General
+
+`GET /v1/personal/overview` 使用本机 API 令牌，不接受查询参数。Core 只读已有交易所观察，按原 HTTP 会话权限、活跃绑定和当前账户读授权筛选。仅有 Topic 对话权限、撤权、解绑或归档的来源不列出。结果只返回请求方，不写入 General、群聊或模型上下文。
+
+```json
+{"schema_version":1,"account_risk":[{"session_ref":"11111111-1111-4111-8111-111111111111","status":"current","exchange":"hyperliquid","network":"replay","observed_at_ms":1800000000100,"source_time_us":"1800000000000000","positions":{"kind":"known","value":[{"market":"SOL","side":"short"}]}}]}
+```
+
+`account_risk: []` 表示没有符合条件的来源。只有 `current` 且 `positions.kind` 为 `known` 时，空的 `value` 才表示观察到空仓。`partial` 仅列出可解析的行。沿用账户事实的 30 秒来源时效，`stale` 只保留会话、交易所、网络和时间。未观察、时间异常或数据冲突时仅返回 `session_ref` 和 `status: "unknown"`。可凭 `session_ref` 回到 `GET /v1/sessions/<session_ref>/facts`，概况本身不会请求刷新。
+
+`GET /v1/sessions?navigation=1` 的可选 `personal` 字段使用已有 General 的 scope UUID、显示名和活动状态。它独立于 `sessions`。桌面只用这个 UUID 关联本地状态，不能拿它请求交易 Session。旧版 Core 没有该字段时隐藏入口。
+
+`GET /v1/personal/messages?limit=50` 使用相同的 `before`、`next_before` 和 `binding_epoch` 分页规则。未绑定时只返回本地 General 文字。绑定后可返回该用户在指定论坛 General 的输入和匹配投递回执的回复。普通 Topic 留在对应交易会话。提交使用 `POST /v1/messages?scope=general` 和纯文字字段 `text`。收据、结果查询沿用 `scope=general`。丢失发送回包时，先按原请求键读取收据。
+
+发给桌面个人助手的请求可携带最近六轮已完成的本机和已绑定论坛 General 对话。发往论坛的请求继续按群、发送人和目标隔离。跨端历史不授予交易权限。派发前和工具执行时复核引用的来源。更换绑定时重启 Core，无需复制、修改或删除旧库记录。
+
 ## Session 列表与对话
 
-`GET /v1/sessions` 返回本机 API 操作员可恢复的 Session。列表包含 HTTP 路由的 Session，以及其他路由中已有本操作员 HTTP 文字输入的 Session。`name` 是所属 TradingSystem 的当前名称。
+`GET /v1/sessions` 返回本机 API 操作员可恢复的 Session。默认包含 HTTP 路由的 Session，以及其他路由中已有本操作员 HTTP 文字输入的 Session。`name` 是所属 TradingSystem 的当前名称。
+
+单人部署可在 Core 设置 `HRAFN_PERSONAL_TELEGRAM=<bot_id>:<chat_id>:<user_id>`。机器人、论坛群和用户必须匹配当前授权。API 访问者共享同一操作员身份，启用前应确认凭据只由该用户持有。绑定后，列表、导航和消息页也可见本人发送文字的活跃 Topic。TG 消息带 `origin: "telegram"`，`request_id` 为 `tg-<event_ref>`，仅供定位，不能用作 HTTP 结果轮询或停止凭据。只有投递完成、当前仍可读的回复会显示正文。绑定可用时消息页附带 `binding_epoch`，同一批读取遇到不同版本或字段消失应丢弃整批并重读。它不会改变模型检索权限。客户端可明确引用原话后发起新的桌面消息。
+
+`desktop=1` 的业务历史保留原 HTTP 可读条件。Topic 创建者的有效绑定允许核对原话题已投递的画线提醒。只返回本操作员提交、能唯一匹配触发价的水平线对应的买一价样本和消息定位，不返回 TG 通知正文、其他观察样本或图形。
 
 ```json
 {
@@ -100,6 +120,12 @@
 
 双端点图形的开始时间早于结束时间。发送附件只供讨论。后续无附件的消息仍按普通 Session 规则处理。最近可读上下文包含原始标注，后续回复不需要从先前自然语言回复猜测价格。详见[图表与行情计划](../../../docs/CHART_MARKET_PLAN.md)。
 
+`discussion.adjustments` 可指明从哪笔已发布的 Agent 水平线开始修改。每项包括从 0 起算的 `annotation_index`、`drawing_ref` 和 `revision`。一个下标至多一个来源，最多 8 项。只提交修改后的图形和来源引用，由 Core 核对同一会话、可读状态、市场、周期和版本。无法核实时不把原价或归属作为事实提供给模型。讨论本身不改写已登记观察。
+
+登记 `price_cross` 的原始桌面消息有唯一同标的、同价格水平线时，`desktop=1` 的观察记录附 `chart_line`。客户端按 `origin` 找到原始消息，复核 `instrument`、`interval`、`as_of_ms`、`annotation_index`、`start_ms` 和 `price` 后再打开快照。
+
+当导航响应声明 `watch_layer: true` 时，桌面可以在含 `chart_context` 的 Session 消息中附带 `watch_layer`。字段为同一条已发布提醒的 `message_ref` 与一至八个互不重复的 `drawing_refs`。客户端只报告提交时启用的图层，隐藏时省略。Core 在原会话核实投递、来源是否仍可读、市场与周期、图形编号以及截止时间，只将核验后的原图数据放进 `context.reported_watch_layer`。不能通过此字段修改图形或授予交易权限。它反映客户端发出消息时报告的图层，不能证明此刻窗口仍在显示该线。没有该字段也不能推断用户已经隐藏图层。
+
 ### Agent 绘图
 
 客户端可在 Session 的消息正文中加入 `chart_context`。它描述发送时的可见范围。同一条消息同时传入 `chart_context` 和 `discussion` 时，两者的 `instrument` 与 `interval` 必须一致，否则返回 `400 INVALID_MESSAGE`。时间使用 UTC 毫秒，`as_of_ms` 给出行情截止时间。`visible_to_ms` 可以落在图表右侧留白处。Core 按可见区间与截止时间读取已收盘行情。客户端提供的视口不构成行情事实，也不改变输入的交易权限。
@@ -139,7 +165,7 @@
 
 ### 桌面输入进度
 
-桌面用原 `Idempotency-Key` 请求 `GET /v1/results/<id>?scope=session:<session_ref>&progress=1`。和普通结果查询使用同一个 Bearer 令牌、请求身份和 scope。`progress=1` 只接受 HTTP Session 输入。旧客户端省略该参数，保留原响应，包括入 Run 前的 `404`。加参数后，已收件的普通文本在入 Run 前返回 `200`。
+桌面用原 `Idempotency-Key` 请求 `GET /v1/results/<id>?scope=session:<session_ref>&progress=1`。和普通结果查询使用同一个 Bearer 令牌、请求身份和 scope。`progress=1` 适用于明确指定 `scope` 的本地 HTTP Session 或 General 输入。个人助手使用 `GET /v1/results/<id>?scope=general&progress=1`，不接受 Telegram 身份查询。General 可以显示服务检查和公开行情工具的状态，不返回工具参数、结果或停止按钮。每次读取未完成的预览都会复查授权与个人上下文。旧客户端省略该参数，保留原响应，包括入 Run 前的 `404`。加参数后，已收件的普通文本在入 Run 前返回 `200`。
 
 ```json
 {

@@ -209,10 +209,9 @@ for (const setting of ["hyperliquid", "hyperliquid-testnet", undefined] as const
     agent = started;
     await wait_for_for_tests(() => started.stdout.includes("agent_ready") || started.child.exitCode !== null);
     if (started.child.exitCode !== null) assert.fail((await started.finished).stderr);
-    tg.updates.push(telegram_message_for_tests(1, "/session market", { thread: topic_id }));
-    await wait_for_for_tests(() => tg.messages.size === 1);
-    tg.updates.push(telegram_message_for_tests(2, prompt.general), telegram_message_for_tests(3, prompt.session, { thread: topic_id }));
-    await wait_for_for_tests(() => tg.messages.size === 3 || errors.length > 0, 14_000);
+    tg.updates.push(telegram_message_for_tests(1, prompt.general), telegram_message_for_tests(2, prompt.session, { thread: topic_id }));
+    await wait_for_for_tests(() => [...tg.messages.values()].filter(message =>
+      message.text === answers.get("general") || message.text === answers.get("session")).length === 2 || errors.length > 0, 14_000);
     assert.deepEqual(errors, []);
     assert.deepEqual(turns, { general: 2, session: 2 });
     const replies = [...tg.messages.values()];

@@ -61,7 +61,7 @@ export const current_market_watch = `(${market_watch_event} AND ${has_applicable
 
 export const current_watch_input = `((e.source='core:follow' AND (${current_follow_up})) OR ${current_market_watch})`;
 
-const invalid = () => refuse_session_command("invalid_watch", "请核对本会话、观察用途、有效范围、版本和当前修订号。用 /watches 查询。");
+const invalid = () => refuse_session_command("invalid_watch", "请核对本会话、观察用途、有效范围、版本和当前修订号。可以先问我当前有哪些观察。");
 
 function is_valid_draft(db: DatabaseSync, input: SessionInput, draft: ObservationDraft) {
   if (draft.basis?.some(source => !db.prepare(`SELECT 1 FROM context_records r WHERE r.session_id=? AND r.id=?
@@ -127,7 +127,7 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
       .run(JSON.stringify({ input_ref: input.input_ref, registration: "pending" }), watch_ref, revision);
     if (retry.changes !== 1) throw new Error("Registration revision changed");
     return { state: "registered", watch_ref, revision: revision + 1, registration: "pending", requested_at_ms: input.now,
-      text: `已提交 ${watch_ref} 的重新注册申请。用 /watches 查看结果。` };
+      text: `已提交 ${watch_ref} 的重新注册申请。可以直接问我注册进度。` };
   }
   const args = command.args;
   if ("draft" in args && !is_valid_draft(db, input, args.draft)) return invalid();
@@ -149,7 +149,7 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
   const watch_ref = create_observation(db, input, args.draft);
   return { state: "registered", watch_ref, revision: 1, registration: "pending", requested_at_ms: input.now,
     ...("expected_revision" in args && { previous_watch_ref: args.watch_ref, previous_revision: args.expected_revision + 1 }),
-    text: `已提交观察 ${watch_ref} 的注册申请。用 /watches 查看结果。${args.draft.trigger.kind === "mark_replay" ? mark_scope : "未确认注册前不保证监测"}。` };
+    text: `已提交观察 ${watch_ref} 的注册申请。可以直接问我注册进度。${args.draft.trigger.kind === "mark_replay" ? mark_scope : "未确认注册前不保证监测"}。` };
 }
 
 const stale_fixed_follow_up = `e.source='core:follow' AND e.kind='watch' AND e.semantic_status='pending'

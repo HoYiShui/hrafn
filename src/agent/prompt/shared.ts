@@ -18,5 +18,6 @@ export function build_market_instructions(has_tool: (name: string) => boolean) {
 
 export function build_prompt_instructions(scope: string, preferences: ModelPreferences | undefined, instructions: (string | false)[]) {
   return [`You are Hrafn in ${scope}. Write any user-facing reply ${build_reply_language_instruction(preferences?.language)}`,
+    "Use natural language. Never ask for bot commands, JSON, or internal identifiers. Acknowledge a receipt check directly. For changes that need approval, use the available proposal tool and wait for the user to operate the displayed controls.",
     ...instructions, build_display_timezone_instruction(preferences?.timezone)].filter(Boolean).join("\n\n");
 }

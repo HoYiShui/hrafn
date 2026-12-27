@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { z } from "zod";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
+import { build_topic_callback_for_tests, seed_topic_session_for_tests } from "./topic-confirmation-fixture.js";
 
 const model = "synthetic-topic-feedback";
 const bot_id = 781;
@@ -49,14 +50,12 @@ test("a late self-reply reaches core before an old Topic approval can commit", {
     return z.looseObject({}).parse(await response.json());
   };
   const count = (sql: string) => db.prepare(sql).get()?.n;
-  const read_decision = () => db.prepare(`SELECT d.outcome,json_extract(d.result_json,'$.reason') reason
-    FROM proposal_decisions d JOIN inbox_events e ON e.id=d.input_id WHERE e.id=?`).get(inbox(5)?.id ?? null);
+  const read_decision = (update: number) => db.prepare(`SELECT d.outcome,json_extract(d.result_json,'$.reason') reason
+    FROM proposal_decisions d JOIN inbox_events e ON e.id=d.input_id WHERE e.id=?`).get(inbox(update)?.id ?? null);
 
   const other_topic = topic_id + 1;
-  tg.updates.push(topic_text_for_tests(1, "/session Topic feedback"),
-    topic_text_for_tests(2, "/session Other Topic", { thread: other_topic }));
-  await wait_for_for_tests(() => inbox(2)?.semantic_status === "processed");
-  const session = z.uuid().parse(db.prepare("SELECT session_id FROM conversation_scopes WHERE id=?").get(inbox(1)?.scope_id ?? null)?.session_id);
+  const session = seed_topic_session_for_tests(app.db, "Topic feedback");
+  seed_topic_session_for_tests(app.db, "Other Topic", other_topic, user_id, 2);
   const system = display.parse(await command(session, { kind: "system_version", content: {
     trading_logic: "synthetic", entry_exit_conditions: "synthetic", position_management: "synthetic",
   } }));
@@ -150,14 +149,15 @@ test("a late self-reply reaches core before an old Topic approval can commit", {
     reply(17, "different persisted Session", { ...other_note.message, message_thread_id: topic_id }),
   ];
   const withdrawal = reply(18, withdrawal_text, note.message);
-  tg.updates.push(...rejected_updates, withdrawal, topic_text_for_tests(19, "/binding"));
-  await wait_for_for_tests(() => inbox(19)?.semantic_status === "processed");
+  tg.updates.push(...rejected_updates, withdrawal);
+  await wait_for_for_tests(() => tg.calls.some(call => call.method === "getUpdates" && call.args.offset === 19));
   for (const update of rejected_updates) assert.equal(inbox(update.update_id), undefined, update.message.text);
   const before = inbox(withdrawal.update_id);
-  assert.equal(read_decision(), undefined);
+  assert.equal(read_decision(5), undefined);
+  tg.updates.push(build_topic_callback_for_tests(tg, 19, bot_parent.message_id, `session:approve:${view_ref}:1`));
+  await wait_for_for_tests(() => !!read_decision(19));
+  const decision = { ...read_decision(19) };
   release.resolve();
-  await wait_for_for_tests(() => !!read_decision());
-  const decision = { ...read_decision() };
   const jobs = count("SELECT count(*) n FROM jobs WHERE kind='submit_order'");
   t.diagnostic(JSON.stringify({ before: before ? { status: before.semantic_status, run_id: before.run_id } : null, decision, jobs }));
   assert.equal(before?.semantic_status, "pending", "core must see the withdrawal before the old model response is released");
@@ -172,11 +172,13 @@ test("a late self-reply reaches core before an old Topic approval can commit", {
   assert.equal(jobs, 0);
 
   await wait_for_for_tests(() => inbox(18)?.semantic_status === "processed");
+  const quoted_approval = db.prepare("SELECT status FROM tool_calls WHERE input_id=? AND tool_name='record_order_confirmation'");
+  assert.equal(quoted_approval.get(inbox(5)?.id ?? null)?.status, "failed");
+  assert.equal(read_decision(5), undefined);
   core.child.kill("SIGKILL");
   await core.finished;
   tg.updates.splice(0, tg.updates.length, withdrawal, reply(20, command_shaped_text, withdrawal.message));
   await app.start(core_env);
-  const quoted_approval = db.prepare("SELECT status FROM tool_calls WHERE input_id=? AND tool_name='record_order_confirmation'");
   await wait_for_for_tests(() => quoted_approval.get(inbox(20)?.id ?? null)?.status === "failed");
   assert.equal(inbox(18)?.id, before.id);
   assert.equal(inbox(18)?.seq, before.seq);

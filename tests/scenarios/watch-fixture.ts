@@ -4,7 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { z } from "zod";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
-import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
+import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
+import { create_telegram_fixture_for_tests } from "./telegram-fixture.js";
 
 export async function watch_topic_for_tests(t: TestContext) {
   const tg = await create_telegram_fixture_for_tests(t);
@@ -12,8 +13,8 @@ export async function watch_topic_for_tests(t: TestContext) {
   const core = await f.start(tg.env_for_database(f.db));
   const db = new DatabaseSync(f.db, { readOnly: true });
   t.after(() => db.close());
-  const message = (id: number, text: string) => tg.updates.push(telegram_message_for_tests(id, text, { thread: topic_id }));
-  message(1, "/session 趋势");
+  const message = (id: number, raw: string, command: object) => record_topic_intent_for_tests(f.db, id, raw, command);
+  message(1, "趋势", { kind: "create", args: { name: "趋势" } });
   await wait_for_for_tests(() => tg.messages.size === 1);
   const session_ref = z.uuid().parse(db.prepare("SELECT id FROM trading_sessions").get()?.id);
   const path = `/v1/sessions/${session_ref}`;

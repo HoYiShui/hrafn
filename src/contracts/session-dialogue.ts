@@ -54,6 +54,9 @@ export function is_annotation_price_valid(value: ChartAnnotation, instrument: Ch
   return get_annotation_prices(value).every(price => has_chart_price_precision(price, chart_price_decimals[instrument]));
 }
 
+export const watch_layer = z.strictObject({ message_ref: z.uuid(), drawing_refs: z.array(z.uuid()).min(1).max(8)
+  .refine(refs => new Set(refs).size === refs.length, "Duplicate Watch drawing") });
+
 const chart_identity = chart_market.extend({ as_of_ms: timestamp_ms });
 export const chart_context = chart_identity.extend({ visible_from_ms: timestamp_ms, visible_to_ms: timestamp_ms })
   .refine(({ visible_from_ms, visible_to_ms }) => visible_from_ms < visible_to_ms, "Invalid chart viewport");
@@ -63,7 +66,13 @@ export const discussion_attachment = z.strictObject({
   venue: z.literal(public_market_identity.venue), network: z.literal(public_market_identity.network), instrument: market_instrument,
   instrument_type: z.literal(public_market_identity.instrument_type), interval: candle_interval, as_of_ms: timestamp_ms,
   annotations: z.array(annotation).min(1).max(8),
-}).refine(({ instrument, annotations }) => annotations.every(value => is_annotation_price_valid(value, instrument)),
+  adjustments: z.array(z.strictObject({
+    annotation_index: z.int().nonnegative(), drawing_ref: z.uuid(), revision: z.int().positive(),
+  })).max(8).refine(items => new Set(items.map(item => item.annotation_index)).size === items.length,
+    "Each adjusted annotation must have a single origin").optional(),
+}).refine(({ annotations, adjustments }) => !adjustments || adjustments.every(item => item.annotation_index < annotations.length),
+  { path: ["adjustments"], message: "Adjustment must reference an attached annotation" })
+  .refine(({ instrument, annotations }) => annotations.every(value => is_annotation_price_valid(value, instrument)),
   { path: ["annotations"], message: "Invalid price precision for the attachment instrument" });
 export type DiscussionAttachment = z.infer<typeof discussion_attachment>;
 
@@ -103,6 +112,11 @@ export type DialogueEvidence = {
 };
 
 export type SessionMessage = {
+  origin?: "telegram";
+  study_links?: Array<{
+    session_ref: string; task_ref: string; revision: number; instruments: string[];
+    interval: string; start_ms: number; end_ms: number;
+  }>;
   session_ref: string;
   event_ref: string;
   seq: number;
@@ -114,4 +128,4 @@ export type SessionMessage = {
   evidence?: DialogueEvidence;
   result: ClientResult | { state: "received" } | { state: "unavailable" };
 };
-export type SessionMessagesPage = SessionListing & { messages: SessionMessage[]; next_before: number | null };
+export type SessionMessagesPage = SessionListing & { messages: SessionMessage[]; next_before: number | null; binding_epoch?: string };

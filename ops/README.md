@@ -8,6 +8,22 @@
 | 只交付指定会话的脱敏摘要 | [授权 Trace 导出](TRACE_EXPORT.md) |
 | 查看各项已测范围 | [后端验收清单](../docs/BACKEND_ACCEPTANCE.md) |
 
+## 用公开 K 线复查历史相似走势
+
+从 Desktop 发起的[图表选区研究](../docs/MARKET_STUDIES.md)可直接[导出并离线复算](STUDY_EVIDENCE.md)。下方命令用于独立验证固定六根参考走势。
+
+[研究命令](market-study.ts) 独立读取 Hyperliquid 主网 BTC 或 ETH 永续四小时 K 线。传入已收盘的 UTC 四小时边界和一个新文件名。命令保留 365 天的原始数据和结果，不读取交易账户或运行库。缺页、缺 K 线、重复或超出截止的时间段会中止计算。
+
+```sh
+mise exec -- node --import tsx ops/market-study.ts fetch BTC 2026-12-26T16:00:00Z btc-study.json
+mise exec -- node --import tsx ops/market-study.ts replay btc-study.json
+mise exec -- node --import tsx ops/market-study.ts fetch ETH 2026-12-26T16:00:00Z eth-study.json
+mise exec -- node --import tsx ops/market-study.ts brief btc-study.json eth-study.json
+mise exec -- node --import tsx --test ops/market-study.test.ts
+```
+
+把最后六个收盘到收盘的四小时收益率与同品种历史连续六段比较，按均方根差从小到大选取 20 段。每段连同后续七天不和其他样本或参考走势共享收益区间。报告给出入选时间、结束价、距离和后续 24 小时及 7 天简单收益分布。分位数按 `(n−1)×p` 线性插值。最近邻也可能相差很大，统计未计资金费、手续费和滑点。使用 `replay` 从已保存的 K 线重新计算，避免后来行情或修订影响复查。`baseline` 覆盖同期全部合格窗口，彼此重叠且包含匹配样本。`joint` 按第一天和第七天相对起点的跌、平、涨统计次数。`brief` 接受一份或两份同截止、不同品种的数据文件，从原始 K 线重算后只输出可粘贴到个人助手的文本，不自动发送。
+
 ## 本机离线备份、恢复和统计导出
 
 `ops/sqlite-recovery.ts` 通过 `node:sqlite` 的在线备份 API 生成已提交数据的独立 SQLite 副本。备份、恢复副本、确认 ID 清单和暂存库含敏感数据，只允许本机授权用户访问。使用支持 POSIX 权限和硬链接的受信任本机文件系统。用当前用户独占的 `0700` 目录和仅所有者可访问的普通文件，确认 ACL 同样限制访问。命令以 `0600` 发布输出。恢复目录必须与备份目录分开。

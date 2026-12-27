@@ -11,7 +11,8 @@ import { build_pre_reminder_schema_for_tests } from "../db/preference-schema-fix
 import { outbox_operations } from "../../src/delivery/outbox-store.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { trigger_watch, watch_row } from "../../src/watch/events.js";
-import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
+import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
+import { create_telegram_fixture_for_tests, topic_id } from "./telegram-fixture.js";
 import { database_operations } from "../../src/store/db-operations.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
@@ -206,7 +207,7 @@ test("ordinary reminders inherit per Topic and stay cancelled after clearing or 
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
 
   async function create_topic(thread: number, name: string, update: number) {
-    tg.updates.push(telegram_message_for_tests(update, `/session ${name}`, { thread }));
+    record_topic_intent_for_tests(f.db, update, name, { kind: "create", args: { name } }, thread);
     const lookup = db.prepare(`SELECT id, route_json FROM trading_sessions WHERE route_json->>'$.topic.topic_id'=?`);
     await wait_for_for_tests(() => !!lookup.get(String(thread)), 8000);
     const session = z.object({ id: z.uuid(), route_json: z.string() }).parse(lookup.get(String(thread)));
@@ -274,8 +275,8 @@ test("ordinary reminders inherit per Topic and stay cancelled after clearing or 
   const decision = z.object({ kind: z.string(), args: z.looseObject({}) }).parse(suggested.approve);
   const { proposal_ref } = await b_command({ ...decision, args: { ...decision.args, decision: "defer" } });
   const timer = { kind: "discussion_timer", proposal_ref, purpose: "复议", due_at_ms: Date.now() + 120_000, time_zone: "UTC" };
-  tg.updates.push(telegram_message_for_tests(3, "/watches", { thread: b.thread }),
-    telegram_message_for_tests(4, `/watch ${JSON.stringify(timer)}`, { thread: b.thread }));
+  record_topic_intent_for_tests(f.db, 3, "查看观察安排", { kind: "list_watches" }, b.thread);
+  record_topic_intent_for_tests(f.db, 4, "提醒我复议", timer, b.thread);
   const reply = db.prepare(`SELECT m.status,m.view_id,m.result_remote_message_id FROM outbox_messages m
     JOIN inbox_events e ON m.dedupe_key='telegram:reply:'||e.id WHERE e.source_event_id=?`);
   await wait_for_for_tests(() => reply.get("3")?.status === "sent" && reply.get("4")?.status === "sent", 8000);

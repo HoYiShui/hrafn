@@ -126,7 +126,7 @@ test("a stalled poll retains its last success until restart while the Telegram p
   assert.ok(last_poll_at >= released_at && last_poll_at <= Date.now());
   assert.deepEqual(health.pin.actual, [{ state: "pinned" }]);
   const remote_pin = z.int().parse(tg.pins.get(String(chat_id)));
-  assert.equal(tg.messages.get(remote_pin)?.text, "Hrafn core health. For current status, send /health or query the authenticated API.");
+  assert.equal(tg.messages.get(remote_pin)?.text, "想检查服务状态，直接在这里问「现在服务正常吗？」。");
 
   assert.ok(core.child.kill("SIGTERM"));
   assert.equal((await core.finished).status, 0);

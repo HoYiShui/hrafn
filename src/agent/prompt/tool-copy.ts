@@ -76,6 +76,20 @@ const claim_time = (path: string, meaning: string) => ({
 });
 
 const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
+  present_session_proposal: { description: "Finish this Telegram input with a structured card for a separate button decision. Include all terms and preserve unchanged fields for an edit. This never executes the change.", fields: {
+    replaces_view_ref: "For an edit, identify the old pending card from get_session_options. A single pending card of this kind is replaced by default.",
+    independent: "Only for an explicitly separate additional arrangement. Never use for an edit.",
+    "draft.account_ref": "Resolve account label from get_session_options. Ask which account if ambiguous.",
+    "draft.binding_ref": "Use the active binding returned by get_session_options.",
+    "draft.completed_episode_refs": "For upgrades use the requested ended episodes from list_episodes. Omit for the initial system.",
+    "draft.proposal_ref": "An existing deferred proposal from get_session_options. This timer only reopens discussion.",
+    "draft.due_at_ms": "Future UTC epoch milliseconds. Convert from the user's time zone.",
+    "draft.watch_ref": "Use list_watches to locate the current observation or discussion timer.",
+    "draft.expected_revision": current_revision,
+    "draft.draft.trigger.cooldown_ms": "Minimum delay between crossing alerts in milliseconds, zero for every observed crossing.",
+    "draft.draft.trigger.due_at_ms": "Future UTC epoch milliseconds for a fixed reminder.",
+    "draft.args.fact": "Only a verified eligible fact from get_session_options. Confirm the intended trade by time and amount if unclear.",
+  } },
   get_candles: { description: "Read closed Hyperliquid MAINNET perpetual trade-price OHLCV. Compare only bars available at the cutoff. Inspect missing_count, status and bar close times before using the series.", fields: {
     instrument: market_instrument, interval, limit: `${candle_limit} Defaults to 20. Request 21 to receive EMA20 when every bar in the window is available.`,
     as_of_ms: "UTC epoch milliseconds at the requested historical cutoff. Omit for now. The tool excludes the forming bar.",
@@ -85,7 +99,16 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
   } },
   get_health_status: { description: "Read Core readiness, configured market-data availability and pending status-message deliveries. Report what the projection actually says. Configuration alone does not verify venue connectivity or freshness.", fields: {} },
   get_account_facts: { description: "Refresh the active AccountBinding's positions, balances, margin and open orders. Check source times, freshness and missing components before describing account state. Core resolves the binding.", fields: {} },
-  get_chart_context: { description: "Read closed candles, chart coordinates and accessible assistant drawings for one market. The receipt supplies context_ref for this input's drawing operations and next_drawing_offset for more drawings.", fields: {
+  read_market_studies: { description: "Read the latest revision of up to three recent historical studies in this Session with {}, or one study by task_ref.", fields: {
+    task_ref: "Optional exact task UUID from a receipt or earlier result, including older studies.",
+  } },
+  start_market_study: { description: "Request one background historical study for the active user's explicit request. The receipt confirms acceptance only. Results arrive separately.", fields: {
+    annotation_index: "Zero-based index in the active discussion.annotations including non-rectangles. Select a rectangle with closed bars.",
+    instruments: "One to three distinct comparison instruments from BTC, ETH and SOL.",
+    lookback_days: "Whole days of historical data to study, from 7 through 365.",
+    include_volume: "Whether the comparison should include volume.",
+  } },
+  get_chart_context: { description: "Read closed candles, chart coordinates and editable assistant drawings for one market. Read-only Watch marks are separate in context.reported_watch_layer when supplied. The receipt supplies context_ref for this input's drawing operations and next_drawing_offset for more drawings.", fields: {
     instrument: `${market_instrument} Omit to use the matching chart hint or BTC.`, interval: `${interval} Defaults to 1h without a hint.`,
     as_of_ms: "UTC epoch millisecond cutoff. Omit to use the matching chart cutoff or input receipt time.",
     limit: `${candle_limit} Omit to use the viewport's supported window or the default 20 bars.`,
@@ -220,7 +243,7 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
     "targets[].proposal_ref": "Reference of the affected current proposal.", "targets[].item_ref": "Reference of one affected current item.",
     "question.content": "Ask the concrete user-facing question needed to resolve these targets.",
   } },
-  record_general_input_processing: { description: "Finish the active General input once, after reading any required market or health results. Send one reply or close silently if already addressed.", fields: completion_fields },
+  record_general_input_processing: { description: "Close an already addressed input silently. For a Desktop answer, use a final assistant text message so the user can read it as you write. Never combine a reply with a second completion.", fields: completion_fields },
 };
 
 export const watch_chart_copy: ToolCopy = {

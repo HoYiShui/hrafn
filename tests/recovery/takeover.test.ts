@@ -12,8 +12,8 @@ import { verify_replay_channels, verify_takeover_receipts, type TakeoverEvidence
 import { session_facts } from "../../src/contracts/facts.js";
 import { reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { create_reader_for_tests, create_simulator_for_tests } from "../scenarios/simulator/fixture.js";
-import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
-  topic_id, user_id } from "../scenarios/telegram-fixture.js";
+import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, topic_id, user_id } from "../scenarios/telegram-fixture.js";
+import { record_topic_intent_for_tests } from "../scenarios/telegram-intent-fixture.js";
 
 const bootstrap = "src/bootstrap/main.ts";
 const startup_deadline_ms = 15_000;
@@ -139,10 +139,9 @@ test("one restored backup preserves and controls the original attempt, Watch and
   const source_core = source.launch({ ...subprocess_env, ...tg.env_for_database(source.db), ...send_env, HRAFN_SIM_FAULT: "drop_reply" });
   await wait_for_role_ready_for_tests(source_core, "core_ready");
   using original_db = new DatabaseSync(source.db, { readOnly: true, timeout: 1000 });
-  tg.updates.push(telegram_message_for_tests(1, "/session synthetic takeover", { thread: topic_id }));
-  const session = original_db.prepare("SELECT id FROM trading_sessions");
-  await wait_for_for_tests(() => !!session.get());
-  const session_ref = z.uuid().parse(session.get()?.id);
+  const name = "synthetic takeover";
+  record_topic_intent_for_tests(source.db, 1, name, { kind: "create", args: { name } });
+  const session_ref = z.uuid().parse(original_db.prepare("SELECT id FROM trading_sessions").get()?.id);
   const path = `/v1/sessions/${session_ref}`;
   const scope = `session:${session_ref}`;
   const original_receipts = new Map<string, z.infer<typeof receipt>>();
@@ -186,7 +185,7 @@ test("one restored backup preserves and controls the original attempt, Watch and
   const message = tg.messages.get(message_id);
   assert.equal(message?.message_thread_id, topic_id);
   const callback_data = z.string().parse(keyboard.parse(message?.reply_markup).inline_keyboard.flat()
-    .find(entry => entry.callback_data === `session:approve:${approved_view_ref}`)?.callback_data);
+    .find(entry => entry.callback_data === `session:approve:${approved_view_ref}:1`)?.callback_data);
   const approval_id = randomUUID();
   const original_approval = await command(approved_view.approve, approval_id);
   const { decision_ref } = approval.parse(original_approval);

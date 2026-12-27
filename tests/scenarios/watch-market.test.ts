@@ -11,6 +11,8 @@ import { candle_interval_ms } from "../../src/contracts/market.js";
 import { market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
+import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
+import { build_topic_callback_for_tests } from "./topic-confirmation-fixture.js";
 import { silence, start_model_for_tests, tool } from "./watch-model-fixture.js";
 
 const hour = 3_600_000;
@@ -61,7 +63,8 @@ async function create_topic_watch_fixture_for_tests(t: TestContext, setting: "hy
   t.after(stop_roles);
   function start_core_for_tests(config = core_config) {
     core = start_core(config);
-    void core.catch(() => {});
+    void core.catch(error => t.diagnostic(`Topic Watch Core exited: ${String(error)}`));
+    return core;
   }
   function start_agent_for_tests() {
     agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, ...llm.env, HRAFN_DB_PATH: env.db });
@@ -69,7 +72,8 @@ async function create_topic_watch_fixture_for_tests(t: TestContext, setting: "hy
   start_core_for_tests();
   const message = (id: number, text: string, user = user_id) =>
     tg.updates.push(telegram_message_for_tests(id, text, { thread: topic_id, user }));
-  message(1, "/session 观察趋势");
+  await wait_for_for_tests(() => tg.calls.some(call => call.method === "getUpdates"), 7000);
+  record_topic_intent_for_tests(env.db, 1, "观察趋势", { kind: "create", args: { name: "观察趋势" } });
   await wait_for_for_tests(() => tg.messages.size === 1, 7000);
   const db = new DatabaseSync(env.db, { readOnly: true, timeout: 1000 });
   t.after(() => db.close());
@@ -82,20 +86,46 @@ async function create_topic_watch_fixture_for_tests(t: TestContext, setting: "hy
   const system = await post({ kind: "system_version", content: { trading_logic: "观察支持位", entry_exit_conditions: "核对趋势",
     position_management: "分批讨论" } });
   assert.equal((await post(z.looseObject({}).parse(system.approve))).state, "confirmed");
-  return { close, db, env, llm, message, post, requested, session, start_agent_for_tests, start_core_for_tests, stop_roles, tg, tools };
+  async function confirm_watches_for_tests(intervals: string[], condition: string) {
+    const card = db.prepare(`SELECT m.id,m.result_remote_message_id remote FROM outbox_messages m
+      JOIN inbox_events e ON m.dedupe_key='telegram:reply:'||e.id
+      WHERE e.source='telegram:781' AND e.source_event_id=? AND m.status='sent'`);
+    const count = () => db.prepare("SELECT count(*) n FROM watches").get()?.n;
+    for (const [index, interval] of intervals.entries()) {
+      const update = 2 + 2 * index;
+      const purpose = `复查 BTC ${interval} 趋势 ${index + 1}`;
+      message(update, `跟踪 BTC ${interval} 收盘，${condition}，${purpose}`);
+      if (index === 0) start_agent_for_tests();
+      const request = await llm.next(index);
+      assert.ok(request.body.tools.some(({ name }) => name === "present_session_proposal"));
+      assert.ok(!request.body.tools.some(({ name }) => name === "register_watch"));
+      request.send([tool(`register-${index}`, "present_session_proposal", { draft: { kind: "register_watch",
+        draft: { kind: "observation", purpose, condition, trigger: { kind: "candle_close", instrument: "BTC", interval } } } })]);
+      // The tool worker uses wall time. Schedule only this card's first attempt on the simulated market clock.
+      const key = db.prepare(`SELECT 'telegram:reply:'||id AS key FROM inbox_events WHERE source='telegram:781' AND source_event_id=?`)
+        .get(String(update))?.key;
+      assert.equal(typeof key, "string");
+      await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM outbox_messages WHERE dedupe_key=?").get(String(key)));
+      using writer = new DatabaseSync(env.db, { timeout: 1000 });
+      writer.prepare(`UPDATE outbox_messages SET next_attempt_at=? WHERE dedupe_key=? AND status='queued' AND attempts=0`)
+        .run(Date.now(), String(key));
+      await wait_for_for_tests(() => !!card.get(String(update)));
+      const row = card.get(String(update));
+      assert.ok(String(tg.messages.get(Number(row?.remote))?.text).includes(purpose));
+      assert.equal(count(), index);
+      tg.updates.push(build_topic_callback_for_tests(tg, update + 1, Number(row?.remote), `session:approve:${row?.id}`));
+      await wait_for_for_tests(() => count() === index + 1);
+    }
+  }
+  return { close, db, env, llm, message, post, requested, session, start_agent_for_tests, start_core_for_tests, stop_roles, tg, tools,
+    confirm_watches_for_tests };
 }
 
 async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliquid" | "hyperliquid-testnet" | undefined) {
   const enabled = setting === "hyperliquid";
-  const { close, db, env, llm, message, post, requested, session, start_agent_for_tests, start_core_for_tests, stop_roles, tg, tools } =
-    await create_topic_watch_fixture_for_tests(t, setting);
-  message(2, "跟踪 BTC 收盘对行情判断的影响");
-  start_agent_for_tests();
-  const first = await llm.next(0);
-  assert.ok(first.body.tools.some(({ name }) => name === "register_watch"));
-  first.send(["1h", "4h", "1d", "1h"].map((interval, index) => tool(`register-${index}`, "register_watch", { kind: "create",
-    draft: { kind: "observation", purpose: `复查趋势 ${index}`, condition: "是否收回支撑位", trigger: { kind: "candle_close",
-      instrument: "BTC", interval } } })).concat(silence));
+  const { close, db, env, llm, message, post, requested, session, start_agent_for_tests, start_core_for_tests, stop_roles, tg, tools,
+    confirm_watches_for_tests } = await create_topic_watch_fixture_for_tests(t, setting);
+  await confirm_watches_for_tests(["1h", "4h", "1d", "1h"], "是否收回支撑位");
   const count = (sql: string) => db.prepare(sql).get()?.n;
   const status = enabled ? "active" : "interrupted";
   await wait_for_for_tests(() => db.prepare("SELECT count(*) n FROM watches WHERE status=?").get(status)?.n === 4);
@@ -110,7 +140,7 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
     assert.equal(requested.length, 0);
     return;
   }
-  const merged = await llm.next(1);
+  const merged = await llm.next(4);
   assert.deepEqual(merged.body.tools.map(({ name }) => name), ["build_session_context", "get_proposal_view", "record_input_processing"]);
   assert.equal(messages().length, 1);
   const [event] = messages();
@@ -146,12 +176,12 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
     .get(session)?.proposal_id);
   const original = "先核对合成绑定提案的原始请求";
   const question = "合成追问：要修改这条绑定提案吗？";
-  message(3, original, user_id + 1);
-  const clarification = await llm.next(2);
+  message(10, original, user_id + 1);
+  const clarification = await llm.next(5);
   clarification.send([tool("clarify", "record_input_processing", { kind: "blocking_clarification",
     targets: [{ kind: "proposal", proposal_ref }], question: { content: question } })]);
   const get_clarification = db.prepare(`SELECT id,principal_json,semantic_status,clarification_json FROM inbox_events
-    WHERE source='telegram:781' AND source_event_id='3' AND kind='user_message'`);
+    WHERE source='telegram:781' AND source_event_id='10' AND kind='user_message'`);
   await wait_for_for_tests(() => get_clarification.get()?.semantic_status === "needs_clarification");
   const opened = get_clarification.get();
   assert.equal(JSON.parse(z.string().parse(opened?.principal_json)).id, String(user_id + 1));
@@ -161,14 +191,27 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
     API_PORT: String(env.port), API_AUTH_TOKEN: env.token, TELEGRAM_ALLOWED_USER_IDS: String(user_id) });
   assert.equal(restarted.kind, "ok");
   assert.equal(restarted.value.kind, "core");
+  // The clarification receipt precedes run finalization. Killing its owner in
+  // that gap leaves a live lease on the worker clock after the test restarts.
+  await wait_for_for_tests(() => db.prepare(`SELECT r.status FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
+    WHERE e.source='telegram:781' AND e.source_event_id='10'`).get()?.status === "succeeded");
   await stop_roles();
   const polls = () => tg.calls.filter(call => call.method === "getUpdates").length;
   const before_restart = polls();
-  start_core_for_tests(restarted.value);
+  // Match initial startup: Core must recover this database and poll with the
+  // narrowed access list before Agent opens it or the simulated clock advances.
+  const restarted_core = start_core_for_tests(restarted.value);
+  await Promise.race([wait_for_for_tests(() => polls() > before_restart),
+    restarted_core.then(() => assert.fail("Core stopped before polling the original Topic"))]);
   start_agent_for_tests();
-  await wait_for_for_tests(() => polls() > before_restart);
   t.mock.timers.setTime(close + hour + 11_000);
-  const second = await llm.next(3);
+  const second = await llm.next(6).catch(error => {
+    t.diagnostic(JSON.stringify({ queries: requested.length, polls: polls() - before_restart,
+      inputs: db.prepare("SELECT seq,kind,semantic_status FROM inbox_events ORDER BY rowid DESC LIMIT 4").all(),
+      runs: db.prepare("SELECT status,error_json->>'kind' reason FROM agent_runs ORDER BY rowid DESC LIMIT 3").all(),
+      watches: db.prepare("SELECT status,capability_status FROM watches").all() }));
+    throw error;
+  });
   assert.deepEqual(requested.slice(3), [{ coin: "BTC", interval: "1h", startTime: close - 2 * hour, endTime: close + hour - 1 }]);
   assert.equal(messages()[1]?.principal_json, null);
   assert.deepEqual(get_clarification.get(), opened);
@@ -178,7 +221,7 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
   const observed_close_ms = JSON.parse(snapshot).inputs[0].event.checks[0].sample.candles[0].close_time_ms;
   assert.equal(observed_close_ms, Date.UTC(2026, 4, 1, 1));
   second.send([tool("read-context", "build_session_context", {}), tool("read-context-again", "build_session_context", {})]);
-  const continued = await llm.next(4);
+  const continued = await llm.next(7);
   const result = z.array(z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string() }))
     .parse(continued.body.messages[2]?.content);
   assert.deepEqual(result.map(row => row.tool_use_id), ["read-context", "read-context-again"]);
@@ -216,6 +259,7 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
 }
 
 async function create_http_watch_fixture_for_tests(t: TestContext, options: { account_ref?: string;
+  missing_at?: (close: number) => boolean;
   best_bid_at?: (now: number) => { time: number; price: string } } = {}) {
   const { account_ref, best_bid_at } = options;
   const close = Math.floor(Date.now() / day) * day - day;
@@ -246,6 +290,7 @@ async function create_http_watch_fixture_for_tests(t: TestContext, options: { ac
       return Response.json({ coin: "BTC", time, levels: [[{ px: price, sz: "1" }], [{ px: "104", sz: "1" }]] });
     }
     const { req } = candle_request.parse(query);
+    if (options.missing_at?.(req.endTime + 1)) return Response.json([]);
     return Response.json([{ s: req.coin, i: req.interval, t: req.endTime + 1 - candle_interval_ms[req.interval], T: req.endTime,
       o: "100", h: "102", l: "99", c: "101", v: "2.3" }]);
   });
@@ -339,6 +384,29 @@ function get_accepted_drawings_for_tests(step: WatchModelStep, id: string) {
   assert.equal(error, false, JSON.stringify(value));
   return chart_drawing_result.parse(value).chart_drawings;
 }
+
+test("Core retries a late 15m candle at the original cutoff and publishes a single Watch reply", { timeout: 20_000 }, async t => {
+  const reads: number[] = [];
+  const fixture = await create_http_watch_fixture_for_tests(t, { missing_at: close => reads.push(close) === 1 });
+  const { close, llm, db, start_agent_for_tests } = fixture;
+  const { register_watch_for_tests, get_follow_up_for_tests, get_delivery_for_tests } = await create_chart_watch_session_for_tests(fixture);
+  const watch_ref = await register_watch_for_tests("Tell me each close", { kind: "candle_close", instrument: "BTC", interval: "15m" });
+  start_agent_for_tests();
+  t.mock.timers.setTime(close + 11_000);
+  await wait_for_for_tests(() => reads.length > 0);
+  assert.equal(llm.requests.length, 0);
+  assert.deepEqual(await get_follow_up_for_tests(), []);
+  const review = await llm.next(0);
+  const { input_ref, event: { checks } } = get_watch_input_for_tests(review);
+  assert.deepEqual(reads, [close, close]);
+  assert.equal(checks.length, 1);
+  assert.partialDeepStrictEqual(checks[0], { watch_ref, sample: { status: "current", candles: [{ close: "101" }] } });
+  review.send([{ type: "text", text: "BTC closed at 101." }], "end_turn");
+  await wait_for_for_tests(() => get_delivery_for_tests(input_ref)?.status === "sent");
+  assert.equal((await get_follow_up_for_tests()).length, 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM context_records WHERE source=?").get(market_watch_source)?.n, 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
 
 test("HTTP market Watch publishes one chart after repeating the same draw in consecutive model batches", { timeout: 25_000 }, async t => {
   const fixture = await create_http_watch_fixture_for_tests(t);
@@ -538,13 +606,35 @@ test("HTTP price-cross Watch draws the sampled best bid in its source-time 15m b
   assert.deepEqual(ordinary, { state: "reply", text: answer, delivery: { status: "available" } });
   assert.deepEqual(await get_follow_up_for_tests(), history);
   assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE source=?").get(market_watch_source)?.n, 2);
-  const next = await f.api(`/v1/messages${scope_query}`, { method: "POST", id: "watch-chart-later", body: { text: "Thanks" } });
+  const viewport = { instrument: "BTC", interval: "15m", as_of_ms: Date.now(), visible_from_ms: baseline_slot, visible_to_ms: Date.now() };
+  const layer = { message_ref: sent?.id, drawing_refs: [drawings[0]!.drawing_ref] };
+  const ask = (id: string, extra: object) => f.api(`/v1/messages${scope_query}`, { method: "POST", id,
+    body: { text: "What is the line on this chart?", ...extra } });
+  assert.equal((await ask("without-chart", { watch_layer: layer })).status, 400);
+  assert.equal((await ask("duplicate-layer", { chart_context: viewport, watch_layer: { ...layer,
+    drawing_refs: [...layer.drawing_refs, ...layer.drawing_refs] } })).status, 400);
+  const next = await ask("watch-chart-later", { chart_context: viewport, watch_layer: layer });
   assert.equal(next.status, 201);
   const later = await llm.next(5);
-  assert.equal(JSON.parse(z.string().parse(later.body.messages[0]?.content)).context.previous_watch_chart, undefined);
+  const later_context = JSON.parse(z.string().parse(later.body.messages[0]?.content)).context;
+  assert.equal(later_context.previous_watch_chart, undefined);
+  assert.deepEqual(later_context.reported_watch_layer, { seq: history[0]?.seq, drawings });
   later.send([{ type: "text", text: "Done" }], "end_turn");
   const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await next.json());
   await wait_for_for_tests(() => ordinary_delivery.get(`http:reply:${event_ref}`)?.status === "sent");
+  const rejected = [{ chart_context: viewport }, { chart_context: { ...viewport, instrument: "ETH" }, watch_layer: layer },
+    { chart_context: viewport, watch_layer: { ...layer, message_ref: randomUUID() } },
+    { chart_context: viewport, watch_layer: { ...layer, drawing_refs: [randomUUID()] } },
+    { chart_context: { ...viewport, as_of_ms: source_time_ms - 1 }, watch_layer: layer }];
+  for (const [index, extra] of rejected.entries()) {
+    const response = await ask(`watch-layer-${index}`, extra);
+    assert.equal(response.status, 201);
+    const turn = await llm.next(6 + index);
+    assert.equal(JSON.parse(z.string().parse(turn.body.messages[0]?.content)).context.reported_watch_layer, undefined);
+    turn.send([{ type: "text", text: "No active layer supplied." }], "end_turn");
+    const ref = z.object({ event_ref: z.uuid() }).parse(await response.json()).event_ref;
+    await wait_for_for_tests(() => ordinary_delivery.get(`http:reply:${ref}`)?.status === "sent");
+  }
 });
 
 test("HTTP Session history shows completed market Watch replies", { timeout: 30_000 }, async t => {
@@ -848,17 +938,11 @@ test("register_watch advertises 15m closes and preserves the existing instrument
 });
 
 test("Topic 15m Watch merges at the hour, stays silent and resumes at the next fresh close", async t => {
-  const { close, db, llm, message, requested, session, start_agent_for_tests, start_core_for_tests, stop_roles } =
+  const { close, db, llm, confirm_watches_for_tests, requested, session, start_agent_for_tests, start_core_for_tests, stop_roles } =
     await create_topic_watch_fixture_for_tests(t, "hyperliquid");
   const quarter = 15 * 60_000;
   const intervals = ["15m", "1h", "4h", "1d"];
-  message(2, "跟踪 BTC 15m EMA 趋势做多逻辑，收盘后检查原判断是否仍成立");
-  start_agent_for_tests();
-  const setup = await llm.next(0);
-  assert.ok(setup.body.tools.some(({ name }) => name === "register_watch"));
-  setup.send(intervals.map(interval => tool(`register-${interval}`, "register_watch", { kind: "create",
-    draft: { kind: "observation", purpose: `复查 BTC ${interval} 趋势`, condition: "收盘后原判断是否仍成立",
-      trigger: { kind: "candle_close", instrument: "BTC", interval } } })).concat(silence));
+  await confirm_watches_for_tests(intervals, "收盘后原判断是否仍成立");
   const input = db.prepare("SELECT semantic_status FROM inbox_events WHERE source='telegram:781' AND source_event_id='2'");
   const model_failure = db.prepare("SELECT error_json FROM model_calls WHERE status='failed' LIMIT 1");
   await wait_for_for_tests(() => input.get()?.semantic_status === "processed" || !!model_failure.get());
@@ -899,7 +983,7 @@ test("Topic 15m Watch merges at the hour, stays silent and resumes at the next f
   assert.deepEqual(events(), []);
   assert.equal(requested.length, 0);
   t.mock.timers.setTime(close + 11_000);
-  await evaluate_silently_for_tests(1, close, [...intervals].sort());
+  await evaluate_silently_for_tests(4, close, [...intervals].sort());
   assert.deepEqual(requested.map(req => req.interval).sort(), [...intervals].sort());
   assert.deepEqual(events().map(event => event.source_event_id), [`${session}:${close}`]);
 
@@ -918,7 +1002,7 @@ test("Topic 15m Watch merges at the hour, stays silent and resumes at the next f
 
   const next = missed + quarter;
   t.mock.timers.setTime(next + 11_000);
-  await evaluate_silently_for_tests(2, next, ["15m"]);
+  await evaluate_silently_for_tests(5, next, ["15m"]);
   assert.deepEqual(requested.slice(4), [{ coin: "BTC", interval: "15m", startTime: next - 3 * quarter, endTime: next - 1 }]);
   assert.deepEqual(events().map(event => event.source_event_id), [`${session}:${close}`, `${session}:${next}`]);
 
@@ -927,7 +1011,7 @@ test("Topic 15m Watch merges at the hour, stays silent and resumes at the next f
   t.mock.timers.setTime(resumed + 11_000);
   start_core_for_tests();
   start_agent_for_tests();
-  const mixed = await llm.next(3);
+  const mixed = await llm.next(6);
   const { inputs } = JSON.parse(z.string().parse(mixed.body.messages[0]?.content));
   assert.equal(inputs.length, 1);
   const checks = inputs[0].event.checks;

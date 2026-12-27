@@ -5,10 +5,9 @@ import { market_watch_reply, market_watch_source } from "../contracts/watch.js";
 import { is_watch_chart_result_current } from "../watch/chart-evidence.js";
 import { current_market_watch } from "../watch/lifecycle.js";
 
-export const readable_http_market_reply = `(${current_market_watch}
+const published_market_reply = `(${current_market_watch}
   AND m.operation='send' AND m.view_id IS NULL AND m.health_revision IS NULL
-  AND m.status='sent' AND m.delivery_result_json->>'kind'='api_available'
-  AND m.target_snapshot_json='{"channel":"http"}' AND s.route_json=m.target_snapshot_json
+  AND m.status='sent' AND s.route_json=m.target_snapshot_json
   AND e.payload_json->'$.target'=m.target_snapshot_json AND typeof(m.content_json->>'text')='text'
   AND e.semantic_status='processed' AND e.processing_json->>'kind'='session'
   AND e.processing_json->>'$.result.session_ref'=s.id AND e.processing_json->>'$.outcome.kind'='reply'
@@ -17,6 +16,12 @@ export const readable_http_market_reply = `(${current_market_watch}
     WHERE t.id=e.processing_json->>'tool_call_ref' AND t.input_id=e.id AND t.model_call_id IS NOT NULL
       AND t.tool_name='record_input_processing' AND t.status='succeeded' AND t.canonical_call_id IS NULL
       AND t.result_json->>'input_ref'=e.id AND ref.value=m.id))`;
+
+export const readable_http_market_reply = `(${published_market_reply} AND m.delivery_result_json->>'kind'='api_available'
+  AND m.target_snapshot_json='{"channel":"http"}')`;
+export const delivered_topic_sample = `(${published_market_reply} AND m.delivery_result_json->>'kind'='sent'
+  AND m.result_remote_message_id GLOB '[1-9]*' AND m.result_remote_message_id NOT GLOB '*[^0-9]*'
+  AND s.route_json->>'channel'='telegram' AND s.route_json->>'$.topic.kind'='topic')`;
 
 export function list_watch_chart_drawings(db: DatabaseSync, session_ref: string, input_ref: string) {
   // A regenerated reply can omit earlier batches from this same run. Use only the terminal

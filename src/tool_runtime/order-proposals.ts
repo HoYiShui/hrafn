@@ -104,6 +104,7 @@ export function apply_order_tool(db: DatabaseSync, origin: SessionOrigin, reques
   const original = get_model_order_input(db, input, binding.snapshot);
   if (!original) return null;
   if (request.tool_name === "record_order_confirmation") {
+    if (input.channel !== "http") return null;
     const { args } = request;
     const choices = "choices" in args ? args.choices : [args];
     if (!choices.every(choice => is_order_view_referenced(original, choice.view_ref))) return null;

@@ -20,4 +20,4 @@
 | `10` · `IDEMPOTENCY_CONFLICT` | 用原请求 ID 提交另一组选择 |
 | `11` · `API_UNAVAILABLE` | core 已停止时读取展示 |
 
-专项覆盖结构化 HTTP CLI。自然语言确认和合成 Telegram Topic 的回放见[阶段 10 验收证据](../../../../docs/ORDER_PROPOSALS.md#重放与验收证据)。真实渠道和阶段 11 的发送与核对需独立验收。
+专项覆盖结构化 HTTP CLI。在 Telegram 中直接回复原展示说明修改，核对新版后用按钮确认、拒绝或暂缓。文字不能批准订单。合成 Telegram Topic 的回放见[阶段 10 验收证据](../../../../docs/ORDER_PROPOSALS.md#重放与验收证据)。真实渠道和阶段 11 的发送与核对需独立验收。

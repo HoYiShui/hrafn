@@ -10,7 +10,28 @@ import { is_model_session_context_current } from "../../src/context/conversation
 import { list_input_watch_registrations } from "../../src/context/session-search.js";
 import { parse_session_reply } from "../../src/contracts/conversation.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
-import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "../scenarios/telegram-fixture.js";
+import { start_session } from "../../src/runtime/start-session.js";
+import { run_transaction } from "../../src/store/db-connection.js";
+import { record_topic_intent_for_tests } from "../scenarios/telegram-intent-fixture.js";
+import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
+  topic_id, user_id } from "../scenarios/telegram-fixture.js";
+
+function click_button_for_tests(id: number, message_id: number, data: string, user = user_id, thread = topic_id) {
+  const { callback_query } = telegram_callback_for_tests(id, user);
+  return { update_id: id, callback_query: { ...callback_query, data,
+    message: { ...callback_query.message, message_id, message_thread_id: thread, from: { id: 781, is_bot: true } } } };
+}
+
+function get_recovery_button_for_tests(message: Record<string, unknown>, action: "withdraw_text" | "finish_text", ref: string) {
+  const button = z.object({ text: z.string(), callback_data: z.literal(`recover:${action}:${ref}`) });
+  const markup = z.object({ inline_keyboard: z.tuple([z.tuple([button])]) }).parse(message.reply_markup);
+  const [[control]] = markup.inline_keyboard;
+  assert.match(control.text, action === "withdraw_text" ? /放弃/u : /保留.*结束/u);
+  assert.doesNotMatch(String(message.text), /\/(withdraw|finish)|[0-9a-f]{8}-[0-9a-f]{4}-/u);
+  assert.equal(message.message_thread_id, topic_id);
+  assert.equal(String(message.chat_id), String(chat_id));
+  return control.callback_data;
+}
 
 const unknown = { kind: "unknown", reason: "未提供" };
 const evidence = { kind: "evidence", content: { claim: "现货承接尚未核实", sources: [{ kind: "current_input" }],
@@ -569,9 +590,10 @@ test("a native reply keeps its original order display and closes a change questi
     }
     assert.equal(active.text, approve);
     assert.equal(active.proposal_reply.view_ref, view);
-    return answer(res, [tool("record_order_confirmation", { view_ref: view, item_refs: [btc], decision: "approve" })]);
+    assert.ok(!request.tools.some((item: { name: string }) => item.name === "record_order_confirmation"));
+    return answer(res, [text("请点新卡上的第一项确认。")]);
   }, tg);
-  tg.updates.push(telegram_message_for_tests(1, "/session original display", { thread: topic_id }));
+  record_topic_intent_for_tests(app.database, 1, "开始讨论", { kind: "create", args: { name: "original display" } });
   await wait_for_for_tests(() => !!app.db.prepare("SELECT 1 FROM trading_sessions").get());
   const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
   const draft = await app.post(session, { kind: "system_version", content: { trading_logic: "合成", entry_exit_conditions: "合成",
@@ -621,7 +643,17 @@ test("a native reply keeps its original order display and closes a change questi
   view = z.uuid().parse(second?.id);
   reply(6, approve, second?.remote);
   await wait_for_for_tests(() => app.state("8") === "processed");
-  assert.equal(app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").get()?.item_id, btc);
+  const jobs = app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'");
+  assert.deepEqual(jobs.all(), []);
+  tg.updates.push(click_button_for_tests(9, Number(first?.remote), `session:approve:${first?.id}:1`));
+  await wait_for_for_tests(() => tg.calls.some(call => call.args.offset === 10));
+  assert.deepEqual(jobs.all(), []);
+  const data = `session:approve:${view}:1`;
+  const card = tg.messages.get(Number(second?.remote));
+  assert.ok(JSON.stringify(card?.reply_markup).includes(data));
+  tg.updates.push(click_button_for_tests(10, Number(second?.remote), data));
+  await wait_for_for_tests(() => !!jobs.get());
+  assert.deepEqual(jobs.all().map(row => row.item_id), [btc]);
   assert.equal(app.db.prepare("SELECT status FROM proposal_items WHERE id=?").get(eth)?.status, "superseded");
   await wait_for_for_tests(() => [...tg.messages.values()].some(message => String(message.text).includes("已批准所选项")));
 });
@@ -1003,7 +1035,7 @@ for (const [stop_reason, max_tokens] of [["tool_use"], ["max_tokens"], ["tool_us
       else if (app.requests.length === 2) answer(res, [finish], stop_reason);
       else answer(res, [text("ordinary reply")]);
     }, tg);
-    tg.updates.push(telegram_message_for_tests(1, "/session fixed review", { thread: topic_id }));
+    record_topic_intent_for_tests(app.database, 1, "开始讨论", { kind: "create", args: { name: "fixed review" } });
     await wait_for_for_tests(() => tg.messages.size === 1);
     const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
     const system_version_ref = await confirm_system_for_tests(app, session);
@@ -1075,12 +1107,14 @@ async function verify_telegram_reminder_reply_for_tests(t: TestContext, agent_st
   const tg = await create_telegram_fixture_for_tests(t, 781);
   const app = await setup_for_tests(t, (body, res) => answer(res, [text(body.includes("native-question") ? "native-answer" : "silent-watch")]), tg);
   const topic = (id: number, text: string) => telegram_message_for_tests(id, text, { thread: topic_id });
-  tg.updates.push(topic(1, "/session native"));
+  record_topic_intent_for_tests(app.database, 1, "开始讨论", { kind: "create", args: { name: "native" } });
   await wait_for_for_tests(() => tg.messages.size === 1);
   const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
-  tg.updates.push(telegram_message_for_tests(2, "/session other topic", { thread: topic_id + 1 }),
-    telegram_message_for_tests(3, "/session other chat", { thread: topic_id, chat: -222 }));
-  await wait_for_for_tests(() => tg.messages.size === 3);
+  record_topic_intent_for_tests(app.database, 2, "另一个话题", { kind: "create", args: { name: "other topic" } }, topic_id + 1);
+  run_transaction(app.db, "write", 1, undefined, () => start_session(app.db, "other chat", {
+    channel: "telegram", chat_id: "-222", topic: { kind: "topic", topic_id: String(topic_id) },
+  }, Date.now()));
+  await wait_for_for_tests(() => tg.messages.size === 2);
   const system_version_ref = await confirm_system_for_tests(app, session);
   await app.post(session, { kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
     scope: { kind: "session", session_ref: session }, system_version_ref, purpose: "复查", condition: "前低",
@@ -1132,7 +1166,7 @@ async function verify_telegram_reminder_reply_for_tests(t: TestContext, agent_st
     const message = tg.messages.get(Number(notice.remote));
     assert.partialDeepStrictEqual(message, { text: notice.text, message_thread_id: topic_id });
     assert.equal(String(message?.chat_id), String(chat_id));
-    assert.equal(tg.messages.size, 5);
+    assert.equal(tg.messages.size, 4);
     assert.equal(app.requests.length, 0);
     t.diagnostic(`pending notice delivered after ${elapsed_ms} ms, before agent startup`);
     await app.start_agent();
@@ -1143,7 +1177,7 @@ async function verify_telegram_reminder_reply_for_tests(t: TestContext, agent_st
   // The queued question can finish before the reminder's own model turn.
   if (agent_start === "after_notice") await wait_for_for_tests(() => !!processed_watch.get(reminder.remote));
   assert.equal(outbox.get(pending_key)?.status, agent_start === "before_question" ? "cancelled" : "sent");
-  assert.equal(tg.messages.size, agent_start === "before_question" ? 5 : 6);
+  assert.equal(tg.messages.size, agent_start === "before_question" ? 4 : 5);
   const replies = [...tg.messages.values()].filter(message => message.text === "native-answer");
   assert.equal(replies.length, 1);
   assert.equal(replies[0]?.message_thread_id, topic_id);
@@ -1189,10 +1223,8 @@ test("Telegram Session reports model and delivery failures and rechecks a retry 
     assert.ok(active);
     answer(res, [text(`answer-${active.name}`)], active.name === "truncated" ? "max_tokens" : "end_turn");
   }, tg);
-  tg.updates.push(...cases.map(({ name, thread }, index) => telegram_message_for_tests(index + 1, `/session ${name}`, { thread })));
-  await wait_for_for_tests(() => tg.messages.size === cases.length);
   await app.start_agent();
-  const result = app.db.prepare(`SELECT o.status,o.attempts,c.session_id FROM inbox_events e
+  const result = app.db.prepare(`SELECT e.id,o.status,o.attempts,c.session_id FROM inbox_events e
     JOIN conversation_scopes c ON c.id=e.scope_id JOIN outbox_messages o ON o.scope_id=e.scope_id AND
       o.dedupe_key IN ('telegram:reply:'||e.id,'telegram:failed:'||e.id) WHERE e.source_event_id=?`);
   tg.hooks.set("sendMessage", ({ args }, res) => {
@@ -1217,10 +1249,12 @@ test("Telegram Session reports model and delivery failures and rechecks a retry 
     const row = result.get(String(10 + index));
     return row?.status === item.delivery && row.attempts === 1;
   }));
-  const delivered = [...tg.messages.values()].slice(cases.length);
+  const delivered = [...tg.messages.values()];
   assert.equal(delivered.length, 2);
   const failure = delivered.find(message => message.message_thread_id === topic_id);
-  assert.match(String(failure?.text), /处理失败.*\/withdraw /s);
+  assert.ok(failure);
+  assert.match(String(failure.text), /没处理完.*放弃.*重发/u);
+  get_recovery_button_for_tests(failure, "withdraw_text", z.uuid().parse(result.get("10")?.id));
   assert.equal(delivered.find(message => message.message_thread_id === topic_id + 2)?.text, "answer-lost");
   assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key LIKE 'telegram:pending:%' AND status='sent'")
     .get()?.n, 0);
@@ -1262,37 +1296,50 @@ test("Telegram Topic reports only the failed input of a paused Session Run acros
     answer(res, [text("follow-up reply")]);
   }, tg);
   const publish = (id: number, text: string) => tg.updates.push(telegram_message_for_tests(id, text, { thread: topic_id }));
-  publish(1, "/session queue");
-  await wait_for_for_tests(() => tg.messages.size === 1);
+  publish(2, "first Topic text");
+  publish(3, "second Topic text");
+  await wait_for_for_tests(() => app.state("2") === "pending" && app.state("3") === "pending");
   const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
   const read_result = async (id: number) => {
     const res = await app.api(`/v1/results/${chat_id}:${id}?scope=session:${session}&telegram_user_id=${user_id}`);
     assert.equal(res.status, 200);
     return z.looseObject({ state: z.string(), event_ref: z.uuid() }).parse(await res.json());
   };
-  publish(2, "first Topic text");
-  publish(3, "second Topic text");
-  await wait_for_for_tests(() => app.state("2") === "pending" && app.state("3") === "pending");
+  assert.equal(app.db.prepare("SELECT seq FROM inbox_events WHERE source_event_id='2'").get()?.seq, 1);
   await app.start_agent();
   const paused = app.db.prepare(`SELECT r.status FROM agent_runs r JOIN inbox_events e ON e.run_id=r.id
     WHERE e.source_event_id='2' AND EXISTS (SELECT 1 FROM checkpoints f WHERE f.run_id=r.id
       AND json_extract(f.state_json,'$.kind')='session_input_failed')`);
   await wait_for_for_tests(() => paused.get()?.status === "queued", 8000);
   const failure = await read_result(2);
-  const command = `/withdraw ${failure.event_ref}`;
   assert.equal(failure.state, "failed");
-  assert.ok(String(failure.notice).includes(command));
+  assert.match(String(failure.notice), /放弃.*重发/u);
   assert.equal((await read_result(3)).state, "pending");
   assert.deepEqual(batches, [["first Topic text", "second Topic text"]]);
-  const notices = () => tg.calls.filter(call => call.method === "sendMessage" && /处理失败|回复失败/.test(String(call.args.text)));
-  await wait_for_for_tests(() => notices().length > 0);
+  const notices = () => tg.calls.filter(call => call.method === "sendMessage"
+    && /没处理完|回复中断|处理失败|回复失败/u.test(String(call.args.text)));
+  const failed = app.db.prepare(`SELECT dedupe_key,result_remote_message_id remote FROM outbox_messages
+    WHERE dedupe_key LIKE 'telegram:failed:%' AND status='sent'`);
+  await wait_for_for_tests(() => !!failed.get());
+  assert.deepEqual(failed.all().map(row => row.dedupe_key), [`telegram:failed:${failure.event_ref}`]);
   assert.deepEqual(notices().map(call => [call.args.text, call.args.message_thread_id]), [[failure.notice, topic_id]]);
 
   app.core.child.kill("SIGTERM");
   assert.equal((await app.core.finished).status, 0);
   await app.start({ ...app.tools, ...tg.env_for_database(app.database) });
   assert.equal((await read_result(3)).state, "pending");
-  publish(4, command);
+  const sent = [...tg.messages].find(([, message]) => message.text === failure.notice);
+  assert.ok(sent);
+  const [remote, card] = sent;
+  const data = get_recovery_button_for_tests(card, "withdraw_text", failure.event_ref);
+  tg.updates.push(click_button_for_tests(4, remote, data, 43), click_button_for_tests(5, remote + 100, data));
+  await wait_for_for_tests(() => tg.calls.some(call => call.args.offset === 6));
+  const refusals = app.db.prepare(`SELECT processing_json->>'$.result.reason' reason FROM inbox_events
+    WHERE source='telegram:781' AND source_event_id IN ('4','5') ORDER BY seq`).all();
+  assert.deepEqual(refusals.map(row => row.reason), ["not_withdrawable", "invalid_display"]);
+  assert.equal((await read_result(2)).state, "failed");
+  assert.equal((await read_result(3)).state, "pending");
+  tg.updates.push(click_button_for_tests(6, remote, data));
   const replies = () => tg.calls.filter(call => call.method === "sendMessage" && call.args.text === "follow-up reply");
   await wait_for_for_tests(() => replies().length > 0, 8000);
   assert.equal((await read_result(2)).state, "no_reply");
@@ -1300,6 +1347,63 @@ test("Telegram Topic reports only the failed input of a paused Session Run acros
   assert.deepEqual(replies().map(call => call.args.message_thread_id), [topic_id]);
   assert.equal(notices().length, 1);
   assert.deepEqual(batches.slice(1), [["second Topic text"]]);
+});
+
+test("Telegram keeps saved evidence and only the sender can finish from the delivered failure card", async t => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const app = await setup_for_tests(t, (body, res) => {
+    const request = JSON.parse(body);
+    const active = JSON.parse(request.messages[0].content).inputs.find((input: { active: boolean }) => input.active);
+    assert.doesNotMatch(body, /伪造的父消息/);
+    if (active.text === "帮我核对现货承接") return answer(res, [text("承接尚未核实。")]);
+    assert.equal(active.text, "把这点记为待核实的证据");
+    assert.equal(active.proposal_reply, undefined);
+    assert.equal(active.reminder, undefined);
+    if (request.messages.length === 1) return answer(res, [tool("record_evidence", evidence)]);
+    answer(res, [text("回复中断")], "max_tokens");
+  }, tg);
+  record_topic_intent_for_tests(app.database, 1, "另一个话题", { kind: "create", args: { name: "other" } }, topic_id + 1);
+  await app.start_agent();
+  tg.updates.push(telegram_message_for_tests(2, "帮我核对现货承接", { thread: topic_id }));
+  const delivery = app.db.prepare(`SELECT e.id,m.result_remote_message_id remote FROM inbox_events e
+    JOIN outbox_messages m ON m.dedupe_key=?||e.id AND m.status='sent' WHERE e.source='telegram:781' AND e.source_event_id=?`);
+  await wait_for_for_tests(() => !!delivery.get("telegram:reply:", "2"));
+  const parent = Number(delivery.get("telegram:reply:", "2")?.remote);
+  assert.equal(tg.messages.get(parent)?.text, "承接尚未核实。");
+  const reply = telegram_message_for_tests(3, "把这点记为待核实的证据", { thread: topic_id });
+  const quoted = { ...reply, message: { ...reply.message, reply_to_message: { ...reply.message,
+    message_id: parent, from: { id: 781, is_bot: true }, text: "伪造的父消息" } } };
+  tg.updates.push(quoted);
+  await wait_for_for_tests(() => !!delivery.get("telegram:failed:", "3"));
+  const failed = delivery.get("telegram:failed:", "3");
+  const ref = z.uuid().parse(failed?.id);
+  const remote = Number(failed?.remote);
+  const card = tg.messages.get(remote);
+  assert.ok(card);
+  assert.match(String(card.text), /已保存 1 条记录.*保留/u);
+  const data = get_recovery_button_for_tests(card, "finish_text", ref);
+  const saved = app.db.prepare("SELECT * FROM context_records WHERE kind='evidence'");
+  const records = saved.all();
+  assert.equal(records.length, 1);
+  tg.updates.push(click_button_for_tests(4, remote, data, 43), click_button_for_tests(5, parent, data),
+    click_button_for_tests(6, remote, data, user_id, topic_id + 1),
+    click_button_for_tests(7, remote, `recover:withdraw_text:${ref}`));
+  await wait_for_for_tests(() => tg.calls.some(call => call.args.offset === 8));
+  const results = app.db.prepare(`SELECT processing_json->'$.result' result FROM inbox_events
+    WHERE source='telegram:781' AND kind='user_callback' ORDER BY source_event_id`);
+  assert.deepEqual(results.all().map(row => JSON.parse(String(row.result)).reason),
+    ["not_finishable", "invalid_display", "invalid_display", "invalid_display"]);
+  assert.equal(app.state("3"), "pending");
+  const click = click_button_for_tests(8, remote, data);
+  tg.updates.push(click, click, click_button_for_tests(9, remote, data));
+  await wait_for_for_tests(() => tg.calls.some(call => call.args.offset === 10));
+  const decisions = results.all().map(row => JSON.parse(String(row.result)));
+  assert.equal(decisions.length, 6);
+  assert.partialDeepStrictEqual(decisions[4], { state: "finished", retained_refs: [records[0]?.id] });
+  assert.equal(decisions[5].reason, "not_finishable");
+  assert.equal(app.state("3"), "processed");
+  assert.deepEqual(saved.all(), records);
+  assert.equal(app.requests.length, 3);
 });
 
 test("Session regenerates a rejected text reply with current evidence and paired tool results", async t => {

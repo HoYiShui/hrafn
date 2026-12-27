@@ -15,20 +15,30 @@ const chat_info = z.object({ id: z.int(), pinned_message: z.object({ message_id:
   from: z.object({ id: z.int().positive(), is_bot: z.boolean() }).optional() }).optional() });
 const order_labels = z.array(z.string().regex(/^[1-8]$/u)).max(8);
 const content_schema = z.object({ text: z.string().min(1).max(4096), session_view: z.uuid().optional(),
-  order_labels: order_labels.min(1).optional(), actionable_order_labels: order_labels.optional() });
+  order_labels: order_labels.min(1).optional(), actionable_order_labels: order_labels.optional(),
+  withdrawal_order_labels: order_labels.optional(),
+  recovery: z.object({ kind: z.enum(["withdraw_text", "finish_text"]), input_ref: z.uuid() }).optional() });
 
-function get_proposal_keyboard(view: string, members?: string[], actionable = members) {
+function get_message_keyboard(content: z.infer<typeof content_schema>) {
+  const { session_view: view, order_labels: members, actionable_order_labels: actionable = members,
+    withdrawal_order_labels: withdrawals, recovery } = content;
+  if (!view) {
+    if (!recovery || members) return;
+    return { inline_keyboard: [[{ text: recovery.kind === "withdraw_text" ? "确认放弃这条消息" : "保留记录并结束本次处理",
+      callback_data: `recover:${recovery.kind}:${recovery.input_ref}` }]] };
+  }
   const row = (label: string, suffix = "") => [
     { text: `确认${label}`, callback_data: `session:approve:${view}${suffix}` },
     { text: `拒绝${label}`, callback_data: `session:reject:${view}${suffix}` },
     { text: `暂缓${label}`, callback_data: `session:defer:${view}${suffix}` },
   ];
   if (!members) return { inline_keyboard: [row("")] };
-  const ordinals = members.filter(ordinal => actionable?.includes(ordinal));
-  if (!ordinals.length) return undefined;
-  const all = ordinals.length === members.length;
-  const individual = !all || ordinals.length > 1 ? ordinals.map(item => row(`第 ${item} 项`, `:${item}`)) : [];
-  return { inline_keyboard: all ? [row("全部"), ...individual] : individual };
+  const rows = members.flatMap(item => {
+    if (withdrawals?.includes(item)) return [[{ text: `撤回第 ${item} 项`, callback_data: `session:reject:${view}:${item}` }]];
+    return actionable?.includes(item) ? [row(`第 ${item} 项`, `:${item}`)] : [];
+  });
+  if (members.length > 1 && !withdrawals?.length && rows.length === members.length) rows.push(row("全部"));
+  return rows.length ? { inline_keyboard: rows } : undefined;
 }
 const channel_methods = { send: "sendMessage", pin: "pinChatMessage", unpin: "unpinChatMessage", edit: "editMessageText" } as const;
 
@@ -97,8 +107,8 @@ async function deliver_message(
   }
   if (!await is_current()) return { kind: "cancelled" };
   if (signal.aborted) return { kind: "deferred" };
-  const keyboard = claim.operation === "send" && content.success && content.data.session_view
-    ? get_proposal_keyboard(content.data.session_view, content.data.order_labels, content.data.actionable_order_labels) : undefined;
+  const keyboard = claim.operation === "send" && content.success && (!claim.view_id || content.data.session_view)
+    ? get_message_keyboard(content.data) : undefined;
   const params = { chat_id,
     ...(claim.operation !== "send" && { message_id }),
     ...(claim.operation === "send" && thread !== undefined && { message_thread_id: thread }),

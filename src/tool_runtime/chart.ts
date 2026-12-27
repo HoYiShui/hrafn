@@ -79,6 +79,10 @@ function is_annotation_valid_for_viewport(context: ChartContext, annotation: Cha
 
 export function apply_chart_tool(db: DatabaseSync, input: SessionInput, request: ChartTool, market_result: unknown) {
   const is_input_readable = create_chart_reply_reader(db, input.input_ref, create_session_reply_reader(db, input.session_ref));
+  if (request.tool_name === "update_drawing" || request.tool_name === "remove_drawing") {
+    const { drawing_ref } = request.args;
+    if (get_input_chart_hints(db, input).discussion?.adjustments?.some(item => item.drawing_ref === drawing_ref)) return null;
+  }
   switch (request.tool_name) {
     case "get_chart_context": {
       const query = get_chart_market_query(db, input, request.args);

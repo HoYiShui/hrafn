@@ -9,7 +9,7 @@ import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
 import { can_reference_current_record, get_session_basis, is_input_memory_current, is_model_session_context_current,
   is_session_context_result_current } from "../context/conversation.js";
 import { is_chart_tool } from "../contracts/chart.js";
-import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, session_access, session_access_request, session_receipt,
+import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, is_telegram_session_tool, requires_http_input, session_access, session_access_request, session_receipt,
   session_request, session_work, type SessionTool } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result, public_market_result } from "../contracts/market.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
@@ -339,7 +339,10 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
       || !is_model_session_context_current(db, host.scope.session_ref, host.input_ref, z.string().parse(row?.request_json),
         { model_call_ref, include_watch_cancellations });
     const http_text = origin.input.channel === "http" && typeof row?.text === "string" ? row.text : "";
-    const effect_blocked = (tool_name === "record_order_confirmation" && is_fact_attribution_input(row?.text))
+    const effect_blocked = (origin.input.channel === "telegram" && requires_http_input(tool_name))
+      || (is_telegram_session_tool(tool_name) && (origin.input.channel !== "telegram" || origin.kind !== "user"))
+      || (tool_name === "present_session_proposal" && !finish_order_input)
+      || (tool_name === "record_order_confirmation" && is_fact_attribution_input(row?.text))
       || (is_order_write_tool(tool_name) && is_discussion_input(http_text))
       || (is_discussion_only_input(http_text) && (!is_discussion_only_tool(tool_name)
         || (request.tool_name === "record_input_processing" && request.args.kind === "blocking_clarification")));
@@ -349,7 +352,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
         ? apply_order_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true, testnet: args.testnet } }, request,
           { claim, model_call_ref, snapshot, finish: finish_order_input })
         : is_market_tool(tool_name) ? parse_market_result(market_tool.parse(request), args.market_result)
-          : apply_session_tool(db, origin, request, args.market_result)
+          : apply_session_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true } }, request, args.market_result)
       : null;
     result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
       reason: stale && !effect_blocked ? "item_not_applicable" : "invalid_reference" });
@@ -366,6 +369,12 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
 
   verify_run_claim(db, claim);
   record_tool_result(result);
+  // Commit the first revision with the canonical receipt, including on recovery after a lost response.
+  if (request.tool_name === "start_market_study" && result.outcome.kind === "accepted") {
+    db.prepare(`INSERT INTO market_studies(task_ref,revision,session_id,tool_call_id,options_json,status,created_at,updated_at)
+      VALUES (?,1,?,?,?,'queued',?,?)`).run(host.input_ref, host.scope.session_ref, host.tool_call_ref,
+        JSON.stringify(request.args), now, now);
+  }
   const current = saved_context_write_ineligible ? receipt(request, { kind: "rejected", reason: "item_not_applicable" })
     : get_current_session_receipt(db, request, result, origin.kind === "market_watch");
   if (new_context_write) {

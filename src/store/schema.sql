@@ -1528,5 +1528,34 @@ WHEN NEW.request_id IS NOT OLD.request_id OR NEW.fingerprint IS NOT OLD.fingerpr
   OR json_remove(NEW.receipt_json,'$.outcome') IS NOT json_remove(OLD.receipt_json,'$.outcome')
 BEGIN SELECT RAISE(ABORT,'immutable provider test receipt'); END;
 
+CREATE TABLE market_studies (
+    task_ref TEXT NOT NULL REFERENCES inbox_events(id),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    session_id TEXT NOT NULL REFERENCES trading_sessions(id),
+    tool_call_id TEXT NOT NULL REFERENCES tool_calls(id),
+    options_json TEXT NOT NULL CHECK (json_valid(options_json)),
+    status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','cancelled')),
+    completed_pages INTEGER NOT NULL DEFAULT 0 CHECK (completed_pages >= 0),
+    total_pages INTEGER NOT NULL DEFAULT 0 CHECK (total_pages >= completed_pages),
+    summary TEXT NOT NULL DEFAULT '',
+    highlights_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(highlights_json) = 'array'),
+    artifact_json TEXT CHECK (artifact_json IS NULL OR json_valid(artifact_json)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL CHECK (updated_at >= created_at),
+    PRIMARY KEY(task_ref,revision),
+    CHECK ((status='completed')=(artifact_json IS NOT NULL))
+) STRICT;
+CREATE INDEX market_studies_history ON market_studies(session_id,created_at DESC,task_ref DESC);
+CREATE INDEX market_studies_page ON market_studies(session_id);
+CREATE INDEX market_studies_pending ON market_studies(created_at) WHERE status IN ('queued','running');
+CREATE UNIQUE INDEX market_studies_live ON market_studies(task_ref) WHERE status IN ('queued','running');
+CREATE TRIGGER market_studies_no_delete BEFORE DELETE ON market_studies
+BEGIN SELECT RAISE(ABORT,'preserve study history'); END;
+CREATE TRIGGER market_studies_guard BEFORE UPDATE ON market_studies
+WHEN OLD.status NOT IN ('queued','running') OR OLD.task_ref IS NOT NEW.task_ref OR OLD.revision IS NOT NEW.revision
+  OR OLD.session_id IS NOT NEW.session_id OR OLD.tool_call_id IS NOT NEW.tool_call_id OR OLD.options_json IS NOT NEW.options_json
+  OR OLD.created_at IS NOT NEW.created_at OR OLD.updated_at > NEW.updated_at
+BEGIN SELECT RAISE(ABORT,'immutable study identity or outcome'); END;
+
 PRAGMA user_version = 1;
 COMMIT;

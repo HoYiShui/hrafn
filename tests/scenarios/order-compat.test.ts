@@ -8,6 +8,7 @@ import { client_scope_operations } from "../../src/runtime/client-scopes.js";
 import { wait_for_for_tests } from "./core-fixture.js";
 import { chat_id, telegram_callback_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
 import { watch_topic_for_tests } from "./watch-fixture.js";
+import { get_pending_callback_for_tests } from "./topic-confirmation-fixture.js";
 
 const confirmation = z.object({ kind: z.string(), args: z.looseObject({ view_ref: z.uuid() }) });
 const order_display = z.object({ proposal_ref: z.uuid(), approve: confirmation.extend({ args: z.object({
@@ -164,7 +165,7 @@ async function hold_order_keyboard_for_tests(t: TestContext) {
 
 test("a held Telegram send only delays buttons for its own Topic and view", { timeout: 15_000 }, async t => {
   const f = await hold_order_keyboard_for_tests(t);
-  f.tg.updates.push(telegram_message_for_tests(2, "/session 另一话题", { thread: topic_id + 1 }));
+  f.tg.updates.push(telegram_message_for_tests(2, "另一话题", { thread: topic_id + 1 }));
   await wait_for_for_tests(() => f.acknowledged(2));
   f.tg.updates.push(f.callback(3, { data: `session:approve:${randomUUID()}:2` }),
     f.callback(4, { thread: topic_id + 1 }), f.callback(5, { user: 999 }));
@@ -188,7 +189,7 @@ test("a held Telegram send only delays buttons for its own Topic and view", { ti
 test("a waiting button keeps polling order while the same Session replaces the view and exits its binding", { timeout: 15_000 }, async t => {
   const f = await hold_order_keyboard_for_tests(t);
   const calls_before_callback = f.tg.calls.length;
-  f.message(3, "/binding");
+  f.tg.updates.push(telegram_message_for_tests(3, "我当前绑定了哪个账户？", { thread: topic_id }));
   f.tg.updates.push(f.callback(2));
   await wait_for_for_tests(() => f.tg.calls.slice(calls_before_callback).some(call => call.method === "getUpdates"));
   const [first, second] = z.tuple([z.uuid(), z.uuid()]).parse(f.display.approve.args.item_refs);
@@ -206,7 +207,10 @@ test("a waiting button keeps polling order while the same Session replaces the v
   f.release();
   await wait_for_for_tests(() => f.acknowledged(3));
   assert.equal(f.result(2).reason, "stale_view");
-  assert.equal(f.result(3).state, "unbound");
+  assert.equal(f.db.prepare("SELECT status FROM account_bindings WHERE id=?").get(f.binding)?.status, "closed");
+  const later = f.db.prepare("SELECT semantic_status,payload_json FROM inbox_events WHERE id=?").get(z.uuid().parse(f.update(3)?.id));
+  assert.equal(later?.semantic_status, "pending");
+  assert.equal(JSON.parse(String(later?.payload_json)).text, "我当前绑定了哪个账户？");
   assert.deepEqual(f.decisions(), ["rejected"]);
   assert.equal(Number(f.update(3)?.seq), Number(f.update(2)?.seq) + 1);
   assert.equal(f.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
@@ -250,7 +254,7 @@ test("shutdown cancels a waiting button and replay refuses an unknown send outco
 });
 
 test("legacy Topic text keeps its Inbox identity when Telegram redelivers it with a message_id", async t => {
-  const { core, f, tg, db, message } = await watch_topic_for_tests(t);
+  const { core, f, tg, db } = await watch_topic_for_tests(t);
   const query = db.prepare(`SELECT id,scope_id,seq,payload_json,semantic_status,processing_json
     FROM inbox_events WHERE source=? AND source_event_id=?`);
   const source = `telegram:${bot.id}`;
@@ -284,13 +288,12 @@ test("legacy Topic text keeps its Inbox identity when Telegram redelivers it wit
   const self_reply = telegram_message_for_tests(3, "改主意了，先停。", { thread: topic_id });
   const reply = { ...self_reply, message: { ...self_reply.message, reply_to_message: current_message } };
   tg.updates.splice(0, tg.updates.length, replay, reply);
-  message(4, "/binding");
   await f.start(tg.env_for_database(f.db));
-  await wait_for_for_tests(() => inbox(4)?.semantic_status === "processed");
+  await wait_for_for_tests(() => tg.calls.some(call => call.method === "getUpdates" && call.args.offset === 4));
   assert.deepEqual(inbox(2), stored);
   assert.equal(inbox(3), undefined, "redelivery must not turn an unrecorded message_id into valid self-reply evidence");
 
-  message(5, `/withdraw ${input_ref}`);
+  tg.updates.push(await get_pending_callback_for_tests(db, tg, 5, input_ref));
   await wait_for_for_tests(() => inbox(5)?.semantic_status === "processed");
   const result = receipt.parse(JSON.parse(z.string().parse(inbox(5)?.processing_json))).result;
   assert.equal(result.state, "withdrawn");

@@ -188,26 +188,19 @@ function has_telegram_order_route(db: DatabaseSync, session_ref: string) {
 }
 
 function render_testnet_order_approval(telegram: boolean) {
-  const buttons = telegram
-    ? "若原展示有对应项的确认按钮，可逐项点击。原展示只有一项时，「确认全部」只确认该项。" : "";
-  return `${buttons}${testnet_http_confirmation}，填写当前展示的 view_ref、decision=approve 和所选项的 item_refs。`;
+  if (telegram) return "请在最新订单卡片上点击对应项的确认按钮。";
+  return `${testnet_http_confirmation}，填写当前展示的 view_ref、decision=approve 和所选项的 item_refs。`;
 }
 
 function render_order(item: DisplayItem, ordinal: number, telegram: boolean, grant?: TestnetGrant) {
   const { intent, basis, availability } = item;
   const { generation, version_ref, quantities, item_ref, cancellation } = basis;
-  if (availability.kind !== "actionable") {
-    const target = intent.action === "place" ? intent.market : `撤单 ${intent.order_ref}`;
-    if (availability.kind !== "approved") return `${ordinal}. ${target} · ${availability.status}（项 ${item_ref}）`;
-    const reply = `回复本条展示 /choose reject ${ordinal}`;
-    const withdrawal = basis.testnet
-      ? `${telegram ? `在 Telegram ${reply}，或` : ""}${testnet_http_confirmation}（当前 view_ref，decision=reject，item_refs 选本项）`
-      : `回复 /choose reject ${ordinal}`;
-    return `${ordinal}. ${target} · 已批准，尚未发送。撤回可${withdrawal}（项 ${item_ref}）`;
-  }
-  const status = availability.status ? ` · ${availability.status}` : "";
+  const withdrawal = telegram ? `发送前可点「撤回第 ${ordinal} 项」` : `发送前可撤回。${testnet_http_confirmation}（当前 view_ref，decision=reject，item_refs 选本项）`;
+  const status = availability.kind === "approved" ? ` · 已批准，尚未发送。${withdrawal}`
+    : availability.status ? ` · ${availability.status}` : "";
   const network = basis.testnet && grant ? `Hyperliquid Testnet · 授权 ${grant.grant_ref} · 单项上限 ${grant.max_order_usdc} USDC · 截止 ${new Date(grant.expires_at_ms).toISOString()}\n` : "";
-  const details = `${network}${intent.account_ref} 第 ${generation} 代 · 绑定 ${intent.binding_ref}\n系统版本 ${version_ref} · 项 ${item_ref}`;
+  const details = telegram && !basis.testnet ? `账户 ${intent.account_ref} · 第 ${generation} 代绑定`
+    : `${network}${intent.account_ref} 第 ${generation} 代 · 绑定 ${intent.binding_ref}\n系统版本 ${version_ref} · 项 ${item_ref}`;
   if (intent.action === "cancel") {
     const order = typeof cancellation === "object" && cancellation
       ? `${render_cancellation_basis(cancellation)} · 外部订单 ${cancellation.exchange_order_id}` : cancellation;
@@ -236,13 +229,15 @@ function render_order(item: DisplayItem, ordinal: number, telegram: boolean, gra
 function render_order_view_choices({ view_ref, ordinals, simulate, testnet, telegram }: {
   view_ref: string; ordinals: readonly number[]; simulate: boolean; testnet: boolean; telegram: boolean;
 }) {
-  const view = `展示 ${view_ref}。`;
+  const view = telegram ? "" : `展示 ${view_ref}。`;
   if (!ordinals.length) return `${view}当前没有可批准项。`;
-  const choices = `${view}可操作项 ${ordinals.join(",")}。`;
-  if (testnet) return `${choices}确认后将重新核对测试网账户与市场，再尝试提交。${render_testnet_order_approval(telegram)}`;
-  const example = ordinals.slice(0, 2).join(",");
-  const effect = simulate ? "确认后会核对账户并尝试提交到本机模拟交易所。" : "确认只登记待办。";
-  return `${choices}${effect}按项选择时，回复本消息 /choose approve ${example}（按需填写项号）。`;
+  const choices = `${view}可确认第 ${ordinals.join("、")} 项。`;
+  const effect = testnet ? "确认后将重新核对测试网账户与市场，再尝试提交。"
+    : simulate ? "确认后会核对账户并尝试提交到本机模拟交易所。"
+    : telegram ? "确认只登记待办，不会发送订单。" : "确认只登记待办。不会发送订单。";
+  const instructions = telegram ? "\n按下方项号确认、拒绝或暂缓。要修改，请回复这张卡说明改动，收到新卡后再确认。"
+    : testnet ? render_testnet_order_approval(false) : "";
+  return `${choices}${effect}${instructions}`;
 }
 
 function publish_order_view(db: DatabaseSync, input: SessionInput, proposal_ref: string, revision: number,
@@ -254,9 +249,12 @@ function publish_order_view(db: DatabaseSync, input: SessionInput, proposal_ref:
   const item_refs = items.map(item => item.basis.item_ref);
   const actionable = items.flatMap((item, index) => item.availability.kind === "actionable" ? [index + 1] : []);
   const actionable_item_refs = items.filter(item => item.availability.kind === "actionable").map(item => item.basis.item_ref);
-  const telegram = items.some(item => !!item.basis.testnet) && has_telegram_order_route(db, input.session_ref);
+  const telegram = has_telegram_order_route(db, input.session_ref);
+  const withdrawal_item_refs = items.filter(item => item.availability.kind === "approved").map(item => item.basis.item_ref);
   const testnet = items.some(item => item.availability.kind === "actionable" && !!item.basis.testnet);
-  const text = [`订单提案 ${proposal_ref} · 第 ${revision} 版`, ...items.map((item, i) =>
+  const title = telegram ? `订单提案 ${proposal_ref.slice(0, 8)} · 第 ${revision} 版${revision > 1 ? "（旧卡已失效）" : ""}`
+    : `订单提案 ${proposal_ref} · 第 ${revision} 版`;
+  const text = [title, ...items.map((item, i) =>
     render_order(item, i + 1, telegram, get_testnet_grant(input.testnet, item.intent.account_ref))),
     render_order_view_choices({ view_ref, ordinals: actionable, simulate: input.simulate === true, testnet, telegram })].join("\n\n");
   if (text.length > 4096) return refuse_session_command("display_too_large", "展示超过渠道限制，请分成较小的提案。");
@@ -271,7 +269,8 @@ function publish_order_view(db: DatabaseSync, input: SessionInput, proposal_ref:
     insert.run(basis.item_ref, proposal_ref, input.session_ref, input.system_ref, basis.version_ref, intent.account_ref,
       JSON.stringify(intent), input.now);
   }
-  seal_proposal_view(db, input, proposal_ref, view_ref, revision, display, item_refs,
+  const sealed = telegram && withdrawal_item_refs.length ? { ...display, withdrawal_item_refs } : display;
+  seal_proposal_view(db, input, proposal_ref, view_ref, revision, sealed, item_refs,
     { input_ref: input.input_ref, items: items.map(item => item.basis), ...(input.simulate && { simulation: true }) }, replacement_map);
   return display;
 }
@@ -601,9 +600,11 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
   const testnet = items.some(item => !!item.basis.testnet);
   const barrier = options.refusal ?? get_text_barrier(db, input);
   const refusal = barrier ?? (!view.current ? refuse_session_command("stale_view", "原展示已替换，请从当前展示重新选择。") : undefined)
-    ?? (decision === "approve" && testnet && !db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND scope_id=? AND kind='user_callback'")
-      .get(input.input_ref, input.scope_ref) ? refuse_session_command("invalid_selection",
-      `测试网订单须由用户独立确认，文字不能批准。${render_testnet_order_approval(has_telegram_order_route(db, input.session_ref))}`) : undefined)
+    ?? (decision === "approve" && (testnet || input.channel === "telegram")
+      && !db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND scope_id=? AND kind='user_callback'").get(input.input_ref, input.scope_ref)
+      ? refuse_session_command("invalid_selection", `${testnet ? "测试网" : ""}订单须由用户独立确认，文字不能批准。${render_testnet_order_approval(has_telegram_order_route(db, input.session_ref))}`) : undefined)
+    ?? (decision === "defer" && items.every(item => item.status === "deferred")
+      ? refuse_session_command("already_decided", "所选项已暂缓，无需重复操作。") : undefined)
     ?? (decision === "approve" && view.simulation !== (input.simulate === true)
       ? refuse_session_command("binding_or_basis_changed", "执行模式已变化，请重新生成展示后确认。") : undefined)
     ?? (decision === "approve" && items.some(item => ["deferred", "superseded"].includes(item.status) && item.approval_decision_id !== null)
@@ -619,9 +620,13 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
   const approved = view.simulation ? "已批准所选项，等待账户核验和模拟提交。受理及成交以核对结果为准。"
     : testnet ? "已批准所选项，等待测试网账户与市场核验。受理及成交以核对结果为准。"
     : "已批准所选项并登记待办，尚未发送订单。";
-  const text = state === "approved" ? approved
+  const withdrawn = items.some(item => item.status === "approved");
+  const outcome = state === "approved" ? approved
     : state === "rejected" ? "已拒绝所选项。" : "已暂缓所选项。复议时间须另行确认。";
-  const result = refusal ? { ...refusal, decision_ref } : order_receipt.parse({ state, proposal_ref: view.proposal_ref,
+  const ordinals = view.items.flatMap((item, index) => wanted.has(item.item_ref) ? [index + 1] : []);
+  const heading = input.channel === "telegram" ? `订单提案 ${view.proposal_ref.slice(0, 8)} · 第 ${view.revision} 版 · 第 ${ordinals.join("、")} 项\n` : "";
+  const text = heading + outcome + (withdrawn ? "已撤回尚未发送的批准。" : "");
+  const result = refusal ? { ...refusal, text: heading + refusal.text, decision_ref } : order_receipt.parse({ state, proposal_ref: view.proposal_ref,
     view_ref, item_refs, decision_ref, text });
   record_proposal_decision(db, input, selection, view.proposal_ref, item_refs, result, options.request_id);
   if (result.state === "refused") return result;

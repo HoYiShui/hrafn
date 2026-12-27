@@ -181,7 +181,9 @@ test("Session dialogue preserves supported chart prices at every interval and re
   const rectangle = { kind: "rectangle", start_ms, end_ms, start_price: "98000", end_price: "95000" };
   const base = { venue: "hyperliquid", network: "MAINNET", instrument: "BTC", instrument_type: "perpetual",
     interval: "1h", as_of_ms: end_ms, annotations: [horizontal] };
+  const adjustment = { annotation_index: 0, drawing_ref: randomUUID(), revision: 1 };
   const valid = [
+    { ...base, adjustments: [] }, { ...base, adjustments: [adjustment] },
     { ...base, interval: "15m" }, { ...base, interval: "1h", annotations: [trend] },
     { ...base, interval: "4h", annotations: [rectangle] }, { ...base, interval: "1d" },
     { ...base, instrument: "ETH", annotations: [{ ...horizontal, price: "123.45" }] },
@@ -205,6 +207,12 @@ test("Session dialogue preserves supported chart prices at every interval and re
   ];
   for (const discussion of [
     ...invalid_drawings.map(annotation => ({ ...base, annotations: [horizontal, annotation] })),
+    ...[{ annotation_index: -1 }, { annotation_index: 1 }, { annotation_index: 0.5 }, { revision: 0 }, { revision: 1.5 },
+      { drawing_ref: "fake" }, { original: horizontal }, { original_author: "agent" }, { price_delta: "1" }]
+      .map(fields => ({ ...base, adjustments: [{ ...adjustment, ...fields }] })),
+    { ...base, adjustments: [{}] }, { ...base, verified_adjustments: [adjustment] },
+    { ...base, adjustments: [adjustment, { ...adjustment, drawing_ref: randomUUID() }] },
+    { ...base, adjustments: Array(9).fill(adjustment) },
     { ...base, interval: "5m" }, { ...base, instrument: "DOGE" }, { ...base, instrument_type: "spot" },
     { ...base, instrument: "ETH", annotations: [{ ...horizontal, price: "12.345" }] },
     { ...base, instrument: "SOL", annotations: [{ ...horizontal, price: "0.00001" }] },

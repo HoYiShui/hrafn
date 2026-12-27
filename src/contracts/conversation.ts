@@ -3,7 +3,10 @@ import { chart_catalog, chart_context_result, chart_drawing_result, is_chart_too
 import { evidence } from "./evidence.js";
 import { assistant_blocks, completion, general_access_request, general_work, parse_complete_message, response } from "./general.js";
 import { candle_interval, is_market_tool, market_catalog, public_market_result } from "./market.js";
-import { instant, market_watch_trigger, note } from "./watch.js";
+import { market_study_args, market_study_receipt, market_studies_result } from "./study.js";
+export { market_study_args, market_study_receipt, market_studies_result } from "./study.js";
+import { session_draft } from "./session.js";
+import { instant, market_watch_trigger, note, observation } from "./watch.js";
 import { model_order_intent, order_confirmation, order_intent, order_publication, order_receipt, order_replacement } from "./order-proposals.js";
 import { parse_revision, parse_timestamp_ms } from "./parsers.js";
 import { get_episode_args, is_session_read_tool, list_episodes_args, list_watches_args, search_context_args } from "./session-search.js";
@@ -103,9 +106,37 @@ const fact_attribution_receipt = z.strictObject({ fact, input_ref: attribution_r
   target: z.discriminatedUnion("kind", [episode.extend({ disposition: z.enum(["existing", "created"]) }), unresolved]),
 }) satisfies z.ZodType<FactAttributionReceipt>;
 
+const telegram_observation = watch_draft.extend({
+  trigger: z.discriminatedUnion("kind", [observation.shape.trigger.options[0], observation.shape.trigger.options[1],
+    observation.shape.trigger.options[2].extend({ price: market_watch_trigger.options[1].shape.price }),
+    ...market_watch_trigger.options, observation.shape.trigger.options[5]]), condition: note.optional(),
+}).refine(({ trigger, condition }) => trigger.kind === "review" ? !!condition
+  : (trigger.kind !== "mark_replay" && trigger.kind !== "btc_bid_below") || condition === undefined);
+export const telegram_form = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("register_watch"), draft: telegram_observation }),
+  cancel.extend({ kind: z.literal("cancel_watch") }),
+  cancel.extend({ kind: z.literal("cancel_discussion_timer") }),
+  cancel.extend({ kind: z.literal("replace_watch"), draft: telegram_observation }),
+  z.strictObject({ kind: z.literal("attribute_fact"), args: fact_attribution_args }),
+]);
+export type TelegramForm = z.infer<typeof telegram_form>;
+export function is_telegram_session_tool(name: string) {
+  return name === "present_session_proposal" || name === "get_session_options" || name === "get_account_facts" || name === "read_recap";
+}
+export function requires_http_input(name: string) {
+  return name === "read_market_studies" || name === "start_market_study" || name === "record_order_confirmation" || name === "register_watch" || name === "cancel_watch" || name === "record_fact_attribution";
+}
 const catalog = {
+  read_market_studies: [z.strictObject({ task_ref: z.uuid().optional() }), "Read recent historical studies in this Session or one by task reference."],
+  get_session_options: [z.strictObject({}), "Read Core health, receipt of the active message, health-pin status, current binding, available account aliases, recent confirmation drafts for edits, deferred proposals and eligible facts in this topic."],
+  get_account_facts: [z.strictObject({}), "Read the current binding's authorized stored account observations. Check freshness and source times."],
+  read_recap: [z.strictObject({ episode_refs: z.array(z.uuid()).min(1).max(10).refine(ids => new Set(ids).size === ids.length).optional() }),
+    "Read verified recaps for up to ten episodes in this Session. Omit episode_refs for the latest ended episode."],
+  present_session_proposal: [z.strictObject({ draft: z.union([session_draft, telegram_form]), replaces_view_ref: z.uuid().optional(), independent: z.literal(true).optional() }),
+    "Finish with a confirmation card. Supply the complete proposed change, including unchanged fields on edits. For edits pass the prior pending card's replaces_view_ref from get_session_options. No immediate execution."],
   ...market_catalog,
   ...chart_catalog,
+  start_market_study: [market_study_args, "Request asynchronous historical research on an attached rectangle."],
   build_session_context: [session_context_args, "Read current Session context, including the ongoing Episode's pinned SystemVersion and the "
     + "confirmed default for future Episodes, or read one accessible record at the given revision."],
   search_context: [search_context_args, "Find past Session opinions, evidence, and original discussions by literal phrase, including outside recent context. "
@@ -143,7 +174,7 @@ export const session_tools = Object.entries(catalog).map(([name, [schema, descri
   const { $schema, ...fields } = z.toJSONSchema(name === "record_input_processing" ? model_processing : schema, {
     target: "draft-7",
     ...((name === "create_proposal" || name === "replace_proposal_items" || name === "record_fact_attribution"
-      || name === "register_watch") && { io: "input" as const }),
+      || name === "register_watch" || name === "present_session_proposal") && { io: "input" as const }),
     override({ jsonSchema }) {
       const { items } = jsonSchema;
       if (!Array.isArray(items) || items.length > 1) return;
@@ -179,7 +210,9 @@ function command<N extends keyof typeof catalog>(name: N) {
   return envelope.extend({ tool_name: z.literal(name), args });
 }
 export const session_request = z.discriminatedUnion("tool_name", [
+  command("get_session_options"), command("get_account_facts"), command("read_recap"), command("present_session_proposal"),
   command("get_candles"), command("get_market_snapshot"),
+  command("start_market_study"), command("read_market_studies"),
   command("get_chart_context"), command("draw_chart"), command("update_drawing"), command("remove_drawing"),
   command("build_session_context"), command("search_context"), command("list_episodes"), command("get_episode"), command("list_watches"),
   command("record_evidence"), command("record_memory"), command("register_watch"),
@@ -193,7 +226,9 @@ export const watch_registration_receipt = z.strictObject({ watch_ref: z.uuid(), 
 export const record_evidence_receipt = reference.extend({ affected_sessions: z.array(z.strictObject({ session_ref: z.uuid(), input_ref: z.uuid(),
   notification: z.strictObject({ kind: z.literal("queued"), message_ref: z.uuid() }) })).max(1) });
 const result = z.union([
-  public_market_result, chart_context_result, chart_drawing_result,
+  z.strictObject({ session_data: z.record(z.string(), z.json()) }),
+  proposal_message.extend({ state: z.literal("presented"), view_ref: z.uuid() }),
+  public_market_result, chart_context_result, chart_drawing_result, market_study_receipt, market_studies_result,
   z.strictObject({ kind: z.literal("done"), input_ref: z.uuid(), message_refs: z.array(z.uuid()).max(1) }),
   z.strictObject({ kind: z.literal("blocking_clarification"), clarification_ref: z.uuid(), targets, question_message_ref: z.uuid() }),
   z.strictObject({ closures: z.array(z.strictObject({ clarification_ref: z.uuid(), resolved_by_input_ref: z.uuid() })).min(1) }),
@@ -215,6 +250,18 @@ export const session_receipt = z.strictObject({ schema_version: z.literal(1), ki
   .refine(({ tool_name, tool_call_ref, outcome, input_ref }) => {
     if (outcome.kind === "rejected") return true;
     const { value } = outcome.kind === "duplicate" ? outcome.result : outcome;
+    if ("studies" in value || tool_name === "read_market_studies") return "studies" in value && tool_name === "read_market_studies";
+    if ("task_ref" in value) return tool_name === "start_market_study" && value.task_ref === input_ref;
+    if (tool_name === "start_market_study") return false;
+    if ("session_data" in value) {
+      if (tool_name === "present_session_proposal") return value.session_data.state === "needs_clarification"
+        && typeof value.session_data.question === "string";
+      return is_telegram_session_tool(tool_name);
+    }
+    if ("state" in value && value.state === "presented" && "view_ref" in value && !("approve" in value)) {
+      return tool_name === "present_session_proposal";
+    }
+    if (is_telegram_session_tool(tool_name)) return false;
     if ("venue" in value) return tool_name === (value.kind === "candles" ? "get_candles" : "get_market_snapshot");
     if (is_market_tool(tool_name)) return false;
     if ("context_ref" in value) return tool_name === "get_chart_context"

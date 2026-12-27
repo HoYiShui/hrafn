@@ -91,14 +91,14 @@ function format_combined_recap(recaps: RecapResult[], omit_body = false) {
 
 function limit_recap_text(recap: RecapResult, limit: number): RecapResult {
   return recap.text.length <= limit ? recap : { ...recap,
-    text: `${format_recap_reference(recap)}\n回顾正文超过 Telegram 字数限制。请通过 CLI 或 HTTP 单查。` };
+    text: `${format_recap_reference(recap)}\n这份回顾太长，可以分开问入场、出场或风险。` };
 }
 
 function combine_recaps(recaps: RecapResult[], limit: number, omit_body = false): CombinedRecapResult {
   const full_text = format_combined_recap(recaps);
   const text_omitted = omit_body || full_text.length > limit;
   const text = text_omitted
-    ? `合并回顾超过 Telegram 字数限制。请逐个发送 /recap <轮次 UUID> 查看完整回顾。\n\n${format_combined_recap(recaps, true)}`
+    ? `一次放不下所有回顾。可以直接说「展开第 1 项」。\n\n${format_combined_recap(recaps, true)}`
     : full_text;
   return { state: "recap_combined", recaps, text_omitted, text };
 }

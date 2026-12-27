@@ -1,9 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
-import { is_discussion_input, is_discussion_only_input } from "../adapters/http/protocol.js";
+import { is_discussion_input, is_discussion_only_input, restore_user_message } from "../adapters/http/protocol.js";
 import type { MessagesRequest } from "../adapters/llm/messages.js";
-import { build_session_context, can_reference_current_record, get_input_memory_failure, get_session_basis, get_session_input,
+import { get_owned_study_input, list_market_study_selections } from "../context/market-study.js";
+import { get_verified_adjustments } from "../context/chart-drawings.js";
+import { build_session_context, can_reference_current_record, create_session_reply_reader, get_input_memory_failure, get_session_basis, get_session_input,
   is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { list_input_watch_cancellations } from "../context/session-results.js";
 import { list_input_watch_registrations } from "../context/session-search.js";
@@ -42,7 +44,11 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const chart_evidence = http_market_watch ? list_watch_chart_evidence(db, watch_input) : [];
   const registrations = list_input_watch_registrations(db, session_ref, active);
   const registered_watches = new Set(registrations.map(receipt => receipt.watch_ref));
+  const attachment = discussion && restore_user_message(active_input.text).discussion;
+  const verified_adjustments = attachment && attachment.adjustments?.length
+    ? get_verified_adjustments(db, active, attachment, create_session_reply_reader(db, session_ref)) : undefined;
   const context = { ...build_session_context(db, session_ref, scope_ref, active),
+    ...(verified_adjustments && { verified_adjustments }),
     ...(registrations.length && { watch_registrations: registrations.slice(0, 32) }),
     ...(get_input_memory_failure(db, active) && { memory_save_failed: true }) };
   const basis = get_session_basis(db, session_ref, active);
@@ -144,8 +150,10 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const mode: SessionPromptMode = market_observation ? http_market_watch ? "http_watch" : "telegram_watch"
     : active_input?.kind !== "user_message" ? "fixed_watch"
     : discussion_only ? "answer" : discussion ? "discussion"
-    : is_fact_attribution_input(active_input.text) ? "attribute" : active_input.channel;
-  const tools = build_session_model_tools(mode, chart_evidence.length > 0);
+    : active_input.channel === "http" && is_fact_attribution_input(active_input.text) ? "attribute" : active_input.channel;
+  const has_study_selection = mode === "discussion" && list_market_study_selections(db, watch_input, Date.now()).length > 0;
+  const tools = build_session_model_tools(mode, chart_evidence.length > 0, undefined, has_study_selection)
+    .filter(tool => tool.name !== "read_market_studies" || get_owned_study_input(db, watch_input)?.semantic_status === "pending");
   const instructions = build_session_prompt({ mode, tools, preferences,
     has_discussion_history: context.history.some(input => !!input.discussion),
     has_watch_feedback: Object.hasOwn(context, "watch_feedback") });

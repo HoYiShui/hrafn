@@ -49,11 +49,13 @@ mise exec -- pnpm --silent hrafn session "$sid" |
 
 ## 在 Topic 操作
 
-在原 Topic 发送 `/watches` 查看系统版本和最近 8 项。用 `/watch ` 加一行命令 JSON 提交观察、复议草案、证据或讨论。使用这个 Topic 自己的 Session 和版本编号。需要模型分析时，在本话题对机器人已发送的固定提醒点“回复”，直接输入问题。[普通对话与恢复](SESSION_CONVERSATION.md)
+在原 Topic 问“现在有哪些观察？”或说“明天北京时间下午三点提醒我复查 BTC 回撤”。收到卡片后核对对象、时间和条件。想改就说“把刚才的复查改到下午四点”，等新卡再点「确认」。不接受就点「拒绝」，还没决定就点「暂缓」。确认创建观察只提交注册申请，可以继续问“这条观察注册成功了吗？”。取消已生效的观察也要核对并确认取消卡。
 
-只想保存观点或 agent 离线时，把提醒末尾的 `<回复>` 换成正文，保留 `/discuss` 和提醒编号。独立观点用 `/discuss 正文`。只发编号会收到格式提示，原提醒仍待处理。
+暂缓提案不会自动安排复议。请另说复议时间并单独确认。要改已安排的复议，先请求取消并确认，再安排新时间。收到本机器人送达的固定提醒，可点“回复”直接提问。[普通对话与恢复](SESSION_CONVERSATION.md)
 
-`/discuss` 由 core 按结构化命令保存。它可以引用本 Session 的固定提醒。通过 HTTP 提交 `kind: discuss` 或通过 `/watch` 提交命令 JSON 时，可同时填写 `branches`。结构化讨论不调用模型，也不会解除已有普通文本对确认的限制。
+### 通过 HTTP 或 CLI 操作
+
+下表参数用于结构化接口。agent 离线时仍可通过 core 提交 `kind: discuss` 保存观点，可引用本 Session 的固定提醒，也可填写 `branches`。结构化讨论不调用模型，也不会解除已有普通文本对确认的限制。
 
 | 操作 | 命令与条件 |
 | --- | --- |
@@ -75,9 +77,18 @@ Telegram 遇到限流后，core 在再次发送前核对原 Topic、发送权限
 | `mark_replay` | `signal` 固定为 `btc_hour_reclaim_previous_utc_day_low`，省略 `condition`。仅对 `replay_mark` 提交的合成 Backpack BTC Mark 小时线核对下破并收回前一 UTC 日低点。没有实时订阅。 |
 | `unsupported` | 在 `trigger.source` 写明缺少的来源。core 显示能力限制，不生成条件成立的提醒。 |
 
+## 穿越后核对收盘
+
+在同一 Session、同一系统版本下分别登记同品种的 `price_cross` 和 `candle_close`。例如 BTC 买一从 99 上穿 100 到 101，随后 15m 永续成交 K 线收在 99.5，Agent 可以说明这是一次假突破候选。买一报价不能证明在该价成交。即使每分钟都有样本，也无法据此确定盘中触碰、回穿时间或持续守住了多久。
+
+收盘评估的 `context.watch_feedback[]` 以 `watch_ref`、`system_version_ref` 和 `check_ref` 对应本次收盘检查。`latest_crossings_per_watch[]` 对同批仍有授权的每条穿价观察，取本根 K 线内最近一次实际触发的检查凭证。按触发买一的来源时间归属，含开盘、不含收盘。15m 与 1h 各按自己的区间核对。冷却期间的穿越不替换已触发记录，先前静默也不影响凭证。撤销后重评会移除相应观察。缺少有效收盘或符合条件的触发时省略该字段。
+
+- `watch_ref` 和 `record_ref` 指向穿价观察及触发凭证。`previous_best_bid`、`triggered_best_bid` 给出相邻分钟的价格与来源时间。`missing_bid_slots_after_trigger` 统计触发后到收盘前跳过或缺少有效买一的分钟数，缺口内过程未知。
+- `trade_close` 与 `threshold` 按十进制比较。`close_side` 为 `above`、`below` 或 `at`。`result` 为 `false_breakout_candidate`（收回原侧）、`crossed_side_at_close`（收盘落在穿越方向一侧）或 `at_threshold`（恰好压线）。仅用于讨论，不增加交易权限。
+
 ## 让 Watch 带图发起讨论
 
-在一个已经确认系统版本、路由为 HTTP 的 Session 里发送「观察 SOL 永续 15 分钟收盘。每根收盘都告诉我相对上一根的涨跌，在图上标出这根收盘价，说明理由并问我下一步想看什么。仅讨论，不交易。」开启 `HRAFN_MARKET=hyperliquid`，保持 Core 与 Agent 运行。在跟进面板确认观察已经启用。收盘后 Core 会留出 10 秒等待行情发布，随后采样，Agent 处理和桌面同步还需要时间。
+在一个已经确认系统版本、路由为 HTTP 的 Session 里发送「观察 SOL 永续 15 分钟收盘。每根收盘都告诉我相对上一根的涨跌，在图上标出这根收盘价，说明理由并问我下一步想看什么。仅讨论，不交易。」开启 `HRAFN_MARKET=hyperliquid`，保持 Core 与 Agent 运行。在跟进面板确认观察已经启用。收盘后 Core 会留出 10 秒等待行情发布，随后采样。若请求失败或没有新鲜收盘数据，且本分钟及同批买一报价仍有足够时间，Core 等 3 秒后按相同收盘截止时间补读一次。多个会话共享同一标的、周期和截止时间的查询。补读不会重采买一价，成功时只提交一次评估。仍缺数据时标记为未知，不能用后续蜡烛猜测本次收盘。Agent 处理和桌面同步还需要时间。
 
 Agent 可用 `draw_chart` 为本次触发的有效样本新增水平线。一次调用的 `context_ref` 必须是同一输入的一条 `check.record_ref`。每条线锚定样本内对应蜡烛的开盘时间和开、高、低、收之一，穿价线锚定买一价和它所属的 15 分钟区间。同次触发包含多项观察时，可以分别标注，再合并成一条讨论。后台观察不能修改既有标注、追加行情查询或发起交易。Telegram 沿用文字提醒。
 

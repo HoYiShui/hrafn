@@ -40,7 +40,7 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 
 两个 Session 分别用原 ID 和原文重投。回执及结果保持一致，同 ID 改正文退出 10。`finish_text` 用原 ID 重投时返回原结果，并保留原证据。专项和默认入口都核对实际状态、3 次模型调用和 1 条普通文本回复。输出来自本次运行的观察值。旧 `result-session` 回放仍查结构化回复。
 
-Telegram 直接引用仅限本机器人在原聊天、原 Topic、原 Session 已送达的固定提醒。失败指引允许原发送者在原 Topic 用 `/finish` 保留已存记录。前序未处理文本和 `needs_clarification` 阻止确认，关闭澄清后要重新核对展示并发起新确认。真实对话需要 core、agent、同库工具通道和可用模型。上述 CLI 自测使用 HTTP 和合成模型。实际 Topic 对话、澄清和确认流程见[Session 自由对话地图](features/session-conversation.md)。
+在授权的新普通 Topic 独立发第一条文本即可创建 Session 并开始对话。General 用于全局对话。回复本机器人在原 Topic 已送达的固定提醒或订单展示可关联原记录。修改用自然语言，确认、拒绝或暂缓用卡片按钮。失败时由原发送者核对原 Topic 的提示，按实际情况点「保留记录并结束本次处理」或「确认放弃这条消息」。前序未处理文本和 `needs_clarification` 阻止确认，关闭澄清后要重新核对展示并发起新确认。真实对话需要 core、agent、同库工具通道和可用模型。上述 CLI 自测使用 HTTP 和合成模型。实际 Topic 对话、澄清和确认流程见[Session 自由对话地图](features/session-conversation.md)。
 
 ### 订单展示与选择自测
 

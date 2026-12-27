@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { testnet_grants } from "../contracts/hl-testnet.js";
-import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text, topic_reply } from "../adapters/telegram/protocol.js";
+import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text, telegram_user_id, topic_reply } from "../adapters/telegram/protocol.js";
+import { create_session } from "../contracts/session.js";
+import { can_accept_telegram } from "../store/telegram-config.js";
+import { start_session } from "./start-session.js";
 import { enqueue_message, has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "../context/active-recap.js";
 import { has_original_chart_reply, list_input_chart_drawings } from "../context/chart-drawings.js";
@@ -86,11 +89,44 @@ export function project_client_result(db: DatabaseSync, row: Record<string, SQLO
   return row.semantic_status === "pending" ? { state: "pending" as const } : null;
 }
 
+function list_topic_routes(db: DatabaseSync, target: z.infer<typeof telegram_target>) {
+  if (target.topic.kind !== "topic") return [];
+  return db.prepare(`SELECT c.id,c.kind,c.session_id session_ref FROM trading_sessions s LEFT JOIN conversation_scopes c
+    ON c.kind='session' AND c.session_id=s.id WHERE s.status='active' AND s.route_json->>'$.channel'='telegram'
+    AND s.route_json->>'$.chat_id'=? AND s.route_json->>'$.topic.kind'='topic'
+    AND s.route_json->>'$.topic.topic_id'=? LIMIT 2`).all(target.chat_id, target.topic.topic_id);
+}
+
 export const client_scope_operations = {
   ensure_general_scope: define_operation("write", z.int().nonnegative(), (db, now) => {
     db.prepare(`INSERT INTO conversation_scopes (id, kind, created_at) VALUES (?, 'general', ?)
       ON CONFLICT(kind) WHERE kind='general' DO NOTHING`).run(randomUUID(), now);
     return null;
+  }),
+  // Resolve the route and enqueue seq=1 in one transaction. A replay can arrive after unroute or reassignment.
+  record_telegram_topic_text: define_operation("write", topic_text.omit({ authorization: true }).extend({
+    source: z.string().regex(/^telegram:[1-9]\d*$/), user_id: telegram_user_id, topic_name: z.string().optional(),
+  }), (db, { source, user_id, topic_name, ...args }): true | null => {
+    const { target, source_event_id, received_at, reply } = args;
+    if (target.topic.kind !== "topic" || !can_accept_telegram(db, source, target.chat_id, user_id)) return null;
+    if (db.prepare("SELECT 1 FROM inbox_events WHERE source=? AND source_event_id=?").get(source, source_event_id)) return null;
+    const routes = list_topic_routes(db, target);
+    if (routes.length > 1 || routes[0]?.id === null || (!routes.length && reply?.kind === "bot_message")) return null;
+    // Telegram verified the parent author and topic at ingress. An unrecorded self-reply
+    // (e.g. before upgrade) supplies only the new text, never its parent or any authority.
+    if (!routes.length && reply?.kind === "self_message") {
+      if (!args.message_id || Number(args.message_id) <= Number(reply.message_id)) return null;
+      if (db.prepare(`SELECT 1 FROM inbox_events WHERE source=? AND payload_json->>'$.target.chat_id'=?
+          AND payload_json->>'$.message_id'=? UNION ALL SELECT 1 FROM outbox_messages WHERE
+          target_snapshot_json->>'$.chat_id'=? AND result_remote_message_id=? LIMIT 1`)
+        .get(source, target.chat_id, reply.message_id, target.chat_id, reply.message_id)) return null;
+    }
+    const scope_ref = routes.length ? z.string().parse(routes[0]?.id)
+      : start_session(db, create_session.shape.name.safeParse(topic_name).data ?? "Telegram 话题", target, received_at).scope_ref;
+    const result = client_scope_operations.record_topic_text.run(db, { ...args, reply: routes.length ? reply : undefined,
+      authorization: { scope_ref, source, principal: { kind: "user", id: user_id } } });
+    if (!routes.length && result?.kind !== "accepted") throw new Error("First Topic input was not recorded");
+    return result?.kind === "accepted" ? true : null;
   }),
   record_topic_text: define_operation("write", topic_text, (db, args) => {
     const { authorization, target, text, message_id, reply, source_event_id, received_at } = args;
@@ -100,9 +136,23 @@ export const client_scope_operations = {
       JOIN trading_sessions s ON s.id=c.session_id AND s.status='active' AND s.route_json=?
       JOIN trading_systems t ON t.id=s.system_id AND t.status<>'archived' WHERE c.id=? AND c.kind='session'`)
       .get(target_json, scope_ref)) return null;
-    const reply_to = reply?.kind === "bot_message" ? reply.message_id : undefined;
-    if (reply_to && !has_sent_topic_reminder(db, { scope_id: scope_ref, source, target_json, remote_id: reply_to })
-      && !get_delivered_topic_proposal(db, { scope_ref, source, target_json, remote_id: reply_to })) return null;
+    let reply_to: string | undefined;
+    if (reply?.kind === "bot_message") {
+      if (reply.bot_source !== source) return null;
+      const remote_id = reply.message_id;
+      if (has_sent_topic_reminder(db, { scope_id: scope_ref, source, target_json, remote_id })
+        || get_delivered_topic_proposal(db, { scope_ref, source, target_json, remote_id })) {
+        reply_to = remote_id;
+      } else {
+        // Plain answers establish no proposal or reminder context. Keep only the new user text.
+        const sent = db.prepare(`SELECT 1 FROM outbox_messages m JOIN inbox_events e ON e.scope_id=m.scope_id
+          AND m.dedupe_key='telegram:reply:'||e.id AND e.processing_json->>'$.message_ref'=m.id
+          WHERE m.scope_id=? AND e.source=? AND m.target_snapshot_json=? AND m.result_remote_message_id=?
+            AND m.operation='send' AND m.status='sent' AND m.delivery_result_json->>'$.kind'='sent'
+            AND m.view_id IS NULL AND e.processing_json->>'$.kind'='session'`).get(scope_ref, source, target_json, remote_id);
+        if (!sent) return null;
+      }
+    }
     if (reply?.kind === "self_message" && (!message_id || message_id === reply.message_id || !db.prepare(`SELECT 1
       FROM inbox_events WHERE scope_id=? AND source=? AND principal_json=? AND kind='user_message'
       AND json_extract(payload_json,'$.target')=? AND json_extract(payload_json,'$.message_id')=?`)
@@ -138,14 +188,8 @@ export const client_scope_operations = {
     return row ? project_client_result(db, row, args) : null;
   }),
   get_telegram_topic_scope: define_operation("read", telegram_target, (db, target) => {
-    if (target.topic.kind !== "topic") return null;
-    const rows = db.prepare(`SELECT c.id, c.kind, c.session_id session_ref FROM conversation_scopes c
-      JOIN trading_sessions s ON s.id=c.session_id WHERE c.kind='session' AND s.status='active'
-      AND json_extract(s.route_json, '$.channel')='telegram'
-      AND json_extract(s.route_json, '$.chat_id')=?
-      AND json_extract(s.route_json, '$.topic.kind')='topic'
-      AND json_extract(s.route_json, '$.topic.topic_id')=? LIMIT 2`).all(target.chat_id, target.topic.topic_id);
-    return rows.length === 1 ? scope_row.extend({ session_ref: z.string() }).parse(rows[0]) : null;
+    const rows = list_topic_routes(db, target);
+    return rows.length === 1 && rows[0]?.id !== null ? scope_row.extend({ session_ref: z.string() }).parse(rows[0]) : null;
   }),
   get_client_scope: define_operation("read", scope_selector, (db, selector) => {
     const row = selector === "general"

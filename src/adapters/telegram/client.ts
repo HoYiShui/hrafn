@@ -13,7 +13,7 @@ const get_updates_timeout_s = 20;
 const telegram_response_max_bytes = 2 * 1024 * 1024;
 const telegram_integer_fields = new Set(["id", "update_id", "message_id", "message_thread_id", "date"]);
 
-type TelegramMethod = "sendMessage" | "getChat" | "pinChatMessage" | "unpinChatMessage" | "editMessageText" | "getMe";
+type TelegramMethod = "answerCallbackQuery" | "sendChatAction" | "sendMessage" | "getChat" | "pinChatMessage" | "unpinChatMessage" | "editMessageText" | "getMe";
 export type TelegramResult = { kind: "ok"; value: unknown }
   | { kind: "rejected"; retry_after_ms: number | null } | { kind: "unknown" } | { kind: "credential_unavailable" };
 

@@ -62,6 +62,7 @@ export type SessionResult =
   | z.infer<typeof order_publication>
   | z.infer<typeof order_receipt>
   | { state: "created"; text: string }
+  | { state: "form_rejected" | "form_deferred" | "attributed"; text: string }
   | { state: "presented"; text: string; approve: SessionConfirmation }
   | { state: "finished"; finished_input_ref: string; retained_refs: string[]; text: string }
   | { state: "withdrawn"; withdrawn_input_ref: string; text: string }

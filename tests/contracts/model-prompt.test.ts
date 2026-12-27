@@ -80,10 +80,16 @@ for (const channel of ["http", "telegram"] as const) {
     const { request } = open_request_for_tests(db, channel, { text: "Should we monitor the weekly low and reduce the open short?" });
     const { tools, system } = request;
     const names = tools.map(tool => tool.name);
-    for (const name of ["record_order_confirmation", "create_proposal", "replace_proposal_items", "register_watch", "cancel_watch",
-      "get_chart_context", "list_watches", "search_context", "record_memory"]) assert.ok(names.includes(name), name);
-    assert.equal(names.includes("draw_chart"), channel === "http");
-    assert.ok(!names.includes("record_fact_attribution") && !names.includes("get_account_facts"));
+    for (const name of ["create_proposal", "replace_proposal_items", "get_chart_context", "list_watches", "search_context", "record_memory"]) {
+      assert.ok(names.includes(name), name);
+    }
+    for (const name of ["record_order_confirmation", "register_watch", "cancel_watch", "draw_chart"]) {
+      assert.equal(names.includes(name), channel === "http", name);
+    }
+    for (const name of ["get_session_options", "get_account_facts", "read_recap", "present_session_proposal"]) {
+      assert.equal(names.includes(name), channel === "telegram", name);
+    }
+    assert.ok(!names.includes("record_fact_attribution"));
     assert.match(system, /strong reclaim[\s\S]*hard threshold/);
     assert.match(system, /Check material claims[\s\S]*even when the user is confident/);
     assert.match(system, /buy to reduce[\s\S]*submitted[\s\S]*partially filled/);
@@ -97,7 +103,12 @@ for (const channel of ["http", "telegram"] as const) {
     else assert.match(system, /first call record_evidence[\s\S]*record source/);
     if (search_fields.includes('"known_at_ms":')) assert.match(system, /Set known_at_ms/);
     else assert.doesNotMatch(system, /known_at_ms/);
-    assert.doesNotMatch(system, /get_account_facts/);
+    if (channel === "http") assert.doesNotMatch(system, /get_account_facts/);
+    else {
+      assert.match(system, /Only an authenticated tap/);
+      assert.match(system, /one-time market question[\s\S]*even without a confirmed system/);
+      assert.doesNotMatch(system, /record_order_confirmation|\/attribute/);
+    }
     assert_completion_for_tests(request, true);
     const order = require_tool_for_tests(request, "create_proposal");
     const serialized = JSON.stringify(order.input_schema);
@@ -106,7 +117,7 @@ for (const channel of ["http", "telegram"] as const) {
     assert.match(serialized, /positive decimal fraction up to 1/i);
     assert.match(serialized, /Display precision does not specify the venue step/u);
     assert.ok(system.includes("ratio '0.5' on each item"));
-    assert.match(JSON.stringify(require_tool_for_tests(request, "register_watch").input_schema), /crossing alerts/);
+    assert.match(JSON.stringify(require_tool_for_tests(request, channel === "http" ? "register_watch" : "present_session_proposal").input_schema), /crossing alerts/);
   });
 }
 
@@ -189,9 +200,8 @@ test("the final catalog controls guidance for account facts and newly registered
   const memory = require_tool_for_tests({ system, tools }, "record_memory");
   const close_fields = memory.input_schema.anyOf?.find(variant => get_schema_variant(get_schema_object(variant.properties?.target), "kind", "close"))?.properties;
   assert.ok(close_fields?.quote && !close_fields.content && !close_fields.watch_feedback);
-  for (const name of ["register_watch", "cancel_watch"]) {
-    assert.match(require_tool_for_tests({ system, tools }, name).description, /one record_memory call with watch_feedback[\s\S]*Do not register, replace or cancel/);
-  }
+  assert.match(require_tool_for_tests({ system, tools }, "present_session_proposal").description,
+    /one record_memory call with watch_feedback[\s\S]*Do not register, replace or cancel/);
   for (const mode of ["telegram_watch", "http_watch", "fixed_watch"] as const) {
     const event_tools = build_session_model_tools(mode, false, catalog);
     assert.ok(!event_tools.some(tool => tool.name === "get_account_facts" || tool.name === "draw_chart"));

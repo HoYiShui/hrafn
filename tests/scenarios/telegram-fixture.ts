@@ -59,6 +59,14 @@ export async function create_telegram_fixture_for_tests(t: TestContext, bot_id =
       const message = Number(args.message_id);
       let result: unknown;
       switch (method) {
+        case "sendChatAction":
+          assert.equal(args.action, "typing");
+          result = true;
+          break;
+        case "answerCallbackQuery":
+          assert.ok(typeof args.callback_query_id === "string" && args.callback_query_id.length);
+          result = true;
+          break;
         case "getUpdates":
           result = updates.filter((update) => update.update_id >= Number(args.offset ?? 0));
           break;

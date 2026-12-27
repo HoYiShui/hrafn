@@ -4,15 +4,15 @@
 
 读订单提案的项号、账户和绑定代次、系统版本、市场、方向、数量、执行方式和保护。比例减仓的展示还包括封存的持仓计算依据。买入减空仓时，展示写作“买入减仓”。无法核实的风险影响显示为未知。
 
-用展示下方对应项号的按钮批准单项。普通订单多选时，回复**原展示**并发送 `/choose approve 1,3`。拒绝第一项用 `/choose reject 1`。暂缓第二项用 `/choose defer 2`。拒绝结束该项的建议。暂缓只记录选择，复议时间要单独确认，复议触发时回到讨论。
+在原展示下点「确认第 1 项」「拒绝第 1 项」或「暂缓第 1 项」。选择部分项目时逐项操作，只有打算对所有项作同一决定时才用「确认全部」「拒绝全部」或「暂缓全部」。以实际显示的按钮为准。拒绝结束该项建议，暂缓只记录选择。复议时间要单独确认，复议触发时回到讨论。
 
-普通订单也可以回复原展示说“第一项按展示的市价减仓，我确认”。不同项可以分别批准、拒绝、暂缓。一句话作出多个决定时，写清每一项。任何一组无效，整批都不生效。说“第二项得改改”时，等澄清解决并读取新展示，再明确选择。
+要改参数，点 Telegram 的“回复”直接回复**原展示**，例如“第 2 项数量改为 0.02 BTC，其他项不变”。有疑问先回答澄清，等新展示后逐项核对并点按钮。文字“我确认”不能批准订单。要明确拒绝某项，请点该项的拒绝按钮。
 
-若第一项和第二项已失效，第三项仍是“第 3 项”。只剩历史记录的展示没有按钮。已批准但还没开始发送的项可以明确拒绝或暂缓，原待办随之取消。已取消批准的项需要替换后才能再批准。复议绑定原暂缓项，替换其他项不影响它。原项被替换、批准或拒绝后，原复议失效。升级前没有项级信息的复议仍按提案检查。
+若第一项和第二项已失效，第三项仍是“第 3 项”。只剩历史记录的展示没有按钮。已批准但还没开始发送时，如有「撤回第 1 项」可点它，也可点原展示对应项的拒绝按钮。撤回成功会取消原待办，不能撤销已发送的订单。已取消批准的项需要替换后才能再批准。复议绑定原暂缓项，替换其他项不影响它。原项被替换、批准或拒绝后，原复议失效。升级前没有项级信息的复议仍按提案检查。
 
 收到 `pending_text` 后，处理前序文本或阻塞澄清。失败输入按原渠道回执处理。随后重新核对当前展示，发新请求或再点一次。系统、账户绑定和复议时间各自有确认入口。[处理失败输入和澄清](SESSION_CONVERSATION.md#处理被拒绝的确认)
 
-Testnet 订单由用户独立批准。若当前展示已投递到原 Telegram Topic 并带有按钮，按所选项点击确认。用户也可通过下方的 HTTP 请求选择当前展示的 `view_ref` 和所选项的 `item_refs`。文字回复和模型均无 Testnet 批准权限。撤回尚未发送的批准时，在 Telegram 回复当前展示发送 `/choose reject <项号>`，或通过 HTTP 对该项提交 `decision=reject`。
+Testnet 订单由用户独立批准。若当前展示已投递到原 Telegram Topic 并带有按钮，按所选项点击确认。用户也可通过下方的 HTTP 请求选择当前展示的 `view_ref` 和所选项的 `item_refs`。文字回复和模型均无 Testnet 批准权限。通过 HTTP 撤回尚未发送的批准时，对该项提交 `decision=reject`。
 
 ## 在本机读取和选择
 
@@ -38,7 +38,7 @@ first=$(order10 session "$sid" --view "$view" | jq -ce '
 
 创建展示用 `kind: order` 和 `items`，每项遵循 `OrderIntent`。部分修改用 `kind: replace_proposal_items`，并传 `proposal_ref`、`expected_view_ref`、`retained_item_refs` 和 `replacements`。保留、替换和移除必须互斥，合计覆盖全部旧项。保留项沿用原 `ItemRef`，替换项有新 ID。旧展示仍可读取。即使保留项还在，旧版本也返回 `stale_view`。全部拒绝请从当前展示明确选择 `reject`。
 
-Session 工具 `get_proposal_view`、`create_proposal`、`replace_proposal_items` 和 `record_order_confirmation` 使用同一套 core 业务逻辑。自然语言确认绑定原用户输入和宿主持久快照。回复消息携带可信的原展示。core 提交前复核更新的用户消息、原输入、当前展示、绑定代次和计算依据。阶段 10 的批准止于登记待办，没有模型发单工具。[入口协议](../src/contracts/order-proposals.ts) · [审批事务](../src/trading/order-proposals.ts) · [Session 工具适配](../src/tool_runtime/order-proposals.ts)
+Session 工具 `get_proposal_view`、`create_proposal`、`replace_proposal_items` 和 `record_order_confirmation` 使用同一套 core 业务逻辑。`record_order_confirmation` 模型工具只接受 HTTP 输入。该渠道支持的自然语言确认绑定原用户输入和宿主持久快照。Telegram 回复可关联原展示以修改参数，决定由原卡按钮提交。core 提交前复核更新的用户消息、原输入、当前展示、绑定代次和计算依据。阶段 10 的批准止于登记待办，没有模型发单工具。[入口协议](../src/contracts/order-proposals.ts) · [审批事务](../src/trading/order-proposals.ts) · [Session 工具适配](../src/tool_runtime/order-proposals.ts)
 
 ## 重放与验收证据
 

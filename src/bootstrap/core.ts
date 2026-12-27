@@ -17,6 +17,8 @@ import { create_model_provider_route } from "../adapters/http/model-provider.js"
 import { is_provider_management_path } from "../contracts/model-provider.js";
 import { is_model_management_path } from "../contracts/model-config.js";
 import { route_preference_request } from "../adapters/http/preferences.js";
+import { StudyRunner } from "../research/runner.js";
+import { route_studies } from "../adapters/http/studies.js";
 import { route_tool_request } from "../adapters/http/tools.js";
 import { loopback } from "../adapters/http/protocol.js";
 import { reject_http, start_http } from "../adapters/http/server.js";
@@ -84,6 +86,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       const route_exchanges = create_exchange_route(db, legacy.success ? legacy.data : null, network => get_hyperliquid_target(sources, network));
       const route_model_config = create_model_config_route(db, config.HRAFN_CONFIG_DIR);
       const route_model_provider = create_model_provider_route(db, config.HRAFN_CONFIG_DIR, route_model_config);
+      const studies = new StudyRunner(db, market.enabled);
       const generations = new SessionGenerations();
       const previews = config.HRAFN_SESSION_MESSAGES_STREAM ? new SessionPreviews() : undefined;
       const route_market_candles = create_market_candles_route(market, shutdown.signal);
@@ -95,9 +98,11 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
         if (is_telegram_management_path(request.pathname)) return route_telegram_config(db, telegram, request);
         if (is_preference_management_path(request.pathname)) return route_preference_request(sessions, request);
         if (!api_auth) reject_http(401, "UNAUTHORIZED");
+        if (request.pathname.startsWith("/v1/sessions/") && request.pathname.includes("/studies")) return route_studies(db, request, studies);
         if (request.pathname === market_live_path) return route_market_live(live_market, request);
         if (request.pathname === market_candles_path) return route_market_candles(request);
-        return route_api_request(db, request, telegram.poll_status, sessions, api_auth, telegram.access, previews, generations);
+        return route_api_request(db, request, telegram.poll_status, sessions, api_auth, telegram.access, previews, generations,
+          config.HRAFN_PERSONAL_TELEGRAM);
       }, shutdown.signal) : undefined;
       const tasks: Promise<void>[] = [];
       using model_db = config.TOOL_RUNTIME_PORT ? new DatabaseSync(path, { timeout: 100 }) : undefined;
@@ -109,8 +114,9 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
           stop_tools = await start_http({ kind: "enabled", host: loopback,
             port: config.TOOL_RUNTIME_PORT, auth_token: config.TOOL_RUNTIME_TOKEN },
             request => request.pathname === "/v1/model/invoke"
-              ? route_model_invocation(model_db, config.HRAFN_CONFIG_DIR, request, instance, !!api_auth, generations, telegram.access, previews)
-              : route_tool_request(db, sessions, request, instance, !!api_auth, market, telegram.access), shutdown.signal);
+              ? route_model_invocation(model_db, config.HRAFN_CONFIG_DIR, request, instance, !!api_auth, generations, telegram.access, previews,
+                config.HRAFN_PERSONAL_TELEGRAM)
+              : route_tool_request(db, sessions, request, instance, !!api_auth, market, telegram.access, config.HRAFN_PERSONAL_TELEGRAM, studies.wake), shutdown.signal);
         }
         if (!shutdown.signal.aborted) {
           tasks.push(sessions.run_unbindings(shutdown.signal), sessions.run_watches(shutdown.signal),
@@ -118,6 +124,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
             sessions.run_recaps(shutdown.signal, build_recap));
           if (simulation) tasks.push(sessions.run_submissions(shutdown.signal));
           if (testnet) tasks.push(sessions.run_testnet(shutdown.signal));
+          if (api_auth) tasks.push(studies.run(shutdown.signal));
           tasks.push(telegram.run_telegram_runtime());
           const stopped = Promise.race([once(shutdown.signal, "abort"), ...tasks]);
           await Promise.race([telegram.ready, stopped]);
