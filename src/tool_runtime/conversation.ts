@@ -14,12 +14,12 @@ import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
 import { can_reference_current_record, get_session_basis, is_input_memory_current, is_model_session_context_current,
   is_session_context_result_current } from "../context/conversation.js";
 import { is_chart_tool } from "../contracts/chart.js";
-import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, is_telegram_session_tool, requires_http_input, session_access, session_access_request, session_receipt,
+import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, is_telegram_session_tool, parse_session_reply, requires_http_input, session_access, session_access_request, session_receipt,
   session_request, session_work, type SessionTool } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result, public_market_result } from "../contracts/market.js";
 import { search_research_tools } from "../contracts/tool-search.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
-import { can_access_analysis_input } from "../research/tasks.js";
+import { can_access_analysis_input, get_study_analysis_input } from "../research/tasks.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
 import { get_session_active, is_session_batch_revoked, list_session_candidates } from "../runtime/session-queue.js";
 import { define_operation } from "../store/db-operation.js";
@@ -354,19 +354,25 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
   let result = saved;
   let retained_tail: string | undefined;
   if (!result) {
-    const row = db.prepare(`SELECT m.request_json,json_extract(m.request_json,'$.messages[0].content') snapshot,e.semantic_status,
+    const row = db.prepare(`SELECT m.request_json,m.response_json,json_extract(m.request_json,'$.messages[0].content') snapshot,e.semantic_status,
       json_extract(e.payload_json,'$.text') text FROM model_calls m JOIN inbox_events e ON e.id=? WHERE m.id=?`)
       .get(host.input_ref, host.model_call_ref);
     const snapshot = JSON.parse(z.string().parse(row?.snapshot));
     const include_watch_cancellations = tool_name === "cancel_watch";
-    const current = get_session_basis(db, host.scope.session_ref, host.input_ref, { model_call_ref, include_watch_cancellations });
-    const stale = !isDeepStrictEqual(current, snapshot.basis)
+    const study_analysis = get_study_analysis_input(db, host.input_ref, host.scope.session_ref);
+    const basis_current = study_analysis && Object.hasOwn(snapshot, "study_analysis")
+      ? isDeepStrictEqual(study_analysis, snapshot.study_analysis)
+      : isDeepStrictEqual(get_session_basis(db, host.scope.session_ref, host.input_ref, { model_call_ref, include_watch_cancellations }), snapshot.basis);
+    const stale = !basis_current
       || ((tool_name === "record_memory" || tool_name === "record_evidence" || tool_name === "read_web_fetch")
         && !visible_input_refs.every(ref => get_origin(db, args, host, ref, host.run_ref, now)))
       || !is_model_session_context_current(db, host.scope.session_ref, host.input_ref, z.string().parse(row?.request_json),
         { model_call_ref, include_watch_cancellations, personal: args.personal });
     const http_text = origin.input.channel === "http" && typeof row?.text === "string" ? row.text : "";
-    const effect_blocked = (origin.input.channel === "telegram" && requires_http_input(tool_name))
+    // An internal study can finish through Core's synthetic text disposition only.
+    const effect_blocked = (study_analysis && (tool_name !== "record_input_processing"
+      || parse_session_reply(z.string().parse(row?.response_json)).content.some(block => block.type === "tool_use")))
+      || (origin.input.channel === "telegram" && requires_http_input(tool_name))
       || (is_telegram_session_tool(tool_name) && (origin.input.channel !== "telegram" || origin.kind !== "user"))
       || (tool_name === "present_session_proposal" && !finish_order_input)
       || (tool_name === "record_order_confirmation" && is_fact_attribution_input(row?.text))

@@ -20,6 +20,7 @@ export const market_studies_result = z.strictObject({ studies: z.array(z.strictO
   status: z.enum(["queued", "running", "completed", "failed", "cancelled"]), summary: z.string(),
   completed_pages: z.int().nonnegative(), total_pages: z.int().nonnegative(), created_at_ms: z.int(), updated_at_ms: z.int(),
   interval: candle_interval, start_ms: z.int(), end_ms: z.int(),
+  original_request: z.string().optional(),
 })).max(study_limit) });
 
 const personal_study = market_studies_result.shape.studies.element.extend({

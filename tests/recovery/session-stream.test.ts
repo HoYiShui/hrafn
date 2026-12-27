@@ -907,9 +907,14 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   assert.equal((await post({ ...start, personal, run_ref: randomUUID() })).status, 409);
   assert.partialDeepStrictEqual(await (await delegated()).json(), { analysis: { run_ref: start.run_ref, question: start.question } });
   const held = await next(3);
-  assert.ok(requests[3]!.request.includes(task_ref));
-  assert.ok(requests[3]!.request.includes(start.question));
-  assert.deepEqual(JSON.parse(requests[3]!.request).tools, []);
+  const first_model = JSON.parse(requests[3]!.request);
+  assert.deepEqual(first_model.tools, []);
+  assert.match(first_model.system, /verified runner report establishes execution and its backend/);
+  assert.equal(first_model.messages.length, 1);
+  const generation_source = JSON.parse(first_model.messages[0].content);
+  assert.deepEqual(Object.keys(generation_source), ["study_analysis"]);
+  assert.deepEqual(generation_source.study_analysis, { task_ref, session_ref, revision: 2, run_ref: start.run_ref,
+    question: start.question, original_study_request: "研究这段走势", evidence_sha256: z.hash("sha256").parse(generation_source.study_analysis.evidence_sha256) });
   assert.equal((await post({ ...start, question: "different" })).status, 409);
   const followup = randomUUID();
   const question = "研究继续，先解释一下什么是成交量";
@@ -964,6 +969,10 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   // Keep the provider response open until a newer ordinary turn has committed.
   // The original request must still be usable without a second generation.
   const study_request = requests[cursor - 1]!.request;
+  const final_source = JSON.parse(JSON.parse(study_request).messages[0].content).study_analysis;
+  assert.deepEqual(final_source, { ...generation_source.study_analysis, run_ref: final.run_ref, question: final.question });
+  assert.ok(!study_request.includes(retry.question));
+  assert.ok(!study_request.includes(question));
   const generated_reply = real_model ? request_study_model_for_tests(study_request) : undefined;
   generated_reply?.catch(() => {}); // Propagate the provider failure when joining after the foreground turn.
   const interjection = randomUUID();
@@ -990,6 +999,10 @@ test("Study analysis binds Session replies, survives Core interruption and fence
     assert.equal(page.status, 200, route);
     assert.ok(!(await page.text()).includes(String(receipt.event_ref)), route);
   }
+  const original = await app.api(`/v1/personal/memory/source?event_ref=${task_ref}`);
+  assert.equal(original.status, 200);
+  assert.partialDeepStrictEqual(await original.json(), { event_ref: task_ref, text: "研究这段走势" });
+  assert.equal((await app.api(`/v1/personal/memory/source?event_ref=${receipt.event_ref}`)).status, 404);
   if (!real_model) assert.equal(committed.text, "```python\n" + code + "```");
   assert.equal(status(), "generating");
   await restart();
@@ -1090,8 +1103,16 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   }
   const revoked = await next(cursor++);
   assert.partialDeepStrictEqual(await (await read()).json(), { analysis: { run_ref: revoke_ref, result: null } });
-  db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), session_ref);
+  const revised = await app.api(path.replace(/\/analysis$/, ""), { method: "POST",
+    body: { action: "update", expected_revision: 2, lookback_days: 22 } });
+  assert.equal(revised.status, 200);
+  assert.partialDeepStrictEqual(await revised.json(), { study: { revision: 3 } });
   answer(revoked, "```python\n" + code + "```");
+  await wait_for_for_tests(() => status() === "cancelled");
+  assert.partialDeepStrictEqual(await (await history(revoke_ref)).json(), { analysis: { status: "cancelled", code: null, result: null } });
+  assert.deepEqual(await (await history(final.run_ref)).json(), result);
+  assert.equal((await post({ ...start, run_ref: randomUUID() })).status, 409);
+  db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), session_ref);
   assert.equal((await read()).status, 404);
   assert.equal((await post(final)).status, 404);
   assert.equal((await delegated()).status, 404);
@@ -1100,6 +1121,9 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   assert.equal((await history(final.run_ref)).status, 404);
   assert.equal((await app.api(previous + source_ref)).status, 404);
   assert.equal(db.prepare("SELECT code FROM study_analyses WHERE run_ref=?").get(revoke_ref)?.code, null);
+  assert.equal((await app.api(`/v1/personal/memory/source?event_ref=${task_ref}`)).status, 404);
+  for (const table of ["orders", "order_attempts"]) assert.equal(db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n, 0);
+  t.diagnostic("The model received the exact question and evidence for each run, with no conversation or tools. Revision 3 fenced revision 2 generation. Archival revoked historical links and Memory sources.");
 });
 
 test("Personal HTTP studies follow progress and stop disclosing results after Session archival", { timeout: 35000 }, async t => {

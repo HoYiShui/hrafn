@@ -2,7 +2,7 @@ import { personal_memory, type PersonalMemory } from "../contracts/personal-memo
 import { can_read_personal_memory } from "./personal-memory.js";
 import { get_dialogue_metadata, get_shared_questions } from "./paired-dialogue.js";
 import { personal_study_source, personal_study_summary, type PersonalStudySummary, type StudySource } from "../contracts/study.js";
-import { can_read_studies, list_personal_studies } from "../research/tasks.js";
+import { are_study_reads_current, can_read_studies, list_personal_studies } from "../research/tasks.js";
 import { get_personal_watch_summary } from "./personal-watch.js";
 import { personal_watch_summary } from "../contracts/personal-watch.js";
 import { randomUUID } from "node:crypto";
@@ -144,7 +144,7 @@ export function get_personal_study_summary(db: DatabaseSync, active: string, pre
   // Keep the same sources for prior assistant/tool messages within this input.
   const saved = typeof previous === "string" ? get_saved_studies(previous) : undefined;
   if (!saved) return list_personal_studies(db);
-  return can_read_studies(db, saved) ? saved : null;
+  return are_study_reads_current(db, saved.studies) ? saved : null;
 }
 
 function get_answer_request(db: DatabaseSync, event_ref: string) {
@@ -234,7 +234,7 @@ export function personal_context_current(db: DatabaseSync, active: string, reque
     !("personal_memory" in envelope || "personal_history" in envelope || "watch_summary" in envelope || "study_summary" in envelope);
   const { personal_history, watch_summary, study_summary, personal_memory: memory } = message.data;
   if (memory && (!is_personal_input(db, active) || !can_read_personal_memory(db, memory, binding))) return false;
-  if (study_summary && (!is_personal_input(db, active) || !can_read_studies(db, study_summary))) return false;
+  if (study_summary && (!is_personal_input(db, active) || !are_study_reads_current(db, study_summary.studies))) return false;
   if (personal_history !== undefined && !isDeepStrictEqual(personal_history, get_personal_turns(db, active, binding, study_summary, memory))) return false;
   if (watch_summary?.observations.length) {
     const current = get_personal_watch_summary(db, active, watch_summary);

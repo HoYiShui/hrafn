@@ -104,7 +104,7 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
   } },
   get_health_status: { description: "Read Core readiness, configured market-data availability and pending status-message deliveries. Report what the projection actually says. Configuration alone does not verify venue connectivity or freshness.", fields: {} },
   get_account_facts: { description: "Refresh the active AccountBinding's positions, balances, margin and open orders. Check source times, freshness and missing components before describing account state. Core resolves the binding.", fields: {} },
-  read_market_studies: { description: "Read the latest revision of up to three recent historical studies in this Session with {}, or one study by task_ref.", fields: {
+  read_market_studies: { description: "Read the latest revision of up to three recent historical studies in this Session with {}, or one study by task_ref. original_request is the user's initial research aim. Core supplies the options, status and findings. This tool does not read Python execution reports or establish trading intent.", fields: {
     task_ref: "Optional exact task UUID from a receipt or earlier result, including older studies.",
   } },
   start_market_study: { description: "Request one background historical study for the active user's explicit request. Each instrument matches its own path over the selected bar times. Outcomes are fixed at 24 hours and 7 days after each match closes. The study ends at the last selected bar close, not the chart snapshot. The receipt confirms acceptance only. Results arrive separately.", fields: {
@@ -190,7 +190,7 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
     "content.assessments[].reason": "Explain which part of the cited judgment is affected and why this evidence changes its weight.",
     "content.dependents": "Send an empty array. This model tool cannot register dependents.",
   } },
-  record_memory: { description: "Save a useful judgment, independent future branch or reminder preference with attributable sources. Keep the scope of each judgment clear. Saving Memory does not change orders, a SystemVersion or Watch conditions.", fields: {
+  record_memory: { description: "Save an attributable user judgment, independent future branch or reminder preference. A research question expresses a goal. Findings and assistant interpretations remain research evidence unless the user explicitly states a judgment. Saving Memory does not change orders, a SystemVersion or Watch conditions.", fields: {
     sources: "Use the source form supported by the chosen argument variant. Record sources must be readable and unsuperseded at the exact revision.",
     "sources[].kind": "Use current_input for the active eligible user's actual message body.",
     "sources[].record_ref": record_ref, "sources[].revision": current_revision,

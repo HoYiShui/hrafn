@@ -503,7 +503,7 @@ test("Session market study follow-up reads timestamped evidence across turns and
   assert.ok(study_operations.advance_market_study.run(app.db, { task_ref, revision: 1, status: "completed",
     completed_pages: 2, total_pages: 2, summary, artifact_json: '{"private_artifact":true}' }));
   const by_ref = { ...study_read, id: "older", input: { task_ref } };
-  app.send(api_principal.id, "昨晚那份研究结果如何？", "http");
+  const follow_up = app.send(api_principal.id, "昨晚那份研究结果如何？", "http");
   const claim = app.claim();
   const batch = app.reply(claim, [study_read, by_ref]);
   const model = JSON.parse(String(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(batch.model_call_ref)?.request_json));
@@ -517,7 +517,8 @@ test("Session market study follow-up reads timestamped evidence across turns and
   const times = app.db.prepare("SELECT created_at,updated_at FROM market_studies WHERE task_ref=?").get(task_ref)!;
   const value = { studies: [{ task_ref, revision: 1, status: "completed", summary, completed_pages: 2, total_pages: 2,
     created_at_ms: times.created_at, updated_at_ms: times.updated_at, instruments: study_args.instruments, lookback_days: 365,
-    include_volume: true, interval: "1h", start_ms: study_end - 7_200_000, end_ms: study_end }] };
+    include_volume: true, interval: "1h", start_ms: study_end - 7_200_000, end_ms: study_end,
+    original_request: "用矩形做过去一年历史研究，比较三个币的量价" }] };
   assert.deepEqual(older.outcome, { kind: "accepted", value });
   app.reopen_for_tests();
   assert.ok(study_operations.next_market_study.run(app.db, undefined));
@@ -530,6 +531,12 @@ test("Session market study follow-up reads timestamped evidence across turns and
   assert.equal(results[1].tool_use_id, by_ref.id);
   assert.deepEqual(JSON.parse(results[1].content), value);
   assert.doesNotMatch(next.model.request_json, /private_artifact/);
+  assert.ok(is_session_context_result_current(app.db, app.session_ref, follow_up, value));
+  const revised = study_operations.change_market_study.run(app.db, { session_ref: app.session_ref, task_ref,
+    change: { action: "update", expected_revision: 1, lookback_days: 90 } });
+  assert.partialDeepStrictEqual(revised, { revision: 2 });
+  assert.equal(is_session_context_result_current(app.db, app.session_ref, follow_up, value), false);
+  assert.equal(study_operations.read_market_study.run(app.db, { session_ref: app.session_ref, task_ref, revision: 1 })?.study.summary, summary);
   const other = setup_for_tests(t, path, false, "http");
   const input = other.send(api_principal.id, "查询研究", "http");
   const work = other.claim();

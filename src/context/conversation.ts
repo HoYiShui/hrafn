@@ -2,7 +2,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { is_discussion_input, restore_user_message } from "../adapters/http/protocol.js";
-import { study_operations } from "../research/tasks.js";
+import { are_study_reads_current, get_market_study_request, study_operations } from "../research/tasks.js";
 import { get_owned_study_input } from "./market-study.js";
 import { market_studies_result, parse_session_reply, session_assistant_content, session_context_args, watch_registration_receipt } from "../contracts/conversation.js";
 import { episode_evidence_source } from "../contracts/session-history.js";
@@ -762,9 +762,13 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
         const scope = db.prepare("SELECT scope_id FROM inbox_events WHERE id=?").get(active);
         if (!saved.success || typeof scope?.scope_id !== "string" || !get_owned_study_input(db,
           { input_ref: active, scope_ref: scope.scope_id, session_ref: session })) return false;
-        // Recheck source access at the cited revision. Progress can change after the timestamped read.
-        if (!saved.data.studies.every(({ task_ref, revision }) =>
-          study_operations.read_market_study.run(db, { session_ref: session, task_ref, revision }))) return false;
+        const studies = saved.data.studies;
+        // Published replies preserve their timestamped read. An in-flight answer must use the current revision.
+        if (historical ? !studies.every(({ task_ref, revision }) =>
+          study_operations.read_market_study.run(db, { session_ref: session, task_ref, revision }))
+          : !are_study_reads_current(db, studies.map(study => ({ ...study, session_ref: session })))) return false;
+        if (studies.some(({ task_ref, original_request }) => original_request !== undefined
+          && original_request !== get_market_study_request(db, task_ref))) return false;
         continue;
       }
       if ("session_data" in snapshot && !is_telegram_read_current(db, session, snapshot.session_data)) return false;

@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { api_principal } from "../adapters/http/protocol.js";
+import { api_principal, restore_user_message } from "../adapters/http/protocol.js";
 import { candles_result } from "../contracts/market.js";
 import { market_study_args, market_study_receipt, personal_study_source, study_limit, type PersonalStudySummary } from "../contracts/study.js";
 import type { can_delegate_study } from "../context/personal.js";
@@ -115,16 +115,39 @@ export function list_personal_studies(db: DatabaseSync): PersonalStudySummary {
 }
 
 export function can_read_studies(db: DatabaseSync, { studies }: PersonalStudySummary) {
-  // A retry, progress update or newer task does not revoke access to the cited revision.
+  // Explicit historical citations retain their original revision while access lasts.
   const query = db.prepare(`SELECT 1 FROM market_studies q WHERE q.task_ref=? AND q.revision=? AND q.session_id=? AND ${owned}`);
   return studies.every(({ task_ref, revision, session_ref }) => query.get(task_ref, revision, session_ref, principal));
 }
 
+export function are_study_reads_current(db: DatabaseSync, studies: { task_ref: string; revision: number; session_ref: string; status: string }[]) {
+  const query = db.prepare(`SELECT status FROM market_studies q WHERE q.task_ref=? AND q.revision=? AND q.session_id=? AND ${owned} AND ${latest}`);
+  return studies.every(({ task_ref, revision, session_ref, status }) => {
+    const current = query.get(task_ref, revision, session_ref, principal);
+    return !!current && (current.status !== "cancelled" || status === "cancelled");
+  });
+}
+
+// Call only after checking access to the task in its original Session.
+export function get_market_study_request(db: DatabaseSync, task_ref: string) {
+  const row = db.prepare("SELECT payload_json->>'$.text' text FROM inbox_events WHERE id=?").get(task_ref);
+  return typeof row?.text === "string" ? restore_user_message(row.text).text ?? undefined : undefined;
+}
+
+export function get_study_analysis_input(db: DatabaseSync, event_ref: string, session_ref: string) {
+  const row = db.prepare(`SELECT a.task_ref,a.revision,a.run_ref,a.question,a.evidence_sha256 FROM study_analyses a
+    JOIN market_studies q USING(task_ref,revision) WHERE a.event_ref=? AND q.session_id=? AND ${owned}`)
+    .get(event_ref, session_ref, principal);
+  if (!row) return;
+  const original_study_request = get_market_study_request(db, String(row.task_ref));
+  return { ...row, session_ref, ...(original_study_request !== undefined && { original_study_request }) };
+}
+
 export function can_access_analysis_input(db: DatabaseSync, event_ref: string, session_ref: string, generating = false) {
   return !db.prepare(`SELECT 1 FROM study_analyses a WHERE a.event_ref=? AND (
-    (?=1 AND a.status<>'generating') OR NOT EXISTS (SELECT 1 FROM market_studies q
-      WHERE q.task_ref=a.task_ref AND q.revision=a.revision AND q.session_id=? AND ${owned}))`)
-    .get(event_ref, Number(generating), session_ref, principal);
+    ${generating ? "a.status<>'generating' OR" : ""} NOT EXISTS (SELECT 1 FROM market_studies q
+      WHERE q.task_ref=a.task_ref AND q.revision=a.revision AND q.session_id=? AND ${owned}${generating ? ` AND ${latest}` : ""}))`)
+    .get(event_ref, session_ref, principal);
 }
 
 function get_current(db: DatabaseSync, session_ref: string, task_ref: string) {

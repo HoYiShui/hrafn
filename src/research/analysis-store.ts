@@ -48,8 +48,13 @@ function get_public_analysis(db: DatabaseSync, current: Analysis | null) {
     result: result_json ? JSON.parse(result_json) : null, error };
 }
 
-function get_study(db: DatabaseSync, { session_ref, task_ref, revision }: Target, include_artifact = false) {
-  return study_operations.read_market_study.run(db, { session_ref, task_ref, revision, include_artifact });
+function get_study(db: DatabaseSync, { session_ref, task_ref, revision }: Target) {
+  return study_operations.read_market_study.run(db, { session_ref, task_ref, revision });
+}
+
+function get_current_completed_study(db: DatabaseSync, { session_ref, task_ref, revision }: Target, include_artifact = false) {
+  const source = study_operations.read_market_study.run(db, { session_ref, task_ref, include_artifact });
+  if (source?.study.revision === revision && source.study.status === "completed") return source;
 }
 
 function retire_analysis_input(db: DatabaseSync, current: Analysis) {
@@ -119,6 +124,7 @@ export const analysis_operations = {
       if (!prior) return "conflict" as const;
       if (current?.run_ref === run_ref) cancelled = cancel_analysis(db, current);
     } else if (!prior && question) {
+      if (!get_current_completed_study(db, key)) return "conflict" as const;
       if (!enabled) return "disabled" as const;
       if (current) cancelled = cancel_analysis(db, current);
       db.prepare(`INSERT INTO study_analyses(run_ref, task_ref, revision, question, status, request_id)
@@ -130,7 +136,7 @@ export const analysis_operations = {
     const value = db.prepare(`${select} WHERE ${pending} ORDER BY a.rowid LIMIT 1`).get();
     if (!value) return;
     const current = row.parse(value);
-    const source = get_study(db, current, true);
+    const source = get_current_completed_study(db, current, true);
     if (!source?.artifact_json) return { cancelled: cancel_analysis(db, current) };
     const { study, selection, highlights, artifact_json } = source;
     return { current, response: { schema_version: 1, study: { ...study, highlights }, selection, artifact: JSON.parse(artifact_json) } };
@@ -138,7 +144,7 @@ export const analysis_operations = {
   // Recording the Session input and its receipt in one transaction closes the crash/replay window.
   start_analysis_generation: define_operation("write", run.extend({ text: z.string(), evidence_sha256: z.hash("sha256") }), (db, args) => {
     const current = get_latest(db, args);
-    if (current?.run_ref !== args.run_ref || current.status !== "queued" || !get_study(db, args)) return false;
+    if (current?.run_ref !== args.run_ref || current.status !== "queued" || !get_current_completed_study(db, args)) return false;
     const scope = db.prepare("SELECT id FROM conversation_scopes WHERE kind='session' AND session_id=?").get(args.session_ref);
     const payload = post_user_message.parse({ text: args.text, discussion_only: true });
     const now = Date.now();
@@ -153,7 +159,7 @@ export const analysis_operations = {
   }),
   read_analysis_reply: define_operation("read", run, (db, key) => {
     const current = get_latest(db, key);
-    if (current?.run_ref !== key.run_ref || !get_study(db, key)) return null;
+    if (current?.run_ref !== key.run_ref || !get_current_completed_study(db, key)) return null;
     return get_reply(db, current);
   }),
   advance_study_analysis: define_operation("write", run.extend({ update: z.discriminatedUnion("status", [
@@ -163,7 +169,7 @@ export const analysis_operations = {
   ]) }), (db, key) => {
     const { run_ref, update } = key;
     const current = get_latest(db, key);
-    if (current?.run_ref !== run_ref || !get_study(db, key)) return false;
+    if (current?.run_ref !== run_ref || !get_current_completed_study(db, key)) return false;
     if (update.status === "failed") {
       const failed = !!db.prepare(`UPDATE study_analyses AS a SET status='failed',error=? WHERE run_ref=? AND ${pending}`)
         .run(update.error, run_ref).changes;
