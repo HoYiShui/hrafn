@@ -143,8 +143,7 @@ pub(super) fn tool_activity(
                         has_source,
                         |entry| {
                             entry.child(super::evidence::web_source_button(
-                                index,
-                                event,
+                                (index, event),
                                 Some(selected),
                                 format!("tool-source-{selected}"),
                                 "来源".into(),

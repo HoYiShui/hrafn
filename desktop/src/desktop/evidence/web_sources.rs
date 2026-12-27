@@ -19,8 +19,7 @@ impl Desktop {
         let event = message.id();
         let open = message.web_source_open;
         let toggle = web_source_button(
-            index,
-            event,
+            (index, event),
             open.or(Some(preferred.tool.tool_call_ref)),
             format!("reply-sources-{event}"),
             format!(
@@ -56,8 +55,7 @@ impl Desktop {
                 };
                 let id = call.tool.tool_call_ref;
                 web_source_button(
-                    index,
-                    event,
+                    (index, event),
                     Some(id),
                     format!("source-tab-{id}"),
                     format!("{} {}", i + 1, name).into(),
@@ -91,8 +89,7 @@ impl Desktop {
 }
 
 pub(in crate::desktop) fn web_source_button(
-    index: usize,
-    event: Uuid,
+    (index, event): (usize, Uuid),
     selected: Option<Uuid>,
     id: String,
     label: SharedString,

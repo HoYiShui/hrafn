@@ -24,7 +24,7 @@ pub(crate) enum WebSourceReceipt {
     Fetch {
         #[serde(flatten)]
         observation: WebObservation,
-        item: WebItem,
+        item: Box<WebItem>,
         characters_read: usize,
         coverage: Option<BodyCoverage>,
     },
