@@ -37,3 +37,43 @@ HRAFN_NATIVE_CHART_WATCH_FRAMES="$PWD/.local/chart-watch-replay" \
 | Core 触线 | 从 `delivery.input_ref` 找到原生通知的市场事件与模型请求。核对激活输入的 `chart_evidence[].submitted_line`、实际买一采样与源时间。提交线的原 K 线锚点和事件所在的 15 分钟 K 线是两处位置。 |
 
 本回放只向本机回环发布，模型回应、实时链路与真实渠道送达由主会话独立验证。
+
+## 用公开历史成交和买一复走
+
+从 `4fdb07c` 建立的独立回放使用 Tardis 的 Hyperliquid BTC 永续 2025-11-01 UTC 公开 `trades` 和 `quotes` 归档。脚本校验两个压缩文件的 SHA-256，按成交的交易所时间聚合 OHLCV，按归档接收时间为每次模拟检查选取当时已收到的最新报价。买一的交易所时间、归档接收时间、检查时钟和 K 线收盘时间分别保留。相同交易所时间的成交按归档行顺序确定开收盘。
+
+| UTC 时间 | 归档事实 |
+| --- | --- |
+| 19:15–19:30 | 开 110250，高 110323，低 110249，收 110295 |
+| 19:30–19:45 | 开 110296，高 110310，低 110244，收 110309。打穿前一根低点后收回，原线取影线低点 110244，修订线取实体下沿 110296。 |
+| 19:46:10.270 | 交易所买一 110301，用作两组首次检查的共同基线。 |
+| 19:47:10.501 | 交易所买一 110294，19:47:11 模拟检查只触发修订组。 |
+| 19:45–20:00 | 触发所在 K 线收盘后可读，开 110310，高 110343，低 110293，收 110322。 |
+
+两个会话使用同一段选区、同一确认语句和相同的 Watch 条件。修订组在原生窗口按鼠标拖动、按 ⌘Z 撤销，再拖至实体下沿。回放先关闭 Desktop 和 Agent，再推进隔离 Core 的 15 个分钟检查；触发前和触发当分钟逐笔比对两组的实际采样。两组读取同一条行情，修订组完成后停止检查。原线为 0 次，修订线为 1 次，区间内归档买一最低为 110293。Agent 重开后发布本地 `api_available` 回执。重启 Core 和 Desktop 后，同一提醒跳回已提交的线和理由，可看原线，也可独立跳到触发 K 线。
+
+缺口对照单独运行，两次读取均停在 20:45。第二次只从源响应移除开于 20:00 的真实 K 线，HTTP 的近 16 根缺失数由 0 变为 1。20:15 和 20:30 两根仍可见。EMA 单线和均线组、SMA、BOLL、滚动 VWAP、成交量均线、RSI、MACD 和 ATR 的受影响读数在连续档有值，缺口后留空，原始成交量仍可显示。按 UTC 锚定的 VWAP 沿用缺口后重新累计的规则。界面分别说明历史长度不足和实际时间缺口，并标明预热计数针对初始图表窗口之前的行情。
+
+先在本机用 Computer Use 检查 Alma，再检查当次构建的 Hrafn。锁屏时两者均返回窗口 ID `0`，ScreenCaptureKit 无对应窗口。回放通过 AppKit 窗口的 GPUI 客户区输入路径记录操作，通过 Metal 捕获帧。锁屏下 Alma 的会话切换、忙时插话和结果回跳仍待可见桌面验证。该回放使用生产 Core、Agent、工具、SQLite 和本地发布链，模型回复由回环 Messages 脚本提供。公网行情采样及行情自然到达时的调度和渠道回执需要独立验证。回放只推进 Core 的 Date 时钟，Desktop 操作及 Agent 发布仍用本机时钟，`finished_at` 与历史源时间因此可以不同。
+
+在工作树根目录安装锁定依赖后运行。`history.json` 和帧目录均需是新路径。
+
+```sh
+archive="$PWD/.local/historical-chart-watch-source"
+mkdir -p "$archive"
+for kind in trades quotes; do
+  curl --fail --location --silent --show-error \
+    "https://datasets.tardis.dev/v1/hyperliquid/$kind/2025/11/01/BTC.csv.gz" \
+    --output "$archive/$kind.csv.gz"
+done
+mise exec -- node tests/scenarios/chart-watch-history.mjs "$archive" "$archive/history.json"
+mise exec -- node tests/scenarios/prepare-subprocess-cache.ts
+(cd desktop && cargo build --locked --features replay-gpu --example window -j 2)
+HRAFN_NATIVE_COMPUTER_USE=1 \
+HRAFN_NATIVE_CHART_WATCH_HISTORY="$archive/history.json" \
+HRAFN_NATIVE_CHART_WATCH_FRAMES="$PWD/.local/historical-chart-watch" \
+  mise exec -- node --import tsx --test \
+  --test-name-pattern='Native chart Watch compares archived' tests/scenarios/watch-market.test.ts
+```
+
+`evidence.json` 保存归档地址和哈希、选区及触发 OHLCV、真实报价、两组 Core 检查、提醒 ID、原对话理由、重启后的图面状态及缺口前后读数。`desktop-transitions.json` 记录鼠标、键盘和用户提交的附件。`desktop/1-02a-dragged.png`、`desktop/1-02b-undone.png`、`desktop/1-03-submitted-line.png` 对应初拖、撤销和重拖。`restart/06-restarted-reminder.png`、`restart/07-original-and-revision.png`、`restart/10-trigger-candle-closed.png` 显示重开的提醒、两条线和触发 K 线。`continuous/11-continuous-studies.png` 与 `gap/12-gap-studies.png` 使用同一截止时间。

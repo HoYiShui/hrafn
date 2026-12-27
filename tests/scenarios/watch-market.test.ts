@@ -3,7 +3,9 @@ import { createHmac, randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { restore_user_message } from "../../src/adapters/http/protocol.js";
-import { get_chart_pixel_for_tests, start_chart_watch_window_for_tests } from "./chart-watch-desktop.js";
+import { load_chart_watch_archive_for_tests, type ChartWatchArchive } from "./chart-watch-archive.js";
+import { get_chart_pixel_for_tests, start_chart_watch_window_for_tests, verify_chart_watch_gap_for_tests } from "./chart-watch-desktop.js";
+import { HyperliquidLiveMarket } from "../../src/adapters/exchanges/hyperliquid/public-live.js";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { Decimal } from "decimal.js";
@@ -272,8 +274,13 @@ async function create_http_watch_fixture_for_tests(t: TestContext, options: { ac
   chart_history?: boolean;
   missing_at?: (close: number) => boolean;
   candles_at?: (req: z.infer<typeof candle_request>["req"]) => object[];
-  best_bid_at?: (now: number) => { time: number; price: string } } = {}) {
+  best_bid_at?: (now: number) => { time: number; price: string; size?: string; ask?: string; ask_size?: string };
+  replay_only?: boolean } = {}) {
   const { account_ref, best_bid_at } = options;
+  if (options.replay_only) {
+    const disabled = new HyperliquidLiveMarket(false);
+    t.mock.method(HyperliquidLiveMarket.prototype, "read_live_candle", disabled.read_live_candle.bind(disabled));
+  }
   const close = options.close_at_ms ?? Math.floor(Date.now() / day) * day - day;
   t.mock.timers.enable({ apis: ["Date"], now: close - (options.start_before_ms ?? 20_000) });
   const f = await create_core_fixture_for_tests(t);
@@ -295,12 +302,11 @@ async function create_http_watch_fixture_for_tests(t: TestContext, options: { ac
     assert.equal(init.credentials, "omit");
     const query: unknown = JSON.parse(z.string().parse(init.body));
     if (best_bid_at && z.strictObject({ type: z.literal("metaAndAssetCtxs") }).safeParse(query).success) {
-      return Response.json([{ universe: [{ name: "BTC" }] }, [{ markPx: "103" }]]);
+      return Response.json([{ universe: [{ name: "BTC" }] }, [options.replay_only ? {} : { markPx: "103" }]]);
     }
     if (best_bid_at && z.strictObject({ type: z.literal("l2Book"), coin: z.literal("BTC") }).safeParse(query).success) {
-      const { time, price } = best_bid_at(Date.now());
-      const ask = Decimal.max("104", new Decimal(price).plus(1)).toFixed();
-      return Response.json({ coin: "BTC", time, levels: [[{ px: price, sz: "1" }], [{ px: ask, sz: "1" }]] });
+      const { time, price, size = "1", ask = Decimal.max("104", new Decimal(price).plus(1)).toFixed(), ask_size = "1" } = best_bid_at(Date.now());
+      return Response.json({ coin: "BTC", time, levels: [[{ px: price, sz: size }], [{ px: ask, sz: ask_size }]] });
     }
     const { req } = candle_request.parse(query);
     if (options.public_candles) return fetch(input, init);
@@ -2305,11 +2311,14 @@ test("HTTP price-cross Watch draws the sampled best bid in its source-time 15m b
 
 const chart_watch_frames = process.env.HRAFN_NATIVE_CHART_WATCH_FRAMES;
 if (chart_watch_frames) {
-  test("Native chart Watch compares the same return after a user drags the Agent line", { timeout: 100_000 },
-    t => run_native_chart_watch_for_tests(t, chart_watch_frames));
+  const archive_path = process.env.HRAFN_NATIVE_CHART_WATCH_HISTORY;
+  const name = archive_path ? "Native chart Watch compares archived Hyperliquid quotes after a user drags the Agent line"
+    : "Native chart Watch compares the same return after a user drags the Agent line";
+  test(name, { timeout: 100_000 }, async t => run_native_chart_watch_for_tests(t, chart_watch_frames,
+    archive_path ? await load_chart_watch_archive_for_tests(archive_path) : undefined));
 }
 
-async function run_native_chart_watch_for_tests(t: TestContext, directory: string) {
+async function run_native_chart_watch_for_tests(t: TestContext, directory: string, archive?: ChartWatchArchive) {
   const output = resolve(directory);
   await mkdir(dirname(output), { recursive: true });
   await mkdir(output);
@@ -2318,16 +2327,16 @@ async function run_native_chart_watch_for_tests(t: TestContext, directory: strin
   const quarter = candle_interval_ms["15m"];
   const minute = 60_000;
   // The Agent uses its real process clock. Keep the entire Core replay in its past.
-  const now = Date.now() - 3 * quarter;
-  const anchor = now - now % quarter - 4 * quarter;
-  const replay_bar = now - now % quarter + quarter;
-  const wick = "49660";
-  const body = "49762";
+  const now = archive?.data.cutoff_ms ?? Date.now() - 3 * quarter;
+  const anchor = archive?.data.anchor_ms ?? now - now % quarter - 4 * quarter;
+  const replay_bar = archive?.hit_bar.t ?? now - now % quarter + quarter;
+  const wick = archive?.wick ?? "49660";
+  const body = archive?.body ?? "49762";
   let bid: string | undefined;
   const fixture = await create_http_watch_fixture_for_tests(t, {
-    close_at_ms: now, start_before_ms: 0,
-    best_bid_at: time => ({ time: bid ? time - 7000 : time - 120_000, price: bid ?? "49782" }),
-    candles_at: req => {
+    close_at_ms: now, start_before_ms: 0, replay_only: true,
+    best_bid_at: archive?.get_book_for_tests ?? (time => ({ time: bid ? time - 7000 : time - 120_000, price: bid ?? "49782" })),
+    candles_at: archive?.get_candles_for_tests ?? (req => {
       const step = candle_interval_ms[req.interval];
       const first = Math.ceil(req.startTime / step) * step;
       return Array.from({ length: Math.max(0, Math.floor((req.endTime + 1 - first) / step)) }, (_, index) => {
@@ -2340,10 +2349,16 @@ async function run_native_chart_watch_for_tests(t: TestContext, directory: strin
         return { s: req.coin, i: req.interval, t, T: t + step - 1, o: selected ? body : String(close - 8),
           h: String(close + 22), l: selected ? wick : String(close - 30), c: String(close), v: "12" };
       });
-    },
+    }),
   });
+  if (archive) {
+    evidence.archive = archive.data;
+    evidence.clock = "Isolated Core replay at original UTC timestamps, advanced by the harness";
+    evidence.model = "Local scripted Messages endpoint, production Agent and tools";
+  }
   const { f, llm, db, start_agent_for_tests, restart_core_for_tests } = fixture;
-  const scenarios = await Promise.all([create_chart_watch_session_for_tests(fixture), create_chart_watch_session_for_tests(fixture)]);
+  const name = archive ? "Hyperliquid BTC 15m · Historical Watch" : undefined;
+  const scenarios = await Promise.all([create_chart_watch_session_for_tests(fixture, name), create_chart_watch_session_for_tests(fixture, name)]);
   const sessions = scenarios.map(scenario => scenario.session_ref);
   const initial_agent = start_agent_for_tests();
   const desktop = await start_chart_watch_window_for_tests(t, f, sessions, output, "desktop");
@@ -2364,7 +2379,7 @@ async function run_native_chart_watch_for_tests(t: TestContext, directory: strin
   const sources: Array<{ session_ref: string; first: ReturnType<typeof get_active>; revision: ReturnType<typeof get_active>;
     confirmation: ReturnType<typeof get_active>; selection: ReturnType<typeof restore_user_message>["discussion"] | undefined;
     original: z.infer<typeof chart_drawing>; mark: { kind: string; start_ms: number; price: string };
-    trigger: object; watch_ref: string; receipt: ReturnType<typeof get_tool_result_for_tests> }> = [];
+    reason: string; trigger: object; watch_ref: string; receipt: ReturnType<typeof get_tool_result_for_tests> }> = [];
   let control_line_ref: string | undefined;
   for (const [index, scenario] of scenarios.entries()) {
     if (index) await desktop.inspect(`button,session-open-${index}`);
@@ -2372,8 +2387,8 @@ async function run_native_chart_watch_for_tests(t: TestContext, directory: strin
     await desktop.inspect("button,15m");
     const initial = await desktop.until(s => s.chart?.interval_ms === quarter && s.chart.bars > 20, "BTC 15m chart loaded");
     const axes = initial.chart!.axes;
-    const a = get_chart_pixel_for_tests(axes, anchor - quarter, "49900");
-    const b = get_chart_pixel_for_tests(axes, anchor + quarter, wick);
+    const a = get_chart_pixel_for_tests(axes, anchor - quarter, archive?.selected.h ?? "49900");
+    const b = get_chart_pixel_for_tests(axes, archive ? anchor : anchor + quarter, wick);
     const selected = await desktop.inspect("button,矩形 · 拖动标记区间", `down,${a}`, `drag,${b}`, `up,${b}`, `shot,${index}-01-selection`);
     const selection = selected.chart?.discussion;
     assert.equal(selection?.annotations[0] && "kind" in selection.annotations[0] && selection.annotations[0].kind, "rectangle");
@@ -2386,19 +2401,42 @@ async function run_native_chart_watch_for_tests(t: TestContext, directory: strin
     const chart = chart_context_result.parse(get_tool_result_for_tests(chart_step, "chart").value);
     assert.equal(chart.candles.status, "current");
     assert.partialDeepStrictEqual(chart.candles.candles.find(bar => bar.open_time_ms === anchor), { low: wick, open: body });
+    if (archive) {
+      assert.equal(selection?.as_of_ms, archive.data.cutoff_ms);
+      assert.ok(chart.candles.candles.every(bar => bar.close_time_ms <= archive.data.cutoff_ms));
+      assert.partialDeepStrictEqual(chart.candles.candles.find(bar => bar.open_time_ms === anchor), {
+        open: archive.selected.o, high: archive.selected.h, low: wick, close: archive.selected.c, volume: archive.selected.v,
+      });
+    }
     chart_step.send([tool("draw", "draw_chart", { context_ref: chart.context_ref,
       drawings: [build_watch_drawing_for_tests(anchor, wick, "选区下影线最低点 · 支撑依据")] })]);
     const draw_step = await next();
     const [original] = get_accepted_drawings_for_tests(draw_step, "draw");
     assert.ok(original);
-    text(draw_step, "先以选区下影线最低点 49660 为支撑，15 分钟收回实体后仍需观察下一次回落。");
+    text(draw_step, archive
+      ? `选区下探 ${wick} 后收于 ${archive.selected.c}，先以影线低点 ${wick} 为支撑，观察下一次从上方回落。`
+      : "先以选区下影线最低点 49660 为支撑，15 分钟收回实体后仍需观察下一次回落。");
     await desktop.until(s => s.pending_results === 0 && s.chart?.agent_marks.some(mark => mark[0] === original.drawing_ref) === true, "Agent line is painted");
     const live = await desktop.inspect(`shot,${index}-02-agent-line`);
     if (index) {
-      const from = get_chart_pixel_for_tests(live.chart!.axes, anchor - 12 * quarter, wick);
-      // Begin on the line away from both badges and rectangle handles, then snap to the candle body.
-      const to = get_chart_pixel_for_tests(live.chart!.axes, anchor, body);
-      await desktop.inspect(`down,${from}`, `drag,${to}`, `up,${to}`);
+      const drag_line = (axes: NonNullable<typeof live.chart>["axes"]) => {
+        // Begin away from badges and rectangle handles, then snap to the candle body.
+        const from = get_chart_pixel_for_tests(axes, anchor - 12 * quarter, wick);
+        const to = get_chart_pixel_for_tests(axes, anchor, body);
+        return desktop.inspect(`down,${from}`, `drag,${to}`, `up,${to}`);
+      };
+      const dragged = await drag_line(live.chart!.axes);
+      if (archive) {
+        const revised = { kind: "horizontal_line", start_ms: anchor, price: body };
+        assert.deepEqual(dragged.chart?.discussion?.annotations, [revised]);
+        await desktop.inspect("shot,1-02a-dragged");
+        const undone = await desktop.inspect("stroke,cmd-z", "shot,1-02b-undone");
+        assert.deepEqual(undone.chart?.discussion, live.chart?.discussion);
+        assert.deepEqual(undone.chart?.agent_annotations, live.chart?.agent_annotations);
+        assert.equal(undone.chart?.can_redo, true);
+        const redragged = await drag_line(undone.chart!.axes);
+        assert.deepEqual(redragged.chart?.discussion?.annotations, [revised]);
+      }
     } else {
       await desktop.inspect(`button,agent-locate-BTC-15m-${original.drawing_ref}`, "button,agent-adopt");
     }
@@ -2413,12 +2451,14 @@ async function run_native_chart_watch_for_tests(t: TestContext, directory: strin
     const comparison = model_input(compare);
     assert.deepEqual(restore_user_message(revision.text!).discussion, discussion);
     if (index) assert.deepEqual(comparison.context.verified_adjustments, [{ annotation_index: 0, original_author: "agent", original,
-      adjusted_author: "user", adjusted: mark, price_delta: { price: "102" } }]);
-    text(compare, `影线支撑为 ${wick}，实体下沿是 ${body}。这条 BTC 15m 线是 ${mark.price}。要按 Hyperliquid 主网采样买一从上方首次触及提醒，还是等 15m 收盘确认？`);
+      adjusted_author: "user", adjusted: mark, price_delta: { price: new Decimal(body).minus(wick).toFixed() } }]);
+    const market = archive ? "Hyperliquid BTC 永续历史回放" : "Hyperliquid 主网 BTC 永续";
+    const reason = `影线支撑为 ${wick}，实体下沿是 ${body}。这条 BTC 15m 线是 ${mark.price}。要按 ${market}采样买一从上方首次触及提醒，还是等 15m 收盘确认？`;
+    text(compare, reason);
     await desktop.until(s => s.pending_results === 0, "touch versus close clarification is readable");
     assert.equal(db.prepare("SELECT count(*) n FROM watches WHERE session_id=?").get(scenario.session_ref)?.n, 0);
     await desktop.inspect(`shot,${index}-04-clarification`);
-    await send("确认 Hyperliquid 主网 BTC 永续采样买一，从上方首次触及这条线就提醒一次。先不等 15 分钟收盘。");
+    await send(`确认 ${market}采样买一，从上方首次触及这条线就提醒一次。先不等 15 分钟收盘。`);
     const confirm = await next();
     const confirmation = get_active(confirm);
     assert.notEqual(confirmation.input_ref, revision.input_ref);
@@ -2431,12 +2471,14 @@ async function run_native_chart_watch_for_tests(t: TestContext, directory: strin
       kind: "observation", condition: `BTC 15m 下方支撑 ${mark.price} · 买一从上方首次触及 · 无需等收盘`,
       purpose: "观察已提交的 BTC 15 分钟支撑", trigger: value,
     } });
-    confirm.send([register("wrong-price", { ...trigger, price: "49500" }),
+    confirm.send(archive ? [register("confirm-watch", trigger)] : [register("wrong-price", { ...trigger, price: "49500" }),
       ...(control_line_ref ? [register("foreign-line", { ...trigger, price: wick, line: { ...line, event_ref: control_line_ref } })] : []),
       register("confirm-watch", trigger)]);
     const result = await next();
-    assert.equal(get_tool_result_for_tests(result, "wrong-price").error, true);
-    if (index) assert.equal(get_tool_result_for_tests(result, "foreign-line").error, true);
+    if (!archive) {
+      assert.equal(get_tool_result_for_tests(result, "wrong-price").error, true);
+      if (index) assert.equal(get_tool_result_for_tests(result, "foreign-line").error, true);
+    }
     const receipt = get_tool_result_for_tests(result, "confirm-watch");
     assert.equal(receipt.error, false, JSON.stringify(receipt));
     const watch_ref = z.object({ watch_ref: z.uuid() }).parse(receipt.value).watch_ref;
@@ -2447,31 +2489,45 @@ async function run_native_chart_watch_for_tests(t: TestContext, directory: strin
     await desktop.until(s => s.watch_controls.includes("watch-observations"), "Watch list loaded");
     await desktop.inspect("button,watch-observations", `shot,${index}-05-active`, "button,toggle-watch");
     control_line_ref ??= revision.input_ref;
-    sources.push({ session_ref: scenario.session_ref, first, revision, confirmation, selection, original, mark, trigger, watch_ref, receipt });
+    sources.push({ session_ref: scenario.session_ref, first, revision, confirmation, selection, original, mark, reason, trigger, watch_ref, receipt });
     evidence.sources = sources;
+  }
+  if (archive) {
+    const [control, adjusted] = sources;
+    assert.ok(control && adjusted);
+    assert.deepEqual(control.selection, adjusted.selection);
+    assert.deepEqual(control.original.annotation, adjusted.original.annotation);
+    assert.equal(control.confirmation.text, adjusted.confirmation.text);
+    assert.deepEqual({ ...control.trigger, line: null, price: null }, { ...adjusted.trigger, line: null, price: null });
   }
   await desktop.finish();
   initial_agent.child.kill("SIGTERM");
   await initial_agent.finished;
-  const first_slot = replay_bar + minute;
+  const first_hit = archive?.first_hit ?? 1;
+  const market_timeline = archive?.data.observations.map(({ slot_ms: slot, quote }) => ({
+    slot, price: quote.bid_price, source_time_ms: Math.floor(quote.source_us / 1000),
+  })) ?? ["49782", "49761", "49780", "49762"].map((price, index) => {
+    const slot = replay_bar + (index + 1) * minute;
+    return { slot, price, source_time_ms: slot + 4_000 };
+  });
   const check = db.prepare(`SELECT id,content_json FROM context_records WHERE source=? AND source_revision=? ORDER BY session_id`);
   const timeline = [];
-  for (const [index, price] of ["49782", "49761", "49780", "49762"].entries()) {
+  for (const [index, { slot, price, source_time_ms }] of market_timeline.entries()) {
     bid = price;
-    const slot = first_slot + index * minute;
     t.mock.timers.setTime(slot + 11_000);
-    await wait_for_for_tests(() => check.all(market_watch_source, String(slot)).length === (index < 2 ? 2 : 1));
+    await wait_for_for_tests(() => check.all(market_watch_source, String(slot)).length === (index <= first_hit ? 2 : 1));
     const checks = check.all(market_watch_source, String(slot)).map(row => ({ record_ref: row.id, ...JSON.parse(z.string().parse(row.content_json)) }));
     timeline.push({ slot, checks });
     evidence.timeline = timeline;
-    assert.ok(checks.every(receipt => typeof receipt.sample.price === "string"
-      && new Decimal(receipt.sample.price).eq(price) && receipt.sample.source_time_ms === slot + 4000), JSON.stringify(checks));
-    assert.equal(checks.filter(receipt => receipt.disposition === "triggered").length, index === 1 ? 1 : 0);
+    assert.ok(checks.every(receipt => (!archive || receipt.skipped_slots === 0) && typeof receipt.sample.price === "string"
+      && new Decimal(receipt.sample.price).eq(price) && receipt.sample.source_time_ms === source_time_ms), JSON.stringify(checks));
+    if (checks.length === 2) assert.deepEqual(checks[0]!.sample, checks[1]!.sample);
+    assert.equal(checks.filter(receipt => receipt.disposition === "triggered").length, index === first_hit ? 1 : 0);
   }
   const events = db.prepare("SELECT id,payload_json FROM inbox_events WHERE source=?").all(market_watch_source);
   assert.equal(events.length, 1, "Core creates exactly one event while Desktop and Agent are offline");
   assert.equal(llm.requests.length, turn);
-  const hit = timeline[1]!.checks.find(receipt => receipt.disposition === "triggered");
+  const hit = timeline[first_hit]!.checks.find(receipt => receipt.disposition === "triggered");
   assert.equal(hit.watch_ref, sources[1]!.watch_ref);
   const statuses = db.prepare("SELECT id,status,trigger_generation FROM watches WHERE id IN (?,?)").all(...sources.map(source => source.watch_ref));
   assert.partialDeepStrictEqual(statuses.find(row => row.id === sources[0]!.watch_ref), { status: "active", trigger_generation: 0 });
@@ -2495,7 +2551,7 @@ async function run_native_chart_watch_for_tests(t: TestContext, directory: strin
   const notice = await next();
   const [drawn] = get_accepted_drawings_for_tests(notice, "submitted-line");
   const [triggered] = get_accepted_drawings_for_tests(notice, "sampled-bid");
-  text(notice, "碰到你改到实体下沿的 49762。采样买一从 49782 到 49761，仍高于下影 49660，当时的 15 分钟 K 线尚未收盘。");
+  text(notice, `碰到你改到实体下沿的 ${body}。采样买一从 ${market_timeline[first_hit - 1]!.price} 到 ${hit.sample.price}，仍高于下影 ${wick}，当时的 15 分钟 K 线尚未收盘。`);
   await wait_for_for_tests(() => scenarios[1]!.get_delivery_for_tests(watch_input_ref)?.status === "sent");
   assert.deepEqual(await scenarios[0]!.get_follow_up_for_tests(), []);
   const [delivery, ...duplicates] = await scenarios[1]!.get_follow_up_for_tests();
@@ -2524,6 +2580,14 @@ async function run_native_chart_watch_for_tests(t: TestContext, directory: strin
   assert.deepEqual(restored.chart?.history_mark, adjusted.mark);
   assert.deepEqual(restored.chart?.history_original, adjusted.original.annotation);
   assert.equal(restored.chart?.as_of_ms, adjusted.selection?.as_of_ms);
+  if (archive) {
+    const page = await f.api(`${scenarios[1]!.path}/messages?limit=50`);
+    assert.equal(page.status, 200);
+    const discussion = z.object({ messages: z.array(z.object({ event_ref: z.uuid(), result: z.unknown() })) }).parse(await page.json());
+    const reason = discussion.messages.find(message => message.event_ref === restored.dialogue_target);
+    assert.partialDeepStrictEqual(reason?.result, { state: "reply", text: adjusted.reason });
+    evidence.restored_reason = reason;
+  }
   await reopened.inspect("shot,07-original-and-revision", "button,version-chart");
   const original = await reopened.until(s => s.history && !!s.chart?.history_mark && "price" in s.chart.history_mark
     && s.chart.history_mark.price === wick, "Agent original is readable after restart");
@@ -2538,12 +2602,21 @@ async function run_native_chart_watch_for_tests(t: TestContext, directory: strin
   assert.equal(candle_response.status, 200);
   const candle = candles_result.parse(await candle_response.json());
   assert.equal(candle.status, "current");
-  assert.deepEqual(candle.candles.map(({ open_time_ms, low, close }) => [open_time_ms, low, close]), [[hit_bar, body, "49775"]]);
+  assert.deepEqual(candle.candles.map(({ open_time_ms, low, close }) => [open_time_ms, low, close]),
+    [[hit_bar, archive?.hit_bar.l ?? body, archive?.hit_bar.c ?? "49775"]]);
+  if (archive) assert.partialDeepStrictEqual(candle.candles[0], {
+    open: archive.hit_bar.o, high: archive.hit_bar.h, low: archive.hit_bar.l, close: archive.hit_bar.c, volume: archive.hit_bar.v,
+  });
   await reopened.inspect("shot,10-trigger-candle-closed");
   evidence.restored = { revised: restored, original, trigger_chart, candle };
+  await reopened.finish();
+  if (archive) {
+    evidence.gap = await verify_chart_watch_gap_for_tests(t, f, sessions, output, archive, restart_core_for_tests);
+    assert.deepEqual(await scenarios[0]!.get_follow_up_for_tests(), []);
+    assert.deepEqual(await scenarios[1]!.get_follow_up_for_tests(), [delivery]);
+  }
   for (const table of ["orders", "order_attempts"]) assert.equal(db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
-  await reopened.finish();
 }
 
 test("HTTP Session history shows completed market Watch replies", { timeout: 30_000 }, async t => {
