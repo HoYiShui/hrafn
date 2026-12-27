@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
 import { web_fetch_page, web_result } from "../../src/contracts/research.js";
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests } from "./core-fixture.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { start_model_for_tests, tool } from "./watch-model-fixture.js";
 
 const results = z.array(z.object({ content: z.string().transform(text => JSON.parse(text)) }));
@@ -146,6 +146,90 @@ test("Session Agent discovers and loads a skill, keeps the goal and receives pub
   t.diagnostic(`Fed retrieval ${JSON.stringify({ retrieved_at_ms: page.retrieved_at_ms, availability: page.item.freshness.availability,
     length: page.text.length, truncated: page.truncated, coverage: web_fetch_page.parse(page).coverage })}`);
   last.send([{ type: "text", text: `事后资料 ${url}` }], "end_turn");
+});
+
+test("Session Agent reads a live ECB statement through EOF", { skip: process.env.HRAFN_TEST_ECB_RESEARCH !== "1" }, async t => {
+  const app = await create_core_fixture_for_tests(t);
+  const llm = await start_model_for_tests(t);
+  const runtime = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  await app.start(runtime);
+  const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "ECB publication" } });
+  const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...runtime, ...llm.env, HRAFN_DB_PATH: app.db });
+  t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+  const posted = await app.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(),
+    body: { text: "查欧洲央行近期的货币政策声明与问答，读到正文末尾，并标出相对决策截止时间的发布时间。" } });
+  assert.equal(posted.status, 201);
+  const first = await llm.next(0);
+  assert.match(first.body.system, /For ECB, the RSS item reports the publication instant/);
+  first.send([tool("methods", "tool_search", { query: "欧洲央行" })]);
+  const methods = await llm.next(1);
+  const [method] = results.parse(methods.body.messages.at(-1)?.content)[0]!.content.matches;
+  assert.equal(method.name, "web_search");
+  assert.ok(method.input_schema.properties.source.enum.includes("ecb"));
+  const known_at_ms = Date.UTC(2020, 0, 1);
+  methods.send([tool("search", "web_search", { source: "ecb", query: "Monetary policy statement", known_at_ms })]);
+  // Allow the adapter's full network deadline before checking the next model request.
+  await wait_for_for_tests(() => llm.requests.length > 2, 12_000);
+  const found = await llm.next(2);
+  const search = web_result.parse(results.parse(found.body.messages.at(-1)?.content)[0]!.content);
+  assert.ok("items" in search && search.items[0], JSON.stringify(search));
+  assert.equal(search.source, "ecb");
+  assert.equal(search.feed_url, "https://www.ecb.europa.eu/rss/press.html");
+  const hit = search.items[0];
+  assert.ok(hit.published_at_ms !== null && hit.published_at_ms > known_at_ms);
+  assert.equal(hit.publication, "after_cutoff");
+  assert.equal(hit.matched_in, "title");
+  found.send([tool("fetch", "web_fetch", { url: hit.url, known_at_ms })]);
+  let turn = 3;
+  await wait_for_for_tests(() => llm.requests.length > turn, 12_000);
+  let reply = await llm.next(turn);
+  const raw = results.parse(reply.body.messages.at(-1)?.content)[0]!.content;
+  const first_page = web_fetch_page.safeParse(raw);
+  assert.ok(first_page.success, JSON.stringify(raw));
+  const head = first_page.data;
+  assert.equal(head.item.url, hit.url);
+  assert.equal(head.item.published_at_ms, hit.published_at_ms);
+  assert.equal(head.item.publication, "after_cutoff");
+  assert.equal(head.item.latest_update, "unknown");
+  assert.equal(head.item.freshness?.availability, "publication_after_cutoff");
+  assert.equal(head.known_at_ms, known_at_ms);
+  assert.ok(head.observed_after_cutoff && head.untrusted);
+  const claims = head.item.freshness.publication_claims;
+  assert.deepEqual(claims[0], { field: "ecb_rss_pub_date", at_ms: hit.published_at_ms, on: null });
+  assert.ok(claims[1]?.field === "ecb_page_publication_date" && claims[1].on !== null && claims[1].at_ms === null);
+  assert.match(head.text, /questions and answers/i);
+  assert.ok(head.truncated);
+  const pages = [head];
+  let page = head;
+  while (!page.coverage.end_of_body) {
+    const end = page.coverage.end;
+    reply.send([tool(`page-${turn}`, "read_web_fetch", { page_ref: page.coverage.next_page_ref })]);
+    reply = await llm.next(++turn);
+    page = web_fetch_page.parse(results.parse(reply.body.messages.at(-1)?.content)[0]!.content);
+    assert.equal(page.research_tool, "read_web_fetch");
+    assert.equal(page.source, head.source);
+    assert.equal(page.feed_url, head.feed_url);
+    assert.equal(page.retrieved_at_ms, head.retrieved_at_ms);
+    assert.equal(page.known_at_ms, known_at_ms);
+    assert.deepEqual(page.item, head.item);
+    assert.equal(page.coverage.snapshot_ref, head.coverage.snapshot_ref);
+    assert.equal(page.coverage.total, head.coverage.total);
+    assert.equal(page.coverage.start, end);
+    pages.push(page);
+  }
+  const body = pages.map(entry => entry.text).join("");
+  assert.equal(body.length, head.coverage.total);
+  using db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+  const stored = db.prepare("SELECT result_json FROM tool_calls WHERE id=?").get(head.coverage.snapshot_ref);
+  const saved = JSON.parse(String(stored?.result_json));
+  assert.equal(body, saved.text + saved.retained_tail);
+  t.diagnostic(`ECB source ${hit.url}`);
+  t.diagnostic(`ECB feed ${search.feed_url}`);
+  t.diagnostic(`ECB publication ${new Date(hit.published_at_ms).toISOString()} (${hit.published_at_ms}), article date ${claims[1].on}`);
+  t.diagnostic(`ECB latest update ${head.item.latest_update}, availability ${head.item.freshness.availability}, retrieved ${new Date(head.retrieved_at_ms).toISOString()}`);
+  t.diagnostic(`ECB coverage ${pages.map(entry => `[${entry.coverage.start},${entry.coverage.end})`).join(" ")} of ${body.length}, EOF=true`);
+  reply.send([{ type: "text", text: `已读完这次提取的声明与问答。${hit.url}` }], "end_turn");
 });
 
 test("Session Agent reads a controlled long WebFetch through EOF and rejects unrelated references", async t => {

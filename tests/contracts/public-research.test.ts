@@ -184,6 +184,81 @@ test("an incident's start and update timestamps cannot stand in for a missing pu
   assert.match(page.text, /^published_at_ms=unknown updated_at_ms=unknown:/);
 });
 
+const ecb_feed_url = "https://www.ecb.europa.eu/rss/press.html";
+const ecb_statement = "https://www.ecb.europa.eu/press/press_conference/monetary-policy-statement/2025/html/ecb.is250717~0123456789.en.html";
+const ecb_decision = "https://www.ecb.europa.eu/press/pr/date/2025/html/ecb.mp250717~123456789a.en.html";
+const ecb_rss_date = "Thu, 17 Jul 2025 00:15:00 +0200";
+const ecb_published_at_ms = Date.UTC(2025, 6, 16, 22, 15);
+const ecb_entry = (link: string, title: string, date = ecb_rss_date) =>
+  `<item><title>${title}</title><link>${link}</link><pubDate>${date}</pubDate></item>`;
+const ecb_statement_entry = ecb_entry(ecb_statement.replace(".eu/press", ".eu//press"), "Monetary policy statement (with Q&amp;A)");
+const ecb_feed = (items: string) => `<rss version="2.0"><channel>${items}</channel></rss>`;
+const ecb_html = `<head><meta property="article:published_time"  content="2025-07-17"></head>
+  <header>Navigation</header><main><h1>PRESS CONFERENCE</h1><div class="section"><h2>Statement</h2><p>Policy outlook.</p>
+  <h3 id="qa">Q&amp;A</h3><p>Transcript ends here.</p></div><div class="related-topics">Topics</div></main><footer>Footer</footer>`;
+
+test("ECB discovers only the supported HTML families and distinguishes publication from decision-time availability", async () => {
+  const schedule = ecb_entry(ecb_decision, "Monetary policy decisions");
+  const unrelated = ecb_entry(ecb_statement.replace(".en.html", ".en.pdf"), "Speech")
+    + ecb_entry(ecb_statement.replace(".eu/", ".eu.invalid/"), "Foreign host");
+  const calls: string[] = [];
+  const read = async (target: string) => {
+    calls.push(target);
+    return target === ecb_feed_url ? ecb_feed(unrelated + ecb_statement_entry + schedule) : ecb_html;
+  };
+  const cutoff = ecb_published_at_ms - 1;
+  const search = await read_public_research({ tool_name: "web_search", args: { source: "ecb", known_at_ms: cutoff } }, signal, read);
+  assert.ok("items" in search);
+  assert.deepEqual(search.items.map(hit => hit.url), [ecb_statement, ecb_decision]);
+  assert.equal(search.items[0]?.title, "Monetary policy statement (with Q&A)");
+  assert.equal(search.items[0]?.publication, "after_cutoff");
+  assert.equal(search.items[0]?.freshness?.availability, "publication_after_cutoff");
+  const page = await read_public_research({ tool_name: "web_fetch", args: { url: ecb_statement, known_at_ms: ecb_published_at_ms } }, signal, read);
+  assert.ok("text" in page && page.untrusted && page.observed_after_cutoff);
+  assert.equal(page.text, "PRESS CONFERENCE Statement Policy outlook. Q&A Transcript ends here.");
+  assert.equal(page.item.published_at_ms, ecb_published_at_ms);
+  assert.equal(page.item.publication, "by_cutoff");
+  assert.equal(page.item.latest_update, "unknown");
+  assert.equal(page.item.freshness?.availability, "unverified");
+  assert.deepEqual(page.item.freshness?.publication_claims, [
+    { field: "ecb_rss_pub_date", at_ms: ecb_published_at_ms, on: null },
+    { field: "ecb_page_publication_date", at_ms: null, on: "2025-07-17" },
+  ]);
+  assert.deepEqual(calls, [ecb_feed_url, ecb_feed_url, ecb_statement]);
+});
+
+test("ECB rejects unsupported URLs and requires a current feed hit before reading the article", async () => {
+  const fetch = (url: string, read: (target: string) => Promise<string>) =>
+    read_public_research({ tool_name: "web_fetch", args: { url, known_at_ms: ecb_published_at_ms } }, signal, read);
+  const reject_read = async (target: string) => assert.fail(`Unexpected transport request to ${target}`);
+  for (const url of [ecb_feed_url, `${ecb_statement}?q=test`, `${ecb_statement}#qa`, `${ecb_statement}\n`,
+    ecb_statement.replace(".eu/", ".eu:443/"), ecb_statement.replace(".eu/", ".eu//"),
+    ecb_statement.replace("www.", "user@www."), ecb_statement.replace(".eu/", ".eu.invalid/"),
+    ecb_decision.replace("/press/pr/", "/press/inter/"), ecb_decision.replace(".en.html", ".en.pdf")]) {
+    const blocked = await fetch(url, reject_read);
+    assert.ok("error" in blocked && blocked.error === "unsupported_url", url);
+  }
+  await assert.rejects(resolve_feed_address("www.ecb.europa.eu", "127.0.0.1", signal), /Unavailable source/);
+  const missing = await fetch(ecb_decision, async target => {
+    assert.equal(target, ecb_feed_url);
+    return ecb_feed(ecb_statement_entry);
+  });
+  assert.ok("error" in missing && missing.error === "item_unavailable");
+  const incomplete = await fetch(ecb_statement, async () => ecb_feed(ecb_statement_entry).replace("</channel>", ""));
+  assert.ok("error" in incomplete && incomplete.error === "source_unavailable");
+  const missing_body = await fetch(ecb_statement, async target => target === ecb_feed_url ? ecb_feed(ecb_statement_entry) : "<main>Service error</main>");
+  assert.ok("error" in missing_body && missing_body.error === "source_unavailable");
+  const wrong_day = await fetch(ecb_statement, async target => target === ecb_feed_url ? ecb_feed(ecb_statement_entry)
+    : ecb_html.replace("2025-07-17", "2025-07-16"));
+  assert.ok("item" in wrong_day && wrong_day.item.freshness?.publication_conflict);
+  assert.equal(wrong_day.item.published_at_ms, null);
+  const date_only = await fetch(ecb_statement, async target => target === ecb_feed_url
+    ? ecb_feed(ecb_statement_entry.replace("+0200", "unknown")) : ecb_html);
+  assert.ok("item" in date_only && !date_only.item.freshness?.publication_conflict);
+  assert.equal(date_only.item.publication, "unknown");
+  assert.equal(date_only.item.published_at_ms, null);
+});
+
 test("blocked URLs never reach transport, invalid feeds and failures supply no evidence or raw diagnostics", async () => {
   const requests: string[] = [];
   const read = async (target: string) => { requests.push(target); return xml; };

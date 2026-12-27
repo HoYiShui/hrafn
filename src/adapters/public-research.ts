@@ -9,9 +9,18 @@ import { type publication_claim, type web_fetch_args, type web_search_args, publ
 const feeds = {
   fed: "https://www.federalreserve.gov/feeds/press_monetary.xml",
   kraken: "https://status.kraken.com/api/v2/incidents.json",
+  ecb: "https://www.ecb.europa.eu/rss/press.html",
 };
-const release = /^https:\/\/www\.federalreserve\.gov\/newsevents\/pressreleases\/monetary\d{8}[a-z]\.htm$/;
+const fed_release = /^https:\/\/www\.federalreserve\.gov\/newsevents\/pressreleases\/monetary\d{8}[a-z]\.htm$/;
+const ecb_release = /^https:\/\/www\.ecb\.europa\.eu\/press\/(?:pr\/date\/\d{4}\/html\/ecb\.(?:pr|mp)|press_conference\/monetary-policy-statement\/\d{4}\/html\/ecb\.is)\d{6}(?:_\d+)?~[a-f0-9]{10}\.en\.html$/;
 const incident = /^https:\/\/status\.kraken\.com\/incidents\/[a-z0-9]{12}$/;
+
+function get_web_source(url: string) {
+  if (fed_release.test(url)) return "fed";
+  if (ecb_release.test(url)) return "ecb";
+  if (incident.test(url)) return "kraken";
+  return null;
+}
 
 // Use only IPv4 and pass the checked address straight to the socket. Never follow redirects.
 export function is_public_address(address: string) {
@@ -49,7 +58,7 @@ export async function resolve_feed_address(host: string, address: string, signal
 }
 
 function request_public_document(url: string, signal: AbortSignal) {
-  const allowed = url === feeds.fed ? ["application/rss+xml", "application/xml", "text/xml"]
+  const allowed = url === feeds.fed || url === feeds.ecb ? ["application/rss+xml", "application/xml", "text/xml"]
     : url === feeds.kraken || url === public_market_feeds.blocks || url.startsWith("https://api.bybit.com/v5/market/") ? ["application/json"] : ["text/html"];
   return request_document(url, signal, allowed, 2_000_000);
 }
@@ -130,18 +139,34 @@ function read_fed_release(html: string) {
   return { text: get_plain_text(article), updated_on, claim: { field: "fed_release_header", at_ms, on } as const };
 }
 
+function read_ecb_release(html: string) {
+  const main = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i)?.[1];
+  const article = main?.split(/<div\b[^>]*\bclass=["'](?:related-topics|address-box)\b/i, 1)[0];
+  if (!article || !/<h1\b/i.test(article) || !/<div\b[^>]*\bclass=["']section["'][^>]*>\s*<(?:h2|p)\b/i.test(article)) {
+    throw new Error("Missing release");
+  }
+  const published_on = html.match(/<meta\s+property=["']article:published_time["']\s+content=["']([^"']+)["']/i)?.[1];
+  const on = iso_date.safeParse(published_on);
+  return { text: get_plain_text(article), updated_on: null, claim: { field: "ecb_page_publication_date", at_ms: null, on: on.data ?? null } as const };
+}
+
 type PublicationClaim = z.infer<typeof publication_claim>;
 
-function list_releases(xml: string) {
-  if (!xml.includes("</rss>")) throw new Error("Incomplete feed");
+function list_releases(xml: string, source: "fed" | "ecb") {
+  if (!xml.includes("</rss>") || (source === "ecb" && !/<rss\b[^>]*>\s*<channel>[\s\S]*<\/channel>\s*<\/rss>\s*$/.test(xml))) {
+    throw new Error("Incomplete feed");
+  }
   const rows = new Map<string, { title: string; url: string; publication_claims: PublicationClaim[] }>();
-  for (const [body] of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+  for (const [body] of xml.matchAll(/<item>[\s\S]*?<\/item>/g)) {
     const field = (name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(body)?.[1]?.trim()
       .replace(/^<!\[CDATA\[([\s\S]*)\]\]>$/, "$1") ?? "";
-    const url = field("link");
+    const link = field("link");
+    // ECB's RSS uses a double slash before /press. Normalize only the fixed origin in publisher links.
+    const url = source === "ecb" ? link.replace(/^https:\/\/www\.ecb\.europa\.eu\/\//, "https://www.ecb.europa.eu/") : link;
+    if (source === "ecb" && !ecb_release.test(url)) continue;
     const title = get_plain_text(field("title"));
-    if (!release.test(url) || !title) throw new Error("Unexpected release");
-    const claim = { field: "fed_rss_pub_date", at_ms: get_rss_time(field("pubDate")), on: null } as const;
+    if ((source === "fed" && !fed_release.test(url)) || !title) throw new Error("Unexpected release");
+    const claim = { field: source === "ecb" ? "ecb_rss_pub_date" : "fed_rss_pub_date", at_ms: get_rss_time(field("pubDate")), on: null } as const;
     const row = rows.get(url);
     if (!row) rows.set(url, { title, url, publication_claims: [claim] });
     else if (claim.at_ms !== null && !row.publication_claims.some(previous => previous.at_ms === claim.at_ms)) {
@@ -168,19 +193,26 @@ function list_incidents(json: string) {
 }
 
 type ResearchRow = ReturnType<typeof list_releases>[number] | ReturnType<typeof list_incidents>[number];
-type FedRelease = ReturnType<typeof read_fed_release>;
+type ReleasePage = ReturnType<typeof read_fed_release> | ReturnType<typeof read_ecb_release>;
+const ecb_date = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit" });
 
-function get_publication(row: ResearchRow, page?: FedRelease) {
+function get_publication(row: ResearchRow, page?: ReleasePage) {
   const publication_claims = page ? [...row.publication_claims, page.claim] : row.publication_claims;
   const [feed_time, conflicting_time] = row.publication_claims.flatMap(claim => claim.at_ms === null ? [] : [claim.at_ms]);
-  const page_time = page?.claim.at_ms ?? null;
-  const page_day = page?.claim.on;
-  const page_day_start = page_day ? Date.parse(`${page_day}T00:00:00Z`) : null;
-  // Compare a date-only claim only if the feed timestamp is outside any possible local day.
-  const publication_conflict = conflicting_time !== undefined || (feed_time !== undefined && (page_time !== null
-    ? Math.floor(feed_time / 60_000) !== Math.floor(page_time / 60_000)
-    : page_day_start !== null && (feed_time < page_day_start - 14 * 3_600_000 || feed_time >= page_day_start + 36 * 3_600_000)));
-  // The Fed header states a release schedule. Only the RSS item reports publication.
+  let publication_conflict = conflicting_time !== undefined;
+  if (!publication_conflict && feed_time !== undefined && page) {
+    const { at_ms, on, field } = page.claim;
+    if (at_ms !== null) {
+      publication_conflict = Math.floor(feed_time / 60_000) !== Math.floor(at_ms / 60_000);
+    } else if (on && field === "ecb_page_publication_date") {
+      publication_conflict = ecb_date.format(feed_time) !== on;
+    } else if (on) {
+      // The Fed date-only claim has no timezone. Compare against any possible local day.
+      const day_start = Date.parse(`${on}T00:00:00Z`);
+      publication_conflict = feed_time < day_start - 14 * 3_600_000 || feed_time >= day_start + 36 * 3_600_000;
+    }
+  }
+  // Only the feed supplies the original publication instant.
   return { publication_claims, publication_conflict, published_at_ms: publication_conflict ? null : feed_time ?? null };
 }
 
@@ -188,7 +220,7 @@ function get_cutoff_timing(ms: number | null, cutoff: number | null) {
   return cutoff === null ? "no_cutoff" : ms === null ? "unknown" : ms > cutoff ? "after_cutoff" : "by_cutoff";
 }
 
-function describe_item(row: ResearchRow, known_at_ms: number | null, retrieved_at_ms: number, page?: FedRelease) {
+function describe_item(row: ResearchRow, known_at_ms: number | null, retrieved_at_ms: number, page?: ReleasePage) {
   const { title, url, updated_at_ms, event_at_ms } = row;
   const { publication_claims, publication_conflict, published_at_ms } = get_publication(row, page);
   const updated_on = page?.updated_on ?? null;
@@ -220,7 +252,7 @@ export async function read_public_research(request: WebRequest | PublicMarketReq
   if (request.tool_name !== "web_search" && request.tool_name !== "web_fetch") return read_public_market(request, signal, read);
   const { tool_name: research_tool, args } = request;
   const attempted_at_ms = Date.now();
-  const source = "source" in args ? args.source : release.test(args.url) ? "fed" : incident.test(args.url) ? "kraken" : null;
+  const source = "source" in args ? args.source : get_web_source(args.url);
   if (!source) return { research_tool, attempted_at_ms, error: "unsupported_url" };
   const feed_url = feeds[source];
   const known_at_ms = args.known_at_ms ?? null;
@@ -233,7 +265,7 @@ export async function read_public_research(request: WebRequest | PublicMarketReq
     deadline.throwIfAborted();
     const body = await read(feed_url, deadline);
     let retrieved_at_ms = Date.now();
-    const rows = source === "fed" ? list_releases(body) : list_incidents(body);
+    const rows = source === "kraken" ? list_incidents(body) : list_releases(body, source);
     if (!rows.length && source === "fed") throw new Error("Missing feed items");
     if ("source" in args) {
       const terms = args.query?.trim().toLowerCase().split(/\s+/) ?? [];
@@ -247,11 +279,11 @@ export async function read_public_research(request: WebRequest | PublicMarketReq
     const row = rows.find(item => item.url === args.url);
     if (!row) return { research_tool, attempted_at_ms, error: "item_unavailable" };
     // Only a verified feed entry can select a second request. Kraken embeds the updates in its public feed.
-    let page: FedRelease | undefined;
-    if (source === "fed") {
+    let page: ReleasePage | undefined;
+    if (source !== "kraken") {
       const html = await read(row.url, deadline);
       retrieved_at_ms = Date.now();
-      page = read_fed_release(html);
+      page = source === "ecb" ? read_ecb_release(html) : read_fed_release(html);
     }
     const text = page?.text ?? row.updates.map(update =>
       `published_at_ms=${update.published_at_ms ?? "unknown"} updated_at_ms=${update.updated_at_ms ?? "unknown"}: ${update.text}`).join("\n");
