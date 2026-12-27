@@ -453,7 +453,15 @@ try {
     await inspect('resize,740,635','wait,250',action('code'),'shot,today-narrow');
     withdrawn=true;
     await until(s=>s.active_scope==='general' && !visible('back')(s) && /失效|来源/.test(s.study_link_notice),action('chart'));
-    await inspect('shot,today-withdrawn');
+    await inspect('no-button,study-today-0','no-button,today-source-0','shot,today-withdrawn');
+    withdrawn=false;
+    await until(s=>s.study_controls.includes('study-today-0'),'button,today-refresh');
+    await until(visible('rerun'),'button,study-today-0');
+    withdrawn=true;
+    denied=true;
+    await until(s=>!visible('back')(s) && /来源/.test(s.study_link_notice));
+    denied=false;
+    await inspect('no-button,study-today-0','no-button,today-source-0','shot,today-poll-withdrawn');
     assert.equal(delegated.length,4);
     console.log('PASS Today delegation, wide and narrow, original trading chart and withdrawn source');
   });

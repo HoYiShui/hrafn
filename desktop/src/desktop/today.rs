@@ -11,6 +11,7 @@ pub(super) struct Today {
     brief: Option<Brief>,
     pending: Option<Uuid>,
     writing: bool,
+    refresh_after_write: bool,
     expanded: bool,
     error: Option<Failure>,
     message: Option<&'static str>,
@@ -123,14 +124,55 @@ fn notify_today() {
     });
 }
 
+impl Today {
+    pub(super) fn forget_study(&mut self, session: Uuid, task: Uuid, revision: u64) {
+        let Some(brief) = self.brief.as_mut() else {
+            return;
+        };
+        // Notices point into the item vector. Remove all references to this exact
+        // revision and rebase the remaining indices without changing other tasks.
+        if !brief.contains_study(session, task, revision) {
+            return;
+        }
+        let mut indices = Vec::with_capacity(brief.items.len());
+        let mut next = 0;
+        brief.items.retain(|i| {
+            let keep = !i.matches_study(session, task, revision);
+            indices.push(keep.then_some(next));
+            next += usize::from(keep);
+            keep
+        });
+        brief.notices.retain_mut(|notice| {
+            let Some(i) = notice.source_index else {
+                return true;
+            };
+            notice.source_index = indices.get(i).copied().flatten();
+            notice.source_index.is_some()
+        });
+        // A read issued before revocation cannot restore the old card. Let an
+        // in-flight settings change finish, then fetch its current projection.
+        if self.writing {
+            self.refresh_after_write = true;
+        } else {
+            self.pending = None;
+        }
+    }
+}
+
+impl Item {
+    fn matches_study(&self, session: Uuid, task: Uuid, revision: u64) -> bool {
+        self.kind == "study"
+            && self.session_ref == session
+            && self.task_ref == Some(task)
+            && self.revision == Some(revision)
+    }
+}
+
 impl Brief {
     pub(super) fn contains_study(&self, session: Uuid, task: Uuid, revision: u64) -> bool {
-        self.items.iter().any(|i| {
-            i.kind == "study"
-                && i.session_ref == session
-                && i.task_ref == Some(task)
-                && i.revision == Some(revision)
-        })
+        self.items
+            .iter()
+            .any(|i| i.matches_study(session, task, revision))
     }
 }
 
@@ -228,6 +270,7 @@ impl Desktop {
                 let today = &mut app.sessions[index].today;
                 today.pending = None;
                 let wrote = std::mem::take(&mut today.writing);
+                let refresh = std::mem::take(&mut today.refresh_after_write);
                 cx.notify();
                 let brief = match result {
                     Err(error) => {
@@ -240,6 +283,12 @@ impl Desktop {
                     Ok(brief) => brief,
                 };
                 today.error = None;
+                if refresh {
+                    today.editor = None;
+                    today.message = Some("已更新");
+                    app.request_today(None, None, window, cx);
+                    return;
+                }
                 if !wrote && source.is_none() && should_notify(today.brief.as_ref(), &brief) {
                     notify_today();
                 }
@@ -727,7 +776,46 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{Brief, Settings, is_quiet, should_notify};
+    use super::{Brief, Settings, Today, Uuid, is_quiet, should_notify};
+
+    #[test]
+    fn withdrawn_study_removes_only_matching_notices_and_rebases_siblings() {
+        let session = Uuid::new_v4();
+        let task = Uuid::new_v4();
+        let item = |revision| {
+            serde_json::json!({"kind":"study", "session_ref":session,
+            "task_ref":task, "revision":revision, "title":"研究", "detail":"来源"})
+        };
+        let notice = |id, source_index: Option<usize>| {
+            serde_json::json!({"id":id,
+            "title":"研究完成", "source_index":source_index, "created_at_ms":1})
+        };
+        for writing in [false, true] {
+            let pending = Some(Uuid::new_v4());
+            let mut today = Today { writing, pending, brief: Some(serde_json::from_value(serde_json::json!({
+                "schema_version":1, "revision":1, "now_ms":1, "through":0, "more":false,
+                "settings":{"enabled":true,"morning":"08:30","evening":"20:30","weekly_day":7,
+                    "quiet_start":"23:00","quiet_end":"07:00","utc_offset":0},
+                "items":[item(8),item(9)], "notices":[notice(3,Some(0)),notice(2,Some(1)),notice(1,None)]
+            })).unwrap()), ..Today::default() };
+            today.forget_study(Uuid::new_v4(), task, 8);
+            assert_eq!(today.pending, pending);
+            today.forget_study(session, task, 8);
+            assert_eq!(today.refresh_after_write, writing);
+            assert_eq!(today.pending.is_some(), writing);
+            let brief = today.brief.unwrap();
+            assert_eq!(brief.items.len(), 1);
+            assert!(brief.contains_study(session, task, 9));
+            assert_eq!(
+                brief
+                    .notices
+                    .iter()
+                    .map(|n| (n.id, n.source_index))
+                    .collect::<Vec<_>>(),
+                [(2, Some(0)), (1, None)]
+            );
+        }
+    }
 
     #[test]
     fn today_system_requires_opt_in_new_unread_and_available_source() {

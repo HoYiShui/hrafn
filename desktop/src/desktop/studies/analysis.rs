@@ -187,9 +187,16 @@ impl Desktop {
     }
 
     fn discard_personal_analysis(&mut self, index: usize, cx: &mut Context<Self>) {
-        let state = &mut self.sessions[index].studies;
-        state.analysis = None;
-        state.link_notice = Some("研究来源已变化或无权访问，请重新选择");
+        let source = &mut self.sessions[index];
+        if let Some(workspace) = source.studies.analysis.take()
+            && let Some(d) = workspace.delegation
+            && d.citation.is_none()
+        {
+            source
+                .today
+                .forget_study(d.session, workspace.task, workspace.revision);
+        }
+        source.studies.link_notice = Some("研究来源已变化或无权访问，请重新选择");
         cx.notify();
     }
 

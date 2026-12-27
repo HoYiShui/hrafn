@@ -260,6 +260,13 @@ impl Desktop {
                 let (items, pages) = match result {
                     Ok(data) => data,
                     Err(reason) => {
+                        if event.is_none() && reason == MISSING {
+                            app.sessions[index].today.forget_study(
+                                link.session_ref,
+                                link.task_ref,
+                                link.revision,
+                            );
+                        }
                         app.sessions[index].studies.link_notice = Some(reason);
                         cx.notify();
                         return;
