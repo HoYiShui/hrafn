@@ -149,6 +149,7 @@ test("official HTTP entry requires a separate Testnet grant and approves only th
 
 const tests = [
   ["place", "anonymous mainnet tools coexist with separately approved Testnet placement and cancel across restart"],
+  ["lost-place", "Testnet recovers a lost GTC reply with core offline, ignores stale partials and books each fill once"],
   ["registered", "Testnet never sends after SIGKILL between registration and the HTTP request"],
   ["in-flight", "Testnet never resends after SIGKILL while the exchange request awaits acceptance"],
   ["fill-conflict", "Testnet rolls back a conflicting new fill and publishes one manual review across restart and replay"],
@@ -174,7 +175,9 @@ for (const [scenario, title] of tests) test(title, { timeout: 45_000 }, async t 
   const before_request = scenario === "registered";
   const before_acceptance = scenario === "in-flight";
   const fill_conflict = scenario === "fill-conflict";
-  const crash = mainnet || before_request || before_acceptance || fill_conflict;
+  const lost_place = scenario === "lost-place";
+  let history: "partial" | "filled" | "stale" | "complete" = "partial";
+  const crash = lost_place || mainnet || before_request || before_acceptance || fill_conflict;
   const app = await create_core_fixture_for_tests(t);
   const account_ref = randomUUID();
   const grant: TestnetGrant = { grant_ref: randomUUID(), account_ref, account_address, signer_address, read_revision: 1,
@@ -327,6 +330,7 @@ for (const [scenario, title] of tests) test(title, { timeout: 45_000 }, async t 
         respond([{ address: signer_address, validUntil: signer_valid_until }]);
       }
       else if (query.type === "orderStatus") {
+        if (lost_place) assert.equal(query.oid, cloid);
         const child = typeof query.oid === "string" ? child_cloids.get(query.oid) : undefined;
         if ((!visible && !(child_first && child?.role === "take_profit")) || (hide_take_profit && child?.role === "take_profit")
           || (hide_parent && !child)) { respond({ status: "unknownOid" }); return; }
@@ -337,9 +341,10 @@ for (const [scenario, title] of tests) test(title, { timeout: 45_000 }, async t 
               isTrigger: true, triggerPx: child.trigger, reduceOnly: true, isPositionTpsl: false, children: [] } } });
         } else {
           assert.ok(query.oid === cloid || text.includes(`"oid":${oid}`));
-          const status = scenario === "rejected" ? "perpMarginRejected" : !cancelled ? "open"
+          const terminal = history === "filled" || history === "complete";
+          const status = terminal ? "filled" : scenario === "rejected" ? "perpMarginRejected" : !cancelled ? "open"
             : scenario === "filled" ? "filled" : scenario === "venue-cancel" ? "marginCanceled" : "canceled";
-          respond({ status: "order", order: { status, statusTimestamp: changed_at,
+          respond({ status: "order", order: { status, statusTimestamp: terminal ? created_at + 1 : changed_at,
             order: { coin: "BTC", side: "B", limitPx: "50000", sz: status === "filled" ? "0" : "0.0007",
               oid: new LosslessNumber(oid), timestamp: created_at,
               origSz: "0.001", cloid, isTrigger: false, triggerPx: "0", reduceOnly: reducing, isPositionTpsl: false, children: [] } } });
@@ -352,6 +357,11 @@ for (const [scenario, title] of tests) test(title, { timeout: 45_000 }, async t 
         assert.ok(start_time <= created_at);
         const fill = { coin: "BTC", side: "B", px: fill_conflict ? "50001" : "50000", sz: "0.0003", oid: new LosslessNumber(oid), time: created_at,
           tid: 7, hash: `0x${"7".repeat(64)}`, fee: "0.01", feeToken: "USDC" };
+        if (history === "complete") {
+          const last = { ...fill, time: created_at + 1, sz: "0.0007", tid: 8, hash: `0x${"8".repeat(64)}` };
+          respond([last, fill, last]);
+          return;
+        }
         respond(visible && scenario !== "rejected" ? [fill, fill, ...(late_fill ? [{ ...fill,
           sz: scenario === "filled" ? "0.0007" : "0.0001", tid: 8, hash: `0x${"8".repeat(64)}` }] : [])] : []);
       }
@@ -659,6 +669,41 @@ for (const [scenario, title] of tests) test(title, { timeout: 45_000 }, async t 
     assert.equal(db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
     assert.equal(group_rows()[0]?.status, "rejected");
     assert.deepEqual(writes, ["place"]);
+    return;
+  }
+  if (lost_place) {
+    const order = () => db.prepare("SELECT status,filled_quantity FROM orders").get();
+    assert.deepEqual({ ...order() }, { status: "partially_filled", filled_quantity: "0.0003" });
+    assert.equal(count("fills"), 1);
+    history = "filled";
+    await wait_for_for_tests(() => order()?.status === "filled");
+    assert.equal(summary(proposal).history_complete, false);
+    assert.equal(count("fills"), 1);
+    history = "stale";
+    const revision = z.int().parse(attempt("place")?.revision);
+    await wait_for_for_tests(() => Number(attempt("place")?.revision) > revision);
+    assert.equal(order()?.status, "filled");
+    history = "complete";
+    await wait_for_for_tests(() => summary(proposal).history_complete === true);
+    read.child.kill("SIGTERM");
+    assert.equal((await read.finished).status, 0);
+    assert_read_only_reconciliation_for_tests(since, 1);
+    assert.deepEqual(summary(proposal).orders, [{ role: "parent", oid, status: "filled", verified_fill_quantity: "0.001" }]);
+    assert.equal(db.prepare("SELECT status FROM jobs WHERE kind='reconcile_order'").get()?.status, "succeeded");
+    assert.deepEqual(db.prepare(`SELECT f.exchange_fill_id,f.quantity,f.origin_session_id,r.source FROM fills f
+      JOIN orders o ON f.order_id=o.id JOIN context_records r ON r.id=f.observation_id
+      WHERE f.account_id=? AND o.exchange_order_id=? AND f.attribution_source='submission' ORDER BY f.executed_at`)
+      .all(account_ref, oid).map(row => Object.values(row)), [
+        [`BTC:${created_at}:7`, "0.0003", session_ref, "hyperliquid:testnet:rest_fills"],
+        [`BTC:${created_at + 1}:8`, "0.0007", session_ref, "hyperliquid:testnet:rest_fills"],
+      ]);
+    await app.start(env, entry);
+    await replay_placement();
+    assert.equal(count("fills"), 2);
+    assert.equal(count("order_attempts"), 1);
+    assert.equal(exchange_requests, 1);
+    assert.equal(db.prepare("SELECT last_nonce FROM signer_nonces WHERE network='testnet'").get()?.last_nonce,
+      db.prepare("SELECT request_json->>'nonce' nonce FROM order_attempts").get()?.nonce);
     return;
   }
   if (grouped) {

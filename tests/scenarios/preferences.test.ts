@@ -14,7 +14,7 @@ import { trigger_watch, watch_row } from "../../src/watch/events.js";
 import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
 import { create_telegram_fixture_for_tests, topic_id } from "./telegram-fixture.js";
 import { database_operations } from "../../src/store/db-operations.js";
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, start_agent_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
 const global_path = "/v1/preferences/global";
 const global_status_path = "/v1/config/status/global";
@@ -162,6 +162,42 @@ test("the real CLI resolves defaults, overrides and inheritance and recovers a w
     ["global", 2, 1, "global-next", "set", "language", "fr-FR", "de", null],
     ["global", 3, 2, "clear-global", "clear", "language", "de", null, null],
   ]);
+});
+
+test("the CLI requires a current preview for connection and model parameter preferences", async t => {
+  const core = await create_core_fixture_for_tests(t);
+  const env = { CONFIG_AUTH_TOKEN: randomUUID() };
+  await core.start(env);
+  using sql = new DatabaseSync(core.db, { readOnly: true });
+  const writes = () => sql.prepare("SELECT count(*) AS n FROM preference_requests").get()?.n;
+  async function cli(args: string[], exit = 0, code?: string) {
+    const result = await core.cli(["preferences", "global", ...args], "", env);
+    assert.equal(result.status, exit, result.stderr);
+    if (exit === 0) return JSON.parse(result.stdout);
+    assert.equal(result.stdout, "");
+    assert.equal(JSON.parse(result.stderr).error.code, code);
+  }
+
+  const edit = ["set", "timeout_ms", "3000"];
+  const flags = ["--confirm", "--expected-version", "0", "--request-id", "configure-timeout"];
+  for (const [key, value] of [["default_connection", "synthetic"], ["timeout_ms", "3000"], ["max_tokens", "1024"]] as const) {
+    await cli(["set", key, value, ...flags], 2, "INVALID_ARGUMENTS");
+  }
+  await cli([...edit, "--dry-run", ...flags], 2, "INVALID_ARGUMENTS");
+  const preview = await cli([...edit, "--dry-run"]);
+  assert.equal(preview.kind, "preference_preview");
+  assert.equal(preview.expected_version, 0);
+  const confirmed = [...flags, "--preview-id", preview.preview_id];
+  const changed = ["set", "timeout_ms", "4000", ...confirmed];
+  await cli([...edit, ...confirmed, "--confirm"], 2, "INVALID_ARGUMENTS");
+  await cli(changed, 10, "PREVIEW_CONFLICT");
+  assert.equal(writes(), 0);
+  const receipt = await cli([...edit, ...confirmed]);
+  assert.equal(receipt.version, 1);
+  assert.deepEqual(await cli([...edit, ...confirmed]), receipt);
+  await cli(changed, 10, "IDEMPOTENCY_CONFLICT");
+  assert.equal(writes(), 1);
+  assert.equal((await cli([])).effective.timeout_ms.value, 3000);
 });
 
 test("ordinary reminders inherit per Topic and stay cancelled after clearing or restarting", { timeout: 90_000 }, async t => {
@@ -525,13 +561,10 @@ test("model requests use scoped preferences from the first persisted request of 
   });
   const model = "synthetic-preferences";
   async function start_agent() {
-    const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], {
+    return start_agent_for_tests(t, {
       ...tools, HRAFN_DB_PATH: app.db, TEST_MODEL_KEY: model_key, TEST_MODEL: model,
       TEST_MODEL_URL: `http://127.0.0.1:${model_port}`, TEST_MODEL_MAX: "512", TEST_MODEL_TIMEOUT: "8000",
-    });
-    t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
-    await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
-    return agent;
+    }, 8000);
   }
   const core = await app.start(core_env);
   using sql = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });

@@ -21,7 +21,8 @@ import { record_evidence } from "../context/evidence.js";
 import { is_owned_memory } from "../context/memory-revisions.js";
 import { are_session_clarification_targets_current, memory_clarification_question } from "../context/session-clarifications.js";
 import { build_input_memory_failure_reply, get_input_attribution_summary } from "../context/session-results.js";
-import { are_ordinary_reminders_enabled, build_reminder_delivery } from "../delivery/ordinary-reminders.js";
+import { are_ordinary_reminders_enabled } from "../delivery/ordinary-reminders.js";
+import { insert_outbox_message } from "../delivery/outbox-message.js";
 import { record_fact_attribution } from "../trading/fact-attribution.js";
 import { build_market_watch_close_label } from "../watch/close-display.js";
 import { apply_watch_command } from "../watch/lifecycle.js";
@@ -53,21 +54,19 @@ function record_input_processing(db: DatabaseSync, origin: SessionOrigin, { args
     : kind === "fixed_watch" ? { kind: "no_reply" as const, reason: "already_addressed", explanation: "Fixed reminder recorded by core" }
     : args.kind === "blocking_clarification" ? { kind: "reply" as const, reply: args.question } : args.outcome;
   if (outcome.kind === "reply" && outcome.reply.content.length > 4096) return null;
-  const message_ref = outcome.kind === "reply" ? randomUUID() : null;
+  let message_ref: string | null = null;
   if (outcome.kind === "reply") {
     const http = target.channel === "http";
     const label = origin.kind === "market_watch" ? build_market_watch_close_label(origin.event) : null;
     const muted = origin.kind === "market_watch" && (!are_ordinary_reminders_enabled(db, scope_ref)
       || db.prepare(`SELECT payload_json->>'$.ordinary_reminders_muted' muted FROM inbox_events WHERE id=?`).get(input_ref)?.muted === 1);
-    const delivery = build_reminder_delivery(muted, http, now);
     const analysis = outcome.reply.content;
     const annotated = label ? `${label}\n\n模型分析\n${analysis}` : analysis;
     // Preserve the complete notification if Telegram cannot fit the annotation.
     const text = http || annotated.length <= 4096 ? annotated : analysis;
-    db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
-      status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)`)
-      .run(message_ref, scope_ref, `${kind === "market_watch" ? market_watch_reply : `${target.channel}:reply:`}${input_ref}`, JSON.stringify(target),
-        JSON.stringify({ text }), delivery.status, now, now, delivery.finished_at, delivery.result);
+    message_ref = insert_outbox_message(db, { scope_id: scope_ref,
+      key: `${kind === "market_watch" ? market_watch_reply : `${target.channel}:reply:`}${input_ref}`, target_json: JSON.stringify(target),
+      content_json: JSON.stringify({ text }), delivery: muted ? "muted" : target.channel, now });
   }
   const processing = JSON.stringify({ kind: "session", result: { session_ref }, message_ref, tool_call_ref: host.tool_call_ref,
     basis: blocking ? "blocking_clarification" : memory_failure ? "memory_result" : args.basis,

@@ -5,7 +5,7 @@ import { tool_search_args, tool_search_result } from "./tool-search.js";
 import { chart_catalog, chart_context_result, chart_drawing_result, is_chart_tool } from "./chart.js";
 import { evidence } from "./evidence.js";
 import { session_facts } from "./facts.js";
-import { assistant_blocks, standard_completion as completion, general_access_request, general_work, parse_complete_message, response } from "./general.js";
+import { assistant_blocks, build_tool_batch, standard_completion as completion, general_access_request, general_work, parse_complete_message, response } from "./general.js";
 import { candle_interval, is_market_tool, market_catalog, public_market_result } from "./market.js";
 import { market_study_args, market_study_receipt, market_studies_result, read_study_analysis_args, study_analysis_read_result } from "./study.js";
 export { market_study_args, market_study_receipt, market_studies_result } from "./study.js";
@@ -202,7 +202,7 @@ export const session_tools = Object.entries(catalog).map(([name, [schema, descri
       delete jsonSchema.additionalItems;
     },
   });
-  return { name, description, input_schema: { ...fields, type: "object" as const } };
+  return { name, description: z.string().parse(description), input_schema: { ...fields, type: "object" as const } };
 });
 
 export function is_market_watch_tool(name: string, allow_draw_chart = false) {
@@ -247,11 +247,13 @@ export type SessionTool = z.infer<typeof session_request>;
 export const watch_registration_receipt = z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), registration: z.literal("pending") });
 export const record_evidence_receipt = reference.extend({ affected_sessions: z.array(z.strictObject({ session_ref: z.uuid(), input_ref: z.uuid(),
   notification: z.strictObject({ kind: z.literal("queued"), message_ref: z.uuid() }) })).max(1) });
+export const session_account_facts_result = z.strictObject({ kind: z.literal("account_facts"), account: session_facts.shape.account });
 const result = z.union([
   tool_search_result, web_result, skill_result,
   z.strictObject({ session_data: z.record(z.string(), z.json()) }),
   proposal_message.extend({ state: z.literal("presented"), view_ref: z.uuid() }),
   public_market_result, chart_context_result, chart_drawing_result, market_study_receipt, market_studies_result, study_analysis_read_result,
+  session_account_facts_result,
   z.strictObject({ kind: z.literal("done"), input_ref: z.uuid(), message_refs: z.array(z.uuid()).max(1) }),
   z.strictObject({ kind: z.literal("blocking_clarification"), clarification_ref: z.uuid(), targets, question_message_ref: z.uuid() }),
   z.strictObject({ closures: z.array(z.strictObject({ clarification_ref: z.uuid(), resolved_by_input_ref: z.uuid() })).min(1) }),
@@ -280,6 +282,7 @@ export const session_receipt = z.strictObject({ schema_version: z.literal(1), ki
     if (analysis || tool_name === "read_study_analysis") return analysis && tool_name === "read_study_analysis";
     if ("task_ref" in value) return tool_name === "start_market_study" && value.task_ref === input_ref;
     if (tool_name === "start_market_study") return false;
+    if ("kind" in value && value.kind === "account_facts") return tool_name === "get_account_facts";
     if (tool_name === "get_account_facts") return "session_data" in value && session_facts.shape.account.safeParse(value.session_data.account).success;
     if ("session_data" in value) {
       if (tool_name === "present_session_proposal") return value.session_data.state === "needs_clarification"
@@ -331,21 +334,10 @@ export class OversizeSessionToolError extends Error {}
 
 export function parse_session_reply(response_json: string) {
   const { content, stop_reason, usage } = message.parse(parse_complete_message(response_json));
-  const calls = content.filter(block => block.type === "tool_use");
-  if ((stop_reason === "tool_use") !== !!calls.length || new Set(calls.map(c => c.id)).size !== calls.length) {
-    throw new Error("Invalid Session tool batch");
-  }
-  if (!calls.length) {
-    const reply = content.filter(b => b.type === "text").map(b => b.text).join("\n");
-    calls.push({ type: "tool_use", name: "record_input_processing", id: "final_reply",
-      input: { kind: "done", basis: "Final model reply", outcome: { kind: "reply", reply: { content: reply } } } });
-  }
-  const tools = calls.map(({ id, name, input }) => {
+  const tools = build_tool_batch(content, stop_reason, "record_input_processing", (name, input) => {
     const args_json = get_session_tool_args_json(name, input);
     if (Buffer.byteLength(args_json) > 30000) throw new OversizeSessionToolError("Oversize Session tool");
-    return { tool_use_id: id, tool_name: name, args_json };
+    return args_json;
   });
-  const finishes = tools.filter(t => t.tool_name === "record_input_processing");
-  if (new Set(finishes.map(t => t.args_json)).size > 1) throw new Error("Conflicting dispositions");
   return { content, usage, tools };
 }

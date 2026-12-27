@@ -222,7 +222,7 @@ export const client_scope_operations = {
     if (result.kind !== "accepted") return result;
     const pending = db.prepare(`SELECT 1 FROM inbox_events WHERE id=? AND semantic_status='pending' AND run_id IS NULL`)
       .get(result.event_ref);
-    if (pending) enqueue_message(db, { scope_id: scope_ref, target, key: `telegram:pending:${result.event_ref}`,
+    if (pending) enqueue_message(db, { scope_id: scope_ref, key: `telegram:pending:${result.event_ref}`, target,
       text: get_pending_text_notice("telegram", result.event_ref), now: received_at, next_attempt_at: received_at + topic_receipt_grace_ms });
     return result;
   }),

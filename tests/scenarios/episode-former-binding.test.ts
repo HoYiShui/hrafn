@@ -5,43 +5,26 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import type { SimulatorAccount } from "../../src/adapters/exchanges/simulator/protocol.js";
-import { run_transaction } from "../../src/store/db-connection.js";
 import { session_operations as session } from "../../src/tool_runtime/session.js";
 import { episode_operations as episodes } from "../../src/trading/episodes.js";
 import { execution_operations as execution } from "../../src/trading/execution.js";
-import { reconciliation_operations as reconciliation } from "../../src/trading/reconciliation.js";
+import { build_simulated_account_for_tests, claim_order_reconciliation_for_tests, create_simulated_session_for_tests,
+  record_order_history_for_tests, start_simulated_submission_for_tests, type SimulatedOrderImpact } from "./simulated-episode.js";
 
 const account_ref = "demo-empty", account_id = "sim-demo-empty", quantity = "0.02";
-type Impact = NonNullable<SimulatorAccount["execution"]["order_impacts"]>[number];
 
 function setup_for_tests(t: TestContext) {
   t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
-  function run<R>(op: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
-    return run_transaction(db, op.mode, 1, undefined, () => op.run(db, args));
-  }
   function tick(ms = 1) {
     t.mock.timers.tick(ms);
     return Date.now();
   }
-  function post(operation: object) {
-    const receipt = run(session.record_session_command, { operation, origin: { channel: "http" },
-      request_id: randomUUID(), now: tick(), simulate: true });
-    assert.equal(receipt.kind, "receipt");
-    return z.looseObject({ session_ref: z.uuid(), state: z.string(), text: z.string() }).parse(JSON.parse(receipt.json).result);
-  }
-  const create = () => post({ kind: "create", args: { name: "Synthetic handoff" } }).session_ref;
-  const session_ref = create();
-  function approve(draft: object, owner = session_ref) {
-    const command = (command: unknown) => post({ kind: "command", session_ref: owner, command });
-    const view = command(draft);
-    assert.equal(view.state, "presented", view.text);
-    return command(view.approve);
-  }
-  const system_version_ref = z.uuid().parse(approve({ kind: "system_version", content: { trading_logic: "synthetic",
-    entry_exit_conditions: "synthetic", position_management: "synthetic" } }).version_ref);
+  const name = "Synthetic handoff";
+  const { session_ref, run, post, approve, prepare_order } = create_simulated_session_for_tests(db, tick, name);
+  const create = () => post({ kind: "create", args: { name } }).session_ref;
   function bind(owner = session_ref) {
     const result = approve({ kind: "account_bind", account_ref }, owner);
     assert.equal(result.state, "active");
@@ -55,13 +38,10 @@ function setup_for_tests(t: TestContext) {
     assert.equal(run(session.admit_binding_work, original), false);
     return now;
   }
-  const impacts: Impact[] = [];
+  const impacts: SimulatedOrderImpact[] = [];
   function account(held: boolean): SimulatorAccount {
     const positions: SimulatorAccount["positions"] = held ? [{ market: "BTC", side: "short", quantity }] : [];
-    return { account_id, observed_at_ms: tick(), positions, open_orders: [],
-      margin: { kind: "known", value: { asset: "USDC", available: "50000" } },
-      execution: { frozen: false, combination: "independent", reducible: positions, order_impacts: impacts,
-        accounted_attempt_refs: impacts.map(i => i.client_order_id.slice("synthetic-".length)) } };
+    return build_simulated_account_for_tests(account_id, tick(), positions, impacts);
   }
   function refresh(held: boolean, binding = original) {
     const snapshot = account(held);
@@ -69,42 +49,28 @@ function setup_for_tests(t: TestContext) {
     return snapshot.observed_at_ms;
   }
   function prepare(position_effect: "increase" | "reduce", binding = original) {
-    const trade: Impact["trade"] = { market: "BTC", side: position_effect === "increase" ? "sell" : "buy", position_effect };
-    const approval = approve({ kind: "order", items: [{ ...trade, action: "place", account_ref, binding_ref: binding.binding_ref,
-      system_version_ref, quantity: { kind: "absolute", unit: "base", quantity }, method: { kind: "market" },
-      protections: [], account_impact: "synthetic" }] });
-    const [item_ref] = z.tuple([z.uuid()]).parse(approval.item_refs);
-    const prepared = run(execution.prepare_submission, { item_ref, owner: randomUUID(), binding,
-      account: account(position_effect === "reduce"), fault: "normal" });
-    assert.equal(prepared?.kind, "prepared");
-    return prepared.claim;
+    const trade: SimulatedOrderImpact["trade"] = { market: "BTC", side: position_effect === "increase" ? "sell" : "buy", position_effect };
+    return prepare_order(binding, trade, quantity, () => account(position_effect === "reduce"));
   }
   function submit(position_effect: "increase" | "reduce", binding = original) {
     const claim = prepare(position_effect, binding);
     const { attempt_ref } = claim;
-    const sent = run(execution.start_submission, claim);
-    assert.equal(sent?.kind, "dispatch");
-    const { client_order_id, trade } = sent.request;
+    const { client_order_id, trade } = start_simulated_submission_for_tests(db, claim);
     assert.ok(trade);
     const accepted_at_ms = tick(), order_id = impacts.length + 1;
     run(execution.record_submission_result, { attempt_ref, result: { kind: "accepted", order_id, duplicate: false } });
-    function publish(executed_at_ms: number) {
-      const owner = "reconciler";
-      const job = run(reconciliation.claim_reconciliation, { owner, now: tick() });
-      assert.equal(job?.attempt_ref, attempt_ref);
-      const observed_at_ms = tick(), now = tick();
-      run(reconciliation.apply_reconciliation, { attempt_ref, generation: job.generation, now, owner, history: {
-        kind: "found", observed_at_ms, visible_at_ms: observed_at_ms,
-        fills: [{ fill_id: `fill-${order_id}`, quantity, price: "99.01", executed_at_ms }],
-        order: { account_id, order_id, client_order_id, quantity, accepted_at_ms, cumulative_filled: quantity,
-          remaining_quantity: "0", status: "filled", protection: "not_requested" },
-      } });
-      return { observed_at_ms, recorded_at_ms: now };
-    }
     const fill = () => {
       const executed_at_ms = tick();
-      impacts.push({ trade, client_order_id, accepted_at_ms, cumulative_filled: quantity, remaining_quantity: "0", collateral: "0" });
-      return { attempt_ref, executed_at_ms, publish: () => publish(executed_at_ms) };
+      const impact = { trade, client_order_id, accepted_at_ms, cumulative_filled: quantity, remaining_quantity: "0", collateral: "0" };
+      impacts.push(impact);
+      function publish() {
+        const generation = claim_order_reconciliation_for_tests(db, attempt_ref, tick());
+        const observed_at_ms = tick(), now = tick();
+        record_order_history_for_tests(db, { attempt_ref, generation, now }, { account_id, order_id, quantity }, impact,
+          [{ fill_id: `fill-${order_id}`, quantity, price: "99.01", executed_at_ms }], observed_at_ms);
+        return { observed_at_ms, recorded_at_ms: now };
+      }
+      return { attempt_ref, executed_at_ms, publish };
     };
     return { fill };
   }
@@ -119,7 +85,7 @@ function setup_for_tests(t: TestContext) {
     assert.ok(result);
     return result;
   }
-  const status = (owner = session_ref) => post({ kind: "binding_status", session_ref: owner }).text;
+  const status = (owner = session_ref) => z.string().parse(post({ kind: "binding_status", session_ref: owner }).text);
   refresh(false);
   submit("increase").fill().publish();
   refresh(true);

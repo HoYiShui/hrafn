@@ -48,6 +48,13 @@ export function run_entry_for_tests(entry: string, args: string[], env: NodeJS.P
   return { child, finished, get stdout() { return stdout; }, get stderr() { return stderr; } };
 }
 
+export async function start_agent_for_tests(t: TestContext, env: NodeJS.ProcessEnv, ready_ms?: number) {
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], env);
+  t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+  await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), ready_ms);
+  return agent;
+}
+
 export async function create_core_fixture_for_tests(t: TestContext) {
   const dir = mkdtempSync(join(realpathSync(tmpdir()), "hrafn-core-"));
   const token = randomUUID();

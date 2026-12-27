@@ -8,6 +8,7 @@ export const recap_basis = z.strictObject({
   kind: z.literal("recap"), episode_refs: z.tuple([z.custom<EpisodeRef>(value => z.uuid().safeParse(value).success)]),
   sources: recap_sources.refine(rows => rows.length >= 2), target: z.strictObject({ kind: z.literal("create") }),
 });
+export const generated_recap = recap_basis.extend({ content: z.string().refine(text => text.trim().length > 0) });
 export const stored_recap_authorization = z.strictObject({
   job_kind: z.literal("recap"), product_kind: z.literal("recap"),
   format: z.literal("episode_review").optional(),

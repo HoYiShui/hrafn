@@ -1,11 +1,12 @@
 import { is_public_research_request, read_public_research } from "../adapters/public-research.js";
+import { run_account_workers } from "./lifecycle.js";
 import { run_testnet_execution, type TestnetExecution } from "./testnet-execution.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { create_hyperliquid_market, type PublicMarketReader } from "../adapters/exchanges/hyperliquid/public-market.js";
 import { is_market_tool, market_tool } from "../contracts/market.js";
 import { market_facts } from "../contracts/facts.js";
-import type { CoreTrading, CoreWatchCommands, SubmissionOutcome } from "../contracts/protocols.js";
+import type { CoreWatchCommands, ItemRef } from "../contracts/protocols.js";
 import { SimulatorCapacityError, type create_simulator_sender } from "../adapters/exchanges/simulator/client.js";
 import type { Submission } from "../adapters/exchanges/simulator/protocol.js";
 import type { SessionOperations } from "./session-worker.js";
@@ -37,7 +38,7 @@ type Simulation = { sender: ReturnType<typeof create_simulator_sender>; fault: S
 export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }, simulation?: Simulation,
   public_market: PublicMarketReader = create_hyperliquid_market(false), testnet_execution?: TestnetExecution) {
   const grants = testnet_execution?.get_send
-    ? testnet_execution.grants.filter(grant => !grant.connection_ref || testnet_execution.read_signer_permissions) : [];
+    ? testnet_execution.grants.filter(grant => grant.network === "MAINNET" || !grant.connection_ref || testnet_execution.read_signer_permissions) : [];
   const order_mode = { simulate: !!simulation, testnet: grants.length ? grants : undefined };
   const path = resolve_core_database(database);
   const lock = acquire_core_lock(path);
@@ -141,22 +142,17 @@ export async function start_session_runtime(database: string, sources: FactSourc
   async function run_submissions(core_shutdown: AbortSignal) {
     if (!simulation) throw new Error("Simulation is disabled");
     const { sender, ...settings } = simulation;
-    const stop = new AbortController();
-    const shutdown = AbortSignal.any([core_shutdown, stop.signal]);
-    const submit_approved_item: CoreTrading["submit_approved_item"] = async item_ref => {
+    async function submit_approved_item(item_ref: ItemRef, shutdown: AbortSignal) {
       const binding = await db.execute("get_submission_binding", item_ref);
-      if (!binding) return { kind: "rejected", reason: "approval_invalid" };
-      let outcome: SubmissionOutcome = { kind: "rejected", reason: "binding_invalid" };
+      if (!binding) return;
       await run_binding_work(binding, async cancelled => {
         const signal = AbortSignal.any([shutdown, cancelled]);
         if (signal.aborted) return;
         const account = await sender.get_account(`sim-${binding.account_ref}`, signal).catch(() => null);
         if (signal.aborted) return;
         const prepared = await db.execute("prepare_submission", { item_ref, owner: instance, binding, account, ...settings });
-        if (!prepared || signal.aborted) return;
-        if (prepared.kind === "blocked") { outcome = prepared; return; }
+        if (!prepared || prepared.kind === "blocked" || signal.aborted) return;
         const { claim } = prepared;
-        const { attempt_ref } = claim;
         const dispatch = await with_session_entry(binding.session_ref, async () => {
           if (signal.aborted) return null;
           const grant = await db.execute("start_submission", claim);
@@ -165,19 +161,12 @@ export async function start_session_runtime(database: string, sources: FactSourc
             error instanceof SimulatorCapacityError ? error.rejection : { kind: "unknown" } as const);
           return { kind: "sent", reply } as const;
         });
-        if (!dispatch) return;
-        if (dispatch.kind === "blocked") { outcome = dispatch; return; }
-        const result = await dispatch.reply;
-        const recorded = await db.execute("record_submission_result", { attempt_ref, result });
-        if (recorded?.kind === "accepted") outcome = { kind: "accepted", attempt_ref, order_refs: [recorded.order_ref] };
-        else if (recorded?.kind === "rejected") outcome = { kind: "rejected", reason: "exchange_rejected", attempt_ref };
-        else outcome = { kind: "unresolved", attempt_ref, next_action: "reconcile_only",
-          reason: result.kind === "unknown" ? "submission_unknown" : "reconciliation_pending" };
+        if (dispatch?.kind !== "sent") return;
+        await db.execute("record_submission_result", { attempt_ref: claim.attempt_ref, result: await dispatch.reply });
       });
-      return outcome;
-    };
+    }
     let next_completion = 0;
-    const workers = demo_account.options.map(async account_ref => {
+    await run_account_workers(demo_account.options, core_shutdown, async (account_ref, shutdown) => {
       let next_refresh = 0;
       while (!shutdown.aborted) {
         try {
@@ -192,7 +181,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
               next_refresh = Date.now() + 1000;
             }
             const item_ref = await db.execute("get_next_submission", account_ref);
-            if (item_ref && !shutdown.aborted) await submit_approved_item(item_ref);
+            if (item_ref && !shutdown.aborted) await submit_approved_item(item_ref, shutdown);
             return item_ref;
           }, shutdown);
           if (item) continue;
@@ -202,12 +191,6 @@ export async function start_session_runtime(database: string, sources: FactSourc
         await setTimeout(50, undefined, { signal: shutdown }).catch(() => {});
       }
     });
-    try {
-      await Promise.all(workers);
-    } finally {
-      stop.abort();
-      await Promise.allSettled(workers);
-    }
   }
 
   function get_read_account_lookup(account_ref: string) {
@@ -257,8 +240,11 @@ export async function start_session_runtime(database: string, sources: FactSourc
       const market_result = market_request && await public_market.read_market(market_request, signal);
       const research_result = is_public_research_request(args.request)
         ? await read_public_research(args.request, signal) : undefined;
+      const facts = args.request.tool_name === "get_account_facts"
+        ? await get_session_facts(args.request.host.scope.session_ref, true, signal, { account_only: true }) : null;
+      const account_result = facts ? { kind: "account_facts" as const, account: facts.account } : undefined;
       return with_session_entry(args.request.host.scope.session_ref,
-        () => db.execute("commit_session_tool", { ...args, ...order_mode, market_result, research_result }, signal));
+        () => db.execute("commit_session_tool", { ...args, ...order_mode, market_result, research_result, account_result }, signal));
     },
     run_binding_work,
     invalidate_watch_if_inapplicable,

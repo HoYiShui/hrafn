@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { createServer, type ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { open_private_json } from "../../src/config/private-json.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { start_http_fixture_for_tests } from "./http-fixture.js";
 
 const full_model_id = "magpie/codex/full-model";
 
@@ -21,24 +21,12 @@ async function start_target_for_tests(t: TestContext, name: string) {
       usage: { input_tokens: 2, output_tokens: 1 }, content: [{ type: "text", text: `Reply from ${name}` }],
       stop_reason: "end_turn", stop_sequence: null }));
   }
-  const server = createServer(async (request, response) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of request) chunks.push(chunk);
-    calls.push({ path: request.url, key: request.headers["x-api-key"], body: Buffer.concat(chunks).toString() });
+  const port = await start_http_fixture_for_tests(t, (body, request, response) => {
+    calls.push({ path: request.url, key: request.headers["x-api-key"], body });
     if (holds > 0) holds--;
     else reply(response);
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  t.after(async () => {
-    const closed = once(server, "close");
-    server.close();
-    server.closeAllConnections();
-    await closed;
-  });
-  return { name, key: randomUUID(), calls, base_url: `http://127.0.0.1:${address.port}/${name}/`,
+  return { name, key: randomUUID(), calls, base_url: `http://127.0.0.1:${port}/${name}/`,
     hold_next(count = 1) { holds = count; } };
 }
 

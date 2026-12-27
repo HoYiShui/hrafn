@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { createServer, type ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, start_agent_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
 import { record_topic_intent_for_tests } from "../scenarios/telegram-intent-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "../scenarios/telegram-fixture.js";
 
@@ -27,31 +27,15 @@ async function start_clarification_fixture_for_tests(t: TestContext, telegram?: 
   const fixture = await create_core_fixture_for_tests(t);
   const core_env = telegram?.env_for_database(fixture.db);
   const delivered: { active: string; visible: string[]; messages: unknown[]; response: ServerResponse }[] = [];
-  const errors: unknown[] = [];
-  const server = createServer(async (req, res) => {
-    try {
-      assert.equal(req.url, "/v1/messages");
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk);
-      const { messages } = model_request.parse(JSON.parse(Buffer.concat(chunks).toString()));
-      const { inputs } = model_snapshot.parse(JSON.parse(messages[0].content));
-      const active = inputs.find(input => input.active);
-      assert.ok(active);
-      delivered.push({ active: active.input_ref, visible: inputs.map(input => input.input_ref), messages, response: res });
-    } catch (error) { errors.push(error); res.destroy(); }
+  const port = await start_http_fixture_for_tests(t, (body, req, res) => {
+    assert.equal(req.url, "/v1/messages");
+    const { messages } = model_request.parse(JSON.parse(body));
+    const { inputs } = model_snapshot.parse(JSON.parse(messages[0].content));
+    const active = inputs.find(input => input.active);
+    assert.ok(active);
+    delivered.push({ active: active.input_ref, visible: inputs.map(input => input.input_ref), messages, response: res });
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  const model_url = `http://127.0.0.1:${address.port}`;
-  t.after(async () => {
-    const closed = once(server, "close");
-    server.close();
-    server.closeAllConnections();
-    await closed;
-    assert.deepEqual(errors, []);
-  });
+  const model_url = `http://127.0.0.1:${port}`;
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
   let core = await fixture.start({ ...tools, ...core_env });
   async function restart_core() {
@@ -62,11 +46,8 @@ async function start_clarification_fixture_for_tests(t: TestContext, telegram?: 
   const db = new DatabaseSync(fixture.db, { timeout: 1000 });
   t.after(() => db.close());
   async function start_agent() {
-    const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: fixture.db,
-      TEST_MODEL_URL: model_url, TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model, TEST_MODEL_TIMEOUT: "6000" });
-    t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
-    await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
-    return agent;
+    return start_agent_for_tests(t, { ...tools, HRAFN_DB_PATH: fixture.db,
+      TEST_MODEL_URL: model_url, TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model, TEST_MODEL_TIMEOUT: "6000" }, 8000);
   }
   async function post(session: string, body: object, id = randomUUID().toString()) {
     const res = await fixture.api(`/v1/sessions${session && `/${session}`}`, { method: "POST", body, id });

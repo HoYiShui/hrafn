@@ -4,7 +4,7 @@ import { z } from "zod";
 import { nonnegative_decimal, positive_decimal } from "../adapters/exchanges/hyperliquid/native.js";
 import { native_order_status } from "../adapters/exchanges/hyperliquid/observations.js";
 import { native_id, order_lookup } from "../adapters/exchanges/hyperliquid/scope.js";
-import { testnet_job, type TestnetReadAccess } from "../contracts/hl-testnet.js";
+import { get_hl_job, get_hl_mode, get_hl_network, type TestnetReadAccess } from "../contracts/hl-testnet.js";
 import { TestnetDecimal } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current, record_testnet_manual_review_if_new, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
 import { build_testnet_order_snapshot, get_testnet_order_timeline, get_testnet_placement_fill_evidence, get_testnet_protection_order_shape,
@@ -12,7 +12,7 @@ import { build_testnet_order_snapshot, get_testnet_order_timeline, get_testnet_p
   has_testnet_fill_conflict, has_testnet_protection_conflict, has_unresolved_testnet_protection_type, is_testnet_order_identity, list_testnet_order_snapshots_by_oid,
   list_testnet_placement_fill_candidates, list_testnet_placement_oid_claims,
   type FillEvidence, type OrderSnapshot, type RestOrderStatus, type TestnetOrderEvidence } from "./hl-testnet-order-evidence.js";
-import { protected_cancel_basis, protected_parent_anchor, record_testnet_evidence, testnet_order_identity, testnet_request,
+import { get_hl_account_network, protected_cancel_basis, protected_parent_anchor, record_testnet_evidence, testnet_order_identity, testnet_request,
   type ProtectedCancelBasis, type TestnetAttemptScope, type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
 
 export const testnet_terminal_status = z.enum(["filled", "cancelled", "rejected"]);
@@ -34,9 +34,10 @@ export function get_previous_testnet_cancel(db: DatabaseSync, account_ref: strin
   const row = db.prepare(`SELECT a.id attempt_ref,
     CASE WHEN a.status='failed' AND a.reconciliation_outcome='failed' THEN a.id END failed_attempt_ref
     FROM order_attempts a WHERE a.account_id=? AND a.operation_key='cancel'
-      AND a.request_json->>'mode'='hyperliquid_testnet' AND a.request_json->>'$.target.order_ref'=?
+      AND a.request_json->>'mode'=? AND a.request_json->>'$.target.order_ref'=?
       AND (a.sent_at IS NOT NULL OR a.status IN ('running','response_lost','succeeded'))
-    ORDER BY (a.status IN ('running','response_lost','succeeded')) DESC,a.rowid DESC LIMIT 1`).get(account_ref, order_ref);
+    ORDER BY (a.status IN ('running','response_lost','succeeded')) DESC,a.rowid DESC LIMIT 1`)
+    .get(account_ref, get_hl_mode(get_hl_account_network(db, account_ref)), order_ref);
   // A submission receipt can arrive late. Only the persisted reconciliation outcome establishes failure.
   return row && z.object({ attempt_ref: z.uuid(), failed_attempt_ref: z.uuid().nullable() }).parse(row);
 }
@@ -56,10 +57,11 @@ export function has_testnet_protected_cancel_receipt(db: DatabaseSync, placement
       AND a.account_id=o.account_id AND a.session_id=o.origin_session_id AND a.binding_id=? AND a.operation_key='cancel'
       AND a.request_json->>'$.target.protection.attempt_ref'=o.attempt_id AND (? IS NULL OR a.id=?)
       AND a.sent_at>=? AND a.sent_at<=? AND (a.finished_at IS NULL OR a.finished_at>=?)
-      AND r.kind='receipt' AND r.source='hyperliquid:testnet:submission' AND r.observed_at>=a.sent_at
+      AND r.kind='receipt' AND r.source=? AND r.observed_at>=a.sent_at
       AND r.content_json->>'kind'='cancel_report' AND r.content_json->>'state' IN ('acknowledged','rejected')`)
     .all(placement.attempt_ref, placement.account_ref, placement.session_ref, oid, identity.cloid, identity.role,
-      placement.binding_ref, cancel_ref ?? null, cancel_ref ?? null, placement.sent_at, created_at, created_at);
+      placement.binding_ref, cancel_ref ?? null, cancel_ref ?? null, placement.sent_at, created_at, created_at,
+      `hyperliquid:${request.scope.network}:submission`);
   return received.some(row => {
     const parsed = testnet_request.safeParse(JSON.parse(z.string().parse(row.request_json)));
     if (!parsed.success || parsed.data.operation_key !== "cancel") return false;
@@ -77,9 +79,9 @@ export function has_testnet_protected_cancel_receipt(db: DatabaseSync, placement
 export function get_testnet_sent_cancel_open_at(db: DatabaseSync, placement: TestnetAttemptScope & { sent_at: number },
   request: Extract<TestnetRequest, { operation_key: "place" }>, identity: TestnetOrderIdentity, order_ref: string, oid: string) {
   const attempts = db.prepare(`SELECT request_json,sent_at FROM order_attempts WHERE account_id=? AND session_id=? AND binding_id=?
-    AND operation_key='cancel' AND request_json->>'mode'='hyperliquid_testnet' AND sent_at>=?
+    AND operation_key='cancel' AND request_json->>'mode'=? AND sent_at>=?
     AND request_json->>'$.target.protection.attempt_ref'=? AND request_json->>'$.target.order_ref'=? AND request_json->>'$.target.oid'=?`)
-    .all(placement.account_ref, placement.session_ref, placement.binding_ref, placement.sent_at, placement.attempt_ref, order_ref, oid);
+    .all(placement.account_ref, placement.session_ref, placement.binding_ref, request.mode, placement.sent_at, placement.attempt_ref, order_ref, oid);
   let approved_open_at: number | undefined;
   for (const attempt of attempts) {
     const parsed = testnet_request.safeParse(JSON.parse(z.string().parse(attempt.request_json)));
@@ -144,7 +146,7 @@ const select_protected_order = `SELECT o.id order_ref,o.exchange_order_id oid,o.
   o.native_relationship_json->>'role' role,o.status,o.price,o.quantity,o.filled_quantity,o.revision,o.exchange_updated_at,
   o.parent_order_id,r.id observation_ref,r.observed_at,r.content_json observation
   FROM orders o JOIN context_records r ON r.id=o.last_observation_id AND r.session_id=o.origin_session_id
-    AND r.account_id=o.account_id AND r.kind='observation' AND r.source='hyperliquid:testnet:rest_order_status'
+    AND r.account_id=o.account_id AND r.kind='observation' AND r.source=?
     AND r.scope_json->>'attempt_ref'=o.attempt_id AND r.scope_json->>'binding_ref'=?
   WHERE o.attempt_id=? AND o.account_id=? AND o.origin_session_id=? AND o.exchange_namespace='perp' AND o.attribution_source='submission'`;
 
@@ -214,7 +216,8 @@ function get_protected_cancel_placement(db: DatabaseSync, access: TestnetReadAcc
   if (!parsed.success) return;
   const request = parsed.data;
   if (request.operation_key !== "place" || request.orders.length < 2 || request.scope.account_id !== access.account_ref
-    || request.scope.external_account_id !== access.account_address || request.market !== market || request.read_revision !== access.read_revision) return;
+    || request.scope.external_account_id !== access.account_address || request.scope.network !== get_hl_network(access.network)
+    || request.market !== market || request.read_revision !== access.read_revision) return;
   const [parent_identity] = request.orders;
   if (!parent_identity || parent_identity.cloid !== client_order_id || request.client_order_id !== client_order_id) return;
   const { oid, role, cloid } = row.data;
@@ -263,7 +266,8 @@ export function is_protected_cancel_group_quantity_consistent(db: DatabaseSync, 
   const snapshots_by_oid = list_testnet_order_snapshots_by_oid(db, scope);
   const { pending, covered_through } = get_testnet_placement_fill_evidence(db, scope, market);
   const claims = list_testnet_placement_oid_claims(db, scope.attempt_ref, receipt_record_id, request.orders);
-  const orders = db.prepare(select_protected_order).all(scope.binding_ref, scope.attempt_ref, scope.account_ref, scope.session_ref)
+  const orders = db.prepare(select_protected_order).all(`hyperliquid:${request.scope.network}:rest_order_status`,
+    scope.binding_ref, scope.attempt_ref, scope.account_ref, scope.session_ref)
     .map(row => saved_order.parse(row));
   const parent = orders.find(order => order.observation_ref === basis.parent.observation_ref);
   if (!parent) return false;
@@ -389,22 +393,24 @@ export function get_saved_protected_cancel_blocker(db: DatabaseSync, access: Tes
   const conflict = has_testnet_protection_conflict(db, placement.scope);
   // A conflicting preflight can retire an armed approval. An activated cancel waits for manual review.
   if (conflict && (!preflight_ref || basis.version === 2)) return;
-  const { identity, oid, scope: { account_ref, session_ref, binding_ref, attempt_ref, sent_at } } = placement;
+  const { identity, oid, request, scope: { account_ref, session_ref, binding_ref, attempt_ref, sent_at } } = placement;
+  const source_prefix = `hyperliquid:${request.scope.network}:`;
+  const preflight_source = `${source_prefix}cancel_preflight_status`;
   // These sources committed an independent status check. Pending types and cancel-attempt evidence remain for reconciliation.
   const records = db.prepare(`SELECT id,source,observed_at,content_json FROM context_records
     WHERE kind='observation' AND account_id=? AND session_id=? AND scope_json->>'binding_ref'=? AND scope_json->>'attempt_ref'=?
-      AND observed_at>=? AND source IN ('hyperliquid:testnet:cancel_preflight_status','hyperliquid:testnet:rest_order_status',
-        'hyperliquid:testnet:protection_original','hyperliquid:testnet:order_history')
+      AND observed_at>=? AND source IN ($preflight,?,?,?)
       AND content_json->>'$.fact.exchange_order_id'=? AND content_json->>'$.fact.client_order_id'=?
-      AND (?=0 OR (id=? AND source='hyperliquid:testnet:cancel_preflight_status'))
-    ORDER BY rowid`).iterate(account_ref, session_ref, binding_ref, attempt_ref, sent_at, oid, identity.cloid,
-      Number(conflict), preflight_ref ?? null);
+      AND (?=0 OR (id=? AND source=$preflight))
+    ORDER BY rowid`).iterate({ $preflight: preflight_source }, account_ref, session_ref, binding_ref, attempt_ref, sent_at,
+      `${source_prefix}rest_order_status`, `${source_prefix}protection_original`, `${source_prefix}order_history`,
+      oid, identity.cloid, Number(conflict), preflight_ref ?? null);
   let changed: (ProtectedCancelInvalidation & { observation_ref: string }) | undefined;
   for (const row of records) {
     const parsed = saved_observation.safeParse(JSON.parse(z.string().parse(row.content_json)));
     if (!parsed.success) continue;
     const { lookup, protection_trigger } = parsed.data;
-    const preflight = row.source === "hyperliquid:testnet:cancel_preflight_status";
+    const preflight = row.source === preflight_source;
     const original_created_at = protection_trigger?.original_created_at_ms;
     const approved_original_created_at = basis.version === 2 ? basis.original_created_at : basis.created_at;
     if (lookup.kind !== (preflight ? "oid" : "cloid") || lookup.value !== (preflight ? oid : identity.cloid)
@@ -427,10 +433,11 @@ export function get_protected_cancel_target(db: DatabaseSync, access: TestnetRea
   const placement = get_protected_cancel_placement(db, access, scope, market);
   if (!placement || has_testnet_protection_conflict(db, placement.scope)) return;
   const { identity, parent_identity, request, receipt_record_id, scope: { account_ref, binding_ref, session_ref, attempt_ref, sent_at } } = placement;
-  const args = [binding_ref, attempt_ref, account_ref, session_ref] as const;
+  const args = [`hyperliquid:${request.scope.network}:rest_order_status`, binding_ref, attempt_ref, account_ref, session_ref] as const;
   const raw = db.prepare(`${select_protected_order} AND o.id=? AND EXISTS (SELECT 1 FROM jobs j WHERE j.attempt_id=o.attempt_id
     AND j.kind='reconcile_order' AND j.dedupe_key='reconcile_order:'||o.attempt_id AND j.payload_json=?
-    AND (j.status='queued' OR (j.status='succeeded' AND o.status IN ('filled','cancelled','rejected'))))`).get(...args, scope.order_ref, testnet_job);
+    AND (j.status='queued' OR (j.status='succeeded' AND o.status IN ('filled','cancelled','rejected'))))`)
+    .get(...args, scope.order_ref, get_hl_job(access.network));
   const target = get_verified_protected_order(db, raw, identity, account_ref, market, sent_at, now, terminal_basis);
   if (!target) return;
   const snapshots = list_testnet_order_snapshots_by_oid(db, placement.scope);

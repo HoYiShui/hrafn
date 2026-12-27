@@ -4,6 +4,7 @@ import { z } from "zod";
 import { Finance } from "../adapters/exchanges/wire.js";
 import { telegram_target } from "../adapters/telegram/protocol.js";
 import type { Observation } from "../contracts/facts.js";
+import { insert_outbox_message } from "../delivery/outbox-message.js";
 import { get_available_read_grant_revision } from "../trading/account-read.js";
 import { has_demo_account, type BindingIdentity } from "../trading/bindings.js";
 
@@ -68,12 +69,8 @@ export function record_position_review(db: DatabaseSync, args: {
     .run(randomUUID(), session_ref, current.record_ref, JSON.stringify({ previous_record_ref: previous.record_ref }), source,
       JSON.stringify({ kind: source, text }), current.time_us / 1000n, now, session_ref, source, current.record_ref);
   if (recorded.changes !== 1 || (target.data.channel === "telegram" && target.data.topic.kind !== "topic")) return;
-  const http = target.data.channel === "http";
-  db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
-    status,next_attempt_at,created_at,finished_at,delivery_result_json)
-    VALUES (?,?,?,?,?,1,?,?,?,?,?) ON CONFLICT(dedupe_key) DO NOTHING`)
-    .run(randomUUID(), destination.data.scope_id, `${position_review_prefix}${current.record_ref}`, destination.data.route_json,
-      JSON.stringify({ text }), http ? "sent" : "queued", now, now, http ? now : null, http ? '{"kind":"api_available"}' : null);
+  insert_outbox_message(db, { scope_id: destination.data.scope_id, key: `${position_review_prefix}${current.record_ref}`,
+    target_json: destination.data.route_json, content_json: JSON.stringify({ text }), delivery: target.data.channel, now }, "ignore_dedupe");
 }
 
 const review_account = z.object({ account_ref: z.string(), exchange: z.enum(["backpack", "hyperliquid"]),

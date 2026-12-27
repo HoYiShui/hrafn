@@ -6,6 +6,7 @@ import { Finance } from "../adapters/exchanges/wire.js";
 import { parse_claim_generation } from "../contracts/parsers.js";
 import type { BackgroundResultRequest, ClaimGeneration, ToolCallRef, WorkRef } from "../contracts/protocols.js";
 import { recap_basis, stored_recap_authorization } from "../contracts/recap.js";
+import { insert_outbox_message } from "../delivery/outbox-message.js";
 import { define_operation } from "../store/db-operation.js";
 import { get_current_recap_evidence, type RecapFill, type RecapTrade } from "./recap-evidence.js";
 
@@ -216,11 +217,8 @@ function submit_background_result(db: DatabaseSync, { owner, request }: z.output
   for (const source of basis.authorized.sources) link.run(randomUUID(), result.record_ref, source.record_ref, now);
   db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_episode_id,created_at)
     VALUES (?,?,'derived_from',?,?)`).run(randomUUID(), result.record_ref, scope.episode_ref, now);
-  const http = target.channel === "http";
-  db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
-    status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)`)
-    .run(result.message_ref, row.scope_id, row.dedupe_key, JSON.stringify(target), JSON.stringify({ text: payload.content }),
-      http ? "sent" : "queued", now, now, http ? now : null, http ? '{"kind":"api_available"}' : null);
+  insert_outbox_message(db, { id: result.message_ref, scope_id: row.scope_id, key: row.dedupe_key, target_json: JSON.stringify(target),
+    content_json: JSON.stringify({ text: payload.content }), delivery: target.channel, now });
   db.prepare("UPDATE tool_calls SET status='succeeded',result_json=?,finished_at=? WHERE id=?")
     .run(JSON.stringify(result), now, host.tool_call_ref);
   db.prepare("UPDATE agent_steps SET status='succeeded',finished_at=? WHERE id=?").run(now, z.uuid().parse(call.step_id));

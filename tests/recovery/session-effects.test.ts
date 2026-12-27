@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { readFileSync } from "node:fs";
-import { createServer, type ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
@@ -13,6 +11,8 @@ import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
+import { open_session_store_for_tests } from "./session-store-fixture.js";
 
 const model = "synthetic-session-effects";
 const reply = "已取消观察";
@@ -35,27 +35,9 @@ function answer_for_tests(res: ServerResponse, content: (ReturnType<typeof tool>
 async function setup_for_tests(t: TestContext, { input = "请先取消观察", second_watch = false } = {}) {
   const app = await create_core_fixture_for_tests(t);
   const requests: { body: z.infer<typeof model_request>; response: ServerResponse }[] = [];
-  const errors: unknown[] = [];
-  const server = createServer(async (req, res) => {
-    try {
-      assert.equal(req.url, "/v1/messages");
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk);
-      requests.push({ body: model_request.parse(JSON.parse(Buffer.concat(chunks).toString())), response: res });
-    } catch (error) {
-      errors.push(error);
-      res.destroy();
-    }
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  t.after(async () => {
-    const closed = new Promise<void>(resolve => server.close(() => resolve()));
-    server.closeAllConnections();
-    await closed;
-    assert.deepEqual(errors, []);
+  const port = await start_http_fixture_for_tests(t, (body, req, res) => {
+    assert.equal(req.url, "/v1/messages");
+    requests.push({ body: model_request.parse(JSON.parse(body)), response: res });
   });
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
   await app.start(tools);
@@ -90,7 +72,7 @@ async function setup_for_tests(t: TestContext, { input = "请先取消观察", s
   assert.equal(message.status, 201);
   const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await message.json());
   const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
-    TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model, TEST_MODEL_URL: `http://127.0.0.1:${address.port}`, TEST_MODEL_TIMEOUT: "4000" });
+    TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model, TEST_MODEL_URL: `http://127.0.0.1:${port}`, TEST_MODEL_TIMEOUT: "4000" });
   t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
   const get_request = async (index: number) => {
     await wait_for_for_tests(() => requests.length > index);
@@ -404,13 +386,7 @@ for (const scenario of ["ended", "wrong closure revision", "still ongoing", "exi
 type AttributionFixture = (version_ref: string) => { content: ReturnType<typeof tool>[]; text: string };
 
 function setup_registration_for_tests(t: TestContext, fixture: ReturnType<typeof tool>[] | AttributionFixture) {
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
-  db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
-  const operations = { ...database_operations, ...session_operations };
-  function execute<R>(operation: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
-    return run_transaction(db, operation.mode, 1, undefined, () => operation.run(db, args));
-  }
+  const { db, operations, execute } = open_session_store_for_tests(t);
   const session = execute(operations.record_session_command, { operation: { kind: "create", args: { name: "Tool recovery" } },
     origin: { channel: "http" }, request_id: randomUUID(), now: Date.now() });
   assert.equal(session.kind, "receipt");

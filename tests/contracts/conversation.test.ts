@@ -68,6 +68,27 @@ test("Session tool batches preserve signatures, reject truncated prefixes and ex
   assert.equal(final.tools[0]?.tool_name, "record_input_processing");
 });
 
+test("account facts takes no model selectors and has a dedicated Session receipt", () => {
+  const name = "get_account_facts";
+  const block = { ...read, name };
+  assert.deepEqual(session_tools.find(tool => tool.name === name)?.input_schema,
+    { type: "object", properties: {}, additionalProperties: false });
+  assert.deepEqual(parse_session_reply(reply([block])).tools, [{ tool_use_id: "one", tool_name: name, args_json: "{}" }]);
+  assert.throws(() => parse_general_reply(reply([block])));
+  for (const input of [{ account_ref: "demo-open" }, { session_ref: "another" }, { refresh: false }, { address: "other" }]) {
+    assert.throws(() => parse_session_reply(reply([{ ...block, input }])));
+  }
+  const ref = "a9000cc5-8cd4-4357-8a50-5f0cff00dd78";
+  const value = { kind: "account_facts", account: { status: "unknown", reason: "no_active_binding" } };
+  const envelope = { kind: "session_tool", schema_version: 1, tool_name: name, tool_call_ref: ref, input_ref: ref };
+  const accepts = (tool_name: string, value: unknown) => session_receipt.safeParse({ ...envelope, tool_name,
+    outcome: { kind: "accepted", value } }).success;
+  assert.equal(accepts(name, value), true);
+  assert.equal(accepts(name, { ...value, account: { ...value.account, credential_config_ref: "secret" } }), false);
+  assert.equal(accepts(name, { record_ref: ref, revision: 1 }), false);
+  assert.equal(accepts("build_session_context", value), false);
+});
+
 test("attribution tool args carry no host or approval fields and receipts bind their input", () => {
   const input_ref = "c31d95d4-e57a-4dc2-a093-d4b08d532a51";
   const ref = "a9000cc5-8cd4-4357-8a50-5f0cff00dd78";

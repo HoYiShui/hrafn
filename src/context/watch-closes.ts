@@ -275,7 +275,7 @@ function list_delivered_watch_checks(db: DatabaseSync, session: string, brief: D
   return checks;
 }
 
-function get_verified_watch_read<Value>(read: () => Value) {
+export function get_verified_watch_read<Value>(read: () => Value) {
   try {
     return read();
   } catch (error) {

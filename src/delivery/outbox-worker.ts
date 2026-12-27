@@ -18,11 +18,12 @@ const order_labels = z.array(z.string().regex(/^[1-8]$/u)).max(8);
 const content_schema = z.object({ text: z.string().min(1).max(4096), session_view: z.uuid().optional(),
   order_labels: order_labels.min(1).optional(), actionable_order_labels: order_labels.optional(),
   withdrawal_order_labels: order_labels.optional(),
+  individual_only: z.boolean().optional(),
   recovery: z.object({ kind: z.enum(["withdraw_text", "finish_text"]), input_ref: z.uuid() }).optional() });
 
 function get_message_keyboard(content: z.infer<typeof content_schema>) {
   const { session_view: view, order_labels: members, actionable_order_labels: actionable = members,
-    withdrawal_order_labels: withdrawals, recovery } = content;
+    withdrawal_order_labels: withdrawals, recovery, individual_only } = content;
   if (!view) {
     if (!recovery || members) return;
     return { inline_keyboard: [[{ text: recovery.kind === "withdraw_text" ? "确认放弃这条消息" : "保留记录并结束本次处理",
@@ -38,7 +39,7 @@ function get_message_keyboard(content: z.infer<typeof content_schema>) {
     if (withdrawals?.includes(item)) return [[{ text: `撤回第 ${item} 项`, callback_data: `session:reject:${view}:${item}` }]];
     return actionable?.includes(item) ? [row(`第 ${item} 项`, `:${item}`)] : [];
   });
-  if (members.length > 1 && !withdrawals?.length && rows.length === members.length) rows.push(row("全部"));
+  if (!individual_only && members.length > 1 && !withdrawals?.length && rows.length === members.length) rows.push(row("全部"));
   return rows.length ? { inline_keyboard: rows } : undefined;
 }
 const channel_methods = { send: "sendMessage", pin: "pinChatMessage", unpin: "unpinChatMessage", edit: "editMessageText" } as const;

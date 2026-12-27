@@ -19,10 +19,11 @@ import { applicable, build_watch_list, current_follow_up, current_market_watch }
 import { is_testnet_notice_current, testnet_notice_prefix } from "../trading/hl-testnet-notices.js";
 import { get_delivered_topic_proposal, get_telegram_decision_origin } from "../trading/proposal-views.js";
 import { effective_ordinary_reminders, muted_reminder_receipt, ordinary_reminder_message } from "./ordinary-reminders.js";
+import { insert_outbox_message } from "./outbox-message.js";
 
 export const outbox_operation = z.enum(["send", "pin", "edit", "unpin"]);
 export const outbox_status = z.enum(["queued", "sending", "response_lost", "sent", "dead_letter", "cancelled"]);
-export const health_text = "想检查服务状态，直接在这里问「现在服务正常吗？」。";
+const health_text = "想检查服务状态，直接在这里问「现在服务正常吗？」。";
 
 const id = z.string().min(1);
 const instant = z.int().nonnegative();
@@ -67,15 +68,20 @@ export function get_health_setting(db: DatabaseSync): HealthSettingRow | null {
 }
 
 export function enqueue_message(db: DatabaseSync, args: {
-  scope_id: string; key: string; target: TelegramTarget; text: string; now: number; next_attempt_at?: number; health_revision?: number;
+  scope_id: string; key: string; target: TelegramTarget; text: string; now: number; next_attempt_at?: number;
 }): void {
   const notice = /^telegram:(pending|failed):(.+)$/u.exec(args.key);
   const recovery = notice?.[2] ? get_telegram_recovery(db, notice[2]) : undefined;
+  insert_outbox_message(db, { scope_id: args.scope_id, key: args.key, target_json: JSON.stringify(args.target),
+    content_json: JSON.stringify({ text: args.text, recovery }), delivery: "telegram", now: args.now,
+    ...(args.next_attempt_at === undefined ? {} : { next_attempt_at: args.next_attempt_at }) }, "ignore_dedupe");
+}
+
+export function enqueue_health_send(db: DatabaseSync, scope_id: string, target: TelegramTarget, health_revision: number, now: number): void {
   db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,
     schema_version,status,next_attempt_at,created_at,health_revision)
     VALUES (?,?,?,?,?,1,'queued',?,?,?) ON CONFLICT(dedupe_key) DO NOTHING`).run(
-    randomUUID(), args.scope_id, args.key, JSON.stringify(args.target), JSON.stringify({ text: args.text, recovery }),
-    args.next_attempt_at ?? args.now, args.now, args.health_revision ?? null,
+    randomUUID(), scope_id, `health:send:${health_revision}`, JSON.stringify(target), JSON.stringify({ text: health_text }), now, now, health_revision,
   );
 }
 

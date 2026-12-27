@@ -1,3 +1,4 @@
+import { read_utf8_bounded } from "../adapters/read-utf8.js";
 import { parseArgs } from "node:util";
 import { api_commands, api_errors, api_help, api_usage, run_api_command } from "./api-client.js";
 import { inspect_database, type InspectOptions } from "./inspect.js";
@@ -118,14 +119,8 @@ async function run_cli(args: string[]): Promise<number> {
     if (flags.length !== 1 || !cutoff || !/^[1-9]\d{12}$/.test(cutoff) || process.stdin.isTTY) return write_error("invalid_arguments");
     try {
       const { get_mark_facts_at } = await import("../context/mark.js");
-      const chunks: Buffer[] = [];
-      let size = 0;
-      for await (const chunk of process.stdin) {
-        size += chunk.length;
-        if (size > 2 * 1024 * 1024) return write_error("invalid_arguments");
-        chunks.push(chunk);
-      }
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+      const text = await read_utf8_bounded(process.stdin, 2 * 1024 * 1024);
+      if (text === undefined) return write_error("invalid_arguments");
       process.stdout.write(`${JSON.stringify(get_mark_facts_at(text, Number(cutoff)))}\n`);
       return 0;
     } catch { return write_error("invalid_arguments"); }

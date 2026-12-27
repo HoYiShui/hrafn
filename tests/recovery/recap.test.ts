@@ -12,6 +12,7 @@ import { outbox_operations } from "../../src/delivery/outbox-store.js";
 import { connect_database } from "../../src/store/db-client.js";
 import { initialize_connection, run_transaction } from "../../src/store/db-connection.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
+import { insert_recap_job_for_tests } from "./queued-recap.js";
 
 type Evidence = {
   record_ref: string; revision: number; source: string; session: string; episode: string;
@@ -57,7 +58,7 @@ async function setup_for_tests(t: TestContext) {
     ending.revision = 2;
     const participation = entry.record_ref, closure = ending.record_ref;
     const sources = [ending, entry, exit].map(source);
-    const payload = { job_kind: "recap", product_kind: "recap", authorized: { episode_refs: [episode], sources, target: { kind: "create" } } };
+    const authorized = { episode_refs: [episode], sources, target: { kind: "create" } };
     adjust?.({ entry, exit, ending });
     run_transaction(db, "write", 1, undefined, () => {
       const add = db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,
@@ -69,8 +70,7 @@ async function setup_for_tests(t: TestContext) {
       db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,started_at)
         VALUES (?,?,?,?,'ongoing',?,1000)`).run(episode, session_ref, system_ref, version, participation);
       db.prepare("UPDATE trading_episodes SET status='ended',closure_record_id=?,finished_at=3000 WHERE id=?").run(closure, episode);
-      db.prepare(`INSERT INTO jobs (id,kind,scope_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
-        VALUES (?,'recap',?,?,?,1,'queued',3000,3,3000)`).run(work, scope, `recap:${episode}`, JSON.stringify(payload));
+      insert_recap_job_for_tests(db, scope, episode, authorized, 3000, work);
     });
     return { episode, work, participation, closure, sources };
   }

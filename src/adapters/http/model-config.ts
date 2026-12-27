@@ -6,22 +6,8 @@ import { model_choice, model_context_notice, model_use_change, model_use_input, 
 import { session_preference_scope } from "../../contracts/preferences.js";
 import type { Database } from "../../store/db.js";
 import { get_request_id } from "./api.js";
+import { read_config_input, reject_config_error } from "./config.js";
 import { reject_http, type ApiRequest } from "./server.js";
-
-type ModelChangeError = "not_found" | "session_archived" | "provider_disabled" | "unsupported_model_parameters" |
-  "revision_conflict" | "preview_conflict" | "idempotency_conflict";
-
-function reject_model_change(error: { kind: ModelChangeError }): never {
-  switch (error.kind) {
-    case "not_found": reject_http(404, "NOT_FOUND");
-    case "session_archived": reject_http(409, "SESSION_ARCHIVED");
-    case "provider_disabled": reject_http(409, "PROVIDER_DISABLED");
-    case "unsupported_model_parameters": reject_http(400, "UNSUPPORTED_MODEL_PARAMETERS");
-    case "revision_conflict": reject_http(409, "REVISION_CONFLICT");
-    case "preview_conflict": reject_http(409, "PREVIEW_CONFLICT");
-    case "idempotency_conflict": reject_http(409, "IDEMPOTENCY_CONFLICT");
-  }
-}
 
 export function create_model_config_route(db: Database, directory: string) {
   const registry = open_provider_registry(directory);
@@ -58,7 +44,7 @@ export function create_model_config_route(db: Database, directory: string) {
       const scope = session_preference_scope.safeParse({ kind: "session", session_ref });
       if (!scope.success) reject_http(404, "NOT_FOUND");
       const result = await db.execute("get_session_model_config", scope.data, signal);
-      if (result.kind !== "session_model_status") reject_model_change(result);
+      if (result.kind !== "session_model_status") reject_config_error(result.kind);
       const { disabled, parameters, ...config } = result;
       return { status: 200, body: { ...config, parameters, ...get_dispatch_status(disabled, config.effective.value,
         parameters && { timeout_ms: parameters.timeout_ms.value, max_tokens: parameters.max_tokens.value }) } };
@@ -67,37 +53,30 @@ export function create_model_config_route(db: Database, directory: string) {
       return { status: 200, body: await db.execute("get_model_disable_preview", undefined, signal) };
     }
     if (method === "POST" && pathname === model_disable_path) {
-      const parsed = model_disable_change.safeParse(await request.read_json());
-      if (!parsed.success) reject_http(400, "INVALID_MODEL_CHANGE");
-      const result = await db.execute("apply_model_config", { action: "disable", change: parsed.data, request_id: get_request_id(request) }, signal);
-      if (result.kind !== "model_config_applied") reject_model_change(result);
+      const change = await read_config_input(request, model_disable_change, "INVALID_MODEL_CHANGE");
+      const result = await db.execute("apply_model_config", { action: "disable", change, request_id: get_request_id(request) }, signal);
+      if (result.kind !== "model_config_applied") reject_config_error(result.kind);
       return { status: 200, body: result };
     }
-    if (method === "POST" && pathname === `${model_use_path}/preview`) {
-      const parsed = model_use_input.safeParse(await request.read_json());
-      if (!parsed.success) reject_http(400, "INVALID_MODEL_CHANGE");
-      const { scope, choice } = parsed.data;
-      const selection = choice && resolve_model_choice(choice);
-      if (selection && "kind" in selection) reject_model_change(selection);
-      const result = scope.kind === "global" && selection ? await db.execute("get_model_apply_preview", selection, signal)
-        : scope.kind === "session" ? await db.execute("get_session_model_preview", { scope, selection }, signal)
+    if (method !== "POST" || (pathname !== model_use_path && pathname !== `${model_use_path}/preview`)) reject_http(404, "NOT_FOUND");
+    const confirmation = pathname === model_use_path ? await read_config_input(request, model_use_change, "INVALID_MODEL_CHANGE") : null;
+    const { scope, choice } = confirmation ?? await read_config_input(request, model_use_input, "INVALID_MODEL_CHANGE");
+    const target = choice && resolve_model_choice(choice);
+    if (!confirmation) {
+      if (target && "kind" in target) reject_config_error(target.kind);
+      const result = scope.kind === "global" && target ? await db.execute("get_model_apply_preview", target, signal)
+        : scope.kind === "session" ? await db.execute("get_session_model_preview", { scope, selection: target }, signal)
           : reject_http(400, "INVALID_MODEL_CHANGE");
-      if (result.kind !== "model_apply_preview" && result.kind !== "session_model_preview") reject_model_change(result);
+      if (result.kind !== "model_apply_preview" && result.kind !== "session_model_preview") reject_config_error(result.kind);
       return { status: 200, body: { ...result, context_notice: model_context_notice[scope.kind] } };
     }
-    if (method === "POST" && pathname === model_use_path) {
-      const parsed = model_use_change.safeParse(await request.read_json());
-      if (!parsed.success) reject_http(400, "INVALID_MODEL_CHANGE");
-      const { scope, ...change } = parsed.data;
-      const target = change.choice && resolve_model_choice(change.choice);
-      const request_id = get_request_id(request);
-      const result = scope.kind === "global" && change.choice && target
-        ? await db.execute("apply_model_config", { action: "apply", change: { ...change, choice: change.choice }, target, request_id }, signal)
-        : scope.kind === "session" ? await db.execute("apply_session_model_config", { scope, change, target, request_id }, signal)
-          : reject_http(400, "INVALID_MODEL_CHANGE");
-      if (result.kind !== "model_config_applied" && result.kind !== "session_model_config_applied") reject_model_change(result);
-      return { status: 200, body: result };
-    }
-    reject_http(404, "NOT_FOUND");
+    const { scope: _, ...change } = confirmation;
+    const request_id = get_request_id(request);
+    const result = scope.kind === "global" && choice && target
+      ? await db.execute("apply_model_config", { action: "apply", change: { ...change, choice }, target, request_id }, signal)
+      : scope.kind === "session" ? await db.execute("apply_session_model_config", { scope, change, target, request_id }, signal)
+        : reject_http(400, "INVALID_MODEL_CHANGE");
+    if (result.kind !== "model_config_applied" && result.kind !== "session_model_config_applied") reject_config_error(result.kind);
+    return { status: 200, body: result };
   };
 }

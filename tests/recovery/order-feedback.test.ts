@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { createServer, type ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { order_publication, type OrderSelection } from "../../src/contracts/order-proposals.js";
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, start_agent_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
 import { create_telegram_fixture_for_tests } from "../scenarios/telegram-fixture.js";
 import { build_topic_callback_for_tests, seed_topic_session_for_tests } from "../scenarios/topic-confirmation-fixture.js";
 
@@ -21,29 +22,13 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
   const tg = await create_telegram_fixture_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
   const requests: { response: ServerResponse; inputs: z.infer<typeof snapshot>["inputs"] }[] = [];
-  const errors: unknown[] = [];
-  const server = createServer(async (req, response) => {
-    try {
-      assert.equal(req.url, "/v1/messages");
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk);
-      const { messages } = model_request.parse(JSON.parse(Buffer.concat(chunks).toString()));
-      const { inputs } = snapshot.parse(JSON.parse(messages[0].content));
-      requests.push({ response, inputs });
-    } catch (error) { errors.push(error); response.destroy(); }
+  const port = await start_http_fixture_for_tests(t, (body, req, response) => {
+    assert.equal(req.url, "/v1/messages");
+    const { messages } = model_request.parse(JSON.parse(body));
+    const { inputs } = snapshot.parse(JSON.parse(messages[0].content));
+    requests.push({ response, inputs });
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  const model_url = `http://127.0.0.1:${address.port}`;
-  t.after(async () => {
-    const closed = once(server, "close");
-    server.close();
-    server.closeAllConnections();
-    await closed;
-    assert.deepEqual(errors, []);
-  });
+  const model_url = `http://127.0.0.1:${port}`;
   const core_env = { ...tg.env_for_database(app.db), ...tools };
   let core = await app.start(core_env);
   async function restart_core() {
@@ -86,11 +71,9 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
   const remote = z.coerce.number().int().positive().parse(delivered.get(view_ref)?.remote);
 
   async function start_agent() {
-    const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
+    await start_agent_for_tests(t, { ...tools, HRAFN_DB_PATH: app.db,
       TEST_MODEL_URL: model_url, TEST_MODEL_KEY: randomUUID(),
-      TEST_MODEL: model, TEST_MODEL_TIMEOUT: "12000" });
-    t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
-    await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
+      TEST_MODEL: model, TEST_MODEL_TIMEOUT: "12000" }, 8000);
   }
   async function send(text: string, id = randomUUID().toString()) {
     const response = await app.api(`/v1/messages${scope}`, { method: "POST", id, body: { text } });

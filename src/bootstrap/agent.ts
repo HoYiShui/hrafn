@@ -1,10 +1,12 @@
+import { run_role } from "./lifecycle.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { setTimeout } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { loopback } from "../adapters/http/protocol.js";
-import { advance_run, model_reply, model_failure, type ModelStep, type RunStepper, type ToolBatch } from "../agent/loop.js";
+import { advance_run, is_tool_finished, model_reply, model_failure, type ModelStep, type RunStepper, type ToolBatch } from "../agent/loop.js";
 import { session_access_response, session_receipt, session_request } from "../contracts/conversation.js";
+import { live_account_read_timeout_ms } from "../contracts/facts.js";
 import { general_access_response, general_request, tool_receipt } from "../contracts/general.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import type { RunModelBinding } from "../contracts/model-config.js";
@@ -12,7 +14,7 @@ import { is_public_source_tool, public_source_read_timeout_ms } from "../contrac
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { ignore_shutdown_cancellation, open_database, retry_database_while_busy, type Database } from "../store/db.js";
 import type { RoleConfig } from "./config.js";
-import { is_core_instance_live, resolve_core_database } from "./core-lock.js";
+import { is_core_instance_live } from "./core-lock.js";
 
 type AgentConfig = Extract<RoleConfig, { kind: "agent" }>;
 const tool_timeout_ms = 4000;
@@ -111,10 +113,11 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
           const public_read = scope.kind === "session" && is_public_source_tool(batch.tools[start]!.tool_name);
           let end = start + 1;
           while (public_read && end < batch.tools.length && is_public_source_tool(batch.tools[end]!.tool_name)) end++;
-          const pending = batch.tools.slice(start, end).filter(call => call.status !== "succeeded" && call.status !== "failed");
+          const pending = batch.tools.slice(start, end).filter(call => !is_tool_finished(call));
           start = end;
           if (!pending.length) continue;
-          const timeout_ms = public_read ? public_source_tool_timeout_ms : tool_timeout_ms;
+          const timeout_ms = public_read ? public_source_tool_timeout_ms
+            : pending[0]?.tool_name === "get_account_facts" ? tool_timeout_ms + live_account_read_timeout_ms : tool_timeout_ms;
           if (!can_dispatch() || Date.now() + timeout_ms + busy_timeout_ms >= claim.lease_expires_at_ms) return "renew";
           // Drain every request before retrying or closing the batch. Core persists each receipt independently.
           const results = await Promise.allSettled(pending.map(call => invoke_tool(batch, call, timeout_ms)));
@@ -135,6 +138,14 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
   };
 }
 
+const access_policy = {
+  initial:       { granted: false, unavailable: "retry",         other: "retry" },
+  retry:         { granted: false, unavailable: null,            other: null },
+  general_ready: { granted: true,  unavailable: "general_retry", other: "general_retry" },
+  general_retry: { granted: true,  unavailable: "general_retry", other: null },
+} as const;
+type AccessState = keyof typeof access_policy;
+
 async function run_conversations(db: Database, config: AgentConfig, path: string, signal: AbortSignal, lease_owner: string) {
   const access_lease_ms = tool_timeout_ms + busy_timeout_ms;
   async function consume(claim: RunClaim, binding: RunModelBinding) {
@@ -142,33 +153,34 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
     const model = { model: selection?.model ?? "unavailable", max_tokens: selection?.max_tokens ?? undefined,
       timeout_ms: selection?.timeout_ms ?? 30000 };
     const authorize_step = create_stepper(db, config, path, signal, model);
-    // A fast model can still select a tool that needs the full public-source deadline.
-    const lease_ms = Math.max(model.timeout_ms, claim.scope.kind === "session" ? public_source_read_timeout_ms : 0)
+    // A fast model can still select a tool that needs a full source deadline.
+    const source_timeout_ms = claim.scope.kind === "session" ? Math.max(public_source_read_timeout_ms, live_account_read_timeout_ms) : 0;
+    const lease_ms = Math.max(model.timeout_ms, source_timeout_ms)
       + access_lease_ms + busy_timeout_ms;
     let delay = 500;
-    let retried_access = false;
-    let general_access_granted = false;
+    let access: AccessState = "initial";
     while (!signal.aborted) {
       const remaining_ms = claim.lease_expires_at_ms - Date.now();
       if (remaining_ms <= 0) break;
+      const policy: (typeof access_policy)[AccessState] = access_policy[access];
       let stepper;
       try {
-        const timeout_ms = general_access_granted ? Math.min(tool_timeout_ms, remaining_ms) : tool_timeout_ms;
-        stepper = await authorize_step(claim, timeout_ms);
+        stepper = await authorize_step(claim, policy.granted ? Math.min(tool_timeout_ms, remaining_ms) : tool_timeout_ms);
       } catch (error) {
         const retry_delay = 500;
-        const recovering = general_access_granted && error instanceof CoreAccessUnavailable;
-        const required_ms = retry_delay + (recovering ? 0 : tool_timeout_ms);
-        if ((!recovering && retried_access) || signal.aborted || Date.now() + required_ms >= claim.lease_expires_at_ms) break;
-        retried_access = true;
+        const unavailable = error instanceof CoreAccessUnavailable;
+        const next: AccessState | null = unavailable ? policy.unavailable : policy.other;
+        if (!next || signal.aborted) break;
+        const required_ms = retry_delay + (policy.granted && unavailable ? 0 : tool_timeout_ms);
+        if (Date.now() + required_ms >= claim.lease_expires_at_ms) break;
+        access = next;
         await setTimeout(retry_delay, undefined, { signal }).catch(() => {});
         continue;
       }
       const renewed = await db.execute("renew_run_claim", { claim, lease_ms }, signal).catch(() => null);
       if (!renewed) break;
       claim = renewed;
-      general_access_granted = stepper.model.access.kind === "general_access" && stepper.model.access.allowed;
-      retried_access = false;
+      access = stepper.model.access.kind === "general_access" && stepper.model.access.allowed ? "general_ready" : "initial";
       try {
         const outcome = await advance_run(db, claim, stepper);
         if (outcome !== "continue") break;
@@ -214,18 +226,8 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
 
 export async function start_agent(config: AgentConfig): Promise<void> {
   if (!config.HRAFN_DB_PATH || !config.TOOL_RUNTIME_PORT || !config.TOOL_RUNTIME_TOKEN) throw new Error("Missing agent configuration");
-  const shutdown = new AbortController();
-  const stop = () => shutdown.abort();
-  // A killed launcher also closes IPC. Keep crash recovery on the original expiry path.
   const disconnected = new Error("Agent launcher disconnected");
-  const disconnect = () => shutdown.abort(disconnected);
-  process.on("SIGINT", stop);
-  process.on("SIGTERM", stop);
-  process.on("disconnect", disconnect);
-  try {
-    if (process.send && !process.connected) return;
-    process.umask(0o077);
-    const path = resolve_core_database(config.HRAFN_DB_PATH);
+  return run_role(config.HRAFN_DB_PATH, async (path, shutdown) => {
     const db = await open_database(path, { busy_timeout_ms });
     try {
       process.stdout.write(`${JSON.stringify({ kind: "agent_ready" })}\n`);
@@ -239,9 +241,5 @@ export async function start_agent(config: AgentConfig): Promise<void> {
     } finally {
       await db.close();
     }
-  } finally {
-    process.off("SIGINT", stop);
-    process.off("SIGTERM", stop);
-    process.off("disconnect", disconnect);
-  }
+  }, disconnected);
 }

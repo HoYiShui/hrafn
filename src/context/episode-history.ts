@@ -3,7 +3,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { read_account_identity } from "../contracts/account-read.js";
 import { source_version } from "../contracts/facts.js";
-import { recap_basis, stored_recap_authorization } from "../contracts/recap.js";
+import { generated_recap, stored_recap_authorization } from "../contracts/recap.js";
 import { episode_evidence_source, history_episode, history_episode_closure, history_episode_participation,
   history_fill, history_order, max_episode_participation_refs } from "../contracts/session-history.js";
 import { get_available_read_grant_revision } from "../trading/account-read.js";
@@ -99,8 +99,13 @@ export const order_history_query = {
   },
 } as const;
 
+const history_fill_fee = history_fill.pick({ fee: true, fee_asset: true }).required();
+
 export const fill_history_query = {
-  columns: `f.id fill_ref,${attribution_fields},p.id order_ref,f.price,f.quantity,f.executed_at executed_at_ms`,
+  columns: `f.id fill_ref,${attribution_fields},p.id order_ref,f.price,f.quantity,f.executed_at executed_at_ms,f.fee,f.fee_asset,
+    (f.attribution_source='submission' AND f.exchange_namespace='perp' AND o.kind='observation' AND o.source IN (
+      'hyperliquid:mainnet:rest_fills','hyperliquid:mainnet:ws_fills','hyperliquid:testnet:rest_fills',
+      'hyperliquid:replay:rest_fills','hyperliquid:replay:ws_fills')) verified_fee_source`,
   scope: `FROM fills f ${fact_scope} JOIN context_records o ON o.id=f.observation_id
     ${fact_attribution} LEFT JOIN orders p ON p.id=f.order_id AND p.account_id=f.account_id
       AND EXISTS (SELECT 1 FROM context_records po WHERE po.id=p.last_observation_id AND ${is_readable_session_fact("p", "po")})
@@ -108,7 +113,11 @@ export const fill_history_query = {
       AND parent.origin_session_id IS NOT NULL AND parent.origin_session_id<>s.id)`,
   key: "f.rowid",
   account_scoped: true,
-  parse: (row: Row) => history_fill.parse(project_attribution(row)),
+  parse(row: Row) {
+    const { fee, fee_asset, verified_fee_source, ...fact } = row;
+    const reported_fee = verified_fee_source === 1 ? history_fill_fee.safeParse({ fee, fee_asset }).data : undefined;
+    return history_fill.parse({ ...project_attribution(fact), ...reported_fee });
+  },
 } as const;
 
 export function build_episode_context(db: DatabaseSync, session: string, grants: string) {
@@ -272,8 +281,6 @@ const recap_target = z.discriminatedUnion("kind", [z.object({ kind: z.literal("c
 const recap_product = z.object({ kind: z.literal("recap"), episode_refs: z.array(z.uuid()).min(1),
   sources: z.array(z.object(source_version.shape)), target: recap_target, content: z.string() });
 
-const generated_recap = recap_basis.extend({ content: z.string().refine(text => text.trim().length > 0) });
-
 function get_recap_product(db: DatabaseSync, session: string, record_ref: string, json: string) {
   const row = db.prepare(`SELECT r.source,e.id episode_ref,j.payload_json
     FROM context_records r JOIN conversation_scopes c ON c.session_id=r.session_id AND c.kind='session'
@@ -388,7 +395,7 @@ export function has_readable_recap_body(db: DatabaseSync, session: string, grant
   return recap !== null && can_read_recap_body(db, session, record_ref, grants, recap.product);
 }
 
-export function get_recap_content(db: DatabaseSync, session: string, grants: string, record_ref: string, json: string,
+export function get_recap_content(db: DatabaseSync, session: string, grants: string | undefined, record_ref: string, json: string,
   model = false) {
   const recap = get_recap_product(db, session, record_ref, json);
   if (!recap) return null;
@@ -396,11 +403,12 @@ export function get_recap_content(db: DatabaseSync, session: string, grants: str
   const { content, episode_refs, target, sources } = product;
   if (target.kind === "revise" && !db.prepare(`SELECT 1 FROM context_records
     WHERE session_id=? AND account_id IS NULL AND id=? AND revision=?`).get(session, target.record_ref, target.expected_revision)) return null;
+  const account_grants = grants ?? get_episode_history_grants(db, session);
   const readable = db.prepare(`SELECT 1 FROM context_records r WHERE r.session_id=?1 AND r.id=?3 AND r.revision=?4
     AND (r.account_id IS NULL OR ${is_readable_account_attribution("r")})
     AND NOT EXISTS (SELECT 1 FROM context_records successor WHERE successor.supersedes_id=r.id)`);
-  const visible = sources.filter(source => readable.get(session, grants, source.record_ref, source.revision));
-  const body = can_read_recap_body(db, session, record_ref, grants, product) ? content
+  const visible = sources.filter(source => readable.get(session, account_grants, source.record_ref, source.revision));
+  const body = can_read_recap_body(db, session, record_ref, account_grants, product) ? content
     : "交易轮次已结束。当前只能查看回顾摘要和可读的依据。余单和观察安排独立跟进。";
   if (!model) return { ...product, sources: visible, content: body };
   // The brief model excerpt keeps execution facts within its existing budget. Direct reads retain sections in full.

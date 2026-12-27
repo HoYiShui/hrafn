@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { request_id } from "../adapters/http/protocol.js";
 import { config_status, get_preference_versions, preference_adoption, preference_change, preference_change_summary,
   preference_defaults, preference_edit, preference_preview, preference_scope, preference_state, requires_preference_preview, type PreferenceScope } from "../contracts/preferences.js";
 import { cancel_muted_ordinary_reminders } from "../delivery/ordinary-reminders.js";
+import { fingerprint_config, get_config_preview_id } from "./config-confirmation.js";
 import { define_operation } from "./db-operation.js";
 
 const global_scope = { kind: "global" } as const;
@@ -66,8 +66,7 @@ function build_preference_preview(db: DatabaseSync, scope: PreferenceScope, edit
   const updated = { ...explicit, version: explicit.version + 1, [edit.key]: edit.action === "set" ? edit.value : null };
   const current = build_preferences(scope, explicit, global);
   const proposed = build_preferences(scope, updated, scope.kind === "global" ? updated : global);
-  const instance = db.prepare("SELECT id FROM conversation_scopes WHERE kind='general' ORDER BY rowid LIMIT 1").get()?.id;
-  const preview_id = createHash("sha256").update(JSON.stringify([db.location(), instance, current, edit])).digest("hex");
+  const preview_id = get_config_preview_id(db, current, edit);
   return { kind: "preference_preview", scope, expected_version: explicit.version, preview_id, current, proposed, edit,
     impact: edit.key === "default_connection" ? "CONNECTION_PRESELECTION_ONLY" : scope.kind === "global" ? "GLOBAL_DEFAULT" : "SESSION_OVERRIDE" };
 }
@@ -121,7 +120,7 @@ export const preference_operations = {
       const value = change.action === "set" ? change.value : null;
       const identity = [key, change.expected_version, change.action, change.key, value];
       if (change.preview_id) identity.push(change.preview_id);
-      const fingerprint = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+      const fingerprint = fingerprint_config(identity);
       const prior = db.prepare("SELECT fingerprint, version FROM preference_requests WHERE request_id = ?").get(request_id);
       if (prior) {
         if (prior.fingerprint !== fingerprint) return { kind: "idempotency_conflict" } as const;

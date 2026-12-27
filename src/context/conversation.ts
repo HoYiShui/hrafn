@@ -5,7 +5,7 @@ import { is_discussion_input, restore_user_message } from "../adapters/http/prot
 import { are_study_reads_current, get_market_study_request, study_operations } from "../research/tasks.js";
 import { study_analysis_read_result } from "../contracts/study.js";
 import { get_owned_study_input } from "./market-study.js";
-import { market_studies_result, parse_session_reply, session_assistant_content, session_context_args, watch_registration_receipt } from "../contracts/conversation.js";
+import { market_studies_result, parse_session_reply, session_account_facts_result, session_assistant_content, session_context_args, watch_registration_receipt } from "../contracts/conversation.js";
 import { episode_evidence_source } from "../contracts/session-history.js";
 import type { SessionHistoryQuery } from "../contracts/session-search.js";
 import { market_watch_source, watch_control_receipt } from "../contracts/watch.js";
@@ -40,9 +40,9 @@ import { is_study_analysis_read_current } from "../research/analysis-recall.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
   OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;
-export const prior_user_discussion = `e.scope_id=a.scope_id AND a.kind='user_message' AND e.kind='user_message' AND e.seq<a.seq
-  AND e.source=a.source AND e.principal_json=a.principal_json
+const prior_discussion = `e.scope_id=a.scope_id AND e.seq<a.seq AND e.source=a.source AND e.principal_json=a.principal_json
   AND json_extract(e.payload_json,'$.target') IS json_extract(a.payload_json,'$.target')`;
+export const prior_user_discussion = `${prior_discussion} AND a.kind='user_message' AND e.kind='user_message'`;
 const explicit_evidence_receipt = `e.kind='user_message' AND e.principal_json->>'$.kind'='user'
   AND r.kind IN ('evidence','correction') AND r.source='user' AND e.semantic_status='processed'
   AND e.payload_json->>'$.operation.kind'='command' AND e.payload_json->>'$.operation.command.kind'='record_evidence'
@@ -52,20 +52,26 @@ const explicit_evidence_receipt = `e.kind='user_message' AND e.principal_json->>
 const speaker_fields = `CASE WHEN e.source='http' THEN 'http' WHEN e.source LIKE 'telegram:%' THEN 'telegram' END channel,
   (SELECT 'speaker-'||first.seq FROM inbox_events first WHERE first.scope_id=e.scope_id
     AND first.source=e.source AND first.principal_json=e.principal_json ORDER BY first.seq LIMIT 1) actor`;
+function project_record_excerpt(record: "r" | "n") {
+  const content = `${record}.content_json`;
+  return `CASE WHEN length(${content})<=4096 THEN ${content}
+    ELSE json_object('excerpt',substr(${content},1,2048),'partial',1) END`;
+}
 const record_fields = `r.id record_ref,r.kind,r.source,r.revision,r.created_at created_at_ms,r.observed_at observed_at_ms,
   (SELECT id FROM context_records p WHERE p.id=r.supersedes_id AND p.session_id=r.session_id AND p.account_id IS NULL) supersedes_id,
   (SELECT id FROM context_records s WHERE s.supersedes_id=r.id AND s.session_id=r.session_id AND s.account_id IS NULL) successor_ref,
   CASE WHEN r.kind='recap' OR (r.kind='evidence' AND r.source='user' AND r.content_json->>'$.kind'='user_quote') THEN r.content_json
     WHEN r.kind='attribution' OR ${is_episode_evidence} THEN 'null'
-    WHEN length(r.content_json)<=4096 THEN r.content_json ELSE json_object('excerpt',substr(r.content_json,1,2048),'partial',1) END content_json`;
+    ELSE ${project_record_excerpt("r")} END content_json`;
 
-type RecordSource = { record_ref: string; revision: number };
+const record_version = z.object({ record_ref: z.uuid(), revision: z.int().positive() });
+type RecordSource = z.output<typeof record_version>;
 type ContextStatus = "current" | "legacy_memory_failure" | "stale";
 type MemoryDependencies = { depth: number | undefined };
 type ContextValidation = {
   memory_statuses: Map<string, { status: ContextStatus; depth: number }>;
   personal?: PersonalBinding | undefined;
-  order_recovery?: { missing_memory_failure: boolean } | undefined;
+  recovery?: "committed_order" | "legacy_memory_failure" | undefined;
   recall_only?: true;
 };
 type SessionContextReader = {
@@ -79,6 +85,11 @@ type SessionContextReader = {
   chart_reply_drawings: Map<string, ChartDrawing[] | undefined>;
 };
 const max_memory_context_depth = 64;
+
+function get_context_status(current: boolean, validation: ContextValidation): ContextStatus {
+  if (!current) return "stale";
+  return validation.recovery === "legacy_memory_failure" ? validation.recovery : "current";
+}
 
 function include_memory_depth(dependencies: MemoryDependencies | undefined, depth: number | undefined) {
   if (dependencies?.depth !== undefined) {
@@ -121,7 +132,7 @@ function memoize_watch_read<Args extends [string, ...unknown[]], Value>(get_read
 function is_model_memory_current(db: DatabaseSync, session: string, reader: SessionContextReader, input_ref: string, record_ref: string,
   batch: WatchCancellationBatch | undefined, validation: ContextValidation) {
   const { checking_memories, memory_dependencies } = reader;
-  const { memory_statuses, order_recovery } = validation;
+  const { memory_statuses } = validation;
   const remaining_depth = max_memory_context_depth - checking_memories.size;
   if (checking_memories.has(record_ref) || remaining_depth <= 0) {
     include_memory_depth(memory_dependencies, undefined);
@@ -141,15 +152,15 @@ function is_model_memory_current(db: DatabaseSync, session: string, reader: Sess
       JOIN agent_steps step ON step.id=t.step_id JOIN agent_runs r ON r.id=step.run_id
       WHERE t.input_id=? AND t.tool_name='record_memory' AND t.status='succeeded' AND t.canonical_call_id IS NULL
         AND t.result_json->>'$.record_ref'=?`).get(input_ref, record_ref);
-    const nested = order_recovery && { missing_memory_failure: false };
+    const nested: ContextValidation = { ...validation, recovery: validation.recovery ? "committed_order" : undefined };
     const dependencies: MemoryDependencies = { depth: 0 };
     reader.memory_dependencies = dependencies;
     checking_memories.add(record_ref);
     try {
       const current = !call || (call.revoked === 0 && are_session_contexts_current(db, session, reader, input_ref,
-        get_model_contexts(z.string().parse(call.request_json)), batch, { ...validation, order_recovery: nested },
+        get_model_contexts(z.string().parse(call.request_json)), batch, nested,
         z.uuid().parse(call.model_call_ref), { historical: true }));
-      status = !current ? "stale" : nested?.missing_memory_failure ? "legacy_memory_failure" : "current";
+      status = get_context_status(current, nested);
       // A blocked dependency leaves the result specific to this traversal.
       depth = dependencies.depth === undefined ? undefined : dependencies.depth + 1;
       if (depth !== undefined) memory_statuses.set(key, { status, depth });
@@ -160,7 +171,7 @@ function is_model_memory_current(db: DatabaseSync, session: string, reader: Sess
   }
   // Include the depth of cached dependencies in their caller's depth.
   include_memory_depth(memory_dependencies, depth);
-  if (order_recovery && status === "legacy_memory_failure") order_recovery.missing_memory_failure = true;
+  if (validation.recovery && status === "legacy_memory_failure") validation.recovery = status;
   return status !== "stale";
 }
 
@@ -308,7 +319,7 @@ export function is_input_memory_current(db: DatabaseSync, input_ref: string, too
         AND (run.error_json->>'$.model_call_ref' IS t.model_call_id OR run.error_json->>'$.model_call_ref' IS saved.model_call_id))`)
     .get(tool_call_ref, input_ref);
   if (!row) return false;
-  const source = model_memory_ref.parse(row);
+  const source = record_version.parse(row);
   const session = z.uuid().parse(row.session_id);
   if ((row.action === "replace" || row.action === "close")
     && (typeof row.supersedes_id !== "string" || !has_recorded_memory_successor(db, row.supersedes_id, source.record_ref))) return false;
@@ -316,8 +327,6 @@ export function is_input_memory_current(db: DatabaseSync, input_ref: string, too
   return record?.successor_ref === null || (historical && typeof record?.successor_ref === "string"
     && has_recorded_memory_successor(db, source.record_ref, record.successor_ref));
 }
-
-const model_memory_ref = z.object({ record_ref: z.uuid(), revision: z.int().positive() });
 
 const memory_failure_state = z.object({ saved: z.int().nonnegative(), failed: z.int().nonnegative(), unavailable: z.int().nonnegative() });
 
@@ -373,7 +382,7 @@ export function read_session_history(db: DatabaseSync, session: string, active: 
   return get_session_history_result(db, session, active, query, create_history_reader(db, session, reader));
 }
 
-const protected_record_snapshot = z.object({ record_ref: z.uuid(), revision: z.int().positive(), content_json: z.string() });
+const protected_record_snapshot = record_version.extend({ content_json: z.string() });
 const scoped_record_snapshot = z.discriminatedUnion("kind", [protected_record_snapshot.extend({ kind: z.literal("recap") }),
   protected_record_snapshot.extend({ kind: z.literal("attribution"), source: episode_evidence_source })]);
 const model_record_snapshot = protected_record_snapshot.extend({ successor_ref: z.uuid().nullable().optional() });
@@ -389,10 +398,14 @@ const session_context_snapshot = context_snapshot.extend({ records: z.array(mode
   fact_snapshot_digests: z.object({ orders: z.array(z.string()), fills: z.array(z.string()) }) });
 const clarification_question = z.object({ question: z.object({ content: z.string() }) });
 
+function read_context_snapshot(snapshot: unknown) {
+  const context = context_snapshot.safeParse(snapshot).data;
+  return { context, records: context?.records ?? [snapshot] };
+}
+
 export function is_recap_context_current(db: DatabaseSync, session: string, snapshot: unknown) {
   const reader = create_session_context_reader(db, session);
-  const context = context_snapshot.safeParse(snapshot);
-  return (context.success && context.data.records ? context.data.records : [snapshot]).every(entry => {
+  return read_context_snapshot(snapshot).records.every(entry => {
     const record = scoped_record_snapshot.safeParse(entry);
     if (!record.success || (record.data.kind === "attribution" && record.data.content_json === "null")) return true;
     return get_session_record(db, session, reader, record.data)?.content_json === record.data.content_json;
@@ -407,7 +420,12 @@ const tool_result = z.object({ type: z.literal("tool_result"), content: z.string
   is_error: z.boolean().optional() });
 const register_watch_use = z.object({ type: z.literal("tool_use"), name: z.literal("register_watch"), id: z.string() });
 
+function is_account_facts_context(value: unknown) {
+  return typeof value === "object" && value !== null && "kind" in value && value.kind === "account_facts";
+}
+
 function get_tool_context(result: unknown): unknown[] {
+  if (is_account_facts_context(result)) return [result];
   const value = tool_context.safeParse(result);
   if (value.success) return [JSON.parse(value.data.context_json)];
   const watch_control = watch_control_receipt.safeParse(result);
@@ -527,6 +545,17 @@ export function get_reply_request(db: DatabaseSync, input_ref: string) {
     attribution: typeof row.attribution === "string" ? JSON.parse(row.attribution) : null });
 }
 
+function is_reply_memory_current(db: DatabaseSync, input_ref: string, row: z.output<typeof reply_request>, reader: SessionContextReader,
+  batch?: WatchCancellationBatch, validation = reader.validation) {
+  if (row.revoked === 1) return false;
+  const memory = get_input_memory_failure(db, input_ref, batch, reader, validation);
+  if (isDeepStrictEqual(row.memory_failure, memory)) return true;
+  // Recovery can report omitted failed writes if all saved Memories are still readable.
+  if (!validation.recovery || row.memory_failure_absent !== 1 || !memory?.failed || memory.unavailable) return false;
+  validation.recovery = "legacy_memory_failure";
+  return true;
+}
+
 function get_watch_model_snapshot(request_json: string) {
   const { messages: [first, ...messages] } = model_messages.parse(JSON.parse(request_json));
   if (first?.role !== "user" || typeof first.content !== "string" || messages.length % 2 !== 0) return;
@@ -549,6 +578,19 @@ function is_watch_tool_result_paired(read: WatchReadReceipt, result: z.infer<typ
     && (result.is_error ?? false) === (read.status === "failed");
 }
 
+function get_watch_batch_content(response_json: string, reads: readonly WatchReadReceipt[]) {
+  try {
+    const { content, tools } = parse_session_reply(response_json);
+    if (tools.length !== reads.length || !tools.every((tool, index) => {
+      const read = reads[index];
+      return read?.tool_name === tool.tool_name && read.tool_use_id === tool.tool_use_id && read.args_json === tool.args_json;
+    })) return;
+    return content;
+  } catch {
+    // A replay batch needs the original response and its exact tool arguments.
+  }
+}
+
 function get_watch_model_contexts(request_json: string, reads: readonly WatchReadReceipt[]) {
   const request = get_watch_model_snapshot(request_json);
   if (!request) return;
@@ -561,29 +603,20 @@ function get_watch_model_contexts(request_json: string, reads: readonly WatchRea
     if (assistant?.role !== "assistant" || user?.role !== "user") return;
     const content = session_assistant_content.parse(assistant.content);
     const results = z.array(tool_result).parse(user.content);
-    const first_read = reads[read_index];
-    if (!first_read) return;
-    let original: ReturnType<typeof parse_session_reply>;
-    try {
-      original = parse_session_reply(first_read.response_json);
-    } catch {
-      return;
-    }
-    const uses = content.filter(block => block.type === "tool_use");
-    if (!uses.length || uses.length !== results.length || uses.length !== original.tools.length
-      || !isDeepStrictEqual(content, original.content)) return;
+    const batch = reads.slice(read_index, read_index + results.length);
+    const first_read = batch[0];
+    if (!first_read || batch.length !== results.length || !content.some(block => block.type === "tool_use")
+      || !isDeepStrictEqual(content, get_watch_batch_content(first_read.response_json, batch))) return;
     const model_call_ref = first_read.model_call_ref;
-    for (const [position, use] of uses.entries()) {
-      const read = reads[read_index++];
+    for (const [position, read] of batch.entries()) {
       const result = results[position];
-      if (!read || !result || read.model_call_ref !== model_call_ref || read.tool_name !== use.name
-        || read.tool_use_id !== use.id || read.args_json !== original.tools[position]?.args_json
-        || !is_watch_tool_result_paired(read, result)) return;
-      if (read.status === "failed" || use.name !== "build_session_context") continue;
+      if (!result || read.model_call_ref !== model_call_ref || !is_watch_tool_result_paired(read, result)) return;
+      if (read.status === "failed" || read.tool_name !== "build_session_context") continue;
       const snapshot = get_watch_read_context(read.args_json, result.content);
       if (!snapshot) return;
       contexts.push(snapshot);
     }
+    read_index += batch.length;
     if (reads[read_index]?.model_call_ref === model_call_ref) return;
   }
   if (read_index === reads.length) return contexts;
@@ -604,19 +637,12 @@ function get_legacy_watch_records(snapshot: unknown, at: number, sequence: numbe
 }
 
 function get_legacy_watch_batch(batch: LegacyWatchBatch, reads: WatchReadReceipt[]) {
-  let original: ReturnType<typeof parse_session_reply>;
-  try {
-    original = parse_session_reply(batch.response_json);
-  } catch {
-    return;
-  }
+  const original = get_watch_batch_content(batch.response_json, reads);
   const completed_sequence = reads[0]?.completed_sequence;
-  if (completed_sequence === undefined || reads.length !== original.tools.length) return;
+  if (!original || completed_sequence === undefined) return;
   const records: LegacyWatchRecord[] = [];
   let finished_at = batch.boundary_at;
-  for (const [index, read] of reads.entries()) {
-    const use = original.tools[index];
-    if (!use || use.tool_name !== read.tool_name || use.tool_use_id !== read.tool_use_id || use.args_json !== read.args_json) return;
+  for (const read of reads) {
     finished_at = Math.max(finished_at, read.finished_at);
     if (read.status === "failed") {
       if (!rejected_watch_read.safeParse(JSON.parse(read.content)).success) return;
@@ -632,7 +658,7 @@ function get_legacy_watch_batch(batch: LegacyWatchBatch, reads: WatchReadReceipt
     }
   }
   // Core synthesizes a finishing tool for text-only drafts. The legacy writer skipped replaying those drafts.
-  const content = original.content.some(block => block.type === "tool_use") ? original.content : undefined;
+  const content = original.some(block => block.type === "tool_use") ? original : undefined;
   return { content, reads, records, finished_at, completed_sequence };
 }
 
@@ -640,16 +666,14 @@ function create_legacy_watch_correction_reader(db: DatabaseSync, session: string
   const witnesses = new Map<string, LegacyWatchRecord[]>();
   const corrections = new Map<LegacyWatchRecord, number>();
   const find_correction = db.prepare(`SELECT n.id record_ref,n.kind,n.created_at created_at_ms,
-      CASE WHEN length(n.content_json)<=4096 THEN n.content_json
-        ELSE json_object('excerpt',substr(n.content_json,1,2048),'partial',1) END content_json
+      ${project_record_excerpt("n")} content_json
     FROM context_records r JOIN context_records n ON n.supersedes_id=r.id
       AND n.session_id=r.session_id AND n.account_id IS r.account_id AND n.source=r.source AND n.scope_json=r.scope_json
       AND n.revision=r.revision+1 AND n.kind IN ('observation','correction')
     WHERE r.id=:record AND r.session_id=:session AND r.account_id IS NULL AND r.kind='observation'
       AND r.source=:source AND r.revision=:revision AND r.created_at=:created
       AND n.created_at>=:read_at
-      AND :content=CASE WHEN length(r.content_json)<=4096 THEN r.content_json
-        ELSE json_object('excerpt',substr(r.content_json,1,2048),'partial',1) END`);
+      AND :content=${project_record_excerpt("r")}`);
   function add_witnesses(records: LegacyWatchRecord[]) {
     for (const entry of records) {
       const predecessor = entry.record.supersedes_id;
@@ -771,7 +795,6 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
   batch?: WatchCancellationBatch, validation = reader.validation, model_call_ref?: string,
   { historical = false, historical_account_at, account_purpose = "read", watch_reader }: { historical?: boolean;
     historical_account_at?: number | undefined; account_purpose?: AccountReadPurpose; watch_reader?: WatchFeedbackReader | undefined } = {}) {
-  const { order_recovery } = validation;
   const reply_statuses = !batch && validation === reader.validation ? reader.reply_statuses : undefined;
   const { memory_views } = reader;
   const readable_discussion = db.prepare(`SELECT e.source,e.payload_json->>'$.text' text FROM inbox_events a
@@ -882,6 +905,11 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       const current = list_input_watch_controls(db, session, active);
       if (!saved.success || saved.data.some(control => !current.some(row => isDeepStrictEqual(row, control)))) return false;
     }
+    const account_result = session_account_facts_result.safeParse(snapshot);
+    if (account_result.success) {
+      if (!is_session_account_read_current(db, session, account_result.data.account, { historical_at: historical_account_at, purpose: account_purpose })) return false;
+      continue;
+    }
     if (typeof snapshot === "object" && snapshot !== null && "watch_registrations" in snapshot) {
       const saved = z.array(watch_registration_receipt).safeParse(snapshot.watch_registrations);
       if (!saved.success) return false;
@@ -889,21 +917,20 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
         .map(({ watch_ref, revision }) => [watch_ref, revision]));
       if (saved.data.some(({ watch_ref, revision }) => current.get(watch_ref) !== revision)) return false;
     }
-    const context = context_snapshot.safeParse(snapshot);
-    const records = context.success && context.data.records ? context.data.records : [snapshot];
+    const { context, records } = read_context_snapshot(snapshot);
     for (const entry of records) {
       const saved = model_record_snapshot.safeParse(entry);
       if (!saved.success) continue;
       const current = read_record(db, session, saved.data, active);
       if (current?.content_json !== saved.data.content_json || current.successor_ref !== (saved.data.successor_ref ?? null)) return false;
     }
-    if (!context.success) continue;
-    const { orders, fills } = context.data;
+    if (!context) continue;
+    const { orders, fills } = context;
     if (validation.recall_only && ((Array.isArray(orders) && orders.length) || (Array.isArray(fills) && fills.length))) return false;
-    if (!are_model_facts_current(db, session, context.data)) return false;
-    if (context.data.history_recall !== undefined && !is_history_current(context.data.history_recall)) return false;
-    const history = context.data.history ?? [];
-    const recent = context.data.history_projection === 1 && history.length
+    if (!are_model_facts_current(db, session, context)) return false;
+    if (context.history_recall !== undefined && !is_history_current(context.history_recall)) return false;
+    const history = context.history ?? [];
+    const recent = context.history_projection === 1 && history.length
       ? new Map(get_recent_history(db, session, active, () => true, history.map(turn => turn.input_ref)).turns.map(turn => [turn.input_ref, turn]))
       : undefined;
     for (const { input_ref, reply, discussion, chart_drawings, text, discussion_only } of history) {
@@ -921,7 +948,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       if (chart_drawings !== undefined && !isDeepStrictEqual(chart_drawings, get_original_chart_reply_drawings(db, reader, input_ref))) return false;
       if (reply !== null || chart_drawings !== undefined) quoted.add(input_ref);
     }
-    for (const { clarification_ref, clarification_json } of context.data.clarifications ?? []) {
+    for (const { clarification_ref, clarification_json } of context.clarifications ?? []) {
       if (!readable_discussion.get(session, active, clarification_ref, "needs_clarification", "resolved")) return false;
       if (clarification_question.safeParse(JSON.parse(clarification_json)).success) quoted.add(clarification_ref);
     }
@@ -932,13 +959,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       if (status || checked_replies.has(input_ref)) continue;
       checked_replies.add(input_ref);
       const previous = get_reply_request(db, input_ref);
-      if (previous?.session_id !== session || previous.revoked === 1) return false;
-      const memory_failure = get_input_memory_failure(db, input_ref, batch, reader, validation);
-      if (!isDeepStrictEqual(previous.memory_failure, memory_failure)) {
-        // Legacy replies could omit failed writes. A previously saved Memory that became unreadable still invalidates the dependency.
-        if (!order_recovery || previous.memory_failure_absent !== 1 || !memory_failure?.failed || memory_failure.unavailable) return false;
-        order_recovery.missing_memory_failure = true;
-      }
+      if (previous?.session_id !== session || !is_reply_memory_current(db, input_ref, previous, reader, batch, validation)) return false;
       if (!is_reply_disposition_current(db, session, input_ref, previous)) return false;
       pending.push(...get_reply_contexts(db, reader, input_ref, previous.request_json)
         .map(snapshot => ({ active: input_ref, snapshot, model_call_ref: previous.model_call_ref, historical: true,
@@ -995,8 +1016,7 @@ function is_readable_session_reply_current(db: DatabaseSync, input_ref: string, 
   const row = get_reply_request(db, input_ref);
   if (!row) return !require_request;
   reader ??= create_session_context_reader(db, row.session_id, { memory_statuses: new Map(), personal });
-  const current = row.revoked === 0
-    && isDeepStrictEqual(row.memory_failure, get_input_memory_failure(db, input_ref, undefined, reader))
+  const current = is_reply_memory_current(db, input_ref, row, reader)
     && (row.market_watch ? is_watch_request_current(db, row.session_id, reader, input_ref, row.model_call_ref)
       : are_session_contexts_current(db, row.session_id, reader, input_ref, get_reply_contexts(db, reader, input_ref, row.request_json),
         undefined, undefined, row.model_call_ref, { historical: true, historical_account_at: row.historical_account_at ?? undefined,
@@ -1008,12 +1028,11 @@ function is_readable_session_reply_current(db: DatabaseSync, input_ref: string, 
 
 export function get_committed_order_context(db: DatabaseSync, session: string, active: string, request_json: string, tool_name: string) {
   const reader = create_session_context_reader(db, session);
-  const order_recovery = { missing_memory_failure: false };
-  const validation: ContextValidation = { memory_statuses: new Map(), order_recovery };
+  const validation: ContextValidation = { memory_statuses: new Map(), recovery: "committed_order" };
   const memory = get_input_memory_failure(db, active, undefined, reader, validation);
   const current = are_session_contexts_current(db, session, reader, active, get_model_contexts(request_json), undefined,
     validation, undefined, { account_purpose: get_account_read_purpose(tool_name) });
-  const status: ContextStatus = !current ? "stale" : order_recovery.missing_memory_failure ? "legacy_memory_failure" : "current";
+  const status = get_context_status(current, validation);
   return { status, memory };
 }
 

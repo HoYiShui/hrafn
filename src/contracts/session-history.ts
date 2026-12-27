@@ -1,6 +1,6 @@
 import { personal_binding } from "./personal.js";
 import { z } from "zod";
-import { source_version } from "./facts.js";
+import { decimal, source_version } from "./facts.js";
 
 export const max_api_response_bytes = 1024 * 1024;
 export const session_history_limit = z.string().regex(/^[1-9][0-9]{0,2}$/).transform(Number).pipe(z.int().max(100));
@@ -38,7 +38,7 @@ export const execution_notification = z.object({
   message_ref: z.uuid(), item_ref: z.uuid(), attempt_ref: z.uuid().nullable(), created_at_ms: history_key,
   kind: z.enum(["waiting", "blocked", "accepted", "rejected", "manual_review", "order_update", "protection_failed",
     "fill", "account_anomaly"]),
-  network: z.literal("TESTNET").optional(),
+  network: z.enum(["MAINNET", "TESTNET"]).optional(),
   delivery: z.enum(["available", "queued", "sending", "response_lost", "sent", "dead_letter", "cancelled"]).optional(),
   acceptance: z.enum(["not_submitted", "unknown", "accepted", "not_accepted"]),
   order_status: z.enum(["open", "partially_filled", "filled", "cancelled"]).nullable(),
@@ -76,7 +76,7 @@ export const history_order = z.object({
 });
 export const history_fill = z.object({
   ...attribution, fill_ref: z.uuid(), order_ref: z.uuid().nullable(), price: notice_quantity, quantity: notice_quantity,
-  executed_at_ms: history_key,
+  executed_at_ms: history_key, fee: decimal.optional(), fee_asset: z.string().regex(/^[A-Z][A-Z0-9]{0,31}$/).optional(),
 });
 
 export const session_episode_history = {

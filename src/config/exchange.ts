@@ -15,7 +15,7 @@ export const exchange_credential = z.discriminatedUnion("kind", [
   }).refine(record => !record.external_account_id.includes(record.api_key.replace(/=$/u, ""))
     && !record.external_account_id.includes(record.api_secret.replace(/=$/u, ""))),
   z.strictObject({
-    kind: z.literal("hyperliquid_testnet_signing"),
+    kind: z.literal(["hyperliquid_testnet_signing", "hyperliquid_mainnet_signing"]),
     signing_key: z.string().regex(/^0x[0-9a-fA-F]{64}$/u),
   }),
 ]);

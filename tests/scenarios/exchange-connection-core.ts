@@ -7,7 +7,7 @@ import { create_fact_sources } from "../../src/tool_runtime/facts.js";
 const parsed = parse_role_config("core", process.env);
 if (parsed.kind !== "ok" || parsed.value.kind !== "core") throw new Error("Invalid test config");
 const port = z.coerce.number().int().min(1).max(65535);
-const mainnet = { kind: "replay", port: port.parse(process.env.C2_MAINNET_PORT) } as const;
+const mainnet = { kind: "replay", port: port.parse(process.env.C2_MAINNET_PORT), network: "MAINNET" } as const;
 const testnet = { kind: "replay", port: port.parse(process.env.C2_TESTNET_PORT) } as const;
 await start_core(parsed.value, {
   ...create_fact_sources(parsed.value),

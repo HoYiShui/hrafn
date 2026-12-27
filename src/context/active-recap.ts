@@ -1,38 +1,27 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { recap_basis, stored_recap_authorization } from "../contracts/recap.js";
-import type { CombinedRecapResult, ReadRecap, RecapResult } from "../contracts/session.js";
-import { get_episode_history_grants, get_recap_content } from "./episode-history.js";
+import { stored_recap_authorization } from "../contracts/recap.js";
+import { combined_recap_result, recap_result, type CombinedRecapResult, type ReadRecap, type RecapResult } from "../contracts/session.js";
+import { get_recap_content } from "./episode-history.js";
 
 const telegram_text_limit = 4096;
 const episode = z.object({ id: z.uuid(), status: z.enum(["ongoing", "ended"]), pinned_version_id: z.uuid(),
   attribution_record_id: z.uuid(), closure_record_id: z.uuid().nullable() });
-const recap_product = recap_basis.extend({ content: z.string().refine(text => text.trim().length > 0) });
-
-type RecapBasis = z.output<typeof recap_basis>;
 type Episode = z.output<typeof episode>;
 
 type RecapScope = { session_ref: string; scope_ref: string };
 type RecapReader = RecapScope & { channel: "http" | "telegram" };
 
-function get_verified_recap(db: DatabaseSync, session_ref: string, ended: Episode, basis: RecapBasis, requested_record?: string) {
+function get_verified_recap(db: DatabaseSync, session_ref: string, ended: Episode, requested_record?: string) {
   const records = db.prepare(`SELECT id,content_json FROM context_records r
     WHERE session_id=? AND account_id IS NULL AND kind='recap' AND source='recap'
       AND scope_json->>'episode_ref'=? AND scope_json->>'system_version_ref'=? AND (? IS NULL OR id=?)
       AND NOT EXISTS (SELECT 1 FROM context_records successor WHERE successor.supersedes_id=r.id)
     ORDER BY created_at DESC,rowid DESC`);
-  const link = db.prepare("SELECT 1 FROM context_links WHERE source_record_id=? AND relation='derived_from' AND target_record_id=?");
-  const episode_link = db.prepare("SELECT 1 FROM context_links WHERE source_record_id=? AND relation='derived_from' AND target_episode_id=?");
-  const authorized_versions = new Map(basis.sources.map(source => [source.record_ref, source.revision]));
   for (const row of records.iterate(session_ref, ended.id, ended.pinned_version_id, requested_record ?? null, requested_record ?? null)) {
     const record_ref = z.uuid().safeParse(row.id);
     if (!record_ref.success || typeof row.content_json !== "string") continue;
-    const product = recap_product.safeParse(JSON.parse(row.content_json));
-    if (!product.success || product.data.episode_refs[0] !== ended.id || !episode_link.get(record_ref.data, ended.id)) continue;
-    const versions = new Map(product.data.sources.map(source => [source.record_ref, source.revision]));
-    if (versions.size !== product.data.sources.length || versions.size !== authorized_versions.size) continue;
-    if (![...versions].every(([ref, revision]) => authorized_versions.get(ref) === revision && link.get(record_ref.data, ref))) continue;
-    const visible = get_recap_content(db, session_ref, get_episode_history_grants(db, session_ref), record_ref.data, row.content_json);
+    const visible = get_recap_content(db, session_ref, undefined, record_ref.data, row.content_json);
     if (visible) return { record_ref: record_ref.data, text: visible.content };
   }
   return null;
@@ -61,8 +50,7 @@ export function read_episode_recap(db: DatabaseSync, { session_ref, scope_ref }:
   if (!parsed.success || parsed.data.authorized.episode_refs[0] !== episode_ref) return unavailable;
   const basis = parsed.data.authorized;
   const refs = new Set<string>(basis.sources.map(source => source.record_ref));
-  if (refs.size !== basis.sources.length || !refs.has(ended.attribution_record_id)
-    || !ended.closure_record_id || !refs.has(ended.closure_record_id)) return unavailable;
+  if (!refs.has(ended.attribution_record_id) || !ended.closure_record_id || !refs.has(ended.closure_record_id)) return unavailable;
   const evidence = db.prepare(`SELECT 1 FROM context_records r WHERE r.session_id=? AND r.id=? AND r.revision=?
     AND r.account_id IS NULL AND r.kind='attribution' AND r.scope_json->>'episode_ref'=? AND r.source=?
     AND NOT EXISTS (SELECT 1 FROM context_records WHERE supersedes_id=r.id)`);
@@ -73,7 +61,7 @@ export function read_episode_recap(db: DatabaseSync, { session_ref, scope_ref }:
     text: job.status === "queued" ? "该轮次的回顾正在排队。" : "该轮次的回顾正在处理，暂未完成。" };
   if (job.status !== "succeeded") return { state: "recap_unavailable", reason: "not_generated", episode_ref,
     text: "该轮次的回顾任务已结束，未生成回顾。" };
-  const recap = get_verified_recap(db, session_ref, ended, basis, record_ref);
+  const recap = get_verified_recap(db, session_ref, ended, record_ref);
   return recap ? { state: "recap_available", episode_ref, ...recap } : unavailable;
 }
 
@@ -110,17 +98,9 @@ export function read_session_recap(db: DatabaseSync, input: RecapReader, command
     : limit_recap_text(read_episode_recap(db, input, command.episode_ref), limit);
 }
 
-const recap_receipt_item = z.union([
-  z.object({ state: z.literal("recap_available"), episode_ref: z.uuid(), record_ref: z.uuid(), text: z.string() }),
-  z.object({ state: z.literal("recap_pending"), episode_ref: z.uuid(), progress: z.enum(["queued", "running"]), text: z.string() }),
-  z.object({ state: z.literal("recap_unavailable"), reason: z.enum(["no_ended_episode", "episode_not_found"]), text: z.string() }),
-  z.object({ state: z.literal("recap_unavailable"), reason: z.enum(["episode_ongoing", "not_generated", "no_verified_recap"]),
-    episode_ref: z.uuid(), text: z.string() }),
-]);
 const recap_receipt = z.object({ kind: z.literal("session_command"), message_ref: z.uuid(), result: z.intersection(
-  z.object({ session_ref: z.uuid(), system_ref: z.uuid(), input_ref: z.uuid() }), z.union([recap_receipt_item,
-    z.object({ state: z.literal("recap_combined"), recaps: z.array(recap_receipt_item).min(2).max(10),
-      text_omitted: z.boolean(), text: z.string() })])) });
+  z.object({ session_ref: z.uuid(), system_ref: z.uuid(), input_ref: z.uuid() }),
+  z.union([recap_result, combined_recap_result])) });
 
 export const recap_receipt_unavailable = "当前无法查看这条回顾回执。请重新查询回顾。";
 

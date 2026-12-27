@@ -11,6 +11,7 @@ import { build_recap_result, recap_operations } from "../../src/context/recap.js
 import { session_command } from "../../src/contracts/session.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import type { SessionRequest } from "../../src/tool_runtime/session.js";
+import { queue_legacy_recap_for_tests } from "./queued-recap.js";
 
 async function setup_for_tests(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "hrafn-recap-boundaries-"));
@@ -40,28 +41,12 @@ async function setup_for_tests(t: TestContext) {
     return { session_ref, system_ref, version, command };
   }
   function queue_recap_for_tests({ session_ref, system_ref, version }: Awaited<ReturnType<typeof create_session_for_tests>>) {
-    const episode = randomUUID(), work = randomUUID();
-    const participation = { record_ref: randomUUID(), revision: 1 };
-    const closure = { record_ref: randomUUID(), revision: 1 };
-    const scope = JSON.stringify({ episode_ref: episode });
-    const key = `recap:${episode}`;
-    run_transaction(writer, "write", 1, undefined, () => {
-      const add = writer.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,
-        schema_version,created_at) VALUES (?,'attribution',?,?,?,1,?,1,2000)`);
-      add.run(participation.record_ref, session_ref, scope, "episode:participation",
-        JSON.stringify({ pinned_version_ref: version, executed_at_ms: 1000 }));
-      add.run(closure.record_ref, session_ref, scope, "episode:closure",
-        JSON.stringify({ pinned_version_ref: version, finished_at_ms: 2000, participation: [participation] }));
-      writer.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,
-        closure_record_id,started_at,finished_at) VALUES (?,?,?,?,'ended',?,?,1000,2000)`)
-        .run(episode, session_ref, system_ref, version, participation.record_ref, closure.record_ref);
-      writer.prepare(`INSERT INTO jobs (id,scope_id,kind,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
-        SELECT ?,id,'recap',?,?,1,'queued',2000,3,2000 FROM conversation_scopes WHERE session_id=?`)
-        .run(work, key, JSON.stringify({ job_kind: "recap", product_kind: "recap", authorized: {
-          kind: "recap", episode_refs: [episode], sources: [closure, participation], target: { kind: "create" },
-        } }), session_ref);
-    });
-    return { episode, work, key, session_ref };
+    const scope_ref = z.uuid().parse(writer.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+    return queue_legacy_recap_for_tests(writer, { session_ref, system_ref, scope_ref, pinned_version_ref: version }, {
+      executed_at_ms: 1000, finished_at_ms: 2000, evidence_created_at_ms: 2000, available_at_ms: 2000,
+    }, (episode_ref, participation, closure) => ({
+      kind: "recap", episode_refs: [episode_ref], sources: [closure, participation], target: { kind: "create" },
+    }));
   }
   function result_for({ key, session_ref }: ReturnType<typeof queue_recap_for_tests>) {
     return reader.prepare(`SELECT r.id record_ref,m.id message_ref,t.result_json FROM jobs j

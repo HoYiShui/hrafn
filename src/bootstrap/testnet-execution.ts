@@ -1,3 +1,4 @@
+import { run_account_workers } from "./lifecycle.js";
 import { setTimeout } from "node:timers/promises";
 import { read_testnet_order, read_testnet_snapshot, type TestnetSignerPermissionsReader } from "../adapters/exchanges/hyperliquid/testnet-info.js";
 import type { create_testnet_sender } from "../adapters/exchanges/hyperliquid/testnet-sender.js";
@@ -16,10 +17,10 @@ type EnterSession = <T>(session_ref: string, enter: () => Promise<T>) => Promise
 
 async function run_testnet_account(db: Db, grant: TestnetGrant, { get_send, notify_telegram, read_signer_permissions }: TestnetExecution,
   enter_session: EnterSession, signal: AbortSignal) {
-  const access = { account_ref: grant.account_ref, account_address: grant.account_address, read_revision: grant.read_revision };
+  const access = { network: grant.network, account_ref: grant.account_ref, account_address: grant.account_address, read_revision: grant.read_revision };
   while (!signal.aborted) {
     await reconcile_due_testnet_attempt(db, access, signal, notify_telegram);
-    const next = get_send && (!grant.connection_ref || read_signer_permissions)
+    const next = get_send && (grant.network === "MAINNET" || !grant.connection_ref || read_signer_permissions)
       ? await retry_database_while_busy(() => db.execute("get_next_testnet_submission", grant, signal), signal) : undefined;
     if (!next) {
       await setTimeout(250, undefined, { signal });
@@ -27,7 +28,7 @@ async function run_testnet_account(db: Db, grant: TestnetGrant, { get_send, noti
     }
     if (next.kind !== "inapplicable") {
       const { scope } = next.execution_target.account;
-      const subaccount = "master_address" in next.execution_target && read_signer_permissions
+      const subaccount = "master_address" in next.execution_target
         ? { master_address: next.execution_target.master_address, read_permissions: read_signer_permissions } : undefined;
       const facts = await read_testnet_snapshot(scope, grant.market, grant.signer_address, signal,
         next.kind === "place" ? next.position_effect : "cancel", subaccount).catch(() => undefined);
@@ -65,13 +66,5 @@ async function run_testnet_account(db: Db, grant: TestnetGrant, { get_send, noti
 }
 
 export async function run_testnet_execution(db: Db, execution: TestnetExecution, enter_session: EnterSession, shutdown: AbortSignal) {
-  const stop = new AbortController();
-  const signal = AbortSignal.any([shutdown, stop.signal]);
-  const workers = execution.grants.map(grant => run_testnet_account(db, grant, execution, enter_session, signal));
-  try {
-    await Promise.all(workers);
-  } finally {
-    stop.abort();
-    await Promise.allSettled(workers);
-  }
+  return run_account_workers(execution.grants, shutdown, (grant, signal) => run_testnet_account(db, grant, execution, enter_session, signal));
 }

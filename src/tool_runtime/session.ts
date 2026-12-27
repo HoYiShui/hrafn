@@ -11,6 +11,7 @@ import { fact_operations } from "../context/facts.js";
 import { get_session_history, get_session_history_page } from "../context/session.js";
 import { create_session, decision, refuse_session_command, session_command, session_confirmation,
   type SessionInput, type SessionResult } from "../contracts/session.js";
+import { insert_outbox_message } from "../delivery/outbox-message.js";
 import { start_session } from "../runtime/start-session.js";
 import { finish_idle_session_driver } from "../runtime/ingress.js";
 import { close_session_text, close_telegram_text, get_telegram_recovery } from "../runtime/session-text.js";
@@ -71,22 +72,11 @@ function get_active_session(db: DatabaseSync, session_ref: string, route: Target
   return session.parse(row);
 }
 
-function enqueue_session_reply(db: DatabaseSync, scope: string, destination: Target, key: string, now: number,
-  text: string, view_ref?: string) {
-  const http = destination.channel === "http";
-  const id = randomUUID();
-  db.prepare(`INSERT INTO outbox_messages (id,scope_id,view_id,dedupe_key,target_snapshot_json,content_json,
-    schema_version,status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,?,1,?,?,?,?,?)`)
-    .run(id, scope, view_ref ?? null, key, JSON.stringify(destination), JSON.stringify({ text, session_view: view_ref }),
-      http ? "sent" : "queued", now, now, http ? now : null, http ? JSON.stringify({ kind: "api_available" }) : null);
-  return id;
-}
-
 function apply_session_command(db: DatabaseSync, input: SessionInput, action: z.output<typeof operation>,
   route: Target, source: string): SessionResult | ReturnType<typeof get_topic_binding_status> | ReturnType<typeof replay_session_mark> {
   if (action.kind === "binding_status") return get_topic_binding_status(db, input.session_ref);
   if (action.kind === "create") {
-    return { state: "created", text: `已建立 ${action.args.name}，Session ${input.session_ref}。\n请选择哪个合成账户用于此会话？demo-empty 为空，demo-open 已有持仓和挂单。可先确认系统，绑定另行确认。` };
+    return { state: "created", text: `已建立 ${action.args.name}，Session ${input.session_ref}。\n请选择要绑定的账户。可以选择已接入的账户，或用 demo-empty（空账户）和 demo-open（已有持仓和挂单）模拟。可先确认系统，绑定另行确认。` };
   }
   if (action.kind === "invalid") return refuse_session_command("invalid_command", "请说明你想在本话题中做什么。");
   if (action.kind === "invalid_recap") return refuse_session_command("invalid_command", "请说明想复盘哪些轮次，或直接查看最近已结束的轮次。");
@@ -212,8 +202,9 @@ export const session_operations = {
     const result = release_binding(db, binding, exited, instance, now);
     if (!result) return null;
     const route = session_target.parse(JSON.parse(result.payload_json).target);
-    return enqueue_session_reply(db, result.scope_ref, route, `binding:closed:${result.item}`, result.at,
-      route.channel === "telegram" ? `已释放 ${get_binding_account_label(db, binding.account_ref)}（第 ${binding.generation} 次绑定）。持仓和挂单保留，重新绑定需要另行确认。`
-        : `已释放 ${binding.account_ref} 第 ${binding.generation} 代绑定 ${binding.binding_ref}。持仓和挂单保留，重新绑定需要另行确认。`);
+    const text = route.channel === "telegram" ? `已释放 ${get_binding_account_label(db, binding.account_ref)}（第 ${binding.generation} 次绑定）。持仓和挂单保留，重新绑定需要另行确认。`
+        : `已释放 ${binding.account_ref} 第 ${binding.generation} 代绑定 ${binding.binding_ref}。持仓和挂单保留，重新绑定需要另行确认。`;
+    return insert_outbox_message(db, { scope_id: result.scope_ref, key: `binding:closed:${result.item}`,
+      target_json: JSON.stringify(route), content_json: JSON.stringify({ text }), delivery: route.channel, now: result.at });
   }),
 };

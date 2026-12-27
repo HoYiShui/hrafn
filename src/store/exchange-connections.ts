@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { request_id } from "../adapters/http/protocol.js";
@@ -7,6 +7,7 @@ import { account_directory, connection_target, discovered_account, exchange_appl
   type ConnectionTarget } from "../contracts/exchange-connections.js";
 import { preference_scope } from "../contracts/preferences.js";
 import { account_read_operations, get_read_grant_revision, is_read_account } from "../trading/account-read.js";
+import { fingerprint_config, get_config_confirmation_conflict } from "./config-confirmation.js";
 import { define_operation } from "./db-operation.js";
 import { get_exchange_account_ownership, has_imported_hyperliquid } from "./exchange-ownership.js";
 import { preference_operations } from "./preferences.js";
@@ -52,10 +53,6 @@ function has_legacy_identity_conflict(db: DatabaseSync, target: ConnectionTarget
   return matches.length !== 1 || !account.success || account.data.account_ref !== legacy.account_ref || !is_read_account(account.data);
 }
 
-function fingerprint(value: object) {
-  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
-}
-
 function build_exchange_preview(db: DatabaseSync, edit: Edit, legacy_account: LegacyAccount | null) {
   const importing = edit.action === "import";
   const target = edit.action === "connect" ? edit.target : importing && legacy_account
@@ -81,7 +78,7 @@ function build_exchange_preview(db: DatabaseSync, edit: Edit, legacy_account: Le
     expected_version, legacy_account: importing ? legacy_account : null };
   return exchange_preview.parse({ kind: "exchange_preview", ...core_owned, ...basis,
     source: importing ? "core_startup" : connection?.source ?? "managed", conflicts,
-    preview_id: conflicts.length ? null : fingerprint(basis), pending_confirmation: conflicts.length ? [] : [pending[edit.action]] });
+    preview_id: conflicts.length ? null : fingerprint_config(basis), pending_confirmation: conflicts.length ? [] : [pending[edit.action]] });
 }
 
 const change_lookup = `SELECT connection_id connection_ref,version,action,apply_state,failure_reason,
@@ -159,7 +156,7 @@ export const exchange_connection_operations = {
     (db, { edit, legacy_account }) => build_exchange_preview(db, edit, legacy_account)),
   reserve_exchange_change: define_operation("write", context.extend({ change: exchange_change, request_id, now: z.int().nonnegative() }),
     (db, { change, request_id, legacy_account, now }) => {
-      const digest = fingerprint(change);
+      const digest = fingerprint_config(change);
       const prior = db.prepare(`SELECT fingerprint,connection_id,version FROM exchange_connection_changes WHERE request_id=?`).get(request_id);
       if (prior) {
         if (prior.fingerprint !== digest) return { kind: "idempotency_conflict" } as const;
@@ -167,8 +164,9 @@ export const exchange_connection_operations = {
       }
       const preview = build_exchange_preview(db, change.edit, legacy_account);
       if (!preview) return { kind: "not_found" } as const;
-      if (preview.expected_version !== change.expected_version) return { kind: "revision_conflict" } as const;
-      if (!preview.target || !preview.preview_id || preview.preview_id !== change.preview_id) return { kind: "preview_conflict" } as const;
+      const conflict = get_config_confirmation_conflict(preview, change);
+      if (conflict) return conflict;
+      if (!preview.target) return { kind: "preview_conflict" } as const;
       const connection_ref = preview.connection_ref ?? randomUUID();
       const version = change.expected_version + 1;
       const { exchange, network, master_address } = preview.target;

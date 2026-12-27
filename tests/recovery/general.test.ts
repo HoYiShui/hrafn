@@ -2,17 +2,23 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
+import { mkdtempDisposableSync, readFileSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
-import { dirname } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test, type TestContext } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
 import { build_role_env } from "../../src/bootstrap/config.js";
 import { parse_general_reply } from "../../src/contracts/general.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests } from "../scenarios/telegram-fixture.js";
+
+// Keep the transform cache private to this suite and available to replacement Core processes.
+const role_tmp = mkdtempDisposableSync(join(tmpdir(), "hrafn-general-roles-"));
+after(() => role_tmp.remove());
 
 const model = "synthetic-messages";
 const usage = { input_tokens: 23, output_tokens: 17, cache_creation_input_tokens: 5, cache_read_input_tokens: 7 };
@@ -35,6 +41,12 @@ async function stop_for_tests(child: Child) {
   child.child.kill("SIGTERM");
   const exit = await child.finished;
   assert.equal(exit.status, 0, exit.stderr);
+}
+
+async function wait_for_child_ready_for_tests(proc: Child, ...markers: string[]) {
+  const exited = () => proc.child.exitCode !== null || proc.child.signalCode !== null;
+  await wait_for_for_tests(() => exited() || markers.every(marker => proc.stdout.includes(`"kind":"${marker}"`)), 9000);
+  if (exited()) assert.fail((await proc.finished).stderr);
 }
 
 async function kill_worker_for_tests(agent: Child) {
@@ -104,7 +116,7 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
   });
   const core = await create_core_fixture_for_tests(t);
   const requests: z.infer<typeof request>[] = [];
-  const port = await serve_for_tests(t, async (body, path, res) => {
+  const port = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
     assert.equal(path, "/v1/messages");
     const stored = sql().prepare("SELECT request_json FROM model_calls WHERE status='running' ORDER BY rowid DESC LIMIT 1").get();
     assert.deepEqual(JSON.parse(String(stored?.request_json)), JSON.parse(body));
@@ -127,7 +139,7 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
   async function start(selection: string, extra: NodeJS.ProcessEnv = {}) {
     // Reuse tsx's transforms across real process restarts inside this fixture's temporary directory.
     const proc = run_entry_for_tests("src/bootstrap/main.ts", [`--roles=${selection}`], {
-      TMPDIR: dirname(core.db), ...env, ...extra,
+      TMPDIR: role_tmp.path, ...env, ...extra,
     });
     children.add(proc);
     await wait_for_child_markers_for_tests(proc, `start General ${selection}`, selection.split(",").map(role => `${role}_ready`));
@@ -173,7 +185,7 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
   }
   const recovered: unknown[] = [];
   function proxy_tools(on_tool: (body: string, res: ServerResponse) => Promise<void>, offline = () => false) {
-    return serve_for_tests(t, async (body, path, res) => {
+    return start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
       if (path === "/v1/tools") return on_tool(body, res);
       if (path === "/v1/model/invoke") {
         const result = await invoke(JSON.parse(body), env.TOOL_RUNTIME_TOKEN, path);
@@ -477,7 +489,7 @@ for (const expire of [false, true]) {
     const calls: z.infer<typeof tool_request>[] = [];
     let outage: { run_ref: string; expires: number; remaining: number } | undefined;
     let expired = false;
-    const proxy = await serve_for_tests(t, async (body, path, res) => {
+    const proxy = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
       const access = path === "/v1/general/access";
       if (access && outage && outage.remaining > 0) {
         assert.equal(get_lease.get(outage.run_ref)?.lease_expires_at, outage.expires, "503 must not renew the Run claim");
@@ -852,16 +864,23 @@ test("a rate-limited General reply is cancelled if its original user is removed 
 test("General history follows the authenticated user and chat across runs", async t => {
   const telegram = await create_telegram_fixture_for_tests(t);
   const app = await create_general_for_tests(t, n => [{ type: "text", text: `answer ${n}` }]);
+  await app.start("core", telegram.env_for_database(app.db));
+  await app.start("agent");
   telegram.updates.push(telegram_message_for_tests(20, "original question"),
     telegram_message_for_tests(21, "other user", { user: 43 }),
     telegram_message_for_tests(22, "other chat", { chat: -222 }));
-  await app.start("core,agent", telegram.env_for_database(app.db));
   await wait_for_for_tests(() => telegram.messages.size === 3);
-  await app.send("http");
-  await wait_for_for_tests(() => app.requests.length === 4
-    && !app.sql().prepare("SELECT 1 FROM agent_runs WHERE status!='succeeded'").get());
+  const http_ref = await app.send("http");
+  const db = app.sql();
+  const http_run = db.prepare(`SELECT r.status FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
+    WHERE e.id=? AND e.semantic_status='processed'`);
+  await wait_for_for_tests(() => http_run.get(http_ref)?.status === "succeeded");
+  assert.equal(app.requests.length, 4);
+  assert.equal(db.prepare("SELECT 1 FROM agent_runs WHERE status!='succeeded'").get(), undefined);
   telegram.updates.push(telegram_message_for_tests(23, "follow-up"));
   await wait_for_for_tests(() => telegram.messages.size === 4);
+  const telegram_run = db.prepare("SELECT run_id FROM inbox_events WHERE source_event_id=?");
+  assert.notEqual(z.uuid().parse(telegram_run.get("20")?.run_id), z.uuid().parse(telegram_run.get("23")?.run_id));
   assert.deepEqual(app.requests.map(request => request.messages.length), [1, 1, 1, 1, 3]);
   assert.deepEqual(app.requests[4]?.messages.slice(0, 2), [
     { role: "user", content: "original question" }, { role: "assistant", content: "answer 1" },
@@ -875,7 +894,7 @@ for (const phase of ["queued", "retry", "tools"]) {
     const core = await app.start("core", telegram.env_for_database(app.db));
     const db = app.sql();
     let held = false;
-    const proxy = await serve_for_tests(t, async (body, path, res) => {
+    const proxy = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
       if (phase === "tools" && path === "/v1/tools" && app.requests.length === 2) {
         held = true;
         return void res.destroy();
@@ -1038,7 +1057,7 @@ for (const stop of ["shutdown", "SIGKILL"]) {
     const ref = await app.send("while-offline");
     let offline = false;
     let checked_again = false;
-    const proxy = await serve_for_tests(t, async (body, path, res) => {
+    const proxy = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
       if (offline) {
         checked_again = true;
         return void res.writeHead(503).end();
@@ -1095,7 +1114,7 @@ test("General dispatch rejects a replaced instance file and leaves it intact", a
   unrelated.exec("BEGIN EXCLUSIVE");
   let marker = "";
   let attempts = 0;
-  const proxy = await serve_for_tests(t, async (body, path, res) => {
+  const proxy = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
     const response = await app.invoke(JSON.parse(body), app.env.TOOL_RUNTIME_TOKEN, path);
     const data = await response.text();
     if (path === "/v1/general/access" && ++attempts === 1) {
@@ -1127,7 +1146,7 @@ for (const committed of [false, true]) {
     const first = await app.send("denied");
     const next = await app.send("after-denial");
     let denied = 0;
-    const proxy = await serve_for_tests(t, async (body, path, res) => {
+    const proxy = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
       const payload = JSON.parse(body);
       if (path === "/v1/tools" && tool_request.parse(payload).host.input_ref === first) {
         denied++;

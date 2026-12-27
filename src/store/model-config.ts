@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { request_id } from "../adapters/http/protocol.js";
 import { are_model_parameters_supported, model_disable_change, model_selection, run_model_binding,
   type ModelSelection, type RunModelBinding } from "../contracts/model-config.js";
 import { model_choice, provider_confirmation } from "../contracts/model-provider.js";
+import { fingerprint_config, get_config_preview_id } from "./config-confirmation.js";
 import { define_operation } from "./db-operation.js";
 import { get_preferences } from "./preferences.js";
 
@@ -42,17 +42,12 @@ function get_global_model_parameters(db: DatabaseSync, selection: ModelSelection
   };
 }
 
-export function get_model_preview_id(db: DatabaseSync, payload: unknown): string {
-  const instance = db.prepare("SELECT id FROM conversation_scopes WHERE kind='general' ORDER BY rowid LIMIT 1").get()?.id;
-  return createHash("sha256").update(JSON.stringify([db.location(), instance, payload])).digest("hex");
-}
-
 function get_model_disable_preview(db: DatabaseSync) {
   const config = get_effective_model_config(db);
   const version = get_model_config_version(db);
   const conflict = config.kind === "disabled" ? "MODEL_DISABLED" : version === 0 ? "MODEL_NOT_MANAGED" : null;
   return { kind: "model_disable_preview", ...resource, expected_version: version,
-    preview_id: conflict ? null : get_model_preview_id(db, ["disable", version, config]),
+    preview_id: conflict ? null : get_config_preview_id(db, ["disable", version, config]),
     selection: config.selection, conflicts: conflict ? [conflict] : [],
     pending_confirmation: conflict ? [] : ["STOP_MESSAGES_DISPATCH_IN_ALL_SCOPES"],
   } as const;
@@ -64,7 +59,7 @@ function get_model_apply_preview(db: DatabaseSync, selection: ModelSelection) {
   const parameters = get_global_model_parameters(db, selection);
   if (!are_model_parameters_supported(selection, parameters)) return { kind: "unsupported_model_parameters" } as const;
   return { kind: "model_apply_preview", ...resource, expected_version: version,
-    preview_id: disabled ? null : get_model_preview_id(db, ["apply", version, selection, parameters]),
+    preview_id: disabled ? null : get_config_preview_id(db, ["apply", version, selection, parameters]),
     selection, parameters, conflicts: disabled ? ["MODEL_DISABLED"] : [],
     pending_confirmation: disabled ? [] : ["GLOBAL_MODEL_FOR_NEW_RUNS_WITH_AUTHORIZED_CONVERSATION_CONTEXT"],
   } as const;
@@ -89,7 +84,7 @@ export const model_config_operations = {
   get_model_apply_preview: define_operation("read", model_selection, get_model_apply_preview),
   apply_model_config: define_operation("write", config_edit, (db, edit) => {
     const { action, change, request_id } = edit;
-    const fingerprint = createHash("sha256").update(JSON.stringify([action, change])).digest("hex");
+    const fingerprint = fingerprint_config([action, change]);
     const prior = db.prepare("SELECT receipt_version, fingerprint FROM model_config_history WHERE request_id=?").get(request_id);
     if (prior) {
       if (prior.fingerprint !== fingerprint) return { kind: "idempotency_conflict" } as const;
