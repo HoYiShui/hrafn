@@ -102,7 +102,7 @@ fn render_order(page: &Snapshot, query: Query, order: &OrderReview, cx: &Context
         .gap_x(px(20.))
         .gap_y(px(6.))
         .child(metric(p, "计划限价", limit, ""))
-        .child(metric(p, "可见成交加权均价", average, ""))
+        .child(render_visible_average(p, average))
         .child(metric(p, "每单位偏差", deviation.as_deref(), ""))
         .child(div().text_color(rgb(p.muted)).child("未计手续费"));
     let summary = row()
@@ -377,6 +377,40 @@ fn render_approval_evidence(order: &OrderReview, cx: &Context<Desktop>) -> Div {
 
 fn heading(text: impl Into<gpui::SharedString>) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).child(text.into())
+}
+
+fn format_visible_average(value: &str) -> String {
+    let Some((whole, fraction)) = value.split_once('.') else {
+        return value.to_owned();
+    };
+    if fraction.len() <= 6 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.to_owned();
+    }
+    let mut display = format!("{whole}.");
+    for (i, digit) in fraction.chars().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            display.push('\u{202f}');
+        }
+        display.push(digit);
+    }
+    display
+}
+
+fn render_visible_average(p: &'static Palette, value: Option<&str>) -> Div {
+    let label = "可见成交加权均价";
+    let Some(raw) = value.filter(|value| !value.is_empty()) else {
+        return metric(p, label, None, "");
+    };
+    let exact = raw.to_owned();
+    metric(p, label, Some(&format_visible_average(raw)), "").child(
+        button(p, "review-copy-average", false)
+            .h(px(24.))
+            .text_size(px(12.))
+            .child("复制均价")
+            .on_click(move |_, _, cx| {
+                super::super::conversation_actions::copy_text(cx, exact.clone())
+            }),
+    )
 }
 
 fn metric(p: &Palette, label: &str, value: Option<&str>, unit: &str) -> Div {

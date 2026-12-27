@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import { copyFile, mkdir, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
@@ -70,11 +71,28 @@ const server = createServer(async (req, res) => {
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const child = spawn('target/debug/examples/window', ['--watch', '--gpu', frames, '--stdin'], {
-  stdio: ['pipe', 'inherit', 'inherit'],
+  stdio: ['pipe', 'pipe', 'inherit'],
   env: { ...process.env, API_PORT: String(server.address().port), API_AUTH_TOKEN: token,
     HRAFN_DESKTOP_BACKGROUND: '1', HRAFN_DESKTOP_STATE_DIR: root, HOME: root },
 });
 const exit = once(child, 'exit');
+const copies = [];
+createInterface({ input: child.stdout }).on('line', line => {
+  if (line.startsWith('CHART ')) copies.push(JSON.parse(line.slice(6)).copied);
+  else console.log(line);
+});
+
+async function verify_average_copy(expected) {
+  assert.equal(typeof expected, 'string');
+  const count = copies.length;
+  step('inspect-chart');
+  await until(() => copies.length > count, 'replay clipboard');
+  assert.equal(typeof copies.at(-1), 'string', 'build window with replay-gpu,progress-replay');
+  step('button,review-copy-average', 'inspect-chart');
+  await until(() => copies.length > count + 1, 'copied average');
+  assert.equal(copies.at(-1), expected);
+  console.log('Copied visible average exactly', expected);
+}
 const stop = () => child.kill();
 const timer = setTimeout(stop, 38_000);
 process.once('SIGTERM', stop);
@@ -149,17 +167,21 @@ try {
     }
     await capture_window('sol-cancellation');
     await shot('sol-narrow', 'resize,650,690', 'wait,350');
+    await verify_average_copy(orders[sol].execution_comparison.visible_average);
     await shot('sol-first-cutoff', 'button,review-order-mask-fill-0', 'wait,420',
       'no-button,review-order-mask-cancel', 'no-button,review-order-mask-fill-1');
     const cutoff = orders[sol].executions[0].known_at_ms;
     const early = reads.findLast(read => read.cutoff === cutoff)?.orders.find(order => order.item === orders[sol].refs.item_ref);
     assert.deepEqual([early?.visible, early?.delta, early?.fills.length, early?.cancellation], ['0.4', '-0.6', 1, null]);
-    await shot('sol-approval-cutoff', 'button,review-order-mask-approval', 'wait,420', 'no-button,review-order-mask-fill-0');
+    await verify_average_copy(early.comparison.visible_average);
+    await shot('sol-approval-cutoff', 'button,review-order-mask-approval', 'wait,420',
+      'no-button,review-order-mask-fill-0', 'no-button,review-copy-average');
     assert(latest.order_reviews.every(order => order.executions.length === 0 && order.cancellation === null));
     await shot('sol-revealed', 'button,review-reveal', 'wait,420');
     grant = 'account-withdrawn';
     await until(() => reads.some(read => read.scope === grant && read.status === 200), 'readable session with withdrawn account data');
-    await shot('account-withdrawn', 'wait,180', 'no-button,review-order-mask-cancel', 'no-button,review-order-mask-fill-0');
+    await shot('account-withdrawn', 'wait,180', 'no-button,review-order-mask-cancel',
+      'no-button,review-order-mask-fill-0', 'no-button,review-copy-average');
     grant = 'denied';
     await until(() => reads.some(read => read.scope === grant && read.status === 401), 'Core authorization denial');
     await shot('access-denied', 'wait,180', 'no-button,review-order-0', 'no-button,review-order-mask-cancel');
