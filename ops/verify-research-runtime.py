@@ -84,7 +84,9 @@ globalThis.fetch = (resource, options) => {
   const candles = target.href === 'https://api.hyperliquid.xyz/info' && options?.method === 'POST'
     && typeof body === 'string' && JSON.parse(body).type === 'candleSnapshot'
     && !new Headers(options?.headers).has('Authorization');
-  if (!candles && target.href !== MODEL_URL && target.origin !== TOOLS_ORIGIN) blocked();
+  const chain = ['blocks', 'mempool', 'fee-estimates'].some(name => target.href === 'https://blockstream.info/api/' + name)
+    && (options?.method ?? 'GET') === 'GET' && !body && !new Headers(options?.headers).has('Authorization');
+  if (!candles && !chain && target.href !== MODEL_URL && target.origin !== TOOLS_ORIGIN) blocked();
   return original(resource, { ...options, redirect: 'error' });
 };
 '''.replace('MODEL_URL', json.dumps(model_url)).replace('TOOLS_ORIGIN', json.dumps(f'http://127.0.0.1:{tools_port}'))
@@ -170,7 +172,7 @@ def run(db, workspace, model_url):
         calls = db.execute('''SELECT id,tool_name,status,args_json,result_json,model_call_id FROM tool_calls
           WHERE input_id=? AND canonical_call_id IS NULL ORDER BY rowid''', (reply['event_ref'],)).fetchall()
         tools = [dict(tool_call_ref=ref, tool=name, status=status, args=json.loads(args),
-                      result=json.loads(result) if result and name in {'tool_search','load_skill','read_study_analysis','start_market_study'} else None,
+                      result=json.loads(result) if result and name in {'tool_search','load_skill','read_study_analysis','start_market_study', 'get_bitcoin_blocks', 'get_bitcoin_fees', 'get_bitcoin_mempool', 'read_attachment'} else None,
                       model_call_ref=model_ref) for ref, name, status, args, result, model_ref in calls]
         record(state=reply['state'], reply=reply.get('text'), tools=tools)
         assert reply['state'] == 'reply'
@@ -193,6 +195,28 @@ def run(db, workspace, model_url):
                 return None
 
         wait_for(ready, 20)
+        if os.getenv('HRAFN_VERIFY_CHAIN_ATTACHMENT') == '1':
+            session = call('sessions', {'name': '公开材料与主网观测'})['session_ref']
+            csv = (ROOT / 'tests/scenarios/dgs10.csv').read_text()
+            lines = csv.splitlines()
+            assert len(lines) == 522 and lines[-2:] == ['2024-12-30,4.55','2024-12-31,4.58']
+            header, first = ask(session, '请看附件的第一行，确认字段名和日期列。先不要读数据行。',
+                                attachment={'name': 'DGS10.csv', 'body': csv})
+            tail, second = ask(session, '再核对刚才那张表的最后两个交易日，报出文件名、各自行号、原文和变动了几个基点。')
+            chain, third = ask(session, '现在比特币主网拥堵吗？给我最新区块高度、区块头时间和交易笔数，待确认交易数量和体积、1/3/6 块目标费率及单位。注明读数来源和各自取得时间。能不能据此认定昨天同一时刻也一样？仅作研究。')
+            audit = {table: db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] for table in ('order_attempts','orders','fills')}
+            audit['external'] = db.execute("SELECT count(*) FROM outbox_messages WHERE dedupe_key NOT LIKE 'http:%'").fetchone()[0]
+            model_calls = db.execute("SELECT count(*) FROM model_calls WHERE status='succeeded' AND model LIKE '%gpt-6.3-astra'").fetchone()[0]
+            record(audit=audit, astra_calls=model_calls)
+            assert model_calls >= 3 and not any(audit.values())
+            assert any(t['tool']=='read_attachment' and t['status']=='succeeded' for t in first)
+            cited = [t for t in second if t['tool']=='read_attachment' and t['status']=='succeeded' and t['args']['input_ref']==header['event_ref']]
+            assert cited and all(row in json.dumps(cited) for row in lines[-2:])
+            assert all(v in tail['text'] for v in ['DGS10','521','522','4.55','4.58','3'])
+            assert {'get_bitcoin_blocks','get_bitcoin_mempool','get_bitcoin_fees'} <= {t['tool'] for t in third if t['status']=='succeeded'}
+            assert 'sat/vB' in chain['text'] and '昨天' in chain['text']
+            record(verified=True)
+            return
         original = call('sessions', {'name': '三阴回踩 · 原始研究'})['session_ref']
         fresh = call('sessions', {'name': '三阴回踩 · 新会话'})['session_ref']
         method, _ = ask(original, '我的三阴回踩复盘方法是用 Hyperliquid BTC 永续 4h 已收盘 K 线，框选后回看 365 天，形态匹配计入成交量。分别给 24 小时和 7 天样本数、收益，核对数据来源、UTC 样本窗口和缺失。自定义统计里三根收盘低于开盘才算，允许重叠，收益从第三根收盘算。以后每次复盘都按这个方法来。请给可审核的本机 Skill JSON 草稿，先只拟稿。')
