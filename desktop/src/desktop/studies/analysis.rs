@@ -784,7 +784,7 @@ fn analysis_output(report: &Value) -> &Value {
 }
 
 fn result_rows_key(result: &Value) -> &str {
-    ["rows", "results", "结果", "统计结果"]
+    ["rows", "results", "结果", "统计结果", "table", "表格"]
         .into_iter()
         .find(|key| result.get(key).is_some_and(Value::is_array))
         .unwrap_or("rows")
@@ -881,7 +881,10 @@ fn render_result(result: &Value, p: &'static Palette) -> Div {
 
 fn column_label(key: &str) -> (u8, &str) {
     match key {
-        "instrument" => (0, "标的"),
+        "instrument" | "标的" => (0, "标的"),
+        "原始总数_根" | "原始K线总数（根）" => (2, "K 线总数（根）"),
+        "完整样本数_组" => (3, "完整样本（组）"),
+        "尾部丢弃根数" => (4, "尾部丢弃（根）"),
         "interval" => (1, "周期"),
         "sample_count" | "样本数" => (2, "样本数"),
         "up_count" | "上涨次数" => (3, "上涨次数"),
@@ -922,6 +925,9 @@ mod report_tests {
             assert_eq!(column_label(field), (7, "时长（毫秒）"));
             assert_eq!(display_value(&report[rows][0][field]), "86400000");
         }
+        let table = serde_json::json!({"table":[{"标的":"BTC","原始K线总数（根）":"720"}]});
+        assert_eq!(result_rows_key(&table), "table");
+        assert_eq!(column_label("标的"), column_label("instrument"));
         assert_eq!(column_label("unknown_metric").1, "unknown_metric");
     }
 }
