@@ -42,10 +42,13 @@ export const applicable = `(${invalidation_reason} IS NULL)`;
 const sampled_watch_kinds = sampled_watch_triggers.map(schema => schema.shape.kind.value);
 export const sampled_observation = `w.kind='observation'
   AND w.intent_json->>'$.trigger.kind' IN (${sampled_watch_kinds.map(kind => `'${kind}'`).join(",")})`;
-export const is_retest_expired_at = (time: string) => `w.finished_at IS NULL AND w.intent_json->>'$.trigger.kind'='chart_retest'
-  AND w.intent_json->>'$.trigger.expires_at_ms'<=${time}`;
+// An active channel still needs its final sample after the venue publication delay.
+export const is_watch_expired_at = (time: string) => `w.finished_at IS NULL AND CASE
+  WHEN w.intent_json->>'$.trigger.kind'='chart_retest' THEN w.intent_json->>'$.trigger.expires_at_ms'
+  WHEN w.intent_json->>'$.trigger.kind'='channel_close' AND w.status='interrupted' THEN w.registration_json->>'$.last_close_ms'
+  END<=${time}`;
 export const watch_list_stage = `CASE
-  WHEN (w.status='completed' AND w.registration_json->>'$.reason'='expired') OR (${is_retest_expired_at(":now")}) THEN 'expired'
+  WHEN (w.status='completed' AND w.registration_json->>'$.reason'='expired') OR (${is_watch_expired_at(":now")}) THEN 'expired'
   WHEN w.status='interrupted' AND w.registration_json->>'$.paused'=1 THEN 'paused' END`;
 
 export const current_follow_up = `EXISTS (SELECT 1 FROM watches w JOIN conversation_scopes c ON c.session_id=w.session_id
@@ -148,8 +151,8 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
     const watch = db.prepare(`SELECT status,revision,kind,json_extract(registration_json,'$.detail') detail
       FROM watches w WHERE id=? AND session_id=? AND registration_json->>'$.paused' IS NOT 1
       AND (intent_json->>'$.trigger.expires_at_ms' IS NULL OR intent_json->>'$.trigger.expires_at_ms'>?)
-      AND coalesce(registration_json->>'$.last_close_ms',?)>?
-      AND finished_at IS NULL AND ${applicable}`).get(watch_ref, input.session_ref, input.now, input.now + 1, input.now);
+      AND (registration_json->>'$.last_close_ms' IS NULL OR registration_json->>'$.last_close_ms'>?)
+      AND finished_at IS NULL AND ${applicable}`).get(watch_ref, input.session_ref, input.now, input.now);
     if (!watch) return invalid();
     const revision = z.int().parse(watch.revision);
     if (watch.status === "active") return { state: "registered", watch_ref, revision, registration: "registered",

@@ -9,7 +9,7 @@ import { instant, observation, watch_invalidation } from "../contracts/watch.js"
 import { are_ordinary_reminders_enabled, build_reminder_delivery } from "../delivery/ordinary-reminders.js";
 import { ensure_live_session_driver, event_ref, finish_idle_session_driver } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
-import { applicable, dismiss_stale_events, invalidation_reason, is_retest_expired_at, stale_follow_up } from "./lifecycle.js";
+import { applicable, dismiss_stale_events, invalidation_reason, is_watch_expired_at, stale_follow_up } from "./lifecycle.js";
 import { discussion_time } from "./timer.js";
 
 export function enqueue_follow_up(db: DatabaseSync, session_ref: string, key: string,
@@ -103,7 +103,7 @@ function invalidate_watch_if_inapplicable(db: DatabaseSync, command: WatchInvali
   return { kind: "accepted", value: { watch_ref, revision: expected_revision, disposition: "still_applicable" } };
 }
 
-const expired_retest = is_retest_expired_at("?");
+const expired_watch = is_watch_expired_at("?");
 const invalid = `w.finished_at IS NULL AND NOT ${applicable}`;
 const ticket = watch_row.pick({ id: true, revision: true });
 export const watch_operations = {
@@ -157,13 +157,12 @@ export const watch_operations = {
     return null;
   }),
   has_watch_work: define_operation("read", instant, (db, now) => !!db.prepare(`SELECT 1 FROM watches w
-    WHERE (status='active' AND next_due_at<=?) OR (${invalid}) OR (${expired_retest})
+    WHERE (status='active' AND next_due_at<=?) OR (${invalid}) OR (${expired_watch})
     UNION ALL SELECT 1 FROM inbox_events e WHERE ${stale_follow_up} LIMIT 1`).get(now, now, now)),
-  advance_watches: define_operation("write", z.undefined(), db => {
-    const now = Date.now();
+  advance_watches: define_operation("write", instant.optional(), (db, now = Date.now()) => {
     db.prepare(`UPDATE watches AS w SET status='completed',finished_at=?,revision=revision+1,
       registration_json=json_set(registration_json,'$.reason','expired','$.detail','观察已到期')
-      WHERE ${expired_retest} AND ${applicable}`).run(now, now);
+      WHERE ${expired_watch} AND ${applicable}`).run(now, now);
     const expired = db.prepare(`SELECT session_id session_ref,id watch_ref,revision expected_revision,
       ${invalidation_reason} reason FROM watches w WHERE ${invalid} LIMIT 32`).all();
     for (const row of expired) {

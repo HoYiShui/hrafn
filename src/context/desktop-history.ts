@@ -21,7 +21,7 @@ type Row = Record<string, SQLOutputValue>;
 function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: string) {
   const watch = db.prepare(`SELECT w.registration_json->>'$.input_ref' origin_ref,w.intent_json->'basis' basis,
       w.intent_json->'$.trigger' trigger_json,w.status,w.registration_json->>'paused' paused,
-      w.registration_json->>'reason' reason,w.registration_json->>'terminal_record_ref' terminal,
+      w.registration_json->>'last_close_ms' last_close_ms,w.registration_json->>'reason' reason,w.registration_json->>'terminal_record_ref' terminal,
       w.episode_id episode_ref,${applicable} applicable,
       (${sampled_observation} AND w.finished_at IS NULL AND EXISTS (
         SELECT 1 FROM trading_sessions s WHERE s.id=w.session_id AND s.route_json='{"channel":"http"}'
@@ -49,7 +49,9 @@ function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: stri
   if (rail && !line_origin) return;
   const chart_line = line_origin && (!trigger || trigger.line) ? get_watch_chart_line(line_origin.input_text, watch.trigger_json) : undefined;
   if (trigger && trigger.line && !chart_line) return;
-  const expired = trigger && !watch.terminal && (watch.status === "completed" && watch.reason === "expired"
+  const expired = rail ? !watch.terminal && (watch.reason === "expired" || (watch.status === "interrupted"
+    && typeof watch.last_close_ms === "number" && watch.last_close_ms <= Date.now()))
+    : trigger && !watch.terminal && (watch.status === "completed" && watch.reason === "expired"
     || (watch.status === "active" || watch.status === "pending" || watch.status === "interrupted")
       && trigger.expires_at_ms !== undefined && trigger.expires_at_ms <= Date.now());
   const check = trigger && watch.applicable === 1 && !expired ? get_retest_check(db, watch_ref) : undefined;

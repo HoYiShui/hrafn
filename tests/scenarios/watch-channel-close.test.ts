@@ -274,4 +274,13 @@ test("Core binds submitted channel, checks once per close and retains terminal e
   assert.ok(z.string().parse(row?.detail).includes("沿价 " + expected));
   listed.send([{ type: "text", text: "已核对上沿收盘。" }], "end_turn");
   await wait_for_for_tests(() => processed(z.uuid().parse(listing.event_ref)));
+  if (native) {
+    const paused = await post_for_tests(path, { kind: "pause_watch", args: { kind: "observation", watch_ref: lower,
+      expected_revision: state(lower)?.revision, reason: "暂停至线段结束" } });
+    assert.equal(paused.state, "paused");
+    advance_for_tests(mark.end_ms + duration);
+    await wait_for_for_tests(() => state(lower)?.status === "completed");
+    assert.equal(events().length, 1);
+    assert.equal(checks(lower).length, 3);
+  }
 });

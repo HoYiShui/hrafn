@@ -169,8 +169,10 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
     const channel = due.channel;
     let projection;
     if (channel && trigger.kind === "channel_close" && sample.status === "current" && sample.kind === "candles") {
-      const { close, close_time_ms } = sample.candles[0];
-      projection = evaluate_channel_close(trigger, channel, close_time_ms, close);
+      const { open, low, high, close, close_time_ms } = sample.candles[0];
+      if ([open, close].every(price => new Decimal(low).lte(price) && new Decimal(high).gte(price))) {
+        projection = evaluate_channel_close(trigger, channel, close_time_ms, close);
+      }
       if (!projection) sample = { status: "unknown", reason: "invalid_sample" };
       else {
         const { previous_candles: _history, ...closed } = sample;

@@ -327,7 +327,8 @@ export async function start_session_runtime(database: string, sources: FactSourc
       await retry_database_while_busy(() => db.execute("recover_watch_work", undefined), signal);
       while (!signal.aborted) {
         await retry_database_while_busy(async () => {
-          if (await db.execute("has_watch_work", Date.now())) await db.execute("advance_watches", undefined);
+          const watch_time = Date.now();
+          if (await db.execute("has_watch_work", watch_time)) await db.execute("advance_watches", watch_time);
           if (await db.execute("has_memory_work", Date.now())) {
             const claim = await db.execute("claim_memory_work", instance);
             if (claim) await db.execute("commit_memory", claim);
