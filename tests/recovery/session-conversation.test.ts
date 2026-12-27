@@ -373,7 +373,7 @@ test("Session parses a selected order from active text and blocks approval if la
 test("Session discusses and recalls the exact mixed chart snapshot while Core rejects its order writes", async t => {
   const start_ms = 1_800_000_000_000;
   const end_ms = 1_800_003_600_000;
-  const long = { direction: "long", start_ms, end_ms, entry: "98000", take_profit: "100000", stop_loss: "96000" };
+  const long = { direction: "long", start_ms, end_ms, entry: "98000", take_profit: "100010", stop_loss: "96000" };
   const support = { kind: "horizontal_line", start_ms, price: "9007199254740993123456789" };
   const trend = { kind: "trend_line", start_ms, end_ms, start_price: "96000", end_price: "97500" };
   const rectangle = { kind: "rectangle", start_ms, end_ms, start_price: "99999", end_price: "98001" };
@@ -406,11 +406,16 @@ test("Session discusses and recalls the exact mixed chart snapshot while Core re
       assert.ok(names.includes("get_proposal_view"));
       assert.ok(order_tools.every(name => !names.includes(name)));
       if (attached.text === line_question) {
+        assert.equal(snapshot.context.position_metrics, undefined);
         assert.deepEqual(attached, { text: line_question, discussion: line_only });
         assert.deepEqual(active.chart_context, line_context);
         return answer(res, [text("可以讨论这条支撑线。")]);
       }
       assert.deepEqual(attached, { text: question, discussion });
+      assert.deepEqual(snapshot.context.position_metrics, [
+        { annotation_index: 0, risk_per_unit: "2000", reward_per_unit: "2010", reward_to_risk: "1.01" },
+        { annotation_index: 3, risk_per_unit: "2000", reward_per_unit: "2000", reward_to_risk: "1.00" },
+      ]);
       const call = discussion_calls[discussion_round++];
       return answer(res, call ? [call] : [text("可以讨论图上的五个标注。")]);
     }

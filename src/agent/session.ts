@@ -5,7 +5,7 @@ import { z } from "zod";
 import { is_discussion_input, is_discussion_only_input, restore_user_message } from "../adapters/http/protocol.js";
 import type { MessagesRequest } from "../adapters/llm/messages.js";
 import { get_owned_study_input, list_market_study_selections } from "../context/market-study.js";
-import { get_verified_adjustments } from "../context/chart-drawings.js";
+import { get_discussion_position_metrics, get_verified_adjustments } from "../context/chart-drawings.js";
 import { build_session_context, can_reference_current_record, create_session_reply_reader, get_input_memory_failure, get_session_basis, get_session_input,
   is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { list_input_watch_cancellations } from "../context/session-results.js";
@@ -62,8 +62,10 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const tools = build_session_model_tools(mode, chart_evidence.length > 0, undefined, has_study_selection)
     .filter(tool => tool.name !== "read_market_studies" || get_owned_study_input(db, watch_input)?.semantic_status === "pending");
   const research_tools = list_research_tools(tools);
+  const position_metrics = attachment ? get_discussion_position_metrics(attachment) : [];
   const context = { ...build_session_context(db, session_ref, scope_ref, active),
     ...(research_tools.length && { research_tools }),
+    ...(position_metrics.length && { position_metrics }),
     ...(verified_adjustments && { verified_adjustments }),
     ...(registrations.length && { watch_registrations: registrations.slice(0, 32) }),
     ...(controls.length && { watch_controls: controls.slice(-32) }),

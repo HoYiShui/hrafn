@@ -83,6 +83,17 @@ function get_price_deltas(original: ChartAnnotation, adjusted: ChartAnnotation) 
   };
 }
 
+export function get_discussion_position_metrics(discussion: DiscussionAttachment) {
+  return discussion.annotations.flatMap((mark, annotation_index) => {
+    if (!("direction" in mark)) return [];
+    const entry = new Decimal(mark.entry);
+    const risk = entry.minus(mark.stop_loss).abs();
+    const reward = entry.minus(mark.take_profit).abs();
+    return [{ annotation_index, risk_per_unit: risk.toFixed(), reward_per_unit: reward.toFixed(),
+      reward_to_risk: reward.div(risk).toFixed(2) }];
+  });
+}
+
 export function get_verified_adjustments(db: DatabaseSync, input_ref: string, discussion: DiscussionAttachment,
   is_reply_current: (ref: string) => boolean) {
   const readable = create_chart_reply_reader(db, input_ref, is_reply_current);
