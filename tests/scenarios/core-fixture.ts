@@ -1,16 +1,14 @@
 import { tmpdir } from "node:os";
-import { realpathSync } from "node:fs";
 import { seed_model_for_tests } from "./model-fixture.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import type { TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
-
-const root = resolve(import.meta.dirname, "../..");
+import { subprocess_tmp_for_tests, test_worktree_root as root } from "./prepare-subprocess-cache.js";
 
 export async function reserve_port_for_tests(): Promise<number> {
   const server = createServer();
@@ -25,6 +23,11 @@ export async function reserve_port_for_tests(): Promise<number> {
 
 export function run_entry_for_tests(entry: string, args: string[], env: NodeJS.ProcessEnv, input: string | null = "", cwd = root) {
   const child_env = { ...env };
+  if (cwd === root && resolve(cwd, entry).startsWith(root + sep) && child_env.TMPDIR === undefined && !child_env.TSX_DISABLE_CACHE) {
+    // Bootstrap forwards TMPDIR to its roles. Keep their tsx cache with this worktree.
+    mkdirSync(subprocess_tmp_for_tests, { recursive: true, mode: 0o700 });
+    child_env.TMPDIR = subprocess_tmp_for_tests;
+  }
   if (env.HRAFN_DB_PATH && args.some(arg => arg.startsWith("--roles="))) {
     child_env.HRAFN_CONFIG_DIR ??= env.HRAFN_DB_PATH + ".config";
     if (env.TEST_MODEL && args.some(arg => arg.includes("agent"))) seed_model_for_tests(env.HRAFN_DB_PATH, env);
@@ -108,9 +111,7 @@ export async function create_core_fixture_for_tests(t: TestContext) {
   }
 
   function cli(args: string[], input = "", extra: NodeJS.ProcessEnv = {}) {
-    const proc = run_entry_for_tests("src/cli/main.ts", args, {
-      ...env, TMPDIR: process.env.TMPDIR ?? dir, TSX_DISABLE_CACHE: "1", ...extra,
-    }, input);
+    const proc = run_entry_for_tests("src/cli/main.ts", args, { ...env, ...extra }, input);
     children.add(proc);
     return proc.finished.then((result) => {
       children.delete(proc);

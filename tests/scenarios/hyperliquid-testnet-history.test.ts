@@ -458,7 +458,7 @@ test("A muted market Watch preserves Testnet notifications to the original Topic
   assert.ok(address && typeof address === "object");
   t.after(() => { telegram.closeAllConnections(); telegram.close(); assert.deepEqual(errors, []); });
   const entry = "tests/scenarios/hyperliquid-testnet-process.ts";
-  const reconcile_env = { HRAFN_DB_PATH: app.db, HL_TESTNET_FIXTURE_URL: url, TSX_DISABLE_CACHE: "1",
+  const reconcile_env = { HRAFN_DB_PATH: app.db, HL_TESTNET_FIXTURE_URL: url,
     HRAFN_HL_TESTNET_READ: JSON.stringify(fixture.access) };
   const env = { ...reconcile_env, ...seed_telegram_credential_for_tests(app.db, bot, `http://127.0.0.1:${address.port}`),
     TELEGRAM_ALLOWED_USER_IDS: telegram_origin.user_id, TELEGRAM_ALLOWED_CHAT_IDS: topic.chat_id };
@@ -515,7 +515,7 @@ test("A muted market Watch preserves Testnet notifications to the original Topic
   core_online = true;
   const watch_core = await app.start({ ...env, ...tools }, entry);
   const agent = run_entry_for_tests(entry, ["--roles=agent"], { ...tools, ...llm.env, HRAFN_DB_PATH: app.db,
-    HL_TESTNET_FIXTURE_URL: url, TSX_DISABLE_CACHE: "1" });
+    HL_TESTNET_FIXTURE_URL: url });
   t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
   const step = await llm.next(0);
   const model_input = z.object({ inputs: z.array(z.object({ kind: z.string(), active: z.boolean(),
