@@ -213,9 +213,14 @@ export function record_briefing_check(state: State, now: number, events: (string
       if (due.has("catchup") || (rows && !ordinary.size)) continue;
       if (rows) sources = [...ordinary.values()];
     } else if (entry === "catchup") {
-      // A recovery briefing accounts for the schedule even if all its current sources have their own notices.
-      const reported = new Set([...important_sources, ...state.notices.flatMap(notice => notice.important ? notice.sources ?? [] : [])]);
-      sources = sources?.filter(key => !reported.has(key));
+      if (config.proactive === true && rows) {
+        // Merge the same eligible changes that would have been sent as an update.
+        // The schedule counts still matter when nothing is eligible.
+        sources = [...ordinary.values()];
+      } else {
+        const reported = new Set([...important_sources, ...state.notices.flatMap(notice => notice.important ? notice.sources ?? [] : [])]);
+        sources = sources?.filter(key => !reported.has(key));
+      }
     }
     add_notice(entry, sources);
   }
@@ -268,7 +273,7 @@ export function get_briefing_inbox(state: State, view?: View, events: (string | 
       const missed_line = missed && scheduled_kinds.map(slot => `${titles[slot]} ${missed[slot]} 次`).join(" · ");
       if (!focus) {
         const unavailable = study_urls.length ? "历史通知 · 可回查当时的研究版本。" : sources?.length === 0
-          ? notice.kind === "catchup" ? "补报没有额外可核对的来源。离线期间变化可能遗漏。"
+          ? notice.kind === "catchup" ? "补报没有额外可核对的来源。可查看下方当前来源。离线期间变化可能遗漏。"
             : "检查时没有可核对的来源，无法判断是否有变化。要查看当前来源吗？"
           : "历史通知 · 原始来源无法复核，请查看下方当前来源。";
         return { ...base, summary: [missed_line, unavailable].filter(Boolean).join("\n") };

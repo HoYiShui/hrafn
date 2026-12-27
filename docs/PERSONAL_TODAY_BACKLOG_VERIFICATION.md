@@ -2,6 +2,30 @@
 
 基线 `73abade`。按[既有 Today 验收](PERSONAL_TODAY_VERIFICATION.md)、[W02-e](UseCaseAnalysis.md#path-w02) 及 [W11-c](UseCaseAnalysis.md#path-w11) 复验。恢复时合并多个错过的时段，重新核对来源时效和权限，保留独立重要变化、反馈和已读位置。
 
+## 跟进新结论时的合并补报
+
+基线 `50437ec` 同时开启「定时简报」和「跟进新结论」时，会用新证据筛选普通进展，却在跨时段恢复时将几乎整份当前来源放进补报。用同一回归加载基线的 `briefings.ts`，补报有 3 个 Watch 来源，其中 1 个仍在等待日线收盘。修复后只合并本次原本会收到的普通进展。降频、静音或没有新结论的观察仍可在当前来源核对。来源撤回或被替换后，旧入口按原规则失效。关闭普通进展时，补报保留时段计数和空态。重要变化独立提醒，单独运行的晨报、晚报、周复盘仍提供原有摘要。此项复用原有状态字段。
+
+| 隔离回放 | HTTP 与原会话对照 |
+| --- | --- |
+| 跨 8 日恢复 | 静默中保持原已读游标 `1`，另有一条待确认独立出现并保持未读。释放一张补报，晨报 8 次、晚报 8 次、周复盘 1 次。补报只合并两条普通变化，没有同时发送普通进展卡。 |
+| 核对两条新证据 | 两条来源均回到原 BTC TradingSession 的对应 Watch。生产 HTTP 中的收盘时点为 `2025-11-01T20:15:00Z`，价格为 `110365`，与公开历史成交聚合一致。两条原会话记录的观察条件一致，尚未采样的日线 Watch 继续在当前来源。 |
+| 来源撤回 | 一条待释放的普通变化在静默中撤回，未进入补报。释放后分别撤回两个剩余 Watch，来源入口从 2 个减到 1 个，再变为「原始来源无法复核」。 |
+| 调频后再恢复 | 对下一条普通进展选「不相关」并重启，同会话的 BTC 15 分钟 Watch 继续采样。下一次错过晨报、晚报、周复盘后，只新增一张计数各 1 次的空补报。原反馈和已读游标保留，再启 Core 的 Today 响应一致。观察条件和固定系统版本一致，订单尝试及非 HTTP Outbox 都是 0。 |
+
+回放使用隔离 Core、临时 SQLite 和回环 HTTP。8 日是 Core 的可控 `Date`，原始行情日期是 2025-11-01，数据库工作线程和等待使用本机时钟。每次恢复重建 Core 实例并继续读取同一份隔离状态。读取的是先前隔离实测保留的 [Tardis Hyperliquid BTC 永续公开归档](CHART_WATCH_REPLAY.md#用公开历史成交和买一复走)，本轮从 `history.json` 只读复用 15 分钟成交聚合。该文件 SHA-256 为 `125caf243cac7ad404b9efd17cdb921b841a33458fe99aa73b9ab929470fdcea`，源成交压缩档为 `cde1e12d6ba09fe027a8e5ea3ae67dce6d094521a9b56e65366ea59d741322b0`。
+
+2026-12-28 自然时钟复验（UTC+08:00）在 04:27:00 正常停止 Core 子进程。04:29 晨报、04:29:30 审批截止和 04:30 晚报均发生在停机期间，回环连接仍被拒绝。04:30:02 启动后只有独立到期通知 `2`，旧审批反馈返回 409，已读仍为 `1`。04:31:02 静默结束后新增空补报 `3`，计数 `1 / 1 / 0`。提交「有用」并标为已读，04:31:04 再启动仍只有原 3 条通知，保留两条反馈及已读至 `3`。Watch、订单尝试和非 HTTP Outbox 均为 0。此项验证分钟级停机和重启，跨周证据来自上面的受控回放。
+
+```sh
+mise exec -- node tests/scenarios/prepare-subprocess-cache.ts
+HRAFN_TODAY_WATCH_HISTORY="$PWD/../night23-chart-gap/.local/market-source/history.json" \
+  NODE_NO_WARNINGS=1 mise exec -- node --import tsx --test --test-reporter=tap \
+  --test-name-pattern='Core Today merges only new conclusions' tests/scenarios/watch-market.test.ts
+```
+
+未设置 `HRAFN_TODAY_WATCH_HISTORY` 时，同一回归使用本地合成行情运行。21 项定向测试通过，覆盖旧状态、降频及撤销、来源授权和重要执行回执。TypeScript 类型检查通过。
+
 ## 发现与修改
 
 周日 08:00 至周一 00:10 的一次停机共 16 小时 10 分钟，跨过不同时间的晨报和晚报，并碰上同晚的周复盘。基线经 00:20 再启动，在 07:00 静默结束时生成 3 张定时卡，事件列表为 `5 weekly / 4 evening / 3 morning / 2 update / 1 update`。三张定时卡都取自同一份恢复快照。
