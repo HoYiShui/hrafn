@@ -67,6 +67,12 @@ impl ConversationFind {
         }
     }
 
+    pub(super) fn clear_question_target(&mut self, event: Uuid) {
+        if self.question == Some(event) {
+            self.question = None;
+        }
+    }
+
     pub fn revoke_access(&mut self) {
         self.cancel_reveal();
         self.ranges.clear();
@@ -358,7 +364,20 @@ impl Desktop {
         let session = &self.sessions[self.current];
         let find = &session.find;
         let mut controls = div().w_full().min_w_0().flex_shrink_0();
-        let toolbar = row().justify_end().gap(px(4.)).flex_wrap();
+        let mut toolbar = row().justify_end().gap(px(4.)).flex_wrap();
+        if self.source.open.is_some() {
+            toolbar = toolbar.child(
+                find_button(p, "source-back", "返回 Personal", "返回 Personal")
+                    .on_click(cx.listener(|app, _, window, cx| app.back_from_source(window, cx))),
+            );
+        } else if let Some(notice) = self.source.notice {
+            toolbar = toolbar.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(p.muted))
+                    .child(notice),
+            );
+        }
         controls = controls.child(if find.open {
             let status = if find.query.is_empty() {
                 String::new()

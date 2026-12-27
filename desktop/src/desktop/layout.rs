@@ -552,6 +552,7 @@ impl Desktop {
                     .find
                     .marks(m.id(), find::Part::Question, n),
                 reply: false,
+                personal: (self.personal == Some(index)).then(|| (desktop.downgrade(), m.id())),
             });
         } else if m.text.is_none() && m.discussion.is_none() {
             message = message.child(div().text_color(rgb(p.muted)).child("原问题暂不可恢复"));

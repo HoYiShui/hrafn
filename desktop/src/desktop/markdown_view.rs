@@ -92,6 +92,7 @@ pub(super) struct MarkdownText {
     pub scroll: ListState,
     pub find: FindMarks,
     pub reply: bool,
+    pub personal: Option<(WeakEntity<super::Desktop>, uuid::Uuid)>,
 }
 
 impl RenderOnce for MarkdownText {
@@ -389,7 +390,7 @@ impl RenderOnce for MarkdownText {
                                 });
                             }
                         });
-                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                                 return;
                             }
@@ -408,8 +409,23 @@ impl RenderOnce for MarkdownText {
                                 .flatten()
                                 .and_then(|index| link_at(&links, index));
                             state.update(cx, |selection, _| selection.pressed = None);
-                            if let Some(url) = url {
-                                cx.open_url(url);
+                            match url.and_then(destination) {
+                                Some(Destination::Web(url)) => cx.open_url(url),
+                                Some(Destination::Source(event)) => {
+                                    if let Some((desktop, message)) = &self.personal {
+                                        let _ = desktop.update(cx, |app, cx| {
+                                            app.open_memory_source(
+                                                event,
+                                                *message,
+                                                links.clone(),
+                                                self.reply,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    }
+                                }
+                                None => {}
                             }
                         });
                     },
@@ -451,9 +467,68 @@ fn link_at(document: &Document, index: usize) -> Option<&str> {
     })?;
     line.spans.iter().find_map(|span| {
         let url = span.style.link.as_deref()?;
-        (span.bytes.contains(&index) && (url.starts_with("https://") || url.starts_with("http://")))
-            .then_some(url)
+        span.bytes.contains(&index).then_some(url)
     })
+}
+
+#[derive(Debug, PartialEq)]
+enum Destination<'a> {
+    Web(&'a str),
+    Source(uuid::Uuid),
+}
+
+fn destination(url: &str) -> Option<Destination<'_>> {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        // Never hand a host-qualified copy of the private lookup to the OS.
+        if url
+            .split(['?', '#'])
+            .next()?
+            .ends_with("/v1/personal/memory/source")
+        {
+            return None;
+        }
+        return Some(Destination::Web(url));
+    }
+    let raw = url.strip_prefix("/v1/personal/memory/source?event_ref=")?;
+    let event = uuid::Uuid::parse_str(raw).ok()?;
+    (raw.len() == 36 && !event.is_nil()).then_some(Destination::Source(event))
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::{Destination, Document, destination, link_at};
+
+    #[test]
+    fn routes_only_exact_core_references_in_text_and_tables() {
+        let id = uuid::Uuid::new_v4();
+        let path = format!("/v1/personal/memory/source?event_ref={id}");
+        let doc = Document::parse(&format!(
+            "[文字]({path})\n\n|来源|\n|---|\n|[**反例**]({path})|"
+        ));
+        for label in ["文字", "反例"] {
+            let index = doc.text.find(label).unwrap();
+            assert_eq!(
+                link_at(&doc, index).and_then(destination),
+                Some(Destination::Source(id))
+            );
+            assert_eq!(link_at(&doc, index + label.len()), None);
+        }
+        for invalid in [
+            format!("https://example.com{path}"),
+            format!("{path}&event_ref={id}"),
+            format!("{path}#"),
+            format!("/{path}"),
+            path.replace('-', ""),
+            path.replace(&id.to_string(), &uuid::Uuid::nil().to_string()),
+            "javascript:alert(1)".into(),
+            "file:///tmp/source".into(),
+        ] {
+            assert_eq!(destination(&invalid), None);
+        }
+        for url in ["https://example.com/path?q=123", "http://localhost:8080/"] {
+            assert_eq!(destination(url), Some(Destination::Web(url)));
+        }
+    }
 }
 
 struct Lines<'a> {

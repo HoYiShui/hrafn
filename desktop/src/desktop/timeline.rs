@@ -239,6 +239,8 @@ impl Desktop {
                     .find
                     .marks(message.id(), find::Part::Reply, row_index),
                 reply: true,
+                personal: (self.personal == Some(index))
+                    .then(|| (desktop.downgrade(), message.id())),
             });
         }
         result

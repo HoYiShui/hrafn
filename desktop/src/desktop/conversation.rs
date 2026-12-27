@@ -289,6 +289,7 @@ pub(super) struct Conversation {
     pub scroll: ListState,
     pub newest_history_seq: Option<i64>,
     pub next_before: Option<i64>,
+    pub memory_source: Option<Uuid>,
     pub source_jump: Option<super::evidence::SourceJump>,
     pub content_revision: u64,
     drawings: HashMap<(ChartKey, Uuid), DrawingRevision>,
@@ -305,6 +306,7 @@ impl Default for Conversation {
             newest_history_seq: None,
             next_before: None,
             source_jump: None,
+            memory_source: None,
             content_revision: 0,
             drawings: HashMap::new(),
             observation: 0,
@@ -343,6 +345,7 @@ impl Conversation {
         self.drawings.clear();
         self.newest_history_seq = None;
         self.next_before = None;
+        self.memory_source = None;
         self.source_jump = None;
     }
 
@@ -350,7 +353,8 @@ impl Conversation {
     // a collapsed memory. Refresh through the oldest such row before pruning.
     pub fn oldest_source_seq(&self) -> Option<i64> {
         self.messages.iter().find_map(|m| {
-            (m.is_telegram()
+            (self.memory_source == Some(m.id())
+                || m.is_telegram()
                 || !m.study_links.is_empty()
                 || !m.evidence.memories.is_empty()
                 || m.evidence_open)
@@ -366,8 +370,11 @@ impl Conversation {
             if message.history_observation >= observation {
                 continue;
             }
-            if message.is_telegram() {
+            if message.is_telegram() || self.memory_source == Some(message.id()) {
                 let event = message.id();
+                if self.memory_source == Some(event) {
+                    self.memory_source = None;
+                }
                 self.drawings.retain(|_, entry| {
                     entry
                         .drawing

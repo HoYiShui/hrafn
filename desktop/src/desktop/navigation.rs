@@ -587,6 +587,7 @@ impl Desktop {
             .navigation
             .update_session(id, |entry| entry.archived = archived)
         {
+            self.invalidate_source(window, cx);
             if archived && index == self.current {
                 if let Some(next) = self
                     .visible_navigation_sessions(cx)

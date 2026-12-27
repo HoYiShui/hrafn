@@ -11,14 +11,14 @@ pub(crate) enum Kind {
     Inference,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Origin {
     Http,
     Telegram,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 pub(crate) struct Record {
     pub event_ref: Uuid,
     pub session_ref: Option<Uuid>,
@@ -97,6 +97,20 @@ fn read_memory<T: DeserializeOwned>(response: Response<ureq::Body>) -> Result<T,
 }
 
 impl Client {
+    pub(crate) fn memory_source(&self, event: Uuid) -> Option<Record> {
+        if !self.personal || event.is_nil() {
+            return None;
+        }
+        let response = self.get(&format!("{PATH}/source?event_ref={event}")).ok()?;
+        let source: Record = read_memory(response).ok()?;
+        (source.event_ref == event
+            && !source.partial
+            && !source.text.is_empty()
+            && source.received_at_ms > 0
+            && source.session_ref != Some(Uuid::nil()))
+        .then_some(source)
+    }
+
     pub(crate) fn list_memory(&self, query: &str) -> Result<Page, Failure> {
         let request = self
             .agent

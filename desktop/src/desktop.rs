@@ -28,6 +28,7 @@ mod layout;
 mod markdown;
 mod markdown_view;
 mod memory;
+mod memory_source;
 mod navigation;
 mod online;
 mod overview;
@@ -113,6 +114,7 @@ struct Session {
 pub struct Desktop {
     sessions: Vec<Session>,
     personal: Option<usize>,
+    source: memory_source::Navigation,
     overview_sessions: std::collections::HashSet<Uuid>,
     current: usize,
     focus: FocusHandle,
@@ -160,6 +162,7 @@ impl Desktop {
         Self {
             sessions: vec![],
             personal: None,
+            source: Default::default(),
             overview_sessions: Default::default(),
             current: 0,
             focus: cx.focus_handle(),
@@ -358,6 +361,7 @@ impl Desktop {
         {
             return;
         }
+        self.source = Default::default();
         self.cancel_chart_interaction(cx);
         self.sync_workspace(cx);
         let previous = &mut self.sessions[self.current];

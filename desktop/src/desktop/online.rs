@@ -223,6 +223,7 @@ impl Desktop {
                         sessions
                     }
                     Err(error) => {
+                        app.invalidate_source(window, cx);
                         app.sessions[app.current].memory = None;
                         app.sessions[app.current].overview = None;
                         app.sessions[app.current].today = Default::default();
@@ -241,6 +242,7 @@ impl Desktop {
                 // navigation loses a source, even if Personal itself remains available.
                 let visible = sessions.sessions.iter().map(|s| s.session_ref).collect();
                 if !app.overview_sessions.is_subset(&visible) {
+                    app.invalidate_source(window, cx);
                     app.sessions[app.current].memory = None;
                     app.sessions[app.current].overview = None;
                     app.sessions[app.current].today = Default::default();
@@ -316,6 +318,7 @@ impl Desktop {
                     index
                 });
                 if let Some(old) = previous.filter(|old| Some(*old) != app.personal) {
+                    app.invalidate_source(window, cx);
                     app.sessions[old].invalidate_history_sources();
                     app.sessions[old].revoke_conversation_access();
                     app.invalidate_timeline(old, cx);
@@ -369,6 +372,7 @@ impl Desktop {
                             app.refresh_navigation_sessions(window, cx);
                             app.load_history(app.current, None, cx);
                         }
+                        app.check_memory_source(window, cx);
                         app.poll_watch(cx);
                         for index in 0..app.sessions.len() {
                             app.check_pending_receipts(index, cx);
