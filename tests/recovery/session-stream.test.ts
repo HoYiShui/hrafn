@@ -1137,11 +1137,11 @@ test("Personal controls live public studies across two Sessions, Core restart an
   const address = gate.address();
   assert.ok(address && typeof address !== "string");
   const preload = `const timeout = AbortSignal.timeout;
-  AbortSignal.timeout = ms => timeout(ms === 2000 && new Error().stack.includes('query_public_info') ? 90000 : ms);
+  AbortSignal.timeout = ms => timeout(ms === 2000 && new Error().stack.includes('fetch_study_data') ? 90000 : ms);
   const send = globalThis.fetch; globalThis.fetch = async (url, init) => {
     if (url === 'https://api.hyperliquid.xyz/info' && typeof init?.body === 'string') {
       const { type, req } = JSON.parse(init.body);
-      if (type === 'candleSnapshot' && req.coin === 'BTC' && req.interval === '4h') {
+      if (type === 'candleSnapshot' && req.coin === 'BTC' && req.interval === '4h' && new Error().stack.includes('fetch_study_data')) {
         const gate = await send('http://127.0.0.1:${address.port}/?start=' + req.startTime + '&end=' + req.endTime, { signal: init.signal });
         if (!gate.ok) throw Error('Study request gate failed');
       }
@@ -1221,19 +1221,55 @@ test("Personal controls live public studies across two Sessions, Core restart an
   assert.equal((await post({ action: "cancel", expected_revision: 1 }, b.path)).status, 404);
   assert.equal((await app.api(a.path, { method: "POST", authorized: false, body: { action: "cancel", expected_revision: 1, personal } })).status, 401);
   assert.equal((await post({ action: "cancel", expected_revision: 1 }, a.path.replace(a.session_ref, b.session_ref))).status, 404);
+  const desktop_output = process.env.HRAFN_TEST_STUDY_DESKTOP;
+  const desktop = desktop_output && await (await import("../scenarios/study-desktop-replay.js"))
+    .start_study_desktop_replay(t, desktop_output, app, a.session_ref, b.session_ref, a.event_ref, personal);
+  const entry = `study-control-${source_ref}-0`;
+  const personal_visible = (frame: { active_scope: string; study_controls: string[] }) =>
+    frame.active_scope === "general" && frame.study_controls.includes(entry);
+  const control = (name: string) => `button,study-control-${name}`;
   const edit = { action: "update", expected_revision: 1, include_volume: true, lookback_days: 10 };
-  const edits = await Promise.all([post(edit), post(edit)]);
-  assert.deepEqual(edits.map(r => r.status).sort(), [200, 409]);
-  const successful = edits.find(r => r.ok)!;
-  assert.partialDeepStrictEqual(await successful.json(), { study: { revision: 2, lookback_days: 10, include_volume: true,
+  if (desktop) {
+    await desktop.until(frame => frame.ready, "resize,1350,860");
+    await desktop.until(personal_visible, "button,personal-session");
+    await desktop.until(frame => frame.personal_study?.study?.status === "running", `button,${entry}`);
+    await desktop.inspect("shot,01-running");
+    await desktop.until(frame => frame.study_controls.includes("study-control-save"), control("edit"));
+    await desktop.inspect("key,cmd-a", "commit,10", control("volume"), "shot,02-edit");
+    const release = await desktop.hold_read();
+    await desktop.until(frame => frame.personal_study?.study?.revision === 2 && !frame.personal_study.writing, control("save"));
+    release();
+    const fresh = await desktop.inspect("wait,250", "shot,03-updated");
+    assert.equal(fresh.personal_study?.study?.revision, 2);
+    assert.deepEqual(desktop.writes().map(({ status, body }) => ({ status, body })),
+      [{ status: 200, body: { ...edit, instruments: ["BTC"], personal } }]);
+    assert.equal((await post(edit)).status, 409);
+  } else {
+    const edits = await Promise.all([post(edit), post(edit)]);
+    assert.deepEqual(edits.map(r => r.status).sort(), [200, 409]);
+  }
+  assert.partialDeepStrictEqual(await read(`${a.path}?${query}`), { study: { revision: 2, lookback_days: 10, include_volume: true,
     instruments: ["BTC"], start_ms, end_ms } });
   await wait_for_for_tests(() => held.response.destroyed);
   const next_window = await get_gate(4);
   assert.equal(next_window.request.startTime, as_of_ms - 60 * step);
-  assert.partialDeepStrictEqual(await (await post({ action: "cancel", expected_revision: 2 })).json(), { study: { status: "cancelled" } });
+  if (desktop) {
+    await desktop.until(frame => frame.personal_study?.study?.status === "cancelled" && !frame.personal_study.writing, control("cancel"));
+    await desktop.inspect("shot,04-cancelled");
+  } else {
+    assert.partialDeepStrictEqual(await (await post({ action: "cancel", expected_revision: 2 })).json(), { study: { status: "cancelled" } });
+  }
   await wait_for_for_tests(() => next_window.response.destroyed);
   assert.equal((await post({ action: "cancel", expected_revision: 1 })).status, 409);
-  assert.equal((await post({ action: "retry", expected_revision: 2 })).status, 200);
+  if (desktop) {
+    await desktop.until(frame => frame.personal_study?.study?.revision === 3 && !frame.personal_study.writing, control("retry"));
+    await desktop.inspect("shot,05-retried");
+    assert.deepEqual(desktop.writes().slice(1).map(({ status, body }) => ({ status, body })), ["cancel", "retry"].map(action => ({
+      status: 200, body: { action, expected_revision: 2, personal },
+    })));
+  } else {
+    assert.equal((await post({ action: "retry", expected_revision: 2 })).status, 200);
+  }
   open_gate(await get_gate(5));
   await wait_for_for_tests(() => latest.get(a.event_ref)?.status === "completed" && latest.get(b.event_ref)?.status === "completed", 25000);
   for (const revision of [1, 2]) assert.partialDeepStrictEqual(await read(`${a.path}?revision=${revision}&${query}`),
@@ -1245,6 +1281,33 @@ test("Personal controls live public studies across two Sessions, Core restart an
   assert.partialDeepStrictEqual(eth, { study: { revision: 1, status: "completed" }, artifact: { task_ref: b.event_ref,
     results: [{ data: { pages: [{ venue: "hyperliquid", status: "current", instrument: "ETH" }] } }] } });
   t.diagnostic("HTTP CAS produced 200/409, cancelled revisions 1 and 2 stayed artifact-free, and BTC v3 / ETH v1 published live candle evidence");
+  if (desktop) {
+    // Chart history shares the live market route's cache. Retry transient upstream reads before opening the snapshot.
+    const chart_page = `/v1/market/candles?instrument=BTC&interval=4h&limit=100&as_of_ms=${as_of_ms}`;
+    let chart_ready = false;
+    for (let attempt = 0; attempt < 4 && !chart_ready; attempt++) {
+      const response = await app.api(chart_page);
+      chart_ready = response.ok && (await response.json()).status === "current";
+    }
+    assert.ok(chart_ready, "Core could not read the chart snapshot from Hyperliquid");
+    const chart = await desktop.until(frame => frame.active_scope === a.scope && frame.history && !!frame.chart?.history_mark,
+      control("chart"));
+    assert.equal(chart.dialogue_target, a.event_ref);
+    assert.equal(chart.chart?.as_of_ms, as_of_ms);
+    assert.deepEqual(chart.chart?.history_mark, { kind: "rectangle", start_ms, end_ms, start_price: "100", end_price: "101" });
+    await desktop.inspect("shot,06-original-chart", "button,restore");
+    await desktop.until(personal_visible, "button,personal-session");
+    await desktop.until(frame => frame.personal_study?.study?.revision === 3, `button,${entry}`);
+    const release = await desktop.hold_read();
+    await desktop.until(frame => frame.active_scope === b.scope && frame.ready,
+      "key,cmd-k", "commit,Study ETH", "key,enter");
+    release();
+    const other = await desktop.inspect("wait,250", "shot,07-other-session");
+    assert.equal(other.active_scope, b.scope);
+    assert.equal(other.personal_study, null);
+    await desktop.until(personal_visible, "button,personal-session");
+    await desktop.until(frame => frame.personal_study?.study?.revision === 3, `button,${entry}`);
+  }
 
   const today = "/v1/personal/today";
   const notices = z.object({ notices: z.array(z.object({ id: z.int(), study_urls: z.array(z.string()).optional() })) });
@@ -1276,10 +1339,17 @@ test("Personal controls live public studies across two Sessions, Core restart an
   assert.ok(historic?.study_urls?.[0]);
   assert.deepEqual(historic.study_urls, [failed_url]);
   assert.deepEqual(await read(historic.study_urls[0]), failure);
+  if (desktop) await desktop.until(frame => frame.personal_study?.study?.revision === 5);
   // Core exposes no archive command. Mutate the isolated persisted grant while
   // the real Core and worker are alive, then check every disclosure over HTTP.
   db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), a.session_ref);
   open_gate(resumed);
+  if (desktop) {
+    await desktop.until(frame => frame.active_scope === "general" && !frame.personal_study && !frame.study_controls.includes(entry));
+    await desktop.inspect("no-button,study-control-retry", "no-button," + entry, "shot,08-revoked");
+    assert.equal(desktop.writes().length, 3);
+    await desktop.finish();
+  }
   await wait_for_for_tests(() => latest.get(a.event_ref)?.status === "cancelled");
   assert.equal(latest.get(a.event_ref)?.artifact_json, null);
   for (const path of [a.path, failed_url, `${a.path}?${query}`]) assert.equal((await app.api(path)).status, 404);
