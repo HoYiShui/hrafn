@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 mod presentation;
 mod price;
-pub(crate) use presentation::{DrawingPresentation, DrawingStyle, StrokePattern};
+pub(crate) use presentation::{AgentSource, DrawingPresentation, DrawingStyle, StrokePattern};
 pub use price::{Instrument, Price};
 
 pub const HOUR: i64 = 3_600_000;
@@ -316,6 +316,10 @@ impl Drawings {
         if self.marks.get(id).is_some_and(|&old| old != mark) {
             self.record_change();
             self.marks[id] = mark;
+            // Re-editing a sent copy is one undoable change, including attachment.
+            if self.agent_source(id).is_some() && !self.attached.contains(&id) {
+                self.attached.push(id);
+            }
             if self.attached.contains(&id) {
                 self.draft_as_of_ms = None;
             }

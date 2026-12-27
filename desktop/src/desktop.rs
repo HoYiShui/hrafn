@@ -27,6 +27,7 @@ mod markdown;
 mod markdown_view;
 mod navigation;
 mod online;
+mod overview;
 mod progress;
 #[cfg(feature = "progress-replay")]
 pub(crate) mod replay;
@@ -34,6 +35,7 @@ mod result_poll;
 mod selection;
 mod state;
 mod strong_text;
+mod studies;
 mod text_recovery;
 mod timeline;
 mod trade_replay;
@@ -46,6 +48,7 @@ pub(crate) use navigation::bind_navigation_keys;
 use workspace::{Layout, Pane, Workspace};
 
 struct HistoryChart {
+    telegram: bool,
     live_key: Option<ChartKey>,
     request: Uuid,
     mark: Annotation,
@@ -66,6 +69,8 @@ struct Session {
     navigation_activity: crate::api::SessionActivity,
     remote: Option<(Client, Uuid)>,
     watch: watch::WatchPanel,
+    studies: studies::Studies,
+    overview: Option<overview::Overview>,
     field: Entity<TextInput>,
     find: find::ConversationFind,
     message_actions: conversation_actions::ConversationActions,
@@ -77,6 +82,7 @@ struct Session {
     resume_composer_focus: bool,
     ready: bool,
     history_loading: bool,
+    history_generation: u64,
     history_error: Option<String>,
     market: online::Market,
     offline_layouts: HashMap<ChartKey, workspace::WorkspaceLayout>,
@@ -91,6 +97,8 @@ struct Session {
 
 pub struct Desktop {
     sessions: Vec<Session>,
+    personal: Option<usize>,
+    overview_sessions: std::collections::HashSet<Uuid>,
     current: usize,
     focus: FocusHandle,
     appearance_open: bool,
@@ -99,8 +107,11 @@ pub struct Desktop {
     fill_reads: chart_fills::FillReads,
     discovery: Option<Client>,
     navigation: navigation::Navigation,
+    initial_discovery: bool,
     discovery_loading: bool,
     discovery_error: Option<String>,
+    watch_layer_port: Option<u16>,
+    study_port: Option<u16>,
 }
 
 const MAX_ATTACHED: usize = 8;
@@ -131,6 +142,8 @@ impl Desktop {
     fn empty(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             sessions: vec![],
+            personal: None,
+            overview_sessions: Default::default(),
             current: 0,
             focus: cx.focus_handle(),
             appearance_open: false,
@@ -139,8 +152,11 @@ impl Desktop {
             fill_reads: chart_fills::FillReads::default(),
             discovery: None,
             navigation: navigation::Navigation::new(window, cx),
+            initial_discovery: false,
             discovery_loading: false,
             discovery_error: None,
+            watch_layer_port: None,
+            study_port: None,
         }
     }
 
@@ -162,7 +178,10 @@ impl Desktop {
                     );
                 }
             }
-            Ok(Some((client, SessionSource::Discover))) => app.discovery = Some(client),
+            Ok(Some((client, SessionSource::Discover))) => {
+                app.discovery = Some(client);
+                app.initial_discovery = true;
+            }
             Ok(None) => (),
             Err(error) => config_error = Some(error),
         }
@@ -212,7 +231,7 @@ impl Desktop {
         let index = self.sessions.len();
         let (navigation_id, remote) = match origin {
             SessionOrigin::Offline(key) => (format!("offline:{key}"), None),
-            SessionOrigin::Online(client, id) => (format!("session:{id}"), Some((client, id))),
+            SessionOrigin::Online(client, id) => (client.scope(id), Some((client, id))),
         };
         let local = remote.is_none();
         let field = cx.new(|cx| {
@@ -250,6 +269,8 @@ impl Desktop {
             navigation_activity: Default::default(),
             remote,
             watch: watch::WatchPanel::default(),
+            studies: Default::default(),
+            overview: None,
             field,
             find,
             message_actions: conversation_actions::ConversationActions::default(),
@@ -261,6 +282,7 @@ impl Desktop {
             resume_composer_focus: false,
             ready: local,
             history_loading: false,
+            history_generation: 0,
             history_error: None,
             market,
             offline_layouts: HashMap::new(),
@@ -313,13 +335,19 @@ impl Desktop {
     }
 
     fn select_session(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index == self.current {
+        if index == self.current
+            || (self.sessions[index].is_personal() && self.personal != Some(index))
+        {
             return;
         }
         self.cancel_chart_interaction(cx);
         self.sync_workspace(cx);
         let previous = &mut self.sessions[self.current];
         previous.watch.deactivate();
+        previous.studies = Default::default();
+        if previous.remote.is_some() {
+            previous.invalidate_history_sources();
+        }
         previous.agent_layer.clear_watch_source();
         previous.resume_composer_focus = previous.field.read(cx).focus().is_focused(window)
             || self.navigation.was_focused(previous.field.read(cx).focus());
@@ -336,6 +364,7 @@ impl Desktop {
         previous.agent_layer.cancel_reveal();
         self.remeasure_text_recovery(self.current, cx);
         self.current = index;
+        self.record_active_session();
         self.sessions[index].watch.activate();
         self.restore_workspace(index, cx);
         self.sessions[index].conversation.recheck_visible_results();
@@ -376,7 +405,7 @@ impl Desktop {
         index: usize,
         row: usize,
         discussion: Discussion,
-        mark: Annotation,
+        annotation_index: usize,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -385,6 +414,10 @@ impl Desktop {
         }
         self.cancel_chart_interaction(cx);
         let session = &mut self.sessions[index];
+        let mark = discussion.annotations[annotation_index];
+        let original = session
+            .conversation
+            .original_annotation(&discussion, annotation_index);
         let request = Uuid::new_v4();
         let key = discussion
             .supported_key()
@@ -405,6 +438,11 @@ impl Desktop {
             .map(|snapshot| snapshot.live_key)
             .unwrap_or_else(|| session.chart.as_ref().and_then(|c| c.read(cx).market_key()));
         session.history_chart = Some(HistoryChart {
+            telegram: session
+                .conversation
+                .messages
+                .get(row)
+                .is_some_and(Message::is_telegram),
             live_key,
             request,
             mark,
@@ -468,6 +506,7 @@ impl Desktop {
                         warmup_warning,
                     }) => {
                         let mut chart = Chart::new_market_chart(key, bars, snapshot.as_of_ms);
+                        chart.history_original = original;
                         chart.locate(mark);
                         snapshot.window_cutoff_ms = window_cutoff_ms;
                         snapshot.chart = Some(Self::create_chart(chart, None, cx));
@@ -508,7 +547,7 @@ impl Desktop {
             text = "请分析图中标注，仅供讨论。".into();
         }
         let chart_context = s.get_chart_context(layout, cx);
-        let body = match build_request(&text, discussion.as_ref(), chart_context.as_ref()) {
+        let mut body = match build_request(&text, discussion.as_ref(), chart_context.as_ref()) {
             Ok(body) => body,
             Err(error) => {
                 s.error = Some(error);
@@ -516,6 +555,13 @@ impl Desktop {
                 return;
             }
         };
+        if chart_context.is_some()
+            && let Some((client, _)) = s.remote.as_ref()
+            && self.watch_layer_port == Some(client.port)
+            && let Some(layer) = s.watch_layer_hint(cx)
+        {
+            body["watch_layer"] = layer;
+        }
         if s.remote.is_some() {
             self.queue_submission(index, body.to_string(), cx);
         } else {
@@ -532,8 +578,15 @@ impl Desktop {
 }
 
 impl Session {
+    fn is_personal(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|(client, _)| client.personal)
+    }
+
     fn get_chart_context(&self, layout: Layout, cx: &App) -> Option<ChartContext> {
-        if self.remote.is_none()
+        if self.is_personal()
+            || self.remote.is_none()
             || self.history_chart.is_some()
             || layout == Layout::Single(Pane::Chat)
         {

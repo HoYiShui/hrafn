@@ -18,6 +18,7 @@ use super::{
     layout::{button, loading_label, row},
 };
 
+mod chart_origin;
 mod execution;
 #[path = "watch_inbox.rs"]
 mod inbox;
@@ -73,6 +74,31 @@ impl Default for WatchPanel {
 }
 
 impl WatchPanel {
+    pub(super) fn remove_dialogue_sources(&mut self, removed: &HashSet<Uuid>) {
+        // Discard a read started under the previous grant without dropping
+        // unrelated Watch records or their last-sync status.
+        self.generation += 1;
+        self.reading = false;
+        self.next_read = None;
+        if let Some((_, snapshot)) = &mut self.last {
+            for watch in &mut snapshot.watches {
+                if watch
+                    .origin
+                    .is_some_and(|source| removed.contains(&source.event_ref))
+                {
+                    watch.origin = None;
+                    watch.chart_line = None;
+                }
+            }
+            for item in &mut snapshot.follow_ups {
+                item.event
+                    .sources
+                    .retain(|source| !removed.contains(&source.event_ref));
+            }
+            self.scroll.remeasure_items(0..self.scroll.item_count());
+        }
+    }
+
     pub(super) fn revoke_access(&mut self) {
         self.generation += 1;
         self.reading = false;
@@ -277,7 +303,7 @@ impl Desktop {
         let p = Palette::get(cx);
         let open = self.sessions[self.current].watch.open;
         let unread = self.sessions[self.current].watch.unread_count();
-        let toggle = button(p, "toggle-watch", open)
+        button(p, "toggle-watch", open)
             .role(Role::Button)
             .aria_label("跟进")
             .aria_expanded(open)
@@ -296,8 +322,7 @@ impl Desktop {
                     app.refresh_watch(cx);
                 }
                 cx.notify();
-            }));
-        toggle
+            }))
     }
 
     pub(super) fn close_watch_if_open(&mut self, cx: &mut Context<Self>) -> bool {
@@ -322,6 +347,9 @@ impl Desktop {
     fn read_watch(&mut self, index: usize, manual: bool, cx: &mut Context<Self>) {
         let foreground = index == self.current;
         let session = &mut self.sessions[index];
+        if session.is_personal() {
+            return;
+        }
         let Some((client, session_ref)) = session.remote.clone() else {
             return;
         };
@@ -724,6 +752,30 @@ fn render_record(
         (
             id,
             render_follow_up(p, item, snapshot, &panel.scroll)
+                .children(
+                    item.event
+                        .checks
+                        .iter()
+                        .filter(|check| {
+                            check.disposition.as_deref() == Some("triggered")
+                                && check.sample.status == "current"
+                        })
+                        .filter_map(|check| {
+                            snapshot
+                                .watches
+                                .iter()
+                                .find(|w| w.watch_ref == check.watch_ref)
+                        })
+                        .filter_map(|watch| {
+                            chart_origin::line_button(
+                                p,
+                                watch,
+                                session,
+                                desktop,
+                                Some(item.message_ref),
+                            )
+                        }),
+                )
                 .children(desktop.read(cx).watch_drawing_links(
                     session,
                     item.message_ref,
@@ -758,6 +810,7 @@ fn render_record(
                 row()
                     .flex_wrap()
                     .gap(px(4.))
+                    .children(chart_origin::line_button(p, watch, session, desktop, None))
                     .children(watch.origin.map(|source| {
                         super::evidence::source_button(
                             p,
@@ -916,6 +969,27 @@ fn watch_source(watch: &Watch) -> String {
     .into()
 }
 
+// A single quote may evaluate several Watches. Keep each check for its source
+// link, but show equal readings with the same outcome once in the panel.
+fn group_market_checks(
+    checks: &[crate::api::watch::MarketCheck],
+) -> Vec<(&crate::api::watch::MarketCheck, usize)> {
+    let mut rows: Vec<(&crate::api::watch::MarketCheck, usize)> = Vec::new();
+    for check in checks {
+        if check.sample.source_time_ms.is_some()
+            && check.sample.status == "current"
+            && let Some((_, count)) = rows.iter_mut().find(|(prior, _)| {
+                prior.sample == check.sample && prior.disposition == check.disposition
+            })
+        {
+            *count += 1;
+        } else {
+            rows.push((check, 1));
+        }
+    }
+    rows
+}
+
 fn render_follow_up(
     p: &'static Palette,
     item: &FollowUp,
@@ -962,36 +1036,47 @@ fn render_follow_up(
                 .child(metadata(p, semantic.to_owned())),
         )
         .when(planned.is_some(), |entry| entry.child(metadata(p, actual)))
-        .children(event.checks.iter().filter_map(|check| {
-            let sample = &check.sample;
-            let disposition = match check.disposition.as_deref()? {
-                "triggered" => "触发",
-                "baseline" => "建立基线",
-                "no_crossing" => "未穿越",
-                "cooldown" => "冷却中",
-                _ => "结果未知",
-            };
-            let evidence = if let (Some(interval), Some(close)) = (&sample.interval, &sample.close)
-            {
-                format!("{interval} 收盘 {close}")
-            } else if let Some(price) = &sample.price {
-                format!("买一价 {price}")
-            } else {
-                match sample.reason.as_deref() {
-                    Some("missed_slot") => "错过采样".into(),
-                    Some("source_unavailable" | "request_failed") => "行情来源不可用".into(),
-                    _ => "未取得可核验样本".into(),
-                }
-            };
-            let name = sample.instrument.as_deref().unwrap_or("行情检查");
-            let time = sample.source_time_ms.map(format_ms).unwrap_or_default();
-            Some(metadata(
-                p,
-                format!("{name} · {evidence} · {disposition} {time}")
-                    .trim_end()
-                    .to_owned(),
-            ))
-        }))
+        .children(
+            group_market_checks(&event.checks)
+                .into_iter()
+                .filter_map(|(check, count)| {
+                    let sample = &check.sample;
+                    let disposition = match check.disposition.as_deref()? {
+                        "triggered" => "触发",
+                        "baseline" => "建立基线",
+                        "no_crossing" => "未穿越",
+                        "cooldown" => "冷却中",
+                        _ => "结果未知",
+                    };
+                    let evidence =
+                        if let (Some(interval), Some(close)) = (&sample.interval, &sample.close) {
+                            format!("{interval} 收盘 {close}")
+                        } else if let Some(price) = &sample.price {
+                            format!("买一价 {price}")
+                        } else {
+                            match sample.reason.as_deref() {
+                                Some("missed_slot") => "错过采样".into(),
+                                Some("source_unavailable" | "request_failed") => {
+                                    "行情来源不可用".into()
+                                }
+                                _ => "未取得可核验样本".into(),
+                            }
+                        };
+                    let name = sample.instrument.as_deref().unwrap_or("行情检查");
+                    let time = sample.source_time_ms.map(format_ms).unwrap_or_default();
+                    let count = if count > 1 {
+                        format!("{count} 条")
+                    } else {
+                        String::new()
+                    };
+                    Some(metadata(
+                        p,
+                        format!("{name} · {evidence} · {count}{disposition} {time}")
+                            .trim_end()
+                            .to_owned(),
+                    ))
+                }),
+        )
         .child(
             div()
                 .mt(px(3.))
@@ -1125,6 +1210,32 @@ mod tests {
         delivery_status, follow_up_details, follow_up_times,
     };
     use serde_json::json;
+
+    #[test]
+    fn groups_only_the_same_sample_and_outcome_in_a_reminder() {
+        let check = |outcome: &str, at: Option<i64>| {
+            serde_json::from_value(json!({
+                "watch_ref": Uuid::new_v4(), "disposition": outcome,
+                "sample": {"status": if at.is_some() { "current" } else { "unknown" },
+                    "instrument":"BTC", "price":"49173.0", "source_time_ms":at}
+            }))
+            .unwrap()
+        };
+        let checks = [
+            check("no_crossing", Some(10)),
+            check("triggered", Some(10)),
+            check("no_crossing", Some(10)),
+            check("no_crossing", Some(11)),
+            check("unknown", None),
+            check("unknown", None),
+        ];
+        let rows = super::group_market_checks(&checks);
+        assert_eq!(
+            rows.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+            [2, 1, 1, 1, 1]
+        );
+        assert_eq!(rows[1].0.watch_ref, checks[1].watch_ref);
+    }
 
     #[test]
     fn keeps_last_sync_during_outage_and_clears_when_access_is_lost() {

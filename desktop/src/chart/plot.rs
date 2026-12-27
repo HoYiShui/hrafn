@@ -639,11 +639,21 @@ impl Chart {
                 .text_center(),
             ));
         }
+        let preview = self.hover.and_then(|pos| self.preview(pos));
+        let adjustment = match (self.drag, preview) {
+            (Some((Drag::Adjust(source), ..)), Some(mark)) => Some((source, mark)),
+            _ => None,
+        };
         if let Some(mark) = self.history {
+            if let Some(original) = self.history_original {
+                content =
+                    plot_mark_with_tone(p, content, a, original, false, false, Some(p.chart.agent));
+            }
             content = plot_mark(p, content, a, mark, true, false);
         } else {
+            let moving = adjustment.and_then(|(source, _)| self.drawings.agent_copy(source));
             for i in 0..self.drawings.marks.len() {
-                if self.drawings.selected != Some(i) {
+                if self.drawings.selected != Some(i) && moving != Some(i) {
                     content = plot_mark_with_style(
                         p,
                         content,
@@ -651,15 +661,14 @@ impl Chart {
                         self.displayed_mark(i),
                         false,
                         false,
-                        None,
-                        self.drawings.style(i),
+                        MarkAppearance::Drawing(self.drawings.style(i)),
                     );
                 }
             }
             content = agent_layer::plot_geometry(p, content, a, &self.agent_marks, false);
             content = agent_layer::plot_geometry(p, content, a, &self.agent_marks, true);
             // Keep the selected position's price labels above same-price support lines.
-            if let Some(i) = self.drawings.selected {
+            if let Some(i) = self.drawings.selected.filter(|&i| moving != Some(i)) {
                 content = plot_mark_with_style(
                     p,
                     content,
@@ -667,16 +676,45 @@ impl Chart {
                     self.displayed_mark(i),
                     true,
                     !self.drawings.is_locked(i),
-                    None,
-                    self.drawings.style(i),
+                    MarkAppearance::Drawing(self.drawings.style(i)),
                 );
             }
-            if let Some(m) = self.hover.and_then(|p| self.preview(p)) {
+            if let Some(m) = preview {
                 content = plot_mark(p, content, a, m, true, false);
             }
             if let Some(measurement) = self.displayed_measurement() {
                 content = plot_measurement(p, content, a, measurement, self.interval_ms);
             }
+        }
+        let comparison = adjustment
+            .map(|(source, mark)| (source.original, mark))
+            .or(self.history_original.zip(self.history))
+            .or_else(|| {
+                let index = self.drawings.selected?;
+                Some((
+                    self.drawings.agent_source(index)?.original,
+                    self.displayed_mark(index),
+                ))
+            });
+        if let Some((
+            Annotation::Horizontal { price: old, .. },
+            Annotation::Horizontal { price, .. },
+        )) = comparison
+            && old != price
+        {
+            let y = a.price.at(price.as_f64());
+            let center = if y < a.price.range.1 + 32. {
+                y + 16.
+            } else {
+                y - 16.
+            };
+            content = content.child(
+                label(p, 8., center, format!("Agent {old} → 我 {price}"))
+                    .px(px(6.))
+                    .rounded(px(4.))
+                    .bg(rgb(p.surface))
+                    .text_color(rgb(p.accent)),
+            );
         }
         layer = layer.child(content);
         if self.history.is_none()
@@ -866,7 +904,20 @@ fn plot_mark_with_tone(
     editable: bool,
     tone: Option<u32>,
 ) -> Div {
-    plot_mark_with_style(p, layer, a, mark, active, editable, tone, None)
+    plot_mark_with_style(
+        p,
+        layer,
+        a,
+        mark,
+        active,
+        editable,
+        MarkAppearance::Overlay(tone),
+    )
+}
+
+enum MarkAppearance<'a> {
+    Drawing(Option<&'a DrawingStyle>),
+    Overlay(Option<u32>),
 }
 
 fn plot_mark_with_style(
@@ -876,9 +927,12 @@ fn plot_mark_with_style(
     mark: Annotation,
     active: bool,
     editable: bool,
-    tone: Option<u32>,
-    style: Option<&DrawingStyle>,
+    appearance: MarkAppearance<'_>,
 ) -> Div {
+    let (tone, style) = match appearance {
+        MarkAppearance::Drawing(style) => (None, style),
+        MarkAppearance::Overlay(tone) => (tone, None),
+    };
     let default = DrawingStyle::default();
     let style = style.unwrap_or(&default);
     let color = style.color.or(tone).unwrap_or(p.chart.drawing);
@@ -1037,7 +1091,7 @@ fn plot_position(
             p.error_fill,
         ),
     ];
-    levels.sort_by(|a, b| b.1.cmp(&a.1));
+    levels.sort_by_key(|level| std::cmp::Reverse(level.1));
     let (bottom, top) = a.price.range;
     let opacity = |alpha: u32| alpha * u32::from(style.opacity.min(100)) / 100;
     let width = f32::from(style.width.clamp(1, 4));

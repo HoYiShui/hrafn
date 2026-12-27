@@ -40,6 +40,15 @@ impl Default for DrawingStyle {
 pub(crate) struct DrawingPresentation {
     ids: Vec<Uuid>,
     styles: BTreeMap<Uuid, DrawingStyle>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    sources: BTreeMap<Uuid, AgentSource>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AgentSource {
+    pub drawing_ref: Uuid,
+    pub revision: u64,
+    pub original: Annotation,
 }
 
 impl DrawingPresentation {
@@ -53,6 +62,9 @@ impl DrawingPresentation {
                 seen.insert(*id);
             }
         }
+        self.sources.retain(|id, source| {
+            seen.contains(id) && source.revision > 0 && !source.drawing_ref.is_nil()
+        });
         self.styles.retain(|id, _| seen.contains(id));
     }
 
@@ -64,7 +76,9 @@ impl DrawingPresentation {
     }
 
     pub(super) fn remove(&mut self, index: usize) {
-        self.styles.remove(&self.ids.remove(index));
+        let id = self.ids.remove(index);
+        self.styles.remove(&id);
+        self.sources.remove(&id);
     }
 
     pub(super) fn move_to(&mut self, from: usize, to: usize) {
@@ -74,6 +88,37 @@ impl DrawingPresentation {
 }
 
 impl Drawings {
+    pub(crate) fn agent_source(&self, index: usize) -> Option<AgentSource> {
+        self.presentation
+            .sources
+            .get(&self.drawing_id(index)?)
+            .copied()
+    }
+
+    pub(crate) fn agent_copy(&self, source: AgentSource) -> Option<usize> {
+        (0..self.marks.len())
+            .rev()
+            .find(|&i| self.agent_source(i) == Some(source))
+    }
+
+    pub(crate) fn apply_agent_line(&mut self, source: AgentSource, mark: Annotation) {
+        if let Some(index) = self.agent_copy(source) {
+            if self.is_locked(index) {
+                return;
+            }
+            if self.marks[index] == mark {
+                self.attach(index);
+            } else {
+                self.replace(index, mark);
+            }
+            self.selected = Some(index);
+        } else {
+            self.add(mark);
+            let id = self.presentation.ids[self.marks.len() - 1];
+            self.presentation.sources.insert(id, source);
+        }
+    }
+
     pub(crate) fn add_with_style(&mut self, mark: Annotation, style: DrawingStyle) {
         self.record_change();
         let index = self.marks.len();

@@ -51,6 +51,10 @@ macro_rules! window_replay_fixture {
     ($desktop:ident) => {
         impl $desktop {
             pub(crate) fn inspect_chart_for_replay(&self, cx: &App) {
+                #[cfg(feature = "progress-replay")]
+                let copied = cx.try_global::<crate::desktop::replay::ReplayClipboard>().map(|c| c.0.as_str());
+                #[cfg(not(feature = "progress-replay"))]
+                let copied: Option<&str> = None;
                 let s = &self.sessions[self.current];
                 let visible = self.trade_replay.as_ref().map(|replay| &replay.chart).or_else(|| s.visible_chart());
                 let chart = visible.map(|entity| {
@@ -62,6 +66,9 @@ macro_rules! window_replay_fixture {
                         "readings": c.indicator_series().last(),
                         "last_close": c.bars.last().map(|bar| c.instrument.format_price(bar.close)),
                         "annotations": c.drawings.marks,
+                        "history_original": c.history_original,
+                        "history_mark": c.history,
+                        "discussion": s.draft_discussion(cx),
                         "agent_annotations": c.agent_marks.iter().map(|mark| mark.annotation).collect::<Vec<_>>(),
                         "as_of_ms": c.as_of_ms,
                         "bars": c.bars.len(),
@@ -86,9 +93,23 @@ macro_rules! window_replay_fixture {
                     })
                 });
                 println!("CHART {}", serde_json::json!({
+                    "initial_discovery": self.initial_discovery, "copied": copied,
                     "index": self.current, "ready": s.ready, "loading": s.market_loading,
+                    "personal": self.personal, "active_scope": s.navigation_id,
+                    "pending_results": s.conversation.messages.iter().filter(|m| m.state.is_pending()).count(),
                     "history": s.history_chart.is_some(), "chart": chart,
+                    "market_studies": s.remote.as_ref().is_some_and(|(c, _)| !c.personal && self.study_port == Some(c.port)),
+                    "studies": s.studies.items, "study_pending": s.studies.pending.keys().collect::<Vec<_>>(),
+                    "study_expanded": s.studies.expanded,
+                    "study_offline": s.studies.offline, "study_notice": s.studies.notice,
+                    "study_selected": s.studies.selected, "study_cited": s.studies.cited,
+                    "study_link_notice": s.studies.link_notice,
+                    "overview": s.overview.as_ref().map(|panel| panel.lines()),
+                    "study_target": s.studies.target, "study_controls": crate::window_replay::visible_study_controls(),
                     "messages": s.conversation.messages.len(),
+                    "telegram": s.conversation.messages.iter().filter(|m| m.is_telegram()).map(|m| m.id()).collect::<Vec<_>>(),
+                    "history_error": s.history_error.is_some(),
+                    "has_older": s.conversation.next_before.is_some(),
                     "disconnected": s.result_poll.disconnected,
                     "open_receipts": s.conversation.messages.iter().filter(|m| m.evidence_open && m.receipt_open).map(|m| m.id()).collect::<Vec<_>>(),
                     "dialogue_target": s.conversation.messages.iter().find(|m| self.is_question_target(self.current, m.id())).map(|m| m.id()),
@@ -663,6 +684,8 @@ fn main() {
         rx
     });
     launch::run(move |desktop, cx| {
+        #[cfg(feature = "progress-replay")]
+        cx.set_global(desktop::replay::ReplayClipboard::default());
         let handle: AnyWindowHandle = desktop.into();
         cx.spawn(async move |cx| {
             loop {

@@ -117,10 +117,14 @@ impl Navigation {
     }
 
     fn update_session(&mut self, id: &str, update: impl FnOnce(&mut SessionMetadata)) -> bool {
+        self.update(|data| update(data.sessions.entry(id.to_owned()).or_default()))
+    }
+
+    fn update(&mut self, update: impl FnOnce(&mut NavigationState)) -> bool {
         let Some(store) = &self.store else {
             return false;
         };
-        match store.update_session(id, update) {
+        match store.update(update) {
             Ok(data) => {
                 self.data = data;
                 self.error = None;
@@ -135,6 +139,36 @@ impl Navigation {
 }
 
 impl Desktop {
+    pub(super) fn record_active_session(&mut self) {
+        if self.discovery.is_some()
+            && let Some((client, id)) = &self.sessions[self.current].remote
+            && !self.is_session_archived(self.current)
+            && self.navigation.data.last_open.get(&client.port) != Some(id)
+        {
+            self.navigation.update(|data| {
+                data.last_open.insert(client.port, *id);
+            });
+        }
+    }
+
+    pub(super) fn get_startup_session(&self, port: u16) -> Option<usize> {
+        let saved = self.navigation.data.last_open.get(&port);
+        let visible = self.list_navigation_sessions(false, "");
+        // Only restore identities returned in the initial discovery. Never reopen by title or list position.
+        let mut fallback = None;
+        for index in visible.into_iter().chain(self.personal) {
+            if let Some((client, id)) = &self.sessions[index].remote
+                && client.port == port
+            {
+                fallback.get_or_insert(index);
+                if saved == Some(id) {
+                    return Some(index);
+                }
+            }
+        }
+        fallback
+    }
+
     fn navigation_metadata(&self, index: usize) -> Option<&SessionMetadata> {
         self.navigation
             .data
@@ -164,6 +198,9 @@ impl Desktop {
             .iter()
             .enumerate()
             .filter_map(|(index, session)| {
+                if session.is_personal() {
+                    return None;
+                }
                 let entry = self.navigation_metadata(index);
                 if entry.is_some_and(|entry| entry.archived) != archived {
                     return None;

@@ -98,6 +98,9 @@ impl Session {
     }
 
     pub(super) fn draft_discussion(&self, cx: &App) -> Option<Discussion> {
+        if self.is_personal() {
+            return None;
+        }
         let saved = self
             .continuity
             .online()
@@ -116,7 +119,9 @@ impl Session {
                     &marks,
                 )
             });
-            Discussion::new(key, cutoff, marks)
+            let mut discussion = Discussion::new(key, cutoff, marks);
+            discussion.record_adjustments(&chart.drawings);
+            discussion
         })
     }
 
@@ -172,8 +177,16 @@ impl Desktop {
         }
         s.continuity = Continuity::Loading;
         let (port, session) = (client.port, *session);
+        let personal = client.personal;
         let task = cx.background_spawn(async move {
-            state_root().and_then(|root| StateStore::open(&root, port, session))
+            state_root().and_then(|root| {
+                let root = if personal {
+                    root.join("personal")
+                } else {
+                    root
+                };
+                StateStore::open(&root, port, session)
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -302,7 +315,7 @@ impl Desktop {
             && let Some(mut discussion) = state.data.draft.discussion.clone()
             && attachment < discussion.annotations.len()
         {
-            discussion.annotations.remove(attachment);
+            discussion.remove_annotation(attachment);
             if let Some(key) = discussion.supported_key()
                 && let Some(chart) = state.data.chart_workspace.charts.get_mut(&key)
             {
@@ -512,7 +525,8 @@ impl Desktop {
         let Some(state) = s.continuity.online_mut() else {
             return;
         };
-        if (s.result_poll.access_generation > 0 && !s.ready)
+        if (client.personal && self.personal != Some(index))
+            || (s.result_poll.access_generation > 0 && !s.ready)
             || state.checking_receipts
             || state.data.pending.is_empty()
         {
@@ -627,6 +641,14 @@ impl Desktop {
             return;
         };
         let message = pending.message();
+        if message.discussion.as_ref().is_some_and(|discussion| {
+            discussion
+                .annotations
+                .iter()
+                .any(|mark| matches!(mark, Annotation::Rectangle { .. }))
+        }) {
+            self.poll_studies(index, true, cx);
+        }
         self.sessions[index]
             .conversation
             .merge(Message::from_receipt(

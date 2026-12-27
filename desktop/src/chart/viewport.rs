@@ -88,7 +88,7 @@ impl Chart {
 
     pub(super) fn axes(&self) -> Axes {
         // Auto-ranging a moving grip would move its scale under the pointer.
-        if let Some((Drag::Edit(_) | Drag::Draw(_), _, axes)) = self.drag {
+        if let Some((Drag::Edit(_) | Drag::Draw(_) | Drag::Adjust(_), _, axes)) = self.drag {
             return axes;
         }
         let width = (f32::from(self.bounds.size.width) - 80.).max(16.);

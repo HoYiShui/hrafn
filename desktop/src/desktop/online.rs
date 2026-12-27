@@ -143,6 +143,40 @@ impl Session {
 const SWITCH_WITH_ATTACHMENTS: &str = "请先发送含标注的草稿或移除标注附件，再切换标的或周期";
 
 impl Session {
+    pub(super) fn invalidate_history_sources(&mut self) {
+        self.overview = None;
+        self.history_generation += 1;
+        self.history_loading = false;
+        let conversation = &mut self.conversation;
+        conversation.source_jump = None;
+        // Keep a numeric boundary so reconnect can refill previously loaded pages.
+        if let Some(seq) = conversation.oldest_source_seq() {
+            conversation.newest_history_seq = Some(
+                conversation
+                    .newest_history_seq
+                    .map_or(seq, |known| known.min(seq)),
+            );
+            let observation = conversation.begin_read();
+            self.remove_unverified_sources(observation);
+        }
+    }
+
+    fn remove_unverified_sources(&mut self, observation: u64) {
+        let removed = self.conversation.remove_unverified_sources(observation);
+        if !removed.is_empty() {
+            self.watch.remove_dialogue_sources(&removed);
+            self.find.revoke_access();
+            self.agent_layer.clear_source();
+            if self
+                .history_chart
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.telegram)
+            {
+                self.history_chart = None;
+            }
+        }
+    }
+
     pub(super) fn clear_resolved_market_notice(&mut self, cx: &App) {
         if self.market_error.as_deref() == Some(SWITCH_WITH_ATTACHMENTS)
             && self.draft_discussion(cx).is_none()
@@ -176,13 +210,18 @@ impl Desktop {
         cx.spawn_in(window, async move |this, cx| {
             let response = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
+                app.initial_discovery = false;
                 app.discovery_loading = false;
+                app.watch_layer_port = None;
                 let sessions = match response {
                     Ok(sessions) => {
                         app.discovery_error = None;
+                        app.watch_layer_port = sessions.watch_layer.then_some(client.port);
+                        app.set_study_port(sessions.market_studies.then_some(client.port), cx);
                         sessions
                     }
                     Err(error) => {
+                        app.sessions[app.current].overview = None;
                         if discovers {
                             app.discovery_error = Some(error);
                         }
@@ -194,6 +233,13 @@ impl Desktop {
                         return;
                     }
                 };
+                // Session indices survive removal. Retire pending overview reads when
+                // navigation loses a source, even if Personal itself remains available.
+                let visible = sessions.sessions.iter().map(|s| s.session_ref).collect();
+                if !app.overview_sessions.is_subset(&visible) {
+                    app.sessions[app.current].overview = None;
+                }
+                app.overview_sessions = visible;
                 let first = app.sessions.len();
                 let mut attached: HashMap<_, _> = app
                     .sessions
@@ -201,7 +247,7 @@ impl Desktop {
                     .enumerate()
                     .filter_map(|(index, s)| {
                         let (source, id) = s.remote.as_ref()?;
-                        (source.port == client.port).then_some((*id, index))
+                        (!source.personal && source.port == client.port).then_some((*id, index))
                     })
                     .collect();
                 for &index in attached.values() {
@@ -210,7 +256,7 @@ impl Desktop {
                         .navigation_activity
                         .awaiting_confirmation = false;
                 }
-                for item in sessions {
+                for item in sessions.sessions {
                     let index = if let Some(&index) = attached.get(&item.session_ref) {
                         index
                     } else if discovers {
@@ -230,6 +276,47 @@ impl Desktop {
                     session.name = item.name;
                     session.navigation_activity = item.activity;
                 }
+                // Keep stable indices for in-flight reads. A changed General UUID
+                // gets its own conversation, draft and receipt queue.
+                let previous = app.personal;
+                app.personal = sessions.personal.map(|item| {
+                    let index = app
+                        .sessions
+                        .iter()
+                        .position(|s| {
+                            s.remote.as_ref().is_some_and(|(source, id)| {
+                                source.personal
+                                    && source.port == client.port
+                                    && *id == item.session_ref
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            let index = app.sessions.len();
+                            app.add_session(
+                                item.name.clone(),
+                                SessionOrigin::Online(client.personal_client(), item.session_ref),
+                                window,
+                                cx,
+                            );
+                            index
+                        });
+                    let session = &mut app.sessions[index];
+                    session.name = item.name;
+                    session.navigation_activity = item.activity;
+                    index
+                });
+                if let Some(old) = previous.filter(|old| Some(*old) != app.personal) {
+                    app.sessions[old].invalidate_history_sources();
+                    app.sessions[old].revoke_conversation_access();
+                    app.invalidate_timeline(old, cx);
+                    if app.current == old {
+                        let fallback = app
+                            .personal
+                            .or_else(|| app.list_navigation_sessions(false, "").first().copied())
+                            .unwrap_or(0);
+                        app.select_session(fallback, window, cx);
+                    }
+                }
                 let current = &app.sessions[app.current];
                 if discovers
                     && app.current == 0
@@ -242,10 +329,7 @@ impl Desktop {
                         .chart
                         .as_ref()
                         .is_some_and(|c| c.read(cx).drawings.marks.is_empty())
-                    && let Some(index) = app
-                        .list_navigation_sessions(false, "")
-                        .into_iter()
-                        .find(|&i| i >= first)
+                    && let Some(index) = app.get_startup_session(client.port)
                 {
                     app.select_session(index, window, cx);
                 }
@@ -294,12 +378,14 @@ impl Desktop {
         self.load_market(index, cx);
         self.refresh_market(cx);
         self.poll_results(index, cx);
+        self.poll_studies(index, true, cx);
         self.poll_watch(cx);
     }
 
     pub(super) fn load_market(&mut self, index: usize, cx: &mut Context<Self>) {
         let s = &mut self.sessions[index];
-        if !s.ready
+        if s.is_personal()
+            || !s.ready
             || s.remote.is_none()
             || s.chart
                 .as_ref()
@@ -382,7 +468,7 @@ impl Desktop {
 
     fn load_market_chart(&mut self, index: usize, key: ChartKey, cx: &mut Context<Self>) {
         let s = &mut self.sessions[index];
-        if !s.ready {
+        if s.is_personal() || !s.ready {
             return;
         }
         if s.has_attachments_for_other_chart(key, cx) {
@@ -500,65 +586,56 @@ impl Desktop {
         let Some((client, id)) = s.remote.clone() else {
             return;
         };
-        if s.history_loading {
+        if s.history_loading || (client.personal && self.personal != Some(index)) {
             return;
         }
         s.history_loading = true;
         let known = s.conversation.newest_history_seq;
         let access_generation = s.result_poll.access_generation;
         let observation = s.conversation.begin_read();
-        let expanded: Vec<_> = s
-            .conversation
-            .messages
-            .iter()
-            .filter_map(|message| {
-                (before.is_none() && message.evidence_open)
-                    .then_some(message.identity.as_ref())
-                    .flatten()
-                    .cloned()
-            })
-            .collect();
+        let generation = s.history_generation;
+        let oldest = s.conversation.oldest_source_seq();
         let task = cx.background_spawn(async move {
-            let pages = get_history_pages(&client, id, before, known)?;
-            let mut evidence = Vec::new();
-            for identity in expanded {
-                if pages.iter().any(|page| {
-                    page.messages
-                        .iter()
-                        .any(|item| item.event_ref == identity.event_ref)
-                }) {
-                    continue;
+            let floor = known.into_iter().chain(oldest).min();
+            let mut pages = get_history_pages(&client, id, before, floor)?;
+            if let Some(cursor) = before.filter(|_| oldest.is_some()) {
+                // Keep the requested page disjoint from the revalidated range.
+                let mut refreshed = get_history_pages(&client, id, None, floor)?;
+                for page in &mut refreshed {
+                    page.messages.retain(|row| row.seq >= cursor);
                 }
-                let granted = match client.get_session_messages(id, Some(identity.seq + 1)) {
-                    Ok(page) => page
-                        .messages
-                        .into_iter()
-                        .find(|item| {
-                            item.event_ref == identity.event_ref && item.seq == identity.seq
-                        })
-                        .map(|item| item.evidence)
-                        .unwrap_or_default(),
-                    Err(error) if error.inaccessible => return Err(error),
-                    Err(_) => Default::default(),
-                };
-                evidence.push((identity, granted));
+                pages.extend(refreshed);
             }
-            Ok((pages, evidence))
+            // An older-page read and its refresh must have the same grant. The
+            // normal failure path hides obsolete sources until the next read.
+            if pages
+                .iter()
+                .any(|page| page.binding_epoch != pages[0].binding_epoch)
+            {
+                return Err(HistoryError::from(
+                    "个人绑定发生变化，正在重新读取会话".to_owned(),
+                ));
+            }
+            Ok::<_, HistoryError>(pages)
         });
         cx.spawn(async move |this, cx| {
             let response = task.await;
             let _ = this.update(cx, |app, cx| {
                 let s = &mut app.sessions[index];
+                if s.history_generation != generation {
+                    return;
+                }
                 s.history_loading = false;
                 if s.result_poll.access_generation != access_generation {
                     return;
                 }
                 match response {
-                    Ok((pages, evidence)) => {
+                    Ok(pages) => {
                         let was_ready = s.ready;
                         let latest = &pages[0];
                         s.name.clone_from(&latest.name);
                         let reconnecting = s.history_error.take().is_some();
+                        let refreshed_cursor = pages.last().and_then(|page| page.next_before);
                         if before.is_some() || known.is_none() {
                             s.conversation.next_before = latest.next_before;
                         }
@@ -573,12 +650,18 @@ impl Desktop {
                                     .merge(Message::from_history(message, observation));
                             }
                         }
-                        for (identity, evidence) in evidence {
-                            s.conversation.update_message_evidence(
-                                &identity,
-                                evidence,
-                                observation,
-                            );
+                        s.remove_unverified_sources(observation);
+                        // Rebinding can expose older rows after a previously exhausted page.
+                        if before.is_none()
+                            && (refreshed_cursor.is_none()
+                                || refreshed_cursor
+                                    == s.conversation
+                                        .messages
+                                        .first()
+                                        .and_then(|m| m.identity.as_ref())
+                                        .map(|id| id.seq))
+                        {
+                            s.conversation.next_before = refreshed_cursor;
                         }
                         if reconnecting && app.current == index {
                             s.conversation.recheck_visible_results();
@@ -589,9 +672,13 @@ impl Desktop {
                         }
                         app.poll_results(index, cx);
                         app.reveal_dialogue_source(index, cx);
+                        app.reveal_study(index, cx);
+                        if !was_ready || reconnecting {
+                            app.poll_studies(index, true, cx);
+                        }
                     }
                     Err(error) => {
-                        s.conversation.source_jump = None;
+                        s.invalidate_history_sources();
                         s.history_error = Some(error.message);
                         if error.inaccessible {
                             s.revoke_conversation_access();

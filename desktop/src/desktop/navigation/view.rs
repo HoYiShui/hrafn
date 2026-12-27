@@ -214,6 +214,23 @@ impl Desktop {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .when_some(self.personal, |body, index| {
+                let session = &self.sessions[index];
+                body.child(
+                    button(p, "personal-session", self.current == index)
+                        .mx(px(8.))
+                        .justify_start()
+                        .focus_ring(cx)
+                        .child(raven(p, 16.))
+                        .child(session.name.clone())
+                        .when(session.navigation_activity.running, |b| {
+                            b.child(status("运行中", p.positive))
+                        })
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.open_navigation_session(index, window, cx)
+                        })),
+                )
+            })
             .child(self.search_field(cx))
             .child(list)
             .when_some(

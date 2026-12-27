@@ -107,6 +107,22 @@ impl Session {
             .find_map(|(visible, drawing)| (visible == key).then_some(drawing))
     }
 
+    pub(super) fn watch_layer_hint(&self, cx: &App) -> Option<serde_json::Value> {
+        let key = self.agent_chart()?.read(cx).market_key()?;
+        if self.agent_layer.hidden.contains(&key) {
+            return None;
+        }
+        let mut marks = self
+            .layer_drawings(key)
+            .filter_map(|(k, _)| (k.source == DrawingSource::Watch).then_some((k.event, k.id)));
+        let (message_ref, first) = marks.next()?;
+        let drawing_refs: Vec<_> = std::iter::once(first)
+            .chain(marks.map(|(_, id)| id))
+            .take(8)
+            .collect();
+        Some(json!({ "message_ref": message_ref, "drawing_refs": drawing_refs }))
+    }
+
     fn layer_drawings(
         &self,
         chart: ChartKey,
@@ -177,6 +193,7 @@ impl Desktop {
                     reveal = Some(drawing.snapshot.annotation);
                 }
                 marks.push(AgentMark {
+                    dialogue: key.source == DrawingSource::Dialogue,
                     drawing_ref: key.id,
                     revision: key.revision,
                     annotation: drawing.snapshot.annotation,
@@ -333,7 +350,18 @@ impl Desktop {
         let mark = draw.snapshot.annotation;
         chart.clone().update(cx, |c, cx| {
             c.reveal_annotation(mark);
-            c.drawings.add(mark);
+            if key.source == DrawingSource::Dialogue
+                && matches!(mark, Annotation::Horizontal { .. })
+            {
+                let source = crate::annotation::AgentSource {
+                    drawing_ref: key.id,
+                    revision: key.revision,
+                    original: mark,
+                };
+                c.drawings.apply_agent_line(source, mark);
+            } else {
+                c.drawings.add(mark);
+            }
             cx.notify();
         });
         self.sessions[index].agent_layer.selected = None;

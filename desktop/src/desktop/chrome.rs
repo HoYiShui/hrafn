@@ -96,7 +96,9 @@ impl Desktop {
                         )
                     }),
             )
-            .child(self.layout_controls(width, layout, cx))
+            .when(!self.sessions[self.current].is_personal(), |bar| {
+                bar.child(self.layout_controls(width, layout, cx))
+            })
     }
 
     fn layout_controls(&self, width: Pixels, layout: Layout, cx: &Context<Self>) -> Div {

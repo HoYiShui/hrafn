@@ -24,7 +24,30 @@ pub(crate) struct Watch {
     pub condition: Option<String>,
     pub checked_slot_ms: Option<i64>,
     pub origin: Option<DialogueSource>,
+    pub chart_line: Option<WatchLine>,
     pub episode_ref: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct WatchLine {
+    pub annotation_index: usize,
+    pub instrument: String,
+    pub interval: String,
+    pub as_of_ms: i64,
+    pub start_ms: i64,
+    pub price: String,
+    pub direction: String,
+}
+
+impl WatchLine {
+    pub fn matches(&self, discussion: &super::Discussion) -> bool {
+        self.instrument == discussion.instrument
+            && self.interval == discussion.interval
+            && self.as_of_ms == discussion.as_of_ms
+            && matches!(discussion.annotations.get(self.annotation_index),
+                Some(crate::annotation::Annotation::Horizontal { start_ms, price })
+                if self.start_ms == *start_ms && self.price == price.to_string())
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]

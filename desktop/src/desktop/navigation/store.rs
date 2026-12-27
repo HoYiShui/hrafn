@@ -19,7 +19,9 @@ pub(super) struct SessionMetadata {
 #[derive(Deserialize, Serialize)]
 pub(super) struct NavigationState {
     version: u8,
-    sessions: BTreeMap<String, SessionMetadata>,
+    pub sessions: BTreeMap<String, SessionMetadata>,
+    #[serde(default)]
+    pub last_open: BTreeMap<u16, uuid::Uuid>,
 }
 
 impl Default for NavigationState {
@@ -27,6 +29,7 @@ impl Default for NavigationState {
         Self {
             version: 1,
             sessions: BTreeMap::new(),
+            last_open: BTreeMap::new(),
         }
     }
 }
@@ -67,11 +70,7 @@ impl NavigationStore {
         }
     }
 
-    pub fn update_session(
-        &self,
-        id: &str,
-        update: impl FnOnce(&mut SessionMetadata),
-    ) -> io::Result<NavigationState> {
+    pub fn update(&self, update: impl FnOnce(&mut NavigationState)) -> io::Result<NavigationState> {
         let directory = self.path.parent().expect("navigation state directory");
         DirBuilder::new()
             .recursive(true)
@@ -87,7 +86,7 @@ impl NavigationStore {
         lock.try_lock().map_err(io::Error::other)?;
         // Merge under the lock so independent Desktop processes can update different Sessions.
         let mut state = self.read()?;
-        update(state.sessions.entry(id.to_owned()).or_default());
+        update(&mut state);
         let temporary = self.path.with_extension("tmp");
         let mut file = OpenOptions::new()
             .write(true)

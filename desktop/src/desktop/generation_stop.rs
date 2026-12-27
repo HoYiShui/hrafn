@@ -11,10 +11,12 @@ pub(super) struct GenerationStop {
 
 impl Session {
     fn stoppable_input(&self) -> Option<&MessageIdentity> {
-        self.remote.as_ref()?;
+        self.remote
+            .as_ref()
+            .filter(|(client, _)| !client.personal)?;
         self.conversation.messages.iter().rev().find_map(|message| {
             (message.state.is_pending() && message.progress.can_stop)
-                .then_some(message.identity.as_ref())
+                .then_some(message.http_identity())
                 .flatten()
         })
     }

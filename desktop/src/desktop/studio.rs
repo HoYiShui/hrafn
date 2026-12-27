@@ -203,6 +203,11 @@ impl Desktop {
                             .unwrap_or_else(|| "正在读取历史行情".into()),
                     )
                     .child(restore_button(cx));
+            } else if !s.ready && s.history_error.is_none() {
+                // The first history page selects the chart. No price request has failed yet.
+                panel = panel.child(loading_label("market-session", "正在读取会话", p));
+            } else if !s.ready {
+                panel = panel.child("会话连接恢复后将加载行情");
             } else {
                 panel = panel
                     .when(s.market_loading, |r| {
@@ -496,6 +501,23 @@ impl Desktop {
                         .child(cutoff_label(c.as_of_ms)),
                 )
             })
+            .child(
+                row()
+                    .flex_1()
+                    .min_h_0()
+                    .when(c.agent_marks.iter().any(|mark| mark.selected), |r| {
+                        r.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|app, _, _, cx| {
+                                app.sessions[app.current].agent_layer.clear_source();
+                                cx.notify();
+                            }),
+                        )
+                    })
+                    .when(editable, |r| r.child(tools(p, entity, c)))
+                    .child(area),
+            )
+            // A late market warning must not move the drawing tools under the pointer.
             .when(warning.is_some() || issue.is_some(), |container| {
                 container.child(
                     row()
@@ -518,22 +540,6 @@ impl Desktop {
                         .children(issue.map(|s| div().min_w_0().child(s.to_owned()))),
                 )
             })
-            .child(
-                row()
-                    .flex_1()
-                    .min_h_0()
-                    .when(c.agent_marks.iter().any(|mark| mark.selected), |r| {
-                        r.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|app, _, _, cx| {
-                                app.sessions[app.current].agent_layer.clear_source();
-                                cx.notify();
-                            }),
-                        )
-                    })
-                    .when(editable, |r| r.child(tools(p, entity, c)))
-                    .child(area),
-            )
             .child(foot)
             .child(self.fill_review(entity, false, cx))
             .into_any_element()

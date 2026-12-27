@@ -1,4 +1,5 @@
-// Run in desktop/ after building cargo build --locked --features replay-gpu --example window.
+// Run in desktop/ after cargo build --locked --offline --features replay-gpu,progress-replay --example window -j 2.
+// mise exec -- node scripts/replay-agent-drawings.mjs --adjustments
 // Use only a synthetic loopback service and fresh desktop state.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
@@ -57,7 +58,7 @@ function candles(url) {
     return {open_time_ms, close_time_ms:open_time_ms + duration, open:String(price - 35),
       high:String(price + 190), low:String(price - 300), close:String(price), volume:'12'};
   });
-  return {kind:'candles', venue:'hyperliquid', network:'MAINNET', instrument:'BTC', instrument_type:'perpetual',
+  return {kind:'candles', venue:'hyperliquid', network:'MAINNET', instrument:url.searchParams.get('instrument'), instrument_type:'perpetual',
     basis:'perpetual_trade_ohlcv', interval, as_of_ms:end, observed_at_ms:cutoff + 1000, requested_count:limit,
     status:close === end ? 'current' : 'stale', source_time_ms:close, forming_excluded:false,
     missing_count:0, candles:bars};
@@ -90,7 +91,10 @@ const server = createServer(async (req, res) => {
     unexpectedWrites++;
     return send({}, 405);
   }
-  if (url.pathname === '/v1/market/candles') return send(candles(url));
+  if (url.pathname === '/v1/market/candles') {
+    if (failWarmup && url.searchParams.has('as_of_ms')) return send({}, 503);
+    return send(candles(url));
+  }
   if (url.pathname === '/v1/market/live') return send({}, 503);
   if (url.pathname === `/v1/sessions/${other}/messages`) {
     return send({schema_version:1, session_ref:other, name:'另一会话', messages:[], next_before:null});
@@ -155,7 +159,116 @@ async function replay(name, work) {
 }
 
 const clean = state => state.chart?.user_marks === 0 && state.chart.attachments === 0;
+const adjust = process.argv.includes('--adjustments');
+const origin = drawings[0].annotation;
+const references = [{annotation_index:0, drawing_ref:support, revision:1}];
+let draft;
+
+function assertAdjustment(state) {
+  const {chart} = state;
+  assert.equal(chart.user_marks, 1);
+  assert.equal(chart.attachments, 1);
+  assert.deepEqual(chart.agent_annotations.find(mark => mark.kind === 'horizontal_line'), origin);
+  assert.deepEqual(chart.discussion.adjustments, references);
+  const [mark] = chart.annotations;
+  assert.deepEqual(mark, {...origin, price:mark.price});
+  assert.notEqual(mark.price, origin.price);
+  assert.deepEqual(chart.discussion.annotations, [mark]);
+  return chart.discussion;
+}
+
+async function dragSupport(dispatch, inspect, waitFor) {
+  // The support spans the plot at y=571. Use the line itself, away from both badges.
+  dispatch('click,1010,571', 'shot,02-click');
+  const clicked = await inspect();
+  assert(clean(clicked) && !clicked.chart.can_undo);
+  dispatch('down,1010,571', 'drag,1010,555', 'drag,1010,530', 'shot,03-preview');
+  assert(clean(await inspect()));
+  dispatch('stroke,escape', 'up,1010,530', 'shot,04-cancelled');
+  assert(clean(await inspect()));
+  dispatch('down,1010,571', 'drag,1010,550', 'drag,1010,530', 'up,1010,530', 'shot,05-adjusted');
+  const first = assertAdjustment(await inspect());
+  dispatch('down,1010,571', 'drag,1010,495', 'shot,06-moving', 'up,1010,495', 'shot,06-redrag');
+  const second = assertAdjustment(await inspect());
+  assert.notDeepEqual(first, second);
+  dispatch('stroke,cmd-z');
+  assert.deepEqual(assertAdjustment(await inspect()), first);
+  dispatch('stroke,cmd-z', 'shot,07-undo');
+  assert(clean(await inspect()));
+  dispatch('stroke,cmd-shift-z', 'stroke,cmd-shift-z', 'button,4h');
+  const guarded = await inspect();
+  assert.equal(guarded.chart.interval_ms,hour);
+  assert.deepEqual(assertAdjustment(guarded), second);
+  dispatch('click,62,159');
+  await waitFor(s => s.ready && s.index === 1 && clean(s) && !s.chart.discussion, 'other session has no draft');
+  dispatch('shot,08-other', 'click,62,115');
+  const restored = await waitFor(s => s.ready && s.index === 0 && s.chart?.agent_marks.length === 2, 'return to draft');
+  assert.deepEqual(assertAdjustment(restored), second);
+  dispatch('scroll,1010,470,50', 'shot,09-zoom');
+  const zoomed = await inspect();
+  assert.notDeepEqual(zoomed.chart.visible, restored.chart.visible);
+  draft = assertAdjustment(zoomed);
+  assert.deepEqual(draft, second);
+  assert.equal(posted.length, 1);
+}
+
+async function sendAdjustment({dispatch, inspect, waitFor}) {
+  dispatch('resize,1350,860');
+  const restored = await waitFor(s => s.ready && s.chart?.agent_marks.length === 2, 'reopen draft');
+  assert.deepEqual(assertAdjustment(restored), draft);
+  dispatch('shot,10-reopened', 'click,320,780', 'commit,我按实体下沿看支撑', 'key,enter');
+  await waitFor(s => posted.length === 2 && s.chart?.attachments === 0, 'receipt');
+  assert.deepEqual(posted[1].discussion, draft);
+  dispatch('click,1010,360', 'stroke,cmd-z', 'stroke,cmd-shift-z', 'shot,11-sent');
+  assert.equal((await inspect()).chart.discussion, null);
+  dispatch('button,snapshot-8');
+  const history = await waitFor(s => s.history && s.chart?.history_mark, 'open original comparison');
+  assert.deepEqual(history.chart.history_original, origin);
+  assert.deepEqual(history.chart.history_mark, draft.annotations[0]);
+  dispatch('shot,12-history', 'button,restore');
+  await waitFor(s => !s.history && s.chart?.agent_marks.length === 2, 'return to live');
+  dispatch('click,320,780', 'commit,普通追问', 'key,enter');
+  await waitFor(s => posted.length === 3 && s.messages === 3, 'plain follow-up');
+  assert(!('discussion' in posted[2]));
+  dispatch('button,4h');
+  await waitFor(s => s.chart?.interval_ms === 4*hour && clean(s) && !s.chart.agent_marks.length, 'other interval is clean');
+  dispatch('button,1h');
+  await waitFor(s => s.chart?.interval_ms === hour && s.chart.agent_marks.length === 2, 'original interval');
+  dispatch('button,chart-instrument', 'button,ETH');
+  await waitFor(s => s.chart?.instrument === 'ETH' && clean(s) && !s.chart.agent_marks.length && !s.chart.discussion, 'no BTC marks on ETH');
+  dispatch('shot,12-eth', 'button,chart-instrument', 'button,BTC');
+  await waitFor(s => s.chart?.instrument === 'BTC' && s.chart.agent_marks.length === 2 && !s.chart.discussion, 'return to BTC without resending');
+  dispatch(`button,agent-locate-BTC-1h-${support}`, 'button,agent-adopt');
+  const copy = await waitFor(s => s.chart?.attachments === 1, 're-adopt original');
+  assert.equal(copy.chart.user_marks, 1);
+  assert.deepEqual(copy.chart.discussion.annotations, [origin]);
+  assert(!('adjustments' in copy.chart.discussion));
+  // At the located scale the adopted horizontal is at y=558.
+  dispatch('shot,13-adopted', 'down,1000,558', 'drag,1000,515', 'up,1000,515', 'shot,14-revised');
+  const revised = assertAdjustment(await inspect());
+  assert.notDeepEqual(revised, draft);
+  dispatch('click,320,780', 'commit,再比较这条线', 'key,enter');
+  await waitFor(s => posted.length === 4 && s.chart?.attachments === 0, 'second adjustment accepted');
+  assert.deepEqual(posted[3].discussion, revised);
+  assert.equal(new Set(rows.map(row => row.request_id)).size, 4);
+  dispatch('shot,15-resent');
+  await inspect();
+}
+let failWarmup = false;
 try {
+  if (adjust) {
+    failWarmup = true;
+    await replay('warmup', async ({dispatch, inspect, waitFor}) => {
+      dispatch('resize,1350,860');
+      await waitFor(s => s.ready && s.chart?.bars === 100, 'latest candles without EMA history');
+      dispatch('click,906,230', 'down,1122,472', 'drag,1202,639', 'up,1202,639', 'shot,warning');
+      const {chart} = await inspect();
+      assert.equal(chart.discussion.annotations[0].kind, 'rectangle');
+      dispatch('stroke,cmd-z');
+      assert(clean(await inspect()));
+    });
+    failWarmup = false;
+  }
   await replay('1350x860', async ({dispatch, inspect, waitFor, frames}) => {
     dispatch('resize,1350,860');
     const before = await waitFor(s => s.ready && clean(s), 'ready with empty chart');
@@ -170,6 +283,7 @@ try {
     dispatch('shot,01-agent-visible');
     await inspect();
     assert.notDeepEqual(await readFile(resolve(frames, '00-empty.png')), await readFile(resolve(frames, '01-agent-visible.png')));
+    if (adjust) return dragSupport(dispatch, inspect, waitFor);
     dispatch('button,agent-layer-toggle');
     assert(clean(await waitFor(s => s.chart?.agent_marks.length === 0, 'hide Agent layer')));
     dispatch('shot,02-agent-hidden', 'button,agent-layer-toggle');
@@ -219,7 +333,22 @@ try {
     assert.deepEqual(edited, {...drawings[1].annotation, take_profit:edited.take_profit});
   });
   archive = true;
-  await replay('1008x660', async ({dispatch, inspect, waitFor}) => {
+  if (adjust) {
+    readingArchivedResults = true;
+    await replay('send', sendAdjustment);
+    await replay('history', async ({dispatch, inspect, waitFor}) => {
+      dispatch('resize,1350,860');
+      await waitFor(s => s.ready && s.messages === 4 && s.chart?.agent_marks.length === 2, 'reopen sent adjustments');
+      assert.equal((await inspect()).chart.discussion, null);
+      dispatch('button,snapshot-8');
+      const history = await waitFor(s => s.history && s.chart?.history_mark, 'reopen earlier adjustment');
+      assert.deepEqual(history.chart.history_original, origin);
+      assert.deepEqual(history.chart.history_mark, draft.annotations[0]);
+      dispatch('shot,16-history-after-resend');
+      await inspect();
+      assert.equal(posted.length, 4);
+    });
+  } else await replay('1008x660', async ({dispatch, inspect, waitFor}) => {
     dispatch('resize,1008,660');
     const reopened = await waitFor(s => s.chart?.agent_marks.length === 2, 'history restores marks');
     assert.equal(reopened.chart.user_marks, 1);
@@ -252,7 +381,9 @@ try {
   });
   assert.equal(unexpectedWrites, 0);
   assert.equal(unauthorized, 0);
-  console.log('PASS native Agent drawings, adoption and editing, reopen, interval and session isolation, and revoked access');
+  console.log(adjust
+    ? `PASS native drag, cancel, undo/redo, zoom, isolation, reopen, adoption, receipt, resend and history: ${JSON.stringify(posted.map(body => body.discussion ?? null))}`
+    : 'PASS native Agent drawings, adoption and editing, reopen, interval and session isolation, and revoked access');
 } finally {
   server.closeAllConnections();
   server.close();

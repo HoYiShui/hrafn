@@ -342,6 +342,29 @@ impl Chart {
         mark.is_valid_for(self.instrument).then_some(mark)
     }
 
+    pub(super) fn preview_agent_line(
+        &self,
+        source: crate::annotation::AgentSource,
+        axes: Axes,
+        from: (f32, f32),
+        to: (f32, f32),
+    ) -> Option<Annotation> {
+        let Annotation::Horizontal { start_ms, price } = source.original else {
+            return None;
+        };
+        if !axes.contains(to) || (to.1 - from.1).abs() < DRAG_THRESHOLD {
+            return None;
+        }
+        let ms = axes.time.value(to.0).round() as i64;
+        let value = price.as_f64() + (axes.price.value(to.1) - axes.price.value(from.1));
+        let (_, value) = self.snap_anchor(axes, ms, value, false, true);
+        let next = self.instrument.round_price(value)?;
+        (next != price).then_some(Annotation::Horizontal {
+            start_ms,
+            price: next,
+        })
+    }
+
     pub(super) fn update_edit(
         &self,
         edit: Edit,

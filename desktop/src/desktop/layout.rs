@@ -89,6 +89,28 @@ pub(super) fn button(p: &'static Palette, id: impl Into<ElementId>, chosen: bool
         .active(|s| s.bg(rgb(p.pressed)))
 }
 
+fn adjustment_label(
+    p: &'static Palette,
+    mark: Annotation,
+    original: Option<Annotation>,
+    pending: bool,
+) -> Div {
+    let Annotation::Horizontal { price, .. } = mark else {
+        return levels(p, mark);
+    };
+    let status = if pending { "待发送 · " } else { "" };
+    let text = match original {
+        Some(Annotation::Horizontal { price: old, .. }) => {
+            format!("{status}Agent {old} → 我 {price}")
+        }
+        _ => format!("{status}我调整至 {price}"),
+    };
+    div()
+        .text_size(px(12.))
+        .text_color(rgb(p.accent))
+        .child(text)
+}
+
 fn levels(p: &'static Palette, mark: Annotation) -> Div {
     row().gap_x(px(10.)).flex_wrap().min_w_0().children(
         match mark {
@@ -272,6 +294,93 @@ impl Desktop {
             .child(agent_layer)
             .into_any_element()
     }
+    // These shortcuts never copy a trading message into the personal conversation.
+    fn personal_follow_up(&self, cx: &Context<Self>) -> Option<Div> {
+        let current = &self.sessions[self.current];
+        if !current.is_personal()
+            || current.history_error.is_some()
+            || self.discovery_error.is_some()
+        {
+            return None;
+        }
+        let (client, _) = current.remote.as_ref()?;
+        let mut unread = 0;
+        let mut pending = 0;
+        let mut latest = None;
+        let mut confirm = None;
+        for index in self.list_navigation_sessions(false, "") {
+            let session = &self.sessions[index];
+            let Some((source, _)) = session.remote.as_ref() else {
+                continue;
+            };
+            if source.port != client.port || session.history_error.is_some() {
+                continue;
+            }
+            let count = session.watch.current_unread_count();
+            if count > 0 {
+                unread += count;
+                latest = latest.max(Some((session.watch.latest_activity_ms(), index)));
+            }
+            if session.navigation_activity.awaiting_confirmation {
+                pending += 1;
+                confirm.get_or_insert(index);
+            }
+        }
+        if latest.is_none() && confirm.is_none() {
+            return None;
+        }
+        let p = Palette::get(cx);
+        let mut strip = row()
+            .flex_shrink_0()
+            .gap(px(8.))
+            .mx(px(8.))
+            .mb(px(6.))
+            .overflow_hidden();
+        for (target, key, title, watch) in [
+            (
+                confirm,
+                "personal-confirm",
+                format!("{pending} 个会话待确认"),
+                false,
+            ),
+            (
+                latest.map(|(_, i)| i),
+                "personal-follow",
+                format!("{unread} 条未读跟进"),
+                true,
+            ),
+        ] {
+            let Some(index) = target else { continue };
+            let label = self.navigation_title(index).to_owned();
+            strip = strip.child(
+                button(p, key, false)
+                    .min_w_0()
+                    .overflow_hidden()
+                    .bg(rgb(p.hover))
+                    .text_size(px(12.))
+                    .child(
+                        div()
+                            .text_color(rgb(if watch { p.accent } else { p.warning }))
+                            .child(title),
+                    )
+                    .child(div().min_w_0().truncate().child(label))
+                    .child("›")
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if !app.sessions[app.current].is_personal()
+                            || app.is_session_archived(index)
+                        {
+                            return;
+                        }
+                        app.select_session(index, window, cx);
+                        app.workspace.return_to_chat(window.viewport_size().width);
+                        app.sessions[index].watch.open = watch;
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(strip)
+    }
+
     fn chat(&self, cx: &Context<Self>) -> AnyElement {
         let p = Palette::get(cx);
         let s = &self.sessions[self.current];
@@ -282,7 +391,10 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .child(self.conversation_controls(cx));
+            .child(self.conversation_controls(cx))
+            .children(self.overview_panel(cx))
+            .children(self.personal_follow_up(cx))
+            .children(self.study_bar(cx));
         let history_error =
             s.history_error.as_ref().map(|error| {
                 row()
@@ -328,6 +440,11 @@ impl Desktop {
                 ("正在读取会话", "")
             } else if !s.ready || s.history_error.is_some() {
                 ("暂无可读消息", "")
+            } else if s.is_personal() {
+                (
+                    "个人助手",
+                    "问问最近的行情，或接着已绑定的 Telegram General 对话聊。",
+                )
             } else if s.draft_discussion(cx).is_some() {
                 ("标注已附上", "写下想核对的价位，或直接发送标注。")
             } else if s.remote.is_none() {
@@ -388,9 +505,11 @@ impl Desktop {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(p.muted));
         let author = match &m.identity {
-            Some(id) => author
+            Some(id) => window_button_probe!(author, format!("question-{}", id.event_ref))
                 .id(id.event_ref)
-                .child(if m.discussion_only {
+                .child(if m.is_telegram() {
+                    "你 · Telegram"
+                } else if m.discussion_only {
                     "你 · 仅讨论重答"
                 } else {
                     "你"
@@ -468,11 +587,28 @@ impl Desktop {
                                 ))
                                 .child(context.clone()),
                         )
-                        .child(levels(p, mark))
+                        .child(
+                            if discussion
+                                .adjustments
+                                .iter()
+                                .any(|a| a.annotation_index == k)
+                            {
+                                adjustment_label(
+                                    p,
+                                    mark,
+                                    self.sessions[index]
+                                        .conversation
+                                        .original_annotation(&discussion, k),
+                                    false,
+                                )
+                            } else {
+                                levels(p, mark)
+                            },
+                        )
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .on_click(move |_, window, cx| {
                             desktop.update(cx, |app, cx| {
-                                app.open_snapshot(index, n, discussion.clone(), mark, window, cx)
+                                app.open_snapshot(index, n, discussion.clone(), k, window, cx)
                             });
                         }),
                 );
@@ -502,9 +638,11 @@ impl Desktop {
             .when_some(m.identity.as_ref(), |item, id| {
                 let result = self
                     .render_result(index, n, m, desktop, p)
-                    .children(self.chart_drawing_links(index, id.event_ref, desktop, p));
+                    .children(self.chart_drawing_links(index, id.event_ref, desktop, p))
+                    .children(self.study_links(index, m, desktop, p));
                 item.child(result)
             })
+            .children(self.study_card(index, m, desktop, p))
             .children(self.watch_after_message(index, n, desktop, p))
     }
     fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -563,9 +701,30 @@ impl Desktop {
                             16.,
                             p.accent,
                         ))
-                        .child(levels(p, mark))
+                        .child(
+                            if discussion
+                                .adjustments
+                                .iter()
+                                .any(|a| a.annotation_index == i)
+                            {
+                                let original = s
+                                    .chart
+                                    .as_ref()
+                                    .and_then(|chart| {
+                                        let drawings = &chart.read(cx).drawings;
+                                        drawings
+                                            .agent_source(*drawings.attached.get(i)?)
+                                            .map(|source| source.original)
+                                    })
+                                    .or_else(|| s.conversation.original_annotation(discussion, i));
+                                adjustment_label(p, mark, original, true)
+                            } else {
+                                levels(p, mark)
+                            },
+                        )
                         .child(
                             button(p, ("detach", i), false)
+                                .tooltip(Tooltip::text("移除附件，保留图上标注"))
                                 .bg(rgb(p.subtle))
                                 .px(px(4.))
                                 .child(icon(p, include_bytes!("../../assets/x.svg")))
@@ -902,10 +1061,28 @@ impl Desktop {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
+        // Never present sample prices while resolving the initial online session.
+        if self.initial_discovery {
+            return div()
+                .size_full()
+                .bg(rgb(p.background))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(14.))
+                .child(raven(p, 32.))
+                .child(loading_label("session-startup", "正在连接会话…", p))
+                .into_any_element();
+        }
         self.sync_workspace(cx);
         self.update_find(false, cx);
         let width = window.viewport_size().width;
-        let layout = self.workspace.layout(width);
+        let layout = if self.sessions[self.current].is_personal() {
+            Layout::Single(Pane::Chat)
+        } else {
+            self.workspace.layout(width)
+        };
         self.sync_fill_target(layout, cx);
         if let Some(replay) = &self.trade_replay {
             return self.render_trade_replay(replay, cx);

@@ -14,6 +14,15 @@ pub struct Discussion {
     pub interval: String,
     pub as_of_ms: i64,
     pub annotations: Vec<Annotation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adjustments: Vec<Adjustment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Adjustment {
+    pub annotation_index: usize,
+    pub drawing_ref: Uuid,
+    pub revision: u64,
 }
 
 impl Discussion {
@@ -31,7 +40,37 @@ impl Discussion {
             interval: key.interval.label().into(),
             as_of_ms,
             annotations,
+            adjustments: Vec::new(),
         }
+    }
+
+    pub(crate) fn record_adjustments(&mut self, drawings: &crate::annotation::Drawings) {
+        self.adjustments = drawings
+            .attached
+            .iter()
+            .enumerate()
+            .filter_map(|(annotation_index, &index)| {
+                let source = drawings.agent_source(index)?;
+                (self.annotations[annotation_index] != source.original).then_some(Adjustment {
+                    annotation_index,
+                    drawing_ref: source.drawing_ref,
+                    revision: source.revision,
+                })
+            })
+            .collect();
+    }
+
+    pub(crate) fn remove_annotation(&mut self, index: usize) {
+        self.annotations.remove(index);
+        self.adjustments.retain_mut(|item| {
+            if item.annotation_index == index {
+                return false;
+            }
+            if item.annotation_index > index {
+                item.annotation_index -= 1;
+            }
+            true
+        });
     }
 
     pub(crate) fn supported_key(&self) -> Option<ChartKey> {
@@ -133,9 +172,14 @@ pub struct SessionActivity {
 }
 
 #[derive(Deserialize)]
-struct SessionList {
+pub struct SessionList {
     schema_version: u64,
-    sessions: Vec<SessionListing>,
+    #[serde(default)]
+    pub watch_layer: bool,
+    #[serde(default)]
+    pub market_studies: bool,
+    pub personal: Option<SessionListing>,
+    pub sessions: Vec<SessionListing>,
 }
 
 #[derive(Debug)]
@@ -159,6 +203,7 @@ pub struct SessionPage {
     session_ref: Uuid,
     pub name: String,
     pub messages: Vec<DialogueMessage>,
+    pub(crate) binding_epoch: Option<Uuid>,
     pub next_before: Option<i64>,
 }
 
@@ -195,8 +240,18 @@ fn read_dialogue_evidence<'de, D: serde::Deserializer<'de>>(
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum MessageOrigin {
+    #[default]
+    Http,
+    Telegram,
+}
+
 #[derive(Deserialize)]
 pub struct DialogueMessage {
+    #[serde(default)]
+    pub(crate) origin: MessageOrigin,
     session_ref: Uuid,
     pub event_ref: Uuid,
     pub seq: i64,
@@ -207,6 +262,8 @@ pub struct DialogueMessage {
     pub discussion_only: bool,
     #[serde(default, deserialize_with = "read_dialogue_evidence")]
     pub(crate) evidence: DialogueEvidence,
+    #[serde(default)]
+    pub(crate) study_links: Vec<studies::StudyLink>,
     pub result: HistoryResult,
 }
 
@@ -272,7 +329,22 @@ impl MessageState {
 }
 
 impl Client {
-    pub fn list_sessions(&self) -> Result<Vec<SessionListing>, String> {
+    pub fn personal_client(&self) -> Self {
+        Self {
+            personal: true,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn scope(&self, session: Uuid) -> String {
+        if self.personal {
+            "general".into()
+        } else {
+            format!("session:{session}")
+        }
+    }
+
+    pub fn list_sessions(&self) -> Result<SessionList, String> {
         let mut response = self.get("/v1/sessions?navigation=1")?;
         if response.status() == StatusCode::BAD_REQUEST {
             response = self.get("/v1/sessions")?;
@@ -281,7 +353,7 @@ impl Client {
         if list.schema_version != 1 {
             return Err("Invalid Hrafn Session list".into());
         }
-        Ok(list.sessions)
+        Ok(list)
     }
 
     pub fn get_session_messages(
@@ -289,7 +361,11 @@ impl Client {
         session: Uuid,
         before: Option<i64>,
     ) -> Result<SessionPage, HistoryError> {
-        let mut path = format!("/v1/sessions/{session}/messages?limit={PAGE_SIZE}");
+        let mut path = if self.personal {
+            format!("/v1/personal/messages?limit={PAGE_SIZE}")
+        } else {
+            format!("/v1/sessions/{session}/messages?limit={PAGE_SIZE}")
+        };
         if let Some(before) = before {
             path.push_str(&format!("&before={before}"));
         }
@@ -303,7 +379,14 @@ impl Client {
                 inaccessible: true,
             });
         }
-        let page: SessionPage = read_json(response, StatusCode::OK)?;
+        let mut page: SessionPage = read_json(response, StatusCode::OK)?;
+        for message in &mut page.messages {
+            if !self.personal
+                || !matches!(&message.result.state, MessageState::Reply { text } if text != "当前无法查看这条回复。请重新查询。")
+            {
+                message.study_links.clear();
+            }
+        }
         if page.schema_version != 1
             || page.session_ref != session
             || page.messages.len() > PAGE_SIZE
@@ -312,6 +395,8 @@ impl Client {
                     || !is_seq(m.seq)
                     || before.is_some_and(|before| m.seq >= before)
                     || !is_request_id(&m.request_id)
+                    || (m.origin == MessageOrigin::Telegram
+                        && m.request_id != format!("tg-{}", m.event_ref))
             })
             || page
                 .messages
@@ -341,12 +426,26 @@ impl Client {
 
     /// Every new message has its own key. Reusing the key requires the same body.
     pub fn send(&self, session: Uuid, request: Uuid, body: &str) -> SendOutcome {
+        // Retries also pass through here, including requests restored from disk.
+        if self.personal
+            && !serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
+                value
+                    .as_object()
+                    .is_some_and(|map| map.len() == 1 && value["text"].is_string())
+            })
+        {
+            return SendOutcome::Rejected("个人助手仅支持文字消息".into());
+        }
         if body.len() > MAX_MESSAGE_BYTES {
             return SendOutcome::Rejected("Session message exceeds the request limit".into());
         }
         let response = self
             .agent
-            .post(format!("{}/v1/messages?scope=session:{session}", self.base))
+            .post(format!(
+                "{}/v1/messages?scope={}",
+                self.base,
+                self.scope(session)
+            ))
             .header(header::AUTHORIZATION, self.authorization.clone())
             .header(header::CONTENT_TYPE, "application/json")
             .header("Idempotency-Key", request.to_string())
@@ -385,7 +484,10 @@ impl Client {
     }
 
     pub fn get_receipt(&self, session: Uuid, request: Uuid) -> Result<Option<Receipt>, String> {
-        let response = self.get(&format!("/v1/receipts/{request}?scope=session:{session}"))?;
+        let response = self.get(&format!(
+            "/v1/receipts/{request}?scope={}",
+            self.scope(session)
+        ))?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -398,7 +500,7 @@ impl Client {
         session: Uuid,
         request: &str,
     ) -> Result<Option<MessageResult>, String> {
-        let response = self.get(&result_path(session, request)?)?;
+        let response = self.get(&result_path(&self.scope(session), request)?)?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -406,11 +508,11 @@ impl Client {
     }
 }
 
-pub(super) fn result_path(session: Uuid, request: &str) -> Result<String, String> {
+pub(super) fn result_path(scope: &str, request: &str) -> Result<String, String> {
     if !is_request_id(request) {
         return Err("Invalid Hrafn request ID".into());
     }
-    Ok(format!("/v1/results/{request}?scope=session:{session}"))
+    Ok(format!("/v1/results/{request}?scope={scope}"))
 }
 
 pub(super) fn read_message_result(response: Response<ureq::Body>) -> Result<MessageResult, String> {
@@ -461,6 +563,37 @@ mod tests {
         response: Option<(&'static str, serde_json::Value)>,
     }
 
+    #[test]
+    fn telegram_origin_requires_the_matching_event_but_http_keys_are_opaque() {
+        let session = Uuid::new_v4();
+        let event = Uuid::new_v4();
+        let path = format!("/v1/sessions/{session}/messages?limit=50");
+        let mut row = json!({"event_ref":event, "session_ref":session, "seq":1,
+            "request_id":format!("tg-{event}"), "text":"同一个问题", "result":{"state":"pending"}});
+        let page = |row| {
+            (
+                path.clone(),
+                "200 OK",
+                json!({"schema_version":1,
+            "session_ref":session,"name":"BTC","messages":[row]}),
+            )
+        };
+        let http = page(row.clone());
+        row["origin"] = json!("telegram");
+        let topic = page(row.clone());
+        row["event_ref"] = json!(Uuid::new_v4());
+        let mismatch = page(row.clone());
+        row["origin"] = json!("unknown");
+        let (client, worker) = api_for_tests(vec![http, topic, mismatch, page(row)]);
+        for expected in [MessageOrigin::Http, MessageOrigin::Telegram] {
+            let page = client.get_session_messages(session, None).unwrap();
+            assert_eq!(page.messages[0].origin, expected);
+        }
+        assert!(client.get_session_messages(session, None).is_err());
+        assert!(client.get_session_messages(session, None).is_err());
+        worker.join().unwrap();
+    }
+
     fn api_for_tests(
         responses: Vec<(String, &'static str, serde_json::Value)>,
     ) -> (Client, thread::JoinHandle<()>) {
@@ -474,6 +607,33 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn study_reads_require_valid_pages_and_distinguish_lost_access() {
+        use crate::api::studies::Failure;
+        let session = Uuid::new_v4();
+        let path = format!("/v1/sessions/{session}/studies");
+        let page = json!({"schema_version":1,"studies":[],"next_before":17});
+        let (client, worker) = api_for_tests(vec![
+            (path.clone(), "200 OK", page.clone()),
+            (format!("{path}?before=17"), "200 OK", page),
+            (
+                path.clone(),
+                "200 OK",
+                json!({"schema_version":2,"studies":[]}),
+            ),
+            (path.clone(), "503 Service Unavailable", json!({})),
+            (path, "403 Forbidden", json!({})),
+        ]);
+        for _ in 0..3 {
+            assert!(matches!(
+                client.list_studies(session),
+                Err(Failure::Unavailable)
+            ));
+        }
+        assert!(matches!(client.list_studies(session), Err(Failure::Denied)));
+        worker.join().unwrap();
     }
 
     #[test]
@@ -602,6 +762,7 @@ mod tests {
                 .build(),
         );
         let client = Client {
+            personal: false,
             agent,
             base,
             port: address.port(),
@@ -709,7 +870,10 @@ mod tests {
                 }),
             ),
         ]);
-        assert_eq!(client.list_sessions().unwrap()[0].session_ref, session);
+        assert_eq!(
+            client.list_sessions().unwrap().sessions[0].session_ref,
+            session
+        );
         let page = client.get_session_messages(session, None).unwrap();
         let message = &page.messages[0];
         assert_eq!(message.result.state, MessageState::Received);
@@ -1118,6 +1282,70 @@ mod tests {
                 .unwrap_err(),
             "Mismatched Hrafn candle response"
         );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn personal_history_checks_the_advertised_scope_and_uses_general_for_results() {
+        let id = Uuid::new_v4();
+        let request = Uuid::new_v4();
+        let page = json!({"schema_version":1,"name":"个人助手","session_ref":id,"messages":[]});
+        let (client, worker) = api_for_tests(vec![
+            (
+                "/v1/sessions?navigation=1".into(),
+                "200 OK",
+                json!({"schema_version":1,"sessions":[],"personal":{"session_ref":id,"name":"个人助手"}}),
+            ),
+            (
+                "/v1/personal/messages?limit=50".into(),
+                "200 OK",
+                page.clone(),
+            ),
+            (
+                "/v1/personal/messages?limit=50&before=3".into(),
+                "200 OK",
+                page,
+            ),
+            (
+                format!("/v1/results/{request}?scope=general&progress=1"),
+                "400 Bad Request",
+                json!({"schema_version":1,"error":{"code":"INVALID_SCOPE"}}),
+            ),
+            (
+                format!("/v1/results/{request}?scope=general"),
+                "404 Not Found",
+                json!({}),
+            ),
+            (
+                "/v1/sessions?navigation=1".into(),
+                "200 OK",
+                json!({"schema_version":1,"sessions":[]}),
+            ),
+        ]);
+        assert_eq!(
+            client
+                .list_sessions()
+                .unwrap()
+                .personal
+                .unwrap()
+                .session_ref,
+            id
+        );
+        let personal = client.personal_client();
+        assert!(personal.get_session_messages(Uuid::new_v4(), None).is_err());
+        assert!(personal.get_session_messages(id, Some(3)).is_ok());
+        assert!(matches!(
+            personal.get_session_result(id, &request.to_string(), &mut ResultProtocol::Unknown),
+            Ok(ResultRead::Missing)
+        ));
+        for field in ["chart_context", "discussion"] {
+            let body = json!({"text":"继续", (field): {}}).to_string();
+            assert!(matches!(
+                personal.send(id, request, &body),
+                SendOutcome::Rejected(_)
+            ));
+        }
+        assert!(client.list_sessions().unwrap().personal.is_none());
         worker.join().unwrap();
     }
 

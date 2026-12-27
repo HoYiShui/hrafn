@@ -25,7 +25,8 @@ impl Desktop {
         let session = &self.sessions[self.current];
         let target = if let Some(replay) = &self.trade_replay {
             Some(&replay.chart)
-        } else if session.remote.is_some()
+        } else if !session.is_personal()
+            && session.remote.is_some()
             && session.ready
             && session.history_chart.is_none()
             && layout != Layout::Single(Pane::Chat)
@@ -69,6 +70,10 @@ impl Desktop {
     }
 
     pub(super) fn refresh_chart_fills(&mut self, cx: &mut Context<Self>) {
+        // A timer can fire after session selection but before layout drops the old chart.
+        if self.sessions[self.current].is_personal() {
+            return;
+        }
         let Some(entity) = self.fill_reads.target.clone() else {
             return;
         };

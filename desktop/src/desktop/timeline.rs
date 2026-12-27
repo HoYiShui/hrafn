@@ -178,13 +178,17 @@ impl Desktop {
                 .h(px(25.))
                 .justify_between()
                 .child(
-                    row()
+                    window_button_probe!(row(), format!("reply-{}", id.event_ref))
                         .gap(px(6.))
                         .text_color(rgb(p.text))
                         .text_size(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(raven(p, 21.))
-                        .child("Hrafn"),
+                        .child(if message.is_telegram() {
+                            "Hrafn · Telegram"
+                        } else {
+                            "Hrafn"
+                        }),
                 )
                 .child(self.message_actions(index, message, find::Part::Reply, desktop, p)),
         );

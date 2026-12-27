@@ -60,6 +60,8 @@ impl Session {
         self.message_actions = Default::default();
         self.agent_layer.clear_source();
         self.watch.revoke_access();
+        self.studies = Default::default();
+        self.overview = None;
         self.history_chart = None;
         self.chart = None;
         self.market = Default::default();
@@ -75,7 +77,19 @@ impl Desktop {
             loop {
                 cx.background_executor().timer(PROGRESS_INTERVAL).await;
                 if this
-                    .update(cx, |app, cx| app.poll_results(app.current, cx))
+                    .update(cx, |app, cx| {
+                        app.poll_results(app.current, cx);
+                        if app.sessions[app.current]
+                            .overview
+                            .as_mut()
+                            .is_some_and(|panel| panel.expire())
+                        {
+                            cx.notify();
+                        }
+                        if app.study_port.is_some() {
+                            app.poll_studies(app.current, false, cx);
+                        }
+                    })
                     .is_err()
                 {
                     break;
@@ -106,7 +120,7 @@ impl Desktop {
                 let message = &messages[row];
                 if message.state.is_pending() == pending
                     && (pending || !message.result_checked)
-                    && let Some(id) = &message.identity
+                    && let Some(id) = message.http_identity()
                 {
                     requests.push((id.request_id.clone(), id.event_ref));
                     if requests.len() == RESULT_BATCH {
@@ -175,11 +189,15 @@ impl Desktop {
                     .conversation
                     .messages
                     .iter()
-                    .filter(|m| m.state.is_pending())
+                    .filter(|m| m.http_identity().is_some() && m.state.is_pending())
                     .peekable();
                 let waiting = pending.peek().is_some()
                     && pending.all(|m| m.state == crate::api::MessageState::Received);
                 poll.schedule_read(Instant::now(), waiting);
+                if disconnected && connection_changed {
+                    s.invalidate_history_sources();
+                    cx.notify();
+                }
                 if content_changed {
                     app.mark_timeline_content_changed(index, cx);
                     cx.notify();

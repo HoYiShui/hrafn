@@ -13,7 +13,7 @@ pub(super) fn copy_text(cx: &mut App, text: String) {
 }
 
 #[derive(Default)]
-struct ReplayClipboard(String);
+pub(crate) struct ReplayClipboard(pub(crate) String);
 impl Global for ReplayClipboard {}
 use ely_core::{
     Assets,

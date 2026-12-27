@@ -13,7 +13,7 @@ pub(super) fn episode_link(
 ) -> impl IntoElement + use<> {
     let desktop = desktop.clone();
     let id = format!("watch-episode-{watch}");
-    let link = button(p, id.clone(), false)
+    button(p, id, false)
         .h(px(27.))
         .text_size(px(12.))
         .text_color(rgb(p.accent))
@@ -37,8 +37,7 @@ pub(super) fn episode_link(
                     cx.notify();
                 }
             });
-        });
-    link
+        })
 }
 
 pub(super) fn render_episode(

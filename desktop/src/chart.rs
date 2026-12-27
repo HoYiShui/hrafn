@@ -25,10 +25,12 @@ enum Drag {
     Time,
     Draw(Tool),
     Edit(Edit),
+    Adjust(crate::annotation::AgentSource),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentMark {
+    pub dialogue: bool,
     pub drawing_ref: uuid::Uuid,
     pub revision: u64,
     pub annotation: Annotation,
@@ -48,6 +50,7 @@ pub struct Chart {
     pub drawings: Drawings,
     pub tool: Option<Tool>,
     pub history: Option<Annotation>,
+    pub(crate) history_original: Option<Annotation>,
     pub(crate) agent_marks: Vec<AgentMark>,
     pub(crate) fills: fill_layer::FillLayer,
     pub(crate) replaying: bool,
@@ -81,6 +84,7 @@ impl Chart {
             drawings: Drawings::default(),
             tool: None,
             history: None,
+            history_original: None,
             agent_marks: Vec::new(),
             fills: fill_layer::FillLayer::default(),
             replaying: false,
@@ -153,6 +157,12 @@ impl Chart {
         let half = ((end - start) * 1.125).max(12. * self.interval_ms.max(1) as f64);
         let time = (center - half, center + half);
         let (low, high) = mark.price_range();
+        let (low, high) = if let Some(original) = self.history_original {
+            let (min, max) = original.price_range();
+            (low.min(min), high.max(max))
+        } else {
+            (low, high)
+        };
         let (low, high) = (low.as_f64(), high.as_f64());
         let (low, high, margin) = self
             .visible_candle_prices(time)
@@ -315,6 +325,42 @@ impl Chart {
             .or_else(|| (0..d.marks.len()).rev().find_map(hit))
     }
 
+    fn hit_agent_line(
+        &self,
+        axes: Axes,
+        pos: (f32, f32),
+    ) -> Option<crate::annotation::AgentSource> {
+        self.agent_marks
+            .iter()
+            .filter_map(|mark| {
+                let Annotation::Horizontal { price, .. } = mark.annotation else {
+                    return None;
+                };
+                if !mark.dialogue || axes.hit_mark(mark.annotation, pos, false).is_none() {
+                    return None;
+                }
+                let source = crate::annotation::AgentSource {
+                    drawing_ref: mark.drawing_ref,
+                    revision: mark.revision,
+                    original: mark.annotation,
+                };
+                if self
+                    .drawings
+                    .agent_copy(source)
+                    .is_some_and(|i| self.drawings.is_locked(i))
+                {
+                    return None;
+                }
+                Some((
+                    source,
+                    (axes.price.at(price.as_f64()) - pos.1).abs(),
+                    mark.selected,
+                ))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(b.2.cmp(&a.2)))
+            .map(|hit| hit.0)
+    }
+
     fn begin(&mut self, pos: (f32, f32)) {
         let axes = self.axes();
         let drag = if pos.1 > axes.price.range.0 && pos.1 < self.time_axis_y() {
@@ -333,8 +379,14 @@ impl Chart {
         } else if let Some(tool) = self.tool {
             Drag::Draw(tool)
         } else {
-            self.measurement = None;
             let hit = self.hit_drawing(axes, pos);
+            if hit.is_none()
+                && let Some(source) = self.hit_agent_line(axes, pos)
+            {
+                self.drag = Some((Drag::Adjust(source), pos, axes));
+                return;
+            }
+            self.measurement = None;
             let d = &mut self.drawings;
             d.selected = hit.map(|(i, _)| i);
             match hit {
@@ -349,6 +401,9 @@ impl Chart {
 
     fn preview(&self, pos: (f32, f32)) -> Option<Annotation> {
         match self.drag {
+            Some((Drag::Adjust(source), from, axes)) => {
+                self.preview_agent_line(source, axes, from, pos)
+            }
             Some((Drag::Draw(tool), from, axes)) if tool != Tool::Text => {
                 self.preview_drawing(tool, axes, from, pos)
             }
@@ -410,7 +465,7 @@ impl Chart {
                     self.drag = Some((Drag::Edit(edit), (x0, y0), axes));
                 }
             }
-            Drag::Draw(_) => {}
+            Drag::Draw(_) | Drag::Adjust(_) => {}
         }
     }
 
@@ -424,6 +479,13 @@ impl Chart {
             return;
         };
         match drag {
+            Drag::Adjust(source) if self.can_edit_drawings && self.history.is_none() => {
+                if self.hit_agent_line(axes, from) == Some(source)
+                    && let Some(mark) = self.preview_agent_line(source, axes, from, pos)
+                {
+                    self.drawings.apply_agent_line(source, mark);
+                }
+            }
             Drag::Edit(edit) if self.drawings.marks.get(edit.id) == Some(&edit.base) => {
                 self.drawings.replace(edit.id, edit.preview);
             }
@@ -479,6 +541,7 @@ impl Chart {
                     grip: Grip::Body, ..
                 }) => CursorStyle::ClosedHand,
                 Drag::Price
+                | Drag::Adjust(_)
                 | Drag::Edit(Edit {
                     grip: Grip::Profit | Grip::Stop | Grip::Entry,
                     ..
@@ -522,6 +585,14 @@ impl Chart {
                 Grip::Corner { .. } => CursorStyle::Crosshair,
                 _ => CursorStyle::ResizeUpDown,
             };
+        }
+        if self.can_edit_drawings
+            && self.history.is_none()
+            && self.tool.is_none()
+            && axes.contains(pos)
+            && self.hit_agent_line(axes, pos).is_some()
+        {
+            return CursorStyle::ResizeUpDown;
         }
         CursorStyle::Crosshair
     }
@@ -653,6 +724,52 @@ mod tests {
         let mut chart = Chart::example();
         chart.bounds = Bounds::new(point(px(0.), px(0.)), size(px(904.), px(480.)));
         chart
+    }
+
+    #[test]
+    fn adjustment_requires_a_visible_unchanged_dialogue_line_and_vertical_motion() {
+        let mut c = chart_for_tests();
+        let a = c.axes();
+        let price = c.instrument.round_price(a.price.value(200.)).unwrap();
+        let origin = Annotation::Horizontal {
+            start_ms: c.as_of_ms - HOUR,
+            price,
+        };
+        let from = (100., a.price.at(price.as_f64()));
+        let to = (120., from.1 - 40.);
+        c.agent_marks.push(super::AgentMark {
+            dialogue: false,
+            drawing_ref: uuid::Uuid::new_v4(),
+            revision: 5,
+            annotation: origin,
+            selected: false,
+        });
+        c.begin(from);
+        c.finish(to);
+        assert!(c.drawings.snapshot().is_empty());
+        c.reset();
+        c.agent_marks[0].dialogue = true;
+        for end in [from, (300., from.1 + 1.), (-1., 60.)] {
+            c.begin(from);
+            c.finish(end);
+        }
+        c.begin(from);
+        assert!(c.preview(to).is_some());
+        c.agent_marks[0].revision += 1;
+        c.finish(to);
+        assert!(!c.can_undo());
+        c.begin(from);
+        c.finish(to);
+        let source = c.drawings.agent_source(0).unwrap();
+        assert_eq!(source.revision, 6);
+        assert_eq!(source.original, origin);
+        assert_eq!(c.agent_marks[0].annotation, origin);
+        assert_eq!(c.drawings.marks[0].start_ms(), origin.start_ms());
+        c.drawings.toggle_lock(0);
+        let before = c.drawings.snapshot();
+        c.begin(from);
+        c.finish((100., 120.));
+        assert_eq!(c.drawings.snapshot(), before);
     }
 
     #[test]

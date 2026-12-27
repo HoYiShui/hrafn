@@ -5,6 +5,12 @@ use super::{
 use crate::api::DialogueSource;
 use gpui::prelude::FluentBuilder;
 
+#[derive(Clone, Copy)]
+pub(super) struct SourceJump {
+    source: DialogueSource,
+    chart: Option<(Uuid, AnyWindowHandle)>,
+}
+
 impl Desktop {
     pub(super) fn render_dialogue_evidence(
         &self,
@@ -194,10 +200,11 @@ impl Desktop {
             })
     }
 
-    fn open_dialogue_source(
+    pub(super) fn open_dialogue_source(
         &mut self,
         index: usize,
         source: DialogueSource,
+        watch: Option<Uuid>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -210,14 +217,17 @@ impl Desktop {
         }
         self.sessions[index].watch.open = false;
         self.workspace.return_to_chat(window.viewport_size().width);
-        self.sessions[index].conversation.source_jump = Some(source);
+        self.sessions[index].conversation.source_jump = Some(SourceJump {
+            source,
+            chart: watch.map(|id| (id, window.window_handle())),
+        });
         self.reveal_dialogue_source(index, cx);
         cx.notify();
     }
 
     pub(super) fn reveal_dialogue_source(&mut self, index: usize, cx: &mut Context<Self>) {
         let session = &mut self.sessions[index];
-        let Some(source) = session.conversation.source_jump else {
+        let Some(SourceJump { source, chart }) = session.conversation.source_jump else {
             return;
         };
         if self.current != index {
@@ -231,6 +241,18 @@ impl Desktop {
         }) {
             session.conversation.source_jump = None;
             self.jump_question(source.event_ref, cx);
+            if let Some((watch, handle)) = chart {
+                // The source may have arrived on a later page. Open only after this update
+                // releases the window, with the current Watch and message checked again.
+                let desktop = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        let _ = desktop.update(cx, |app, cx| {
+                            app.open_watch_snapshot(index, watch, source, window, cx);
+                        });
+                    });
+                });
+            }
         } else if !session.history_loading {
             if let Some(cursor) = session
                 .conversation
@@ -255,17 +277,16 @@ pub(super) fn source_button(
     desktop: &Entity<Desktop>,
 ) -> impl IntoElement + use<> {
     let desktop = desktop.clone();
-    let link = button(p, id.clone(), false)
+    button(p, id, false)
         .h(px(27.))
         .text_size(px(12.))
         .text_color(rgb(p.accent))
         .child(label)
         .on_click(move |_, window, cx| {
             desktop.update(cx, |app, cx| {
-                app.open_dialogue_source(index, source, window, cx)
+                app.open_dialogue_source(index, source, None, window, cx)
             });
-        });
-    link
+        })
 }
 
 fn evidence_meta(p: &'static Palette, text: impl Into<SharedString>) -> Div {

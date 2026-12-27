@@ -91,7 +91,9 @@ impl Desktop {
             Part::Question => message.question_document().is_some(),
             Part::Reply => message.reply_document().is_some(),
         };
-        let regenerate = part == Part::Reply
+        let regenerate = !self.sessions[index].is_personal()
+            && !message.is_telegram()
+            && part == Part::Reply
             && !message.state.is_pending()
             && (message.question_document().is_some() || message.discussion.is_some());
         let mut actions = row()
@@ -115,11 +117,13 @@ impl Desktop {
             };
             if enabled {
                 let desktop = desktop.clone();
-                let control = compact_button(p, key, label).on_click(move |_, window, cx| {
-                    desktop.update(cx, |app, cx| {
-                        app.apply_message_action(index, id, part, action, window, cx)
-                    });
-                });
+                let control = compact_button(p, format!("{group}-{key}-{id}"), label).on_click(
+                    move |_, window, cx| {
+                        desktop.update(cx, |app, cx| {
+                            app.apply_message_action(index, id, part, action, window, cx)
+                        });
+                    },
+                );
                 actions = actions.child(control);
             }
         }
@@ -148,7 +152,9 @@ impl Desktop {
             return;
         };
         if matches!(action, MessageAction::Regenerate) {
-            if message.state.is_pending()
+            if session.is_personal()
+                || message.is_telegram()
+                || message.state.is_pending()
                 || (message.text.is_none() && message.discussion.is_none())
             {
                 return;
@@ -186,6 +192,8 @@ impl Desktop {
         let draft = field.committed();
         let remaining = 4096usize.saturating_sub(draft.encode_utf16().count());
         let author = match part {
+            Part::Question if message.is_telegram() => "你在 Telegram 的问题",
+            Part::Reply if message.is_telegram() => "Hrafn 在 Telegram 的回答",
             Part::Question => "你的历史问题",
             Part::Reply => "Hrafn 的历史回答",
         };
@@ -210,12 +218,9 @@ impl Desktop {
         let Some(DiscussionPanel::Confirm { source, .. }) = &session.message_actions.panel else {
             return;
         };
-        let Some(message) = session
-            .conversation
-            .messages
-            .iter()
-            .find(|message| message.id() == *source && !message.state.is_pending())
-        else {
+        let Some(message) = session.conversation.messages.iter().find(|message| {
+            message.id() == *source && !message.is_telegram() && !message.state.is_pending()
+        }) else {
             self.cancel_discussion_draft(cx);
             return;
         };
@@ -421,11 +426,18 @@ impl Desktop {
 
 impl Session {
     fn can_send_discussion(&self) -> bool {
-        self.remote.is_some() && self.ready && self.continuity.online().is_some()
+        !self.is_personal()
+            && self.remote.is_some()
+            && self.ready
+            && self.continuity.online().is_some()
     }
 }
 
-fn compact_button(p: &'static Palette, id: &'static str, label: &'static str) -> Stateful<Div> {
+fn compact_button(
+    p: &'static Palette,
+    id: impl Into<ElementId>,
+    label: &'static str,
+) -> Stateful<Div> {
     let control = button(p, id, false)
         .relative()
         .h(px(25.))
@@ -532,6 +544,65 @@ fn build_discussion_draft(message: &Message) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Discussion, Message, build_discussion_draft, build_quote};
+
+    #[cfg(feature = "replay-gpu")]
+    #[test]
+    fn telegram_quotes_only_append_to_the_current_draft() {
+        use super::{Desktop, MessageAction, Part, SessionOrigin, Uuid};
+        use gpui::{NoopTextSystem, TestApp};
+        use std::sync::Arc;
+
+        let mut app = TestApp::with_text_system_and_assets(
+            Arc::new(NoopTextSystem::new()),
+            Arc::new(ely_core::Assets),
+        );
+        app.update(|cx| {
+            ely_core::theme::Theme::init(cx);
+            ely_core::forms::bind_keys(cx);
+        });
+        let event = Uuid::new_v4();
+        let mut view = app.open_window(|window, cx| {
+            let mut desktop = Desktop::empty(window, cx);
+            desktop.add_session("BTC".into(), SessionOrigin::Offline("quote"), window, cx);
+            let session = &mut desktop.sessions[0];
+            session
+                .field
+                .update(cx, |field, cx| field.set_text("原草稿", cx));
+            let wire = serde_json::from_value(serde_json::json!({
+                "session_ref":Uuid::nil(), "event_ref":event, "seq":1, "origin":"telegram",
+                "request_id":format!("tg-{event}"), "text":"支撑在哪？",
+                "result":{"state":"reply", "text":"看前低。"}
+            }))
+            .unwrap();
+            session.conversation.merge(Message::from_history(wire, 1));
+            desktop
+        });
+        view.draw();
+        view.update(|desktop, window, cx| {
+            for part in [Part::Question, Part::Reply] {
+                desktop.apply_message_action(0, event, part, MessageAction::Quote, window, cx);
+            }
+            desktop.apply_message_action(
+                0,
+                event,
+                Part::Reply,
+                MessageAction::Regenerate,
+                window,
+                cx,
+            );
+            let session = &desktop.sessions[0];
+            assert!(session.message_actions.panel.is_none());
+            assert_eq!(session.conversation.messages.len(), 1);
+            let draft = session.field.read(cx).committed();
+            assert!(
+                draft.starts_with(
+                    "原草稿\n\n> 引用你在 Telegram 的问题（仅作上下文）\n> 支撑在哪？"
+                )
+            );
+            assert!(draft.contains("> 引用Hrafn 在 Telegram 的回答（仅作上下文）\n> 看前低。"));
+        });
+        view.draw();
+    }
 
     #[test]
     fn quotes_within_the_remaining_utf16_budget() {

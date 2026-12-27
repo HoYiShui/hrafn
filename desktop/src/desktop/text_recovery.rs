@@ -25,11 +25,11 @@ impl Session {
     fn get_recovery_message(&self, target: &RecoveryTarget) -> Option<&Message> {
         self.remote
             .as_ref()
-            .filter(|(_, session)| *session == target.session)?;
+            .filter(|(client, session)| !client.personal && *session == target.session)?;
         self.conversation
             .messages
             .iter()
-            .find(|message| message.identity.as_ref() == Some(&target.message))
+            .find(|message| message.http_identity() == Some(&target.message))
     }
 
     fn can_resolve_stopped_text(&self, target: &RecoveryTarget) -> bool {
@@ -65,7 +65,8 @@ impl Desktop {
         let target = session
             .remote
             .as_ref()
-            .zip(message.identity.as_ref())
+            .filter(|(client, _)| !client.personal)
+            .zip(message.http_identity())
             .and_then(|((_, session), identity)| {
                 Some(RecoveryTarget {
                     session: *session,

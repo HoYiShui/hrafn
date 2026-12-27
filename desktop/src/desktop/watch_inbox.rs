@@ -55,6 +55,13 @@ impl WatchPanel {
         self.inbox.latest_ms
     }
 
+    pub(in crate::desktop) fn current_unread_count(&self) -> usize {
+        if matches!(self.read, ReadState::Failed(_)) {
+            return 0;
+        }
+        self.unread_count()
+    }
+
     pub(in crate::desktop) fn restore_read_follow_ups(&mut self, ids: &BTreeSet<Uuid>) {
         self.inbox.read.extend(ids);
     }
@@ -184,6 +191,7 @@ impl Desktop {
                 .filter(|(i, s)| {
                     *i != self.current
                         && s.remote.is_some()
+                        && !s.is_personal()
                         && !s.watch.reading
                         && s.watch.next_read.is_none_or(|time| now >= time)
                 })

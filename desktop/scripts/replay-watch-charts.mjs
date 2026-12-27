@@ -29,6 +29,19 @@ const prior = {
   chart_drawings:[{...follow.chart_drawings[0], drawing_ref:randomUUID(), as_of_ms:cutoff-hour,
     annotation:{...line, start_ms:cutoff-2*hour, price:'49321'}, label:'上一根收盘 49321'}],
 };
+const origin = {event_ref:randomUUID(), seq:4};
+const submitted = {...line, price:'49365', start_ms:cutoff-3*hour};
+const linked = {watch_ref:randomUUID(), revision:3, kind:'observation', status:'active', trigger:'price_cross',
+  origin, purpose:'确认新的支撑位置', chart_line:{instrument:'BTC', interval:'1h', direction:'down',
+    price:submitted.price, annotation_index:1, as_of_ms:cutoff-2*hour, start_ms:submitted.start_ms}};
+const linkedInput = {...origin, session_ref:session, request_id:randomUUID(), received_at_ms:cutoff-2*hour,
+  text:'支撑按第二条线看，下穿再提醒', discussion:{instrument:'BTC', interval:'1h', as_of_ms:cutoff-2*hour,
+    network:'MAINNET', instrument_type:'perpetual', venue:'hyperliquid', annotations:[{...submitted,price:'49260'},submitted]},
+  result:{state:'reply', text:'已提交观察。'}};
+const linkedAlert = {...follow, input_ref:randomUUID(), message_ref:randomUUID(), seq:9,
+  text:'买一价下穿支撑。', chart_drawings:[], event:{...follow.event,sources:[origin],checks:[{
+    watch_ref:linked.watch_ref,disposition:'triggered',sample:{kind:'best_bid',status:'current',instrument:'BTC',
+      price:'49340',source_time_ms:cutoff,observed_at_ms:cutoff}}]}};
 let phase = 'empty';
 let reads = 0;
 let writes = 0;
@@ -56,11 +69,13 @@ const server = createServer((req, res) => {
   for (const sid of [session,other]) {
     const path = `/v1/sessions/${sid}`;
     if (url.pathname === `${path}/messages`) {
-      return send({schema_version:1, session_ref:sid, name:sid===session?'收盘讨论':'独立会话', messages:[], next_before:null});
+      return send({schema_version:1, session_ref:sid, name:sid===session?'收盘讨论':'独立会话', messages:sid===session && phase==='linked'?[linkedInput]:[], next_before:null});
     }
     if (url.pathname === path) {
       if (sid === session) {
         reads++;
+        if (phase === 'linked') return send({kind:'session_history_page',schema_version:1,session_ref:sid,
+          next_cursor:null,watches:[linked],follow_up:[linkedAlert]});
         if (phase === 'outage') return send({},503);
         if (phase === 'revoked') return send({},403);
       }
@@ -141,8 +156,23 @@ try {
   phase = 'published';
   await until(displayed,'readable again');
   await inspect('click,330,702','assert,draft,0,committed,保留我的草稿。');
+  phase = 'linked';
+  await until(s => s.messages===1 && empty(s), 'Watch and submitted levels');
+  await inspect('button,toggle-watch', 'wait,300', 'shot,linked-alert',
+    `button,reminder-line-${linkedAlert.message_ref}-${linked.watch_ref}`);
+  const snapshot = await until(s => s.history && s.chart?.history_mark,'jump to exact submitted level');
+  assert.equal(snapshot.dialogue_target,origin.event_ref);
+  assert.equal(snapshot.chart.as_of_ms,linkedInput.discussion.as_of_ms);
+  assert.deepEqual(snapshot.chart.history_mark,submitted);
+  await inspect('shot,linked-history','button,restore','wait,350');
+  await until(s => !s.history && s.chart?.as_of_ms===cutoff,'back to live after Watch review');
+  phase = 'published';
+  await until(displayed, 'restore a published chart before testing withdrawal');
+  // Restore the original access-loss precondition after intentionally moving focus to the chart.
+  await inspect('click,330,702','assert,draft,0,committed,保留我的草稿。', 'shot,back-to-draft');
+  const beforeRevocation = reads;
   phase = 'revoked';
-  await until(empty,'permission revoked');
+  await until(s => reads>beforeRevocation && empty(s) && !s.watch_open, 'permission revoked');
   await inspect('assert,draft,0,committed,保留我的草稿。','shot,revoked');
   assert.deepEqual([writes,unauthorized],[0,0]);
   child.stdin.end();

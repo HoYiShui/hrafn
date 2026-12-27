@@ -51,6 +51,15 @@ pub(super) fn record_button(id: &str, children: &[Bounds<Pixels>], window: &Wind
     }
 }
 
+pub(super) fn visible_study_controls() -> Vec<String> {
+    BUTTONS.with_borrow(|map| {
+        map.keys()
+            .filter(|id| id.starts_with("study-"))
+            .cloned()
+            .collect()
+    })
+}
+
 pub(super) fn assert_button_absent_for_tests(id: &str) {
     BUTTONS.with_borrow(|map| assert!(!map.contains_key(id), "Unexpected visible button {id}"));
 }

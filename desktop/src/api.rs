@@ -11,12 +11,16 @@ mod candles;
 mod dialogue;
 pub(crate) mod fills;
 mod generation_stop;
+pub(crate) mod overview;
 mod progress;
+pub(crate) mod studies;
 mod text_recovery;
 pub(crate) mod watch;
 pub use candles::{CandleHistory, Interval};
 pub(crate) use candles::{CandlePage, ChartKey, LiveCandle, LiveCandleStatus};
-pub(crate) use dialogue::{ChartContext, ChartDrawing, DialogueEvidence, DialogueSource};
+pub(crate) use dialogue::{
+    ChartContext, ChartDrawing, DialogueEvidence, DialogueSource, MessageOrigin,
+};
 pub use dialogue::{
     DialogueMessage, Discussion, HistoryError, MessageResult, MessageState, Receipt, SendOutcome,
     SessionActivity, SessionPage,
@@ -33,6 +37,7 @@ const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 
 #[derive(Clone)]
 pub struct Client {
+    pub(crate) personal: bool,
     agent: ureq::Agent,
     base: String,
     pub port: u16,
@@ -73,12 +78,16 @@ impl Client {
                 .proxy(None)
                 .max_redirects(0)
                 .http_status_as_error(false)
+                // Core advertises a one-second keep-alive. A forwarded socket can
+                // still look open locally while its upstream is closing.
+                .max_idle_age(Duration::from_millis(800))
                 .timeout_connect(Some(Duration::from_secs(1)))
                 .timeout_global(Some(Duration::from_millis(4500)))
                 .build(),
         );
         Ok(Some((
             Self {
+                personal: false,
                 agent,
                 base: format!("http://127.0.0.1:{port}"),
                 port,

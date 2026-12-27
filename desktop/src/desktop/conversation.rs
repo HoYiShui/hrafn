@@ -4,15 +4,16 @@ use super::{
     progress::MessageProgress,
 };
 use crate::api::{
-    ChartDrawing, ChartKey, DialogueEvidence, DialogueMessage, DialogueSource, Discussion,
+    ChartDrawing, ChartKey, DialogueEvidence, DialogueMessage, Discussion, MessageOrigin,
     MessageResult, MessageState, ProgressStage, Receipt, ResultProtocol, ResultRead,
 };
 use gpui::{FollowMode, ListAlignment, ListState, px};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct MessageIdentity {
+    pub origin: MessageOrigin,
     pub event_ref: Uuid,
     pub request_id: String,
     pub seq: i64,
@@ -27,6 +28,7 @@ pub(super) struct Message {
     pub discussion: Option<Discussion>,
     pub discussion_only: bool,
     pub attachment_unavailable: bool,
+    pub study_links: Vec<crate::api::studies::StudyLink>,
     pub evidence: DialogueEvidence,
     pub evidence_open: bool,
     pub receipt_open: bool,
@@ -40,6 +42,18 @@ pub(super) struct Message {
 }
 
 impl Message {
+    pub fn is_telegram(&self) -> bool {
+        self.identity
+            .as_ref()
+            .is_some_and(|id| id.origin == MessageOrigin::Telegram)
+    }
+
+    pub fn http_identity(&self) -> Option<&MessageIdentity> {
+        self.identity
+            .as_ref()
+            .filter(|id| id.origin == MessageOrigin::Http)
+    }
+
     pub fn id(&self) -> Uuid {
         self.identity
             .as_ref()
@@ -79,6 +93,7 @@ impl Message {
             discussion,
             discussion_only: false,
             attachment_unavailable: false,
+            study_links: Vec::new(),
             evidence: DialogueEvidence::default(),
             evidence_open: false,
             receipt_open: false,
@@ -102,6 +117,7 @@ impl Message {
         Self {
             discussion_only,
             identity: Some(MessageIdentity {
+                origin: MessageOrigin::Http,
                 event_ref: receipt.event_ref,
                 request_id: request_id.to_string(),
                 seq: receipt.seq,
@@ -122,18 +138,28 @@ impl Message {
             let mut discussion = serde_json::from_value::<Discussion>(value).ok()?;
             let key = discussion.supported_key()?;
             // Historical HTTP attachments can contain integers beyond the native price range.
-            discussion.annotations = annotations
-                .into_iter()
-                .filter_map(|item| {
-                    serde_json::from_value::<crate::annotation::Annotation>(item).ok()
-                })
-                .filter(|mark| mark.is_valid_for(key.instrument))
-                .collect();
+            let mut indices = vec![None; count];
+            for (index, item) in annotations.into_iter().enumerate() {
+                if let Ok(mark) = serde_json::from_value::<crate::annotation::Annotation>(item)
+                    && mark.is_valid_for(key.instrument)
+                {
+                    indices[index] = Some(discussion.annotations.len());
+                    discussion.annotations.push(mark);
+                }
+            }
+            discussion.adjustments.retain_mut(|item| {
+                let Some(&Some(index)) = indices.get(item.annotation_index) else {
+                    return false;
+                };
+                item.annotation_index = index;
+                item.revision > 0 && !item.drawing_ref.is_nil()
+            });
             attachment_unavailable = discussion.annotations.len() != count;
             (!discussion.annotations.is_empty()).then_some(discussion)
         });
         Self {
             identity: Some(MessageIdentity {
+                origin: message.origin,
                 event_ref: message.event_ref,
                 seq: message.seq,
                 request_id: message.request_id,
@@ -145,6 +171,7 @@ impl Message {
             attachment_unavailable,
             discussion,
             discussion_only: message.discussion_only,
+            study_links: message.study_links,
             evidence: message.evidence,
             evidence_open: false,
             receipt_open: false,
@@ -170,11 +197,15 @@ impl Message {
             return None;
         }
         self.drawing_observation = observation;
-        Some(if matches!(self.state, MessageState::Reply { .. }) {
-            drawings
+        // Keep the accepted reply snapshot for comparisons after the live layer
+        // advances to a newer revision. Losing access also drops this snapshot.
+        if matches!(self.state, MessageState::Reply { .. }) {
+            self.history_drawings.clone_from(&drawings);
+            Some(drawings)
         } else {
-            Vec::new()
-        })
+            self.history_drawings.clear();
+            Some(Vec::new())
+        }
     }
 
     fn apply_history_state(&mut self, state: MessageState, observation: u64) -> bool {
@@ -233,6 +264,9 @@ impl Message {
         let checked_stopped = !self.result_checked && matches!(state, MessageState::Stopped { .. });
         self.result_checked = !state.is_pending();
         let changed = self.state != state || checked_stopped;
+        if self.state != state {
+            self.study_links.clear();
+        }
         self.state = state;
         let progress_changed = self
             .progress
@@ -251,7 +285,7 @@ pub(super) struct Conversation {
     pub scroll: ListState,
     pub newest_history_seq: Option<i64>,
     pub next_before: Option<i64>,
-    pub source_jump: Option<DialogueSource>,
+    pub source_jump: Option<super::evidence::SourceJump>,
     pub content_revision: u64,
     drawings: HashMap<(ChartKey, Uuid), DrawingRevision>,
     observation: u64,
@@ -280,8 +314,7 @@ impl Conversation {
         let Some(row) = self.messages.iter().rev().find(|row| {
             row.history_observation > 0
                 && row
-                    .identity
-                    .as_ref()
+                    .http_identity()
                     .is_some_and(|id| id.request_id == request)
         }) else {
             return false;
@@ -309,24 +342,66 @@ impl Conversation {
         self.source_jump = None;
     }
 
-    pub fn update_message_evidence(
-        &mut self,
-        identity: &MessageIdentity,
-        evidence: DialogueEvidence,
-        observation: u64,
-    ) {
-        if let Some((row, message)) = self
-            .messages
-            .iter_mut()
-            .enumerate()
-            .find(|(_, message)| message.identity.as_ref() == Some(identity))
-            && observation >= message.history_observation
-            && message.evidence != evidence
-        {
-            message.history_observation = observation;
-            message.evidence = evidence;
-            self.scroll.remeasure_items(row..row + 1);
+    // The newest page alone says nothing about access to an older Topic or
+    // a collapsed memory. Refresh through the oldest such row before pruning.
+    pub fn oldest_source_seq(&self) -> Option<i64> {
+        self.messages.iter().find_map(|m| {
+            (m.is_telegram()
+                || !m.study_links.is_empty()
+                || !m.evidence.memories.is_empty()
+                || m.evidence_open)
+                .then(|| m.identity.as_ref().map(|id| id.seq))
+                .flatten()
+        })
+    }
+
+    pub fn remove_unverified_sources(&mut self, observation: u64) -> HashSet<Uuid> {
+        let mut removed = HashSet::new();
+        for row in (0..self.messages.len()).rev() {
+            let message = &mut self.messages[row];
+            if message.history_observation >= observation {
+                continue;
+            }
+            if message.is_telegram() {
+                let event = message.id();
+                self.drawings.retain(|_, entry| {
+                    entry
+                        .drawing
+                        .as_ref()
+                        .is_none_or(|drawing| drawing.event != event)
+                });
+                self.messages.remove(row);
+                self.scroll.splice(row..row + 1, 0);
+                self.content_revision += 1;
+                removed.insert(event);
+            } else if !message.study_links.is_empty()
+                || !message.evidence.memories.is_empty()
+                || message.evidence_open
+            {
+                message.study_links.clear();
+                message.evidence = DialogueEvidence::default();
+                self.scroll.remeasure_items(row..row + 1);
+            }
         }
+        if !removed.is_empty() {
+            self.source_jump = None;
+            for (row, message) in self.messages.iter_mut().enumerate() {
+                let memories = &mut message.evidence.memories;
+                let count = memories.len();
+                memories.retain(|memory| {
+                    !memory
+                        .sources
+                        .iter()
+                        .chain(&memory.previous)
+                        .chain(&memory.successor)
+                        .any(|source| removed.contains(&source.event_ref))
+                });
+                if count != memories.len() {
+                    self.scroll.remeasure_items(row..row + 1);
+                }
+            }
+        }
+        removed
     }
 
     pub fn insert_local(&mut self, message: Message) {
@@ -343,7 +418,7 @@ impl Conversation {
         if let Some((row, message)) = self.messages.iter_mut().enumerate().find(|(_, message)| {
             message.identity.as_ref().is_some_and(|known| {
                 known.event_ref == identity.event_ref
-                    || known.request_id == identity.request_id
+                    || (known.origin == identity.origin && known.request_id == identity.request_id)
                     || known.seq == identity.seq
             })
         }) {
@@ -354,16 +429,23 @@ impl Conversation {
                 return;
             }
             message.history_observation = incoming.history_observation;
+            // An older history snapshot cannot attach citations to a different live reply.
+            if incoming.history_observation < message.observation && incoming.state != message.state
+            {
+                incoming.study_links.clear();
+            }
             let content_changed = message.text != incoming.text
                 || message.discussion != incoming.discussion
                 || message.discussion_only != incoming.discussion_only
                 || message.attachment_unavailable != incoming.attachment_unavailable
+                || message.study_links != incoming.study_links
                 || message.evidence != incoming.evidence;
             if content_changed {
                 message.text = incoming.text;
                 message.discussion = incoming.discussion;
                 message.discussion_only = incoming.discussion_only;
                 message.attachment_unavailable = incoming.attachment_unavailable;
+                message.study_links = incoming.study_links;
                 message.evidence = incoming.evidence;
             }
             let has_terminal_snapshot = !incoming.state.is_pending();
@@ -413,6 +495,37 @@ impl Conversation {
                         .is_some_and(|id| id.event_ref == drawing.event)
             })
             .map(|_| row)
+    }
+
+    pub(super) fn original_annotation(
+        &self,
+        discussion: &Discussion,
+        index: usize,
+    ) -> Option<crate::annotation::Annotation> {
+        let adjustment = discussion
+            .adjustments
+            .iter()
+            .find(|item| item.annotation_index == index)?;
+        let key = discussion.supported_key()?;
+        let current = self
+            .drawings
+            .get(&(key, adjustment.drawing_ref))?
+            .drawing
+            .as_ref()?;
+        if current.snapshot.revision == adjustment.revision {
+            return Some(current.snapshot.annotation);
+        }
+        self.messages
+            .iter()
+            .filter(|message| matches!(message.state, MessageState::Reply { .. }))
+            .flat_map(|message| &message.history_drawings)
+            .find(|snapshot| {
+                !snapshot.removed
+                    && snapshot.chart_key() == key
+                    && snapshot.drawing_ref == adjustment.drawing_ref
+                    && snapshot.revision == adjustment.revision
+            })
+            .map(|snapshot| snapshot.annotation)
     }
 
     pub(super) fn chart_drawings(&self) -> impl Iterator<Item = &SourcedDrawing> {
@@ -486,8 +599,7 @@ impl Conversation {
     ) -> bool {
         let Some((row, message)) = self.messages.iter_mut().enumerate().find(|(_, message)| {
             message
-                .identity
-                .as_ref()
+                .http_identity()
                 .is_some_and(|id| id.request_id == request_id && id.event_ref == event_ref)
         }) else {
             return false;
@@ -508,6 +620,7 @@ impl Conversation {
                 message.observation = observation;
                 message.result_checked = true;
                 let changed = message.state != MessageState::Unavailable;
+                message.study_links.clear();
                 message.state = MessageState::Unavailable;
                 message.progress.apply_snapshot(None, false) || changed
             }
@@ -581,6 +694,45 @@ mod tests {
         }))
         .unwrap();
         Message::from_history(wire, observation)
+    }
+
+    #[test]
+    fn telegram_deduplicates_by_origin_and_never_accepts_http_results() {
+        let mut conversation = Conversation::default();
+        let event = Uuid::from_u128(1);
+        let key = format!("tg-{event}");
+        let topic = |observation| {
+            let mut message = message_for_tests(1, json!({"state":"pending"}), observation);
+            let identity = message.identity.as_mut().unwrap();
+            identity.origin = MessageOrigin::Telegram;
+            identity.request_id = key.clone();
+            message
+        };
+        let mut http = message_for_tests(2, json!({"state":"received"}), 1);
+        http.identity.as_mut().unwrap().request_id = key.clone();
+        conversation.merge(http);
+        conversation.merge(topic(1));
+        conversation.merge(topic(2));
+        assert_eq!(conversation.messages.len(), 2);
+        assert!(conversation.messages[0].http_identity().is_none());
+        assert!(conversation.messages[1].http_identity().is_some());
+        assert!(!conversation.update_result(
+            &key,
+            event,
+            ResultRead::Missing,
+            ResultProtocol::Progress,
+            3
+        ));
+        assert_eq!(conversation.messages[0].state, MessageState::Pending);
+        assert!(conversation.remove_unverified_sources(2).is_empty());
+        assert_eq!(conversation.oldest_source_seq(), Some(1));
+        assert_eq!(
+            conversation.remove_unverified_sources(3),
+            HashSet::from([event])
+        );
+        assert_eq!(conversation.messages.len(), 1);
+        assert_eq!(conversation.scroll.item_count(), 1);
+        assert!(conversation.messages[0].http_identity().is_some());
     }
 
     #[test]
@@ -979,6 +1131,37 @@ mod tests {
              "removed":removed},
             {"drawing_ref":"malformed"}
         ]})
+    }
+
+    #[test]
+    fn adjustment_history_uses_the_exact_authorized_revision() {
+        let mut session = Conversation::default();
+        let mut newer = drawing_reply_for_tests("1h", 2, false);
+        newer["chart_drawings"][0]["annotation"]["price"] = json!("92000");
+        session.merge(message_for_tests(3, newer, 1));
+        let mut discussion: Discussion = serde_json::from_value(json!({
+            "venue":"hyperliquid", "network":"MAINNET", "instrument_type":"perpetual",
+            "instrument":"BTC", "interval":"1h", "as_of_ms":1_798_192_805_000_i64,
+            "annotations":[{"kind":"horizontal_line", "start_ms":1_798_188_000_000_i64, "price":"91000"}],
+            "adjustments":[{"drawing_ref":Uuid::from_u128(400), "revision":1, "annotation_index":0}]
+        })).unwrap();
+        assert!(session.original_annotation(&discussion, 0).is_none());
+        session.merge(message_for_tests(
+            1,
+            drawing_reply_for_tests("1h", 1, false),
+            2,
+        ));
+        let old = session.original_annotation(&discussion, 0).unwrap();
+        assert_eq!(old.price_range().0.to_string(), "90000");
+        discussion.interval = "4h".into();
+        assert!(session.original_annotation(&discussion, 0).is_none());
+        discussion.interval = "1h".into();
+        session.merge(message_for_tests(
+            1,
+            json!({"state":"reply", "text":"已撤回"}),
+            3,
+        ));
+        assert!(session.original_annotation(&discussion, 0).is_none());
     }
 
     #[test]

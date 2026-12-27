@@ -58,6 +58,7 @@ impl ToolProgress {
     // Keep the public projection aligned with the Core allowlist.
     pub fn label(&self) -> Option<&str> {
         let label = match self.tool_name.as_str() {
+            "get_health_status" => "检查服务状态",
             "get_candles" => "查询 K 线",
             "get_market_snapshot" => "查询市场快照",
             "get_chart_context" => "读取图表与行情",
@@ -76,6 +77,7 @@ impl ToolProgress {
             "record_evidence" => "保存证据",
             "record_fact_attribution" => "记录事实归属",
             "record_memory" => "保存记忆",
+            "start_market_study" => "提交历史研究请求",
             "register_watch" => "登记观察",
             "cancel_watch" => "取消观察",
             "record_clarification_resolution" => "记录澄清结论",
@@ -107,6 +109,7 @@ impl Client {
     #[cfg(feature = "progress-replay")]
     pub(crate) fn local_replay_client(port: u16) -> Self {
         Self {
+            personal: false,
             port,
             agent: ureq::Agent::new_with_config(
                 ureq::Agent::config_builder()
@@ -127,7 +130,7 @@ impl Client {
         request: &str,
         protocol: &mut ResultProtocol,
     ) -> Result<ResultRead, String> {
-        let path = result_path(session, request)?;
+        let path = result_path(&self.scope(session), request)?;
         let mut queried_progress = *protocol != ResultProtocol::Legacy;
         let mut response = self.get(&if queried_progress {
             format!("{path}&progress=1")

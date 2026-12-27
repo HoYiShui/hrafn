@@ -174,6 +174,11 @@ impl SavedDrawings {
         }
         drawings.restore_committed(marks, locked, attached, discussion.map(|d| d.as_of_ms));
         drawings.restore_presentation(self.presentation.clone(), self.history.clone());
+        // A receipt can arrive while the live chart is unavailable. Its old undo
+        // snapshots must not put the submitted attachments back into a new draft.
+        if discussion.is_none() && !self.attached.is_empty() {
+            drawings.clear_attachments();
+        }
     }
 }
 
@@ -218,6 +223,58 @@ mod tests {
             start_ms: 1_735_600_000_000,
             price: crate::annotation::Price::from_dollars(price),
         }
+    }
+
+    #[test]
+    fn adjustment_follows_the_copy_across_reorder_restore_and_receipt() {
+        let source = crate::annotation::AgentSource {
+            drawing_ref: uuid::Uuid::new_v4(),
+            revision: 7,
+            original: mark(51000),
+        };
+        let mut chart = Chart::example();
+        let draft = |d: &Drawings| {
+            let mut discussion = Discussion::btc(1_735_800_000_000, d.snapshot());
+            discussion.record_adjustments(d);
+            discussion
+        };
+        let d = &mut chart.drawings;
+        d.add(mark(51050));
+        d.apply_agent_line(source, source.original);
+        let legacy = serde_json::to_value(draft(d)).unwrap();
+        assert!(legacy.get("adjustments").is_none());
+        assert_eq!(
+            serde_json::from_value::<Discussion>(legacy).unwrap(),
+            draft(d)
+        );
+        d.replace(1, mark(51050));
+        d.move_to_layer(1, 0);
+        let mut pending = draft(d);
+        assert_eq!(
+            serde_json::to_value(&pending).unwrap()["adjustments"],
+            serde_json::json!([
+                {"annotation_index":1, "drawing_ref":source.drawing_ref, "revision":7}
+            ])
+        );
+        pending.remove_annotation(0);
+        d.detach(1);
+        assert_eq!(draft(d), pending);
+        assert_eq!(pending.adjustments[0].annotation_index, 0);
+        let mut saved = SavedChart::default();
+        saved.update(&chart);
+        let saved: SavedChart =
+            serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
+        saved.restore(&mut chart, Some(&pending));
+        assert_eq!(draft(&chart.drawings), pending);
+        saved.restore(&mut chart, None);
+        chart.undo();
+        assert!(chart.drawings.snapshot().is_empty());
+        chart.redo();
+        assert!(chart.drawings.snapshot().is_empty());
+        chart.drawings.replace(0, mark(51070));
+        assert_eq!(draft(&chart.drawings).adjustments, pending.adjustments);
+        chart.undo();
+        assert!(chart.drawings.snapshot().is_empty());
     }
 
     #[test]
