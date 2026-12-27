@@ -19,8 +19,9 @@ function get_month_start(end: number, months: number) {
 }
 
 export function get_entry_window(text: string, through_ms: number) {
-  const execution = /成交|进场|开仓|入场|执行/.test(text)
-    && /偏差|滑点|偏离|事前|原计划|批准时间|成交差额|计划.{0,12}(差|比较|对比|一致)|对比.{0,12}计划/.test(text);
+  const execution = (/成交|进场|开仓|入场|执行/.test(text)
+    && /偏差|滑点|偏离|事前|原计划|批准时间|成交差额|计划.{0,12}(差|比较|对比|一致)|对比.{0,12}计划/.test(text))
+    || (/减仓|解除套保|解套保|保护线/.test(text) && /复盘|对比|偏差|事前|批准时|原计划/.test(text));
   if (!execution && (!/收盘|收线/.test(text) || !/进场|入场|开仓|提前|履行|遵守/.test(text)
     || !/最近|过去|近\d|多少|几次|几笔|统计|复盘|以前|历史|有没有|是否曾|遵守|履行|总是|经常/.test(text))) return;
   const duration = /(?:最近|过去|近)\s*([一二两三四五六七八九十]|\d+)\s*个?(月|周|天|日|年)/.exec(text);
@@ -226,6 +227,7 @@ export function get_entry_review(db: DatabaseSync, { through_ms = Date.now(), fr
   const counts = { early: 0, fulfilled: 0, insufficient: 0, simulated: 0, conflict: 0 };
   const cases: Case[] = [];
   const comparisons: EntryReview["comparisons"] = [];
+  const order_reviews: NonNullable<EntryReview["order_reviews"]> = [];
   const sessions = db.prepare(`SELECT s.id ${operator_sessions} AND s.status='active' AND t.status<>'archived'
     AND s.created_at<=:end ORDER BY s.id`).all({ principal: client_principal, end: through_ms });
   for (const row of sessions) {
@@ -233,13 +235,15 @@ export function get_entry_review(db: DatabaseSync, { through_ms = Date.now(), fr
     if (!review) continue;
     const entries = list_session_entries(db, review, from_ms, through_ms);
     comparisons.push(...entries.comparisons);
+    order_reviews.push(...review.order_reviews.filter(row => row.approved_at_ms >= from_ms || row.executions.some(fill => fill.at_ms >= from_ms)));
     for (const item of entries.cases) {
       counts[item.status]++;
       if (!personal || counts[item.status] <= 2) cases.push(item);
     }
   }
   comparisons.sort((a, b) => b.executions[0]!.at_ms - a.executions[0]!.at_ms);
-  return { from_ms, through_ms, counts, comparisons, evaluated: counts.early + counts.fulfilled, cases,
+  order_reviews.sort((a, b) => b.approved_at_ms - a.approved_at_ms);
+  return { from_ms, through_ms, counts, comparisons, ...(order_reviews.length > 0 && { order_reviews }), evaluated: counts.early + counts.fulfilled, cases,
     more: cases.length < Object.values(counts).reduce((a, b) => a + b, 0) };
 }
 

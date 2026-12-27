@@ -84,14 +84,16 @@ export function get_execution_observation(db: DatabaseSync, scope: ExecutionScop
   return { kind: "observation" as const, source, facts: facts.data };
 }
 
-export function get_ratio_observation(db: DatabaseSync, scope: ExecutionScope, basis: z.infer<typeof execution_observation_ref>) {
+export function get_ratio_observation(db: DatabaseSync, scope: ExecutionScope, basis: z.infer<typeof execution_observation_ref>,
+  as_of_ms: number | null = null) {
   const { account_ref, session_ref, binding_ref, generation } = scope;
   const result = observation.safeParse(db.prepare(`SELECT r.id record_ref,r.revision,r.observed_at,r.created_at,r.content_json
     FROM context_records r WHERE r.id=? AND r.revision=? AND r.kind='observation' AND r.source='synthetic' AND r.account_id=?
       AND ((r.session_id=? AND json_extract(r.scope_json,'$.binding_ref')=? AND json_extract(r.scope_json,'$.generation')=?)
         OR (r.session_id IS NULL AND json_type(r.scope_json)='object' AND NOT EXISTS (SELECT 1 FROM json_each(r.scope_json))))
-      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)`)
-    .get(basis.record_ref, basis.revision, account_ref, session_ref, binding_ref, generation));
+      AND (?7 IS NULL OR max(r.created_at,r.observed_at)<=?7)
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id AND (?7 IS NULL OR n.created_at<=?7))`)
+    .get(basis.record_ref, basis.revision, account_ref, session_ref, binding_ref, generation, as_of_ms));
   if (!result.success) return;
   const { content_json, ...source } = result.data;
   const content = z.object({ positions: z.unknown() }).safeParse(parse_observation_json(content_json));

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { review_order_plan } from "./order-proposals.js";
 
 const time = z.int().nonnegative().max(8_640_000_000_000_000);
 export const entry_window = z.strictObject({ from_ms: time.optional(), through_ms: time.optional() })
@@ -16,8 +17,32 @@ const comparison = z.strictObject({
     planned_quantity: z.string().nullable(), visible_quantity: z.string().nullable(), quantity_delta: z.string().nullable() })),
   unknown: z.array(z.string()),
 });
+const review_mode = z.enum(["simulated", "mainnet", "unknown"]);
+export const approval_evidence = evidence.extend({ original: z.string().nullable(), relation: z.string().nullable(), verification: z.string().nullable() });
+export const order_position_basis = z.strictObject({ record_ref: z.uuid(), revision: z.int().positive(),
+  observed_at_ms: time, known_at_ms: time,
+  positions: z.array(z.strictObject({ side: z.enum(["long", "short"]), quantity: z.string() })) });
+const order_review = z.strictObject({
+  session_ref: z.uuid(), episode_ref: z.uuid().nullable(), review_url: z.string(),
+  refs: z.record(z.string(), z.string()), view_revision: z.int().positive(),
+  approved_at_ms: time, approval_expires_at_ms: time.nullable(),
+  plan: review_order_plan, known_at_approval: z.array(approval_evidence),
+  position_basis: order_position_basis.nullable(),
+  mode: review_mode,
+  target_base_quantity: z.string().nullable(), visible_base_quantity: z.string().nullable(),
+  quantity_delta: z.string().nullable(), visible_signed_base_change: z.string().nullable(),
+  protection_comparison: z.strictObject({
+    status: z.enum(["different_market", "no_approved_leg", "different_price_basis", "same_level", "different_level"]),
+    approved_minus_plan_trigger: z.string().nullable(),
+  }).nullable(),
+  executions: z.array(evidence.extend({ mode: review_mode, episode_ref: z.uuid().nullable(), price: z.string(), quantity: z.string(),
+    limit_price: z.string().nullable(), adverse_limit_delta: z.string().nullable() })),
+  unknown: z.array(z.string()),
+});
+export type OrderReview = z.infer<typeof order_review>;
 export const entry_review = z.strictObject({
   comparisons: z.array(comparison),
+  order_reviews: z.array(order_review).optional(),
   from_ms: time, through_ms: time,
   counts: z.strictObject({ early: z.int(), fulfilled: z.int(), insufficient: z.int(), simulated: z.int(), conflict: z.int() }),
   evaluated: z.int(), more: z.boolean(),

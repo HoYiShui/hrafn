@@ -1,0 +1,130 @@
+import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { Finance } from "../adapters/exchanges/wire.js";
+import { order_position_basis, type OrderReview } from "../contracts/entry-review.js";
+import { review_order_plan, type OrderIntentFields } from "../contracts/order-proposals.js";
+import { execution_observation_ref, get_execution_observation, get_ratio_observation,
+  parse_market_positions } from "../trading/synthetic-execution-facts.js";
+import type { DecisionReviewEntry as Entry } from "./decision-review.js";
+
+type Place = Extract<OrderIntentFields, { action: "place" }>;
+type Plan = OrderReview["plan"];
+const sealed_basis = z.object({ items: z.array(z.object({ item_ref: z.uuid(), generation: z.int().positive(),
+  account_observation: execution_observation_ref.nullable().optional() })) });
+const fill_quantity = z.string().regex(/^\d{1,64}(?:\.\d{1,64})?$/u).refine(q => /[1-9]/u.test(q));
+
+export function get_order_position_basis(db: DatabaseSync, session_ref: string, item_ref: string,
+  order: Place, basis_json: string, sealed_at_ms: number): OrderReview["position_basis"] {
+  const basis = sealed_basis.safeParse(JSON.parse(basis_json)).data?.items.find(item => item.item_ref === item_ref);
+  if (!basis) return null;
+  const { account_ref, binding_ref, market, quantity } = order;
+  const scope = { account_ref, binding_ref, session_ref, generation: basis.generation };
+  // Proportions use the observation the user approved as the denominator, even if a fresher one was displayed.
+  const ratio = quantity.kind === "proportion" ? get_ratio_observation(db, scope, quantity.basis, sealed_at_ms) : undefined;
+  const snapshot = quantity.kind === "absolute" && basis.account_observation
+    ? get_execution_observation(db, scope, { kind: "pinned", reference: basis.account_observation }) : undefined;
+  const observed = snapshot?.kind === "observation" ? snapshot : undefined;
+  const source = ratio ?? observed?.source;
+  if (!source || source.observed_at > source.created_at || source.created_at > sealed_at_ms) return null;
+  const positions = parse_market_positions(ratio?.positions ?? observed?.facts.positions, market);
+  return positions ? { record_ref: source.record_ref, revision: source.revision, observed_at_ms: source.observed_at,
+    known_at_ms: source.created_at, positions: positions.map(({ side, quantity }) => ({ side, quantity })) } : null;
+}
+
+function get_target_quantity(plan: Plan, basis: OrderReview["position_basis"]) {
+  if (plan.quantity.kind === "absolute") return plan.quantity.unit === "base" ? plan.quantity.quantity : null;
+  const held = basis?.positions.find(p => p.side === (plan.side === "buy" ? "short" : "long"));
+  return plan.position_effect === "reduce" && held && new Finance(held.quantity).gt(0)
+    ? new Finance(held.quantity).times(plan.quantity.ratio).toFixed() : null;
+}
+
+function get_protection_comparison(plan: Plan): OrderReview["protection_comparison"] {
+  const line = plan.decision_plan?.protection_line;
+  if (!line) return null;
+  if (line.market !== plan.market) return { status: "different_market", approved_minus_plan_trigger: null };
+  const leg = plan.protections.find(p => p.purpose === line.purpose);
+  if (!leg) return { status: "no_approved_leg", approved_minus_plan_trigger: null };
+  if (leg.trigger_basis !== line.trigger_basis) return { status: "different_price_basis", approved_minus_plan_trigger: null };
+  const delta = new Finance(leg.trigger_price).minus(line.trigger_price);
+  return { status: delta.isZero() ? "same_level" : "different_level", approved_minus_plan_trigger: delta.toFixed() };
+}
+
+function get_evidence({ kind, at_ms, known_at_ms, text, refs, revision }: Entry) {
+  return { kind, at_ms, known_at_ms, text, refs, ...(typeof revision === "number" && { revision }) };
+}
+
+function get_text(value: unknown) {
+  return typeof value === "string" ? value : null;
+}
+
+function get_review_mode(entry: Entry): OrderReview["mode"] {
+  if (entry.mode === "simulated") return "simulated";
+  if (entry.mode === "mainnet") return "mainnet";
+  return "unknown";
+}
+
+function get_approval_evidence(timeline: Entry[], proposal: Entry, approval: Entry, version_ref: string) {
+  const version = timeline.find(e => e.kind === "system_version" && e.refs.version_ref === version_ref
+    && e.known_at_ms <= approval.at_ms);
+  return timeline.filter(e => {
+    if (e.known_at_ms > approval.at_ms) return false;
+    if (e === version || e === proposal || e === approval) return true;
+    if (e.kind === "discussion") return e.role === "user" && !!e.refs.event_ref && e.refs.event_ref === proposal.refs.source_event_ref;
+    return e.kind === "basis" && (e.refs.item_ref === approval.refs.item_ref || e.refs.version_ref === version_ref
+      || (!!version?.refs.item_ref && e.refs.item_ref === version.refs.item_ref));
+  }).map(e => ({ ...get_evidence(e), original: e.kind === "discussion" ? e.text : get_text(e.original),
+    relation: get_text(e.relation), verification: get_text(e.verification) }));
+}
+
+export function list_order_reviews(session_ref: string, timeline: Entry[]): OrderReview[] {
+  const proposals = new Map<string, Entry>();
+  const fills = Map.groupBy(timeline.filter(e => e.kind === "fill" && e.refs.decision_ref), e => e.refs.decision_ref);
+  for (const e of timeline) if (e.kind === "proposal" && e.item_kind === "order") {
+    proposals.set(`${e.refs.view_ref}:${e.refs.item_ref}`, e);
+  }
+  const rows: OrderReview[] = [];
+  for (const decision of timeline) {
+    if (decision.kind !== "decision" || decision.item_kind !== "order" || decision.action !== "approve" || decision.outcome !== "accepted") continue;
+    const { view_ref, item_ref, decision_ref } = decision.refs;
+    const proposal = proposals.get(`${view_ref}:${item_ref}`);
+    if (!proposal || proposal.known_at_ms > decision.at_ms || typeof proposal.view_revision !== "number") continue;
+    const plan = review_order_plan.safeParse(proposal.plan).data;
+    if (!plan || (plan.position_effect !== "reduce" && !plan.decision_plan)) continue;
+    const executions = (fills.get(decision_ref) ?? []).flatMap(e => {
+      if (e.refs.view_ref !== view_ref || e.refs.item_ref !== item_ref || !e.refs.order_ref || !e.refs.attempt_ref
+        || e.attribution_source !== "submission" || e.submitted_parent !== true || e.at_ms < decision.at_ms
+        || e.market !== plan.market || e.side !== plan.side) return [];
+      const quantity = fill_quantity.safeParse(e.quantity).data;
+      const price = get_text(e.price);
+      if (!quantity || price === null) return [];
+      return [{ ...get_evidence(e), episode_ref: e.episode_ref, mode: get_review_mode(e), price, quantity,
+        limit_price: get_text(e.limit_price), adverse_limit_delta: get_text(e.adverse_limit_delta) }];
+    });
+    const episode_refs = new Set(executions.map(fill => fill.episode_ref));
+    const episode_ref = episode_refs.size === 1 ? executions[0]!.episode_ref : null;
+    const position_basis = order_position_basis.safeParse(proposal.position_basis).data ?? null;
+    const target_base_quantity = get_target_quantity(plan, position_basis);
+    const total = executions.length ? executions.reduce((sum, fill) => sum.plus(fill.quantity), new Finance(0)) : null;
+    const mode = executions.length && executions.every(e => e.mode === executions[0]!.mode)
+      ? executions[0]!.mode : get_review_mode(proposal);
+    const known_at_approval = get_approval_evidence(timeline, proposal, decision, plan.system_version_ref);
+    const unknown = ["final_position", "execution_coverage", "slippage"];
+    if (!position_basis) unknown.push("position_basis");
+    if (target_base_quantity === null) unknown.push("target_base_quantity");
+    if (!executions.length) unknown.push("execution");
+    if (!episode_ref) unknown.push("episode_attribution");
+    if (!known_at_approval.some(e => e.kind === "discussion")) unknown.push("original_input");
+    if (!known_at_approval.some(e => e.kind === "system_version")) unknown.push("system_version");
+    if (plan.decision_plan?.invalidation) unknown.push("invalidation_outcome");
+    if (plan.decision_plan?.protection_line || plan.protections.length) unknown.push("actual_protection");
+    rows.push({ session_ref, episode_ref, review_url: `/v1/sessions/${session_ref}/review${episode_ref ? `?episode_ref=${episode_ref}` : ""}`,
+      refs: { ...proposal.refs, ...decision.refs, ...(proposal.refs.event_ref && { proposed_event_ref: proposal.refs.event_ref }) },
+      view_revision: proposal.view_revision, approved_at_ms: decision.at_ms,
+      approval_expires_at_ms: typeof proposal.approval_expires_at_ms === "number" ? proposal.approval_expires_at_ms : null,
+      plan, known_at_approval, position_basis, mode, target_base_quantity, visible_base_quantity: total?.toFixed() ?? null,
+      quantity_delta: total && target_base_quantity !== null ? total.minus(target_base_quantity).toFixed() : null,
+      visible_signed_base_change: total ? (plan.side === "buy" ? total : total.negated()).toFixed() : null,
+      protection_comparison: get_protection_comparison(plan), executions, unknown });
+  }
+  return rows;
+}

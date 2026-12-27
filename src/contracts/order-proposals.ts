@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { decision_plan } from "./decision-plan.js";
 import { parse_decimal_string, parse_revision } from "./parsers.js";
 import type { AccountRef, BindingRef, ContextRecordRef, DecimalString, OrderIntent, OrderRef, Revision,
   SystemVersionRef } from "./protocols.js";
@@ -37,9 +38,10 @@ export const order_intent = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("place"), ...account, system_version_ref: uuid_ref<SystemVersionRef>(), market: field,
     side: z.enum(["buy", "sell"]), position_effect: z.enum(["increase", "reduce"]), quantity, method,
     protections: z.array(protection).max(2).refine(values => new Set(values.map(value => value.purpose)).size === values.length),
-    account_impact: field }),
+    account_impact: field, decision_plan: decision_plan.optional() }),
   z.strictObject({ action: z.literal("cancel"), ...account, order_ref: uuid_ref<OrderRef>(), reason: field }),
 ]) satisfies z.ZodType<OrderIntent>;
+export const review_order_plan = order_intent.options[0].omit({ action: true, account_ref: true, binding_ref: true });
 export const model_order_intent = z.discriminatedUnion("action", [
   order_intent.options[0].omit({ account_ref: true, binding_ref: true }),
   order_intent.options[1].omit({ account_ref: true, binding_ref: true }),

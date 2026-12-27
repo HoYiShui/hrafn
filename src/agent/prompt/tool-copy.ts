@@ -58,6 +58,11 @@ const order_items = (path: string) => ({
   ...quantity(`${path}[].intent.protections[].quantity`),
   [`${path}[].intent.protections[].limit_price`]: "Optional positive decimal limit price for a triggered limit protection leg.",
   [`${path}[].intent.account_impact`]: "Brief supported exposure or risk effect, including material uncertainty without inventing balances or margin.",
+  [`${path}[].intent.decision_plan`]: "Optional advisory terms grounded in the user's discussion for this leg. Include only stated terms, and preserve the user's uncertainty. The order terms independently specify execution.",
+  [`${path}[].intent.decision_plan.objective`]: "What the user intends to change for this market, including its role in a stated hedge or portfolio adjustment.",
+  [`${path}[].intent.decision_plan.risk`]: "The user's stated risk or risk scenario, with any assumptions and units intact.",
+  [`${path}[].intent.decision_plan.invalidation`]: "The user's stated condition that would change their judgment. Preserve qualitative wording.",
+  [`${path}[].intent.decision_plan.protection_line`]: "An explicitly stated reference line with market, purpose, price and price basis. This is discussion context and does not request a protective order.",
   [`${path}[].intent.order_ref`]: "Reference of the exact existing order selected for cancellation on this binding.",
   [`${path}[].intent.reason`]: "User's reason for the proposed cancellation.",
 });

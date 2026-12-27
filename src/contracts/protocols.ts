@@ -1,6 +1,7 @@
 /** Protocol sketch: Architecture 0.7.3 / DomainModel 0.2 / PRD 0.16.
  * Declarations only; not runtime validation, an ORM, or a table-field mirror.
  */
+import type { DecisionPlan } from "./decision-plan.js";
 import type { MarketArgsByName, MarketResultByName } from "./market.js";
 
 declare const brand: unique symbol;
@@ -130,7 +131,7 @@ export type OrderIntent =
   | Readonly<{ action: "place"; account_ref: AccountRef; binding_ref: BindingRef;
       system_version_ref: SystemVersionRef; market: string; side: "buy" | "sell";
       position_effect: "increase" | "reduce"; quantity: Quantity; method: OrderMethod;
-      protections: readonly Protection[]; account_impact: string }>
+      protections: readonly Protection[]; account_impact: string; decision_plan?: DecisionPlan | undefined }>
   | Readonly<{ action: "cancel"; account_ref: AccountRef; binding_ref: BindingRef;
       order_ref: OrderRef; reason: string }>;
 export type SystemVersionIntent = Readonly<{

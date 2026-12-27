@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { entry_review } from "../../src/contracts/entry-review.js";
+import { order_publication } from "../../src/contracts/order-proposals.js";
 import { session_facts } from "../../src/contracts/facts.js";
 import { history_fill } from "../../src/contracts/session-history.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
@@ -219,6 +220,149 @@ test("Personal entry review separates approval from simulated execution and excl
   assert.match(request, /反证原话/);
   assert.match(request, /decision_minus_close_ms/);
   assert.doesNotMatch(request, /事后追加/);
+});
+
+test("decision-aware review links a natural-language multi-market reduction to each simulated execution", { timeout: 65_000 }, async t => {
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const f = await create_market_session_for_tests(t, { core_env: tools });
+  for (const [market, size] of sizes) await f.trade(market, size, "increase");
+  const [episode] = f.episodes();
+  assert.ok(episode);
+  const path = `/v1/sessions/${f.session_ref}`;
+  const account = session_facts.extend({ schema_version: z.literal(1) })
+    .parse(await (await f.app.api(`${path}/facts?refresh=1`)).json()).account;
+  assert.equal(account.status, "current");
+  const original = "BTC、ETH 和 SOL 空头各减一半。SOL 这腿撤一半套保，留另一半。风险是上涨可能继续，现货仍承担下跌风险。若小时线明显跌回区间，重新讨论。BTC 标记价 64000 是止损参考线。";
+  const items = sizes.map(([market]) => {
+    const { account_ref: _account, binding_ref: _binding, ...intent } = f.order(market, "1", "reduce").items[0]!;
+    return { kind: "order", intent: { ...intent,
+      quantity: { kind: "proportion", ratio: "0.5", basis: account.source, basis_description: "减半当前空头", rounding_policy: "floor" },
+      decision_plan: { objective: market === "SOL" ? "SOL 空头撤一半套保，留另一半" : `${market} 空头减半`,
+        risk: "上涨可能继续，现货仍承担下跌风险", invalidation: "若小时线明显跌回区间，重新讨论",
+        ...(market !== "ETH" && { protection_line: { market: "BTC", purpose: "stop_loss", trigger_basis: "mark", trigger_price: "64000" } }) },
+    } };
+  });
+  const requests: string[] = [];
+  const model = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const request = Buffer.concat(chunks).toString();
+    requests.push(request);
+    const draft = request.includes(original) && JSON.parse(request).tools?.some((tool: { name: string }) => tool.name === "create_proposal");
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model: "synthetic-plan-review",
+      stop_reason: draft ? "tool_use" : "end_turn", usage: { input_tokens: 20, output_tokens: 10 },
+      content: draft ? [{ type: "tool_use", id: "synthetic-plan-draft", name: "create_proposal", input: { items } }]
+        : [{ type: "text", text: "本机模拟复盘" }] }));
+  });
+  model.listen(0, "127.0.0.1");
+  await once(model, "listening");
+  const address = model.address();
+  assert.ok(address && typeof address !== "string");
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: f.app.db,
+    TEST_MODEL: "synthetic-plan-review", TEST_MODEL_KEY: randomUUID(), TEST_MODEL_URL: `http://127.0.0.1:${address.port}` });
+  t.after(async () => { agent.child.kill("SIGTERM"); model.close(); model.closeAllConnections(); await agent.finished; });
+  await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
+  const receipt = await f.app.api(`/v1/messages?scope=session:${f.session_ref}`, { method: "POST", id: randomUUID(), body: { text: original } });
+  assert.equal(receipt.status, 201);
+  const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await receipt.json());
+  const draft = () => f.db.prepare("SELECT result_json FROM tool_calls WHERE tool_name='create_proposal' AND status='succeeded'").get();
+  await wait_for_for_tests(() => !!draft(), 10_000);
+  const view = z.object(order_publication.shape).parse(JSON.parse(z.string().parse(draft()?.result_json)));
+  assert.match(view.text, /SOL 空头撤一半套保/);
+  assert.match(view.text, /失效条件 若小时线明显跌回区间，重新讨论/);
+  assert.match(requests[0]!, /decision_plan/);
+  const pending = await f.simulator.inspect();
+  assert.equal(pending.receipts.length, 3);
+  const item_refs = view.approve.args.item_refs;
+  const approval_args = view.approve.args;
+  const [btc_item, eth_item, sol_item] = z.tuple([z.uuid(), z.uuid(), z.uuid()]).parse(item_refs);
+  const time = { kind: "known", at_ms: Date.now() };
+  async function record_counterexample(claim: string) {
+    const result = await f.command({ kind: "record_evidence", args: { kind: "evidence", content: {
+      claim, sources: [{ kind: "current_input" }], event_time: time, published_time: time, acquired_time: time,
+      market: { kind: "not_applicable", reason: "用户陈述" }, verification: { kind: "unverified", limitations: "仅用户陈述" },
+      assessments: [{ relation: "contradicts", target: { kind: "item", item_ref: btc_item } }], dependents: [],
+    } } });
+    assert.equal(result.state, "recorded");
+    return z.uuid().parse(result.record_ref);
+  }
+  const contrary = await record_counterexample("反证原话：小时线已接近收回，但仍不明确");
+  const approved = await f.command(view.approve);
+  assert.equal(approved.state, "approved");
+  assert.deepEqual(approved.item_refs, item_refs);
+  const approval_at = z.int().parse(f.db.prepare("SELECT created_at FROM proposal_decisions WHERE id=?")
+    .get(z.uuid().parse(approved.decision_ref))?.created_at);
+  const late = await record_counterexample("后补解释：回看才觉得当时已经失效");
+  for (const [index, [market,, target]] of sizes.entries()) {
+    const item = item_refs[index]!;
+    const result = await f.fill_approved(item, market, target, "reduce", item === sol_item ? ["0.4"] : [target]);
+    assert.equal(result.episode_ref, episode.id);
+  }
+  assert.deepEqual(f.episodes(), [episode]);
+  async function review_at(through_ms?: number) {
+    const response = await f.app.api(`/v1/personal/entry-review${through_ms === undefined ? "" : `?through_ms=${through_ms}`}`);
+    return entry_review.extend({ schema_version: z.literal(1) }).parse(await response.json());
+  }
+  assert.equal((await review_at(approval_at - 1)).order_reviews, undefined);
+  const at_approval = (await review_at(approval_at)).order_reviews!;
+  assert.equal(at_approval.length, 3);
+  assert.ok(at_approval.every(row => row.executions.length === 0 && row.visible_base_quantity === null && row.episode_ref === null));
+  const result = await review_at();
+  assert.equal(result.evaluated, 0);
+  assert.equal(result.comparisons.length, 1);
+  const rows = result.order_reviews!;
+  assert.equal(rows.length, 3);
+  for (const [index, [market, initial, target]] of sizes.entries()) {
+    const row = rows.find(r => r.refs.item_ref === item_refs[index])!;
+    const visible = market === "SOL" ? "0.4" : target;
+    assert.equal(row.episode_ref, episode.id);
+    assert.equal(row.plan.market, market);
+    assert.equal(row.plan.system_version_ref, f.version_ref);
+    assert.equal(row.refs.view_ref, approval_args.view_ref);
+    assert.equal(row.refs.decision_ref, approved.decision_ref);
+    assert.equal(row.refs.source_event_ref, event_ref);
+    assert.equal(row.view_revision, 1);
+    assert.equal(row.approved_at_ms, approval_at);
+    assert.equal(row.mode, "simulated");
+    assert.equal(row.position_basis?.record_ref, account.source.record_ref);
+    assert.deepEqual(row.position_basis?.positions, [{ side: "short", quantity: initial }]);
+    assert.equal(row.target_base_quantity, target);
+    assert.equal(row.visible_base_quantity, visible);
+    assert.equal(row.visible_signed_base_change, visible);
+    assert.equal(row.quantity_delta, market === "SOL" ? "-0.6" : "0");
+    assert.equal(row.executions.length, 1);
+    assert.match(row.executions[0]!.text, /模拟成交/);
+    assert.equal(row.executions[0]!.refs.item_ref, row.refs.item_ref);
+    assert.ok(row.known_at_approval.every(entry => entry.known_at_ms <= approval_at));
+    assert.ok(row.known_at_approval.some(entry => entry.refs.event_ref === event_ref && entry.original === original));
+    assert.ok(row.unknown.includes("invalidation_outcome") && row.unknown.includes("final_position"));
+    assert.ok(!row.known_at_approval.some(entry => entry.refs.record_ref === late));
+  }
+  const btc = rows.find(r => r.refs.item_ref === btc_item)!;
+  const eth = rows.find(r => r.refs.item_ref === eth_item)!;
+  const sol = rows.find(r => r.refs.item_ref === sol_item)!;
+  assert.partialDeepStrictEqual(btc.known_at_approval.find(e => e.refs.record_ref === contrary),
+    { relation: "contradicts", verification: "unverified", original: "反证原话：小时线已接近收回，但仍不明确" });
+  assert.ok(!eth.known_at_approval.some(e => e.refs.record_ref === contrary));
+  assert.deepEqual(btc.protection_comparison, { status: "no_approved_leg", approved_minus_plan_trigger: null });
+  assert.deepEqual(sol.protection_comparison, { status: "different_market", approved_minus_plan_trigger: null });
+  assert.ok(sol.unknown.includes("actual_protection"));
+  const linked = z.object({ order_reviews: z.array(z.unknown()) }).parse(await (await f.app.api(btc.review_url)).json());
+  assert.deepEqual(linked.order_reviews, rows);
+  const archive = z.object({ timeline: z.array(z.object({ refs: z.object({ record_ref: z.uuid().optional() }) })) })
+    .parse(await (await f.app.api(`${path}/review`)).json());
+  assert.ok(archive.timeline.some(e => e.refs.record_ref === late));
+  assert.equal((await f.app.api(btc.review_url, { authorized: false })).status, 401);
+  const personal = await f.app.api("/v1/messages?scope=general", { method: "POST", id: randomUUID(),
+    body: { text: "复盘最近解除套保的原计划和保护线" } });
+  assert.equal(personal.status, 201);
+  await wait_for_for_tests(() => requests.some(r => r.includes("复盘最近解除套保的原计划和保护线")), 10_000);
+  const prompt = requests.find(r => r.includes("复盘最近解除套保的原计划和保护线"))!;
+  assert.match(prompt, /order_reviews/);
+  assert.ok(prompt.includes(sol.executions[0]!.refs.fill_ref!) && prompt.includes(contrary));
+  assert.ok(!prompt.includes(late));
+  assert.equal((await f.simulator.inspect()).receipts.length, 6);
 });
 
 test("decision review isolates sessions and reveals only evidence known at the cutoff", async t => {

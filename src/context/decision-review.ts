@@ -4,6 +4,7 @@ import { z } from "zod";
 import { fill_fact } from "../adapters/exchanges/hyperliquid/observations.js";
 import { restore_user_message } from "../adapters/http/protocol.js";
 import { order_intent } from "../contracts/order-proposals.js";
+import { list_order_reviews, get_order_position_basis } from "./order-review.js";
 import { system_content } from "../contracts/session.js";
 import { client_result_columns, client_result_input, client_result_joins } from "../runtime/client-scopes.js";
 import { define_operation } from "../store/db-operation.js";
@@ -14,11 +15,12 @@ import { episode_history_query, fill_history_query, get_episode_history_grants, 
 import { can_read_client_session } from "./dialogue-access.js";
 
 const request = z.strictObject({ session_ref: z.uuid(), episode_ref: z.uuid().optional(), as_of_ms: z.int().nonnegative().optional() });
-type Entry = {
+export type DecisionReviewEntry = {
   kind: "system_version" | "basis" | "discussion" | "proposal" | "decision" | "fill";
   at_ms: number; known_at_ms: number; episode_ref: string | null; text: string;
   refs: Record<string, string>; [key: string]: DbValue;
 };
+type Entry = DecisionReviewEntry;
 type Review = { db: DatabaseSync; session: string; grants: string; cutoff: number; timeline: Entry[] };
 
 function list_review_episodes({ db, session, grants, cutoff }: Review) {
@@ -122,6 +124,7 @@ const review_fills = select_model_facts({
     o.revision,o.source,f.account_id,f.exchange_fill_id,
     CASE WHEN f.exchange_namespace='perp' THEN o.content_json END fill_json,
     f.exchange_namespace,p.id order_ref,p.origin_session_id order_session,p.attempt_id,p.recorded_at order_recorded,
+    p.attribution_source order_attribution,p.parent_order_id,
     permitted.value IS NULL demo,(SELECT network FROM accounts WHERE id=f.account_id) network,
     f.attribution_record_id,a.id user_attribution`,
   scope: `${fill_history_query.scope} AND f.origin_session_id=s.id AND o.kind='observation'
@@ -181,7 +184,8 @@ function list_review_fills({ db, session, grants, cutoff, timeline }: Review, ep
       known_at_ms: Math.max(Number(row.known_at_ms), Number(proof?.known_at_ms ?? 0)),
       text: `${label} ${market ?? "品种未知"} ${side ?? "方向未知"} ${row.quantity} @ ${row.price} · ${deviation === "unknown" ? "价格偏差未知" : deviation === "within_limit" ? "符合限价" : "超出限价"}`,
       price: row.price, quantity: row.quantity, fee: row.fee, fee_asset: row.fee_asset, market, side, mode,
-      deviation, limit_price, adverse_limit_delta, planned_quantity, revision: row.revision, attribution_source: row.attribution_source });
+      deviation, limit_price, adverse_limit_delta, planned_quantity, revision: row.revision, attribution_source: row.attribution_source,
+      submitted_parent: row.order_attribution === "submission" && row.parent_order_id === null });
   }
 }
 
@@ -207,14 +211,21 @@ function add_visible_quantity_deltas(timeline: Entry[]) {
   }
 }
 
-function list_review_proposals({ db, session, cutoff, timeline }: Review, episodes: Set<string>) {
-  const rows = db.prepare(`SELECT i.id,i.kind,i.proposal_id,i.episode_id,i.intent_json,v.id view_ref,v.sealed_at,
+function list_review_proposals({ db, session, grants, cutoff, timeline }: Review, episodes: Set<string>) {
+  const readable_accounts = z.record(z.string(), z.number().nullable()).parse(JSON.parse(grants));
+  const rows = db.prepare(`SELECT i.id,i.kind,i.proposal_id,i.episode_id,i.intent_json,v.id view_ref,v.sealed_at,v.revision,
     d.id decision_ref,d.action,d.outcome,d.created_at,e.id event_ref,origin.id proposed_event_ref,
+    source.id source_event_ref,v.calculation_basis_json,
+    v.calculation_basis_json->>'$.expires_at' expires_at,
     v.calculation_basis_json->>'$.simulation' simulation
     FROM proposal_items i JOIN proposal_view_items m ON m.item_id=i.id
     JOIN proposal_views v ON v.id=m.view_id AND v.sealed_at<=?2
     LEFT JOIN inbox_events origin ON origin.id=v.calculation_basis_json->>'$.input_ref' AND origin.received_at<=v.sealed_at
       AND origin.scope_id=(SELECT id FROM conversation_scopes WHERE session_id=?1)
+    LEFT JOIN inbox_events source ON source.scope_id=(SELECT id FROM conversation_scopes WHERE session_id=?1)
+      AND source.received_at<=i.created_at AND source.id=(SELECT first.calculation_basis_json->>'$.input_ref'
+        FROM proposal_view_items member JOIN proposal_views first ON first.id=member.view_id
+        WHERE member.item_id=i.id AND first.sealed_at<=v.sealed_at ORDER BY first.revision LIMIT 1)
     LEFT JOIN proposal_decision_items x ON x.item_id=i.id AND x.view_id=v.id
     LEFT JOIN proposal_decisions d ON d.id=x.decision_id AND d.created_at<=?2
     LEFT JOIN inbox_events e ON e.id=d.input_id AND e.received_at<=?2
@@ -232,7 +243,11 @@ function list_review_proposals({ db, session, cutoff, timeline }: Review, episod
       const intent = row.kind === "order" ? order_intent.safeParse(JSON.parse(String(row.intent_json))).data : undefined;
       const plan = intent?.action === "place" ? { system_version_ref: intent.system_version_ref,
         market: intent.market, side: intent.side, position_effect: intent.position_effect,
-        quantity: intent.quantity, method: intent.method, protections: intent.protections, account_impact: intent.account_impact } : null;
+        quantity: intent.quantity, method: intent.method, protections: intent.protections, account_impact: intent.account_impact,
+        ...(intent.decision_plan && { decision_plan: intent.decision_plan }) } : null;
+      const position_basis = intent?.action === "place" && readable_accounts[intent.account_ref] === null
+        && (intent.position_effect === "reduce" || intent.decision_plan)
+        ? get_order_position_basis(db, session, String(row.id), intent, String(row.calculation_basis_json), Number(row.sealed_at)) : null;
       const arrangement = row.kind === "arrangement" ? z.object({ judgment: z.string(), capital: z.string(), risk: z.string() })
         .safeParse(JSON.parse(String(row.intent_json))).data : undefined;
       const size = plan?.quantity;
@@ -240,7 +255,9 @@ function list_review_proposals({ db, session, cutoff, timeline }: Review, episod
         : arrangement ? Object.values(arrangement).join("\n")
         : intent?.action === "cancel" ? `撤单 · ${intent.reason}` : `提案 · ${row.kind}`;
       timeline.push({ kind: "proposal", episode_ref, mode, text: label + text, plan, item_kind: row.kind,
-        refs: { ...refs, ...(row.proposed_event_ref && { event_ref: String(row.proposed_event_ref) }) },
+        refs: { ...refs, ...(row.proposed_event_ref && { event_ref: String(row.proposed_event_ref) }),
+          ...(row.source_event_ref && { source_event_ref: String(row.source_event_ref) }) },
+        view_revision: row.revision, approval_expires_at_ms: row.expires_at, position_basis,
         at_ms: Number(row.sealed_at), known_at_ms: Number(row.sealed_at) });
     }
     if (!row.decision_ref) continue;
@@ -284,11 +301,16 @@ export const get_decision_review = define_operation("read", request, (db, { sess
     if (entry.kind !== "proposal" && entry.kind !== "decision") continue;
     const targets = entry.episode_ref ? [entry.episode_ref] : [...(linked.get(item_ref!) ?? [])];
     if (targets.length === 1) entry.episode_ref = targets[0]!;
-    if (!event_ref) continue;
-    const related = events.get(event_ref) ?? new Set<string>();
-    for (const target of targets) related.add(target);
-    events.set(event_ref, related);
+    for (const source_ref of [event_ref, entry.refs.source_event_ref]) {
+      if (!source_ref) continue;
+      const related = events.get(source_ref) ?? new Set<string>();
+      for (const target of targets) related.add(target);
+      events.set(source_ref, related);
+    }
   }
+  review.timeline.sort((a, b) => a.known_at_ms - b.known_at_ms || a.at_ms - b.at_ms);
+  const order_reviews = list_order_reviews(session_ref, review.timeline).filter(row => !episode_ref
+    || row.executions.some(fill => fill.episode_ref === episode_ref));
   const timeline = review.timeline.filter(entry => {
     if (entry.kind === "fill" || entry.episode_ref) return !episode_ref || entry.episode_ref === episode_ref;
     const { item_ref, event_ref, version_ref } = entry.refs;
@@ -296,10 +318,10 @@ export const get_decision_review = define_operation("read", request, (db, { sess
     if (targets?.size === 1) entry.episode_ref = [...targets][0]!;
     return !episode_ref || targets?.has(episode_ref) || (item_ref && version_items.has(item_ref))
       || version_ref === episodes[0]?.pinned_version_ref;
-  }).sort((a, b) => a.known_at_ms - b.known_at_ms || a.at_ms - b.at_ms);
+  });
   add_visible_quantity_deltas(timeline);
   const observed = new Set(timeline.map(entry => entry.kind));
   const unknown = (["system_version", "basis", "discussion", "proposal", "decision", "fill"] as const)
     .filter(kind => !observed.has(kind));
-  return { session_ref, as_of_ms: as_of_ms ?? null, episodes, timeline, unknown };
+  return { session_ref, as_of_ms: as_of_ms ?? null, episodes, timeline, unknown, order_reviews };
 });
