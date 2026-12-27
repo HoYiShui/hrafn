@@ -44,7 +44,7 @@ fn stage_files(parent: &Path, files: Files) -> std::io::Result<TempDir> {
 }
 
 impl Desktop {
-    fn export_target(
+    pub(super) fn export_target(
         &self,
         index: usize,
         study: &Study,

@@ -4,6 +4,8 @@ use crate::api::studies::{StudyLink, analysis::PersonalSource};
 use ely_core::primitives::FocusScope;
 use serde_json::Value;
 
+mod evidence;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Preview {
     Result,
@@ -35,6 +37,7 @@ pub(super) struct Workspace {
     run: Option<Analysis>,
     history: Option<Uuid>,
     preview: Preview,
+    evidence: Option<evidence::Source>,
     maximized: bool,
     request: Option<Uuid>,
     writing: bool,
@@ -61,6 +64,7 @@ impl Workspace {
             run: None,
             history: None,
             preview: Preview::Result,
+            evidence: None,
             maximized: false,
             request: None,
             writing: false,
@@ -320,6 +324,7 @@ impl Desktop {
         w.request = None;
         w.history = history;
         w.run = None;
+        w.evidence = None;
         w.loaded = false;
         w.feedback = None;
         w.next = Some(Instant::now());
@@ -437,10 +442,15 @@ impl Desktop {
                                 w.feedback = Some("尚未查到这次提交，请检查后台分析是否可用后重试");
                             }
                         }
+                        if w.run != run {
+                            w.evidence = None;
+                        }
                         w.run = run;
                         w.notice = None;
                         if writing {
                             w.preview = Preview::Result;
+                        } else if w.preview == Preview::Report && w.evidence.is_none() {
+                            app.request_analysis_evidence(index, cx);
                         }
                     }
                     Err(Failure::Denied) if w.delegation.is_some() => {
@@ -827,6 +837,9 @@ impl Desktop {
                     .on_click(cx.listener(move |app, _, _, cx| {
                         if let Some(w) = &mut app.sessions[index].studies.analysis {
                             w.preview = tab;
+                            if tab == Preview::Report {
+                                app.request_analysis_evidence(index, cx);
+                            }
                             cx.notify();
                         }
                     })),
@@ -837,18 +850,7 @@ impl Desktop {
                 run.and_then(|r| r.code.clone())
                     .unwrap_or_else(|| "暂无代码".into()),
             ),
-            Preview::Report => div()
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(study.summary.clone())
-                .children(run.and_then(|r| r.result.as_ref()).map(|report| {
-                    div().child("分析报告 · 原始 JSON").child(
-                        div()
-                            .font_family("Menlo")
-                            .child(serde_json::to_string_pretty(report).unwrap()),
-                    )
-                })),
+            Preview::Report => self.render_analysis_evidence(index, w, study, p, cx),
             Preview::Result => run
                 .and_then(|r| r.result.as_ref())
                 .map(|v| render_result(analysis_output(v), p))

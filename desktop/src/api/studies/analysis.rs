@@ -11,7 +11,7 @@ pub(crate) enum Phase {
     Failed,
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct Analysis {
     pub run_ref: Uuid,
     pub revision: u64,

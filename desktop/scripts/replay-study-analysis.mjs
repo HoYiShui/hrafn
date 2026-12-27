@@ -2,7 +2,7 @@
 // Real GPUI window, AppKit text input and Metal frames. Pass an analysis folder to replay export.
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
-import {randomUUID} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {once} from 'node:events';
 import {copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile} from 'node:fs/promises';
 import {existsSync} from 'node:fs';
@@ -146,7 +146,7 @@ const button = id=>`button,study-analysis-${id}`;
 const visible = id=>s=>s.study_controls.includes(`study-analysis-${id}`);
 async function replay(name,scenario) {
   const child = spawn(resolve(state,'window'),['--watch','--gpu',resolve(root,name),'--stdin'],{
-    stdio:['pipe','pipe','inherit'],timeout:90000,env:{...process.env,API_AUTH_TOKEN:token,
+    stdio:['pipe','pipe','inherit'],timeout:180000,env:{...process.env,API_AUTH_TOKEN:token,
       API_PORT:String(server.address().port),HRAFN_DESKTOP_SESSIONS:`${session},${other}`,
       HRAFN_DESKTOP_BACKGROUND:'1',HRAFN_DESKTOP_STATE_DIR:state}});
   processes.push(child.pid);
@@ -227,6 +227,37 @@ async function replay_export() {
     }
     console.log(execFileSync('/usr/bin/python3',['-SB','../ops/study_files.py','verify',output],{encoding:'utf8',env:{}}).trim());
     await until(control(run_ref),click('cancel'));
+    mode='ok';
+    await until(visible('copy-script'),button('report'));
+    await inspect('shot,context',button('size'),'resize,1350,1120','wait,250','shot,context-full');
+    const digest = data=>createHash('sha256').update(data).digest('hex');
+    const hashes = {script:digest(await member('analysis.py')),input:digest(await member('analysis-input.json')),
+      evidence:manifest.evidence_sha256,worker:manifest.analysis.worker_sha256,report:manifest.analysis.execution_report_sha256};
+    for (const [id,hash] of Object.entries(hashes)) {
+      assert.equal((await inspect(button(`copy-${id}`))).copied,hash,id);
+    }
+    console.log('PASS context',processes.at(-1),run_ref,hashes);
+    await until(visible('previous'),button('latest'));
+    await inspect('no-button,study-analysis-copy-script','shot,context-failed');
+    const report = history.get(run_ref).result;
+    report.source.revision++;
+    await until(visible('latest'),button('previous'));
+    await inspect('no-button,study-analysis-copy-script','shot,context-version');
+    await until(visible('previous'),button('latest'));
+    report.source.revision--;
+    mode='revoked';
+    await until(()=>release,button('previous'));
+    await until(visible('previous'),button('latest'));
+    release();
+    release=undefined;
+    await inspect('wait,500','no-button,study-analysis-copy-input','shot,context-late');
+    mode='wrong';
+    const count = exportsRead.length;
+    await until(()=>exportsRead.length>count,button('previous'));
+    await inspect('wait,500','no-button,study-analysis-copy-input','shot,context-conflict');
+    mode='ok';
+    await until(visible('copy-input'),button('report'));
+    await inspect(button('result'),button('size'),'resize,1350,860','wait,250');
     const revoked = await mkdtemp(resolve(root,'revoked-'));
     await until(control('confirm'),click(run_ref));
     mode='revoked';
@@ -252,7 +283,8 @@ async function replay_synthetic() {
     await until(()=>release);
     await until(visible('rerun'),button('cancel'));
     release();
-    assert(visible('rerun')(await inspect('wait,700','shot,02-cancelled')));
+    assert(visible('rerun')(await inspect('wait,700',button('report'),
+      'no-button,study-analysis-copy-script','shot,02-cancelled')));
     await until(visible('cancel'),button('rerun'));
     assert.equal(writes[2].question,question);
     await until(s=>writes.length===4 && visible('cancel')(s),button('edit'),`commit,${extra}`,button('start'));
@@ -276,7 +308,8 @@ async function replay_synthetic() {
     analysis.result={source:{task_ref:study.task_ref,revision:study.revision},
       result:{columns:['首日方向','样本数','七天中位数'],rows:[['上涨',11,'1.24%'],['下跌',8,'-0.67%']]}};
     await until(visible('rerun'));
-    await inspect('shot,05-table',button('code'),'shot,06-code',button('report'),'shot,07-report',button('result'));
+    await inspect('shot,05-table',button('code'),'shot,06-code',button('report'),
+      'no-button,study-analysis-copy-input','shot,07-report',button('result'));
     await until(visible('cancel'),button('edit'),'commit,改看三天。',button('start'));
     assert.equal(writes[4].question,question+extra+'改看三天。');
     await inspect(button('start'),'wait,300');
