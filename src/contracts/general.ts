@@ -1,4 +1,4 @@
-import { personal_memory } from "./personal-memory.js";
+import { memory_correction, memory_quote, personal_memory } from "./personal-memory.js";
 import { personal_study_summary } from "./study.js";
 import { personal_watch_summary } from "./personal-watch.js";
 import { personal_turns } from "./personal.js";
@@ -10,12 +10,13 @@ import type { GeneralInputRef, GeneralToolArgsByName, GeneralToolRequest, Genera
   ClaimGeneration, ConversationScopeRef, MessageRef, ModelCallRef, RunRef, ToolCallRef, ToolOutcome } from "./protocols.js";
 
 const text = z.string().min(1).max(4096).refine(value => value.trim() !== "" && value.isWellFormed() && !value.includes("\0"));
-export const completion = z.strictObject({
-  basis: text,
-  outcome: z.discriminatedUnion("kind", [
-    z.strictObject({ kind: z.literal("reply"), reply: z.strictObject({ content: text }) }),
-    z.strictObject({ kind: z.literal("no_reply"), reason: z.enum(["no_action_required", "already_addressed"]), explanation: text }),
-  ]),
+const reply = z.strictObject({ content: text });
+const reply_outcome = z.strictObject({ kind: z.literal("reply"), reply });
+const silent_outcome = z.strictObject({ kind: z.literal("no_reply"), reason: z.enum(["no_action_required", "already_addressed"]), explanation: text });
+const memory_outcome = z.strictObject({ kind: z.literal("personal_memory_edit"), edit: memory_correction, quote: memory_quote, reply });
+const standard_completion = z.strictObject({ basis: text, outcome: z.discriminatedUnion("kind", [reply_outcome, silent_outcome]) });
+export const completion = standard_completion.extend({
+  outcome: z.discriminatedUnion("kind", [reply_outcome, silent_outcome, memory_outcome]),
 });
 const health = z.strictObject({});
 const id = z.string().min(1).max(256).refine(value => value.isWellFormed() && !value.includes("\0"));
@@ -95,8 +96,9 @@ export const general_tools = [
     input_schema: input_schema(market_catalog.get_market_snapshot[0]) },
   { name: "get_health_status", description: "Read core readiness, pending deliveries and data availability.", input_schema: input_schema(health) },
   { name: "record_general_input_processing", description: "Finish this input with one reply or a reason for silence. Call only once.",
-    input_schema: input_schema(completion) },
+    input_schema: input_schema(standard_completion) },
 ] satisfies { name: keyof GeneralToolArgsByName; description: string; input_schema: { type: "object" } }[];
+export const personal_memory_completion_schema = input_schema(completion);
 
 const count = z.int().nonnegative();
 const document_citation = z.object({ cited_text: z.string(), document_index: count, document_title: z.string().nullable() });
@@ -150,6 +152,9 @@ export function parse_general_reply(response_json: string) {
       input: completion.parse({ basis: "Final model reply", outcome: { kind: "reply", reply: { content: reply } } }) });
   }
   const completions = calls.filter(call => call.name === "record_general_input_processing");
+  if (calls.length !== 1 && completions.some(call => call.input.outcome.kind === "personal_memory_edit")) {
+    throw new Error("A personal memory edit must finish the input on its own");
+  }
   if (new Set(completions.map(call => JSON.stringify(call.input))).size > 1) throw new Error("Conflicting dispositions");
   const tools = calls.map(call => ({ tool_use_id: call.id, tool_name: call.name, args_json: JSON.stringify(call.input) }));
   return { content, tools, usage };

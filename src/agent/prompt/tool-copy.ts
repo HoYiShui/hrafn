@@ -257,6 +257,21 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
   record_general_input_processing: { description: "Close an already addressed input silently. For a Desktop answer, use a final assistant text message so the user can read it as you write. Never combine a reply with a second completion.", fields: completion_fields },
 };
 
+export const personal_memory_completion_copy: ToolCopy = {
+  description: "Apply an explicit correction or deletion of one visible Personal Memory and finish the input with an acknowledgement after Core saves it. Call alone. Ordinary Desktop answers use final text.",
+  fields: {
+    ...completion_fields,
+    "outcome.kind": "Use personal_memory_edit for a clear user request about an existing Personal Memory. Use no_reply for a silent finish.",
+    "outcome.edit.action": "Use replace to correct the note, or delete to retire it while keeping the original messages.",
+    "outcome.edit.record_ref": "Record reference of the single matching note in personal_memory.memories.",
+    "outcome.edit.expected_revision": "Exact current revision of that note from personal_memory.memories.",
+    "outcome.edit.kind": "Use judgment for a decision or exception limited to its situation, inference for a tentative model interpretation, and preference only for an explicit lasting user preference.",
+    "outcome.edit.text": "Write the corrected note with its scope and conditions. Core retains the supporting sources and counterexamples.",
+    "outcome.quote": "Verbatim words from the active Desktop message that explicitly request or state the correction or deletion.",
+    "outcome.reply.content": "For a Memory edit, write one short acknowledgement of its scope. For deletion, acknowledge without repeating the retired note. Core publishes this reply only if the edit succeeds.",
+  },
+};
+
 export const watch_chart_copy: ToolCopy = {
   description: "Add one to eight horizontal lines using a single verified check from this HTTP market Watch. Call separately for each check. Report drawing success only after an accepted receipt.",
   fields: {

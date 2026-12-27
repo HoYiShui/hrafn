@@ -3,6 +3,7 @@
  */
 import type { DecisionPlan } from "./decision-plan.js";
 import type { MarketArgsByName, MarketResultByName } from "./market.js";
+import type { MemoryCorrection } from "./personal-memory.js";
 
 declare const brand: unique symbol;
 type Branded<T, Name extends string> = T & { readonly [brand]: Name };
@@ -444,7 +445,8 @@ export interface GeneralToolArgsByName extends MarketArgsByName {
   get_health_status: Readonly<Record<string, never>>;
   enqueue_message: MessageDraft;
   record_general_input_processing: Readonly<{ basis: string;
-    outcome: Readonly<{ kind: "reply"; reply: MessageDraft }> | NoReplyDisposition }>;
+    outcome: Readonly<{ kind: "reply"; reply: MessageDraft }> | NoReplyDisposition
+      | Readonly<{ kind: "personal_memory_edit"; edit: MemoryCorrection; quote: string; reply: MessageDraft }> }>;
 }
 export type GeneralToolRequest = { [N in keyof GeneralToolArgsByName]: Readonly<{
   kind: "general_tool"; tool_name: N; args: GeneralToolArgsByName[N];

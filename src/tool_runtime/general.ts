@@ -1,8 +1,8 @@
 import { personal_ranking } from "../context/personal-ranking.js";
-import { get_personal_memory, list_personal_candidates } from "../context/personal-memory.js";
+import { get_personal_memory, list_personal_candidates, record_personal_memory } from "../context/personal-memory.js";
 import { get_personal_watch_summary } from "../context/personal-watch.js";
 import { dialogue_parent, personal_binding } from "../contracts/personal.js";
-import { get_personal_study_summary, get_personal_turns, personal_context_current } from "../context/personal.js";
+import { get_personal_study_summary, get_personal_turns, get_saved_personal_memory, personal_context_current } from "../context/personal.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -110,8 +110,19 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
   const target = get_authorized_target(db, args, host, host.input_ref, host.run_ref);
   if (!target) throw new Error("Unauthorized input");
   const request = db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(host.model_call_ref);
-  if (!personal_context_current(db, host.input_ref, z.string().parse(request?.request_json), args.personal)) {
+  const request_json = z.string().parse(request?.request_json);
+  if (!personal_context_current(db, host.input_ref, request_json, args.personal)) {
     throw new Error("Personal context is no longer readable");
+  }
+  if (tool_name === "record_general_input_processing" && input.outcome.kind === "personal_memory_edit") {
+    const { edit, quote } = input.outcome;
+    const row = db.prepare("SELECT payload_json FROM inbox_events WHERE id=? AND semantic_status='pending'").get(host.input_ref);
+    const message = target.channel === "http" && row && stored_user_message.parse(JSON.parse(String(row.payload_json)));
+    const visible = get_saved_personal_memory(request_json)?.memories.some(item =>
+      item.record_ref === edit.record_ref && item.revision === edit.expected_revision);
+    if (!message || message.forum_audience || !message.text.includes(quote) || !visible) {
+      throw new Error("Personal memory edit requires a visible revision and an exact quote from the active private Desktop message");
+    }
   }
   return { now, step: batch.step_ref, target, claim };
 }
@@ -146,10 +157,14 @@ function register_general_tool(db: DatabaseSync, args: Invocation) {
 }
 
 function record_general_input_processing(db: DatabaseSync, request: Extract<GeneralRequest, { tool_name: "record_general_input_processing" }>,
-  target: Target, now: number) {
+  target: Target, now: number, personal?: z.infer<typeof personal_binding>) {
   const { host, args: { outcome, basis } } = request;
-  const message_ref = outcome.kind === "reply" ? randomUUID() : null;
-  if (outcome.kind === "reply") {
+  // The Memory revision, input disposition, and acknowledgement commit together.
+  const memory = outcome.kind === "personal_memory_edit" ? record_personal_memory(db, personal, outcome.edit,
+    { event_ref: host.input_ref, quote: outcome.quote }) : undefined;
+  if (typeof memory === "string") throw new Error("Personal memory revision is no longer writable");
+  const message_ref = outcome.kind !== "no_reply" ? randomUUID() : null;
+  if (outcome.kind !== "no_reply") {
     const published = target.channel === "http";
     db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
       status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)`).run(
@@ -158,7 +173,7 @@ function record_general_input_processing(db: DatabaseSync, request: Extract<Gene
       published ? now : null, published ? JSON.stringify({ kind: "api_available" }) : null);
   }
   const disposition = { kind: "general", basis, tool_call_ref: host.tool_call_ref, message_ref,
-    outcome: outcome.kind === "reply" ? { kind: "reply" } : outcome };
+    ...(memory && { memory }), outcome: outcome.kind === "no_reply" ? outcome : { kind: "reply" } };
   const update = db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=max(?,received_at),processing_json=?
     WHERE id=? AND scope_id=? AND run_id=? AND semantic_status='pending' AND processing_json IS NULL`)
     .run(now, JSON.stringify(disposition), host.input_ref, host.scope.scope_ref, host.run_ref);
@@ -208,7 +223,7 @@ function commit_general_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
       desired: pin && { enabled: pin.enabled, revision: pin.revision },
       pending: pin?.pending.map(({ operation, status }) => ({ operation, status })) ?? [] });
   } else if (request.tool_name === "record_general_input_processing") {
-    result = record_general_input_processing(db, request, target, now);
+    result = record_general_input_processing(db, request, target, now, args.personal);
   } else {
     result = parse_general_tool_result(request.tool_name, request.args, args.market_result);
   }

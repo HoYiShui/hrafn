@@ -1,0 +1,52 @@
+# Personal Memory 自然语言纠正验法
+
+## 本机证据
+
+`mise exec -- node --import tsx --test tests/scenarios/personal-memory.test.ts tests/contracts/model-prompt.test.ts`
+
+场景测试启动独立 Core 和 Agent，在两个真实 HTTP TradingSession 写入 `BTC breakout plan` 和 `BTC failed breakout`，再通过现有 Memory API 设置一条合成 inference。模型端由 loopback Messages 夹具按输入返回工具调用。HTTP 入口、授权、模型请求构造、`/v1/tools`、工具回执与 SQLite 均经过实际运行路径。夹具还能复现模型提交旧版本、伪造引文及选择已撤权目标的情况。
+
+| 操作 | 已核对的表现 |
+| --- | --- |
+| 纠正前问 BTC | 模型请求包含第 1 版 inference 和反例。Recall 可按来源和反例查到该 inference。 |
+| 私有 Desktop 输入明确纠正 | System Prompt、工具描述和 schema 同时给出纠正路径。现有 `record_general_input_processing` 提交 `personal_memory_edit`，工具行成功，回执指向第 2 版。原话片段另存，完整原话可从来源入口打开。 |
+| 新 Run 复问 | 模型请求使用第 2 版 judgment。第 1 版与基于它的旧回复未进入新请求。Recall 保留反例，两个 TradingSession 的原始消息仍可打开。 |
+| 重用旧版本或伪造引文 | Core 拒绝工具操作，无成功回复。手动编辑 API 对旧版本返回 409。 |
+| 自然语言删除 | 第 3 版为删除标记。再问与 Recall 均找不到笔记；原话、反例及纠正消息仍可读取。 |
+| 取消配对授权 | 基于配对论坛原话纠正过的笔记在重启后从 Memory、Recall、检索候选和新模型请求消失。原论坛来源返回 404，旧回复未进入新请求。仍获授权的 Desktop 原话可查。工具也拒绝已撤权的目标。 |
+
+测试末尾核对 `order_attempts` 和 `fills` 均为 0。Telegram 投递走本机夹具。模型是否能从自然语言自主选择正确工具和版本，需要下列 Astra 试验。
+
+## 隔离 Omarchy 上请求 Astra
+
+使用独立工作树、空 SQLite、独立 `HRAFN_CONFIG_DIR`、新 API 和工具端口及令牌。在干净的进程环境中按 [Core 与 Agent 启动配置](../src/bootstrap/README.md#进程边界)启动 `mise exec -- pnpm dev --roles=core,agent`。仅设置本次测试的 [Messages Provider 和完整 Astra 模型 ID](../src/cli/README.md#select-a-messages-model)。保持 Telegram、交易所与执行接入关闭。以下消息都是合成文本，用 Desktop 私有 Personal Session 或 `POST /v1/messages?scope=general` 发送。每个 HTTP 输入使用独立 `Idempotency-Key`，等 `GET /v1/results/<request-id>?scope=general` 获得结果后再继续。
+
+1. 通过 `POST /v1/sessions` 建立两个合成 TradingSession。向 `POST /v1/messages?scope=session:<session_ref>` 分别发「夜测蓝旗 BTC，这次我想尝试突破追单」和「夜测蓝旗 BTC，那次假突破我没有追」。等两条处理完毕，从 `GET /v1/personal/recall?q=夜测蓝旗` 取两个 `event_ref`。用现有 `POST /v1/personal/memory` 建立第 1 版，传 `action=create`、`kind=inference`、`text=夜测蓝旗 BTC 总是追突破`、`source_refs` 和 `counterexample_refs`，各连对应原话。
+2. 用请求 ID `memory-before` 问「我遇到夜测蓝旗 BTC 突破时，通常怎么处理？给原话和反例。」保存回复、Recall 结果和实际模型请求。模型应把第 1 版当作推断，保留反例。
+3. 用 `memory-correct` 发「请更正夜测蓝旗 BTC 那条记忆。那次确实只是一笔例外，当时我只在 15 分钟收盘确认后才考虑追。这不是我的长期偏好。」输入无需工具名、记录 ID 或版本号。确认工具以实际第 1 版 `record_ref` 和 `expected_revision=1` 调用，`quote` 是原话，修订为 `kind=judgment`。确认第 2 版保留两条证据以及带来源链接的纠正原话。用第 1 版引用对 `POST /v1/personal/memory` 重放一次 replace，应返回 409。
+4. 用新的 `memory-after` 问「夜测蓝旗 BTC 那条记忆现在怎么说？之前有没有反例？」对照这两次模型请求和 `GET /v1/personal/recall?q=夜测蓝旗`，确认最新 judgment、反例和来源仍可追溯，旧 inference 和基于它的旧回复未进入新请求。
+5. 用 `memory-delete` 发「请删除夜测蓝旗 BTC 那条记忆，保留原始消息。」确认工具基于第 2 版成功，写出第 3 版删除标记。用 `memory-after-delete` 再问。Recall 应保留原始样本与反例，并省去已删笔记。通过原 `source_path` 检查完整原话。
+6. 新建另一条合成 Memory，仅依赖第一个 TradingSession 的来源，先用 `memory-before-revoke` 验证模型可读。停掉隔离 Core 和 Agent，在这个临时库按现有 [归档测试夹具](../tests/scenarios/preferences.test.ts)把该来源 TradingSession 的 `status` 设为 `archived`、`archived_at` 设为 `created_at`，然后重启原隔离服务。用 `memory-after-revoke` 再问，检查 Recall、来源读取和新模型请求。归档来源应返回 404，依赖它的 Memory 与旧回复不应出现，第二个 TradingSession 的原话仍可查。若隔离环境已有本地 Telegram 回放，可沿用场景测试的办法，在仍使用回放 Bot 的情况下移除 `HRAFN_PERSONAL_TELEGRAM` 再重启 Core，检验配对撤权。
+
+用隔离库的只读 SQLite 查询把模型请求、修订回执与实际工具调用对应起来。`request_json` 与 `args_json` 含正文，只输出这次的合成输入。
+
+```sh
+sqlite3 -readonly -header -column "$HRAFN_DB_PATH" <<'SQL'
+SELECT e.source_event_id, e.run_id, m.model, m.status, m.request_json,
+       t.status AS tool_status, json_extract(t.args_json, '$.outcome.kind') AS outcome,
+       json_extract(t.args_json, '$.outcome.edit') AS edit,
+       json_extract(t.args_json, '$.outcome.quote') AS quote,
+       json_extract(e.processing_json, '$.memory') AS revision_receipt
+FROM inbox_events e
+JOIN checkpoints c ON c.run_id=e.run_id AND c.state_json->>'$.active_input_ref'=e.id
+JOIN model_calls m ON m.input_checkpoint_id=c.id
+LEFT JOIN tool_calls t ON t.model_call_id=m.id AND t.input_id=e.id
+WHERE e.source='http' AND e.source_event_id LIKE 'memory-%'
+ORDER BY e.seq,c.sequence,t.created_at;
+
+SELECT (SELECT count(*) FROM order_attempts) AS order_attempts,
+       (SELECT count(*) FROM fills) AS fills;
+SQL
+```
+
+以实际 Astra 回复、工具成功行、版本回执和复问实参共同判定通过。若模型口头确认但没有成功工具行或新版本，记为失败。

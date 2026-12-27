@@ -7,11 +7,18 @@ const refs = z.array(z.uuid()).max(4);
 const expires_at_ms = z.int().nonnegative().nullable().optional();
 const fields = { kind, text, expires_at_ms, source_refs: refs.optional(), counterexample_refs: refs.optional() };
 const target = { record_ref: z.uuid(), expected_revision: z.int().positive() };
+const replace = z.strictObject({ action: z.literal("replace"), ...target, ...fields });
+const remove = z.strictObject({ action: z.literal("delete"), ...target });
 export const memory_edit = z.discriminatedUnion("action", [
-  z.strictObject({ action: z.literal("create"), ...fields }),
-  z.strictObject({ action: z.literal("replace"), ...target, ...fields }),
-  z.strictObject({ action: z.literal("delete"), ...target }),
+  z.strictObject({ action: z.literal("create"), ...fields }), replace, remove,
 ]);
+// Conversation edits preserve the prior supporting sources, counterexamples and expiry.
+export const memory_correction = z.discriminatedUnion("action", [
+  replace.pick({ action: true, record_ref: true, expected_revision: true, kind: true, text: true }), remove,
+]);
+export type MemoryCorrection = z.infer<typeof memory_correction>;
+export const memory_quote = z.string().min(1).max(4096).refine(value => !!value.trim() && value.isWellFormed() && !value.includes("\0"));
+export const memory_correction_source = z.strictObject({ event_ref: z.uuid(), quote: memory_quote });
 export const memory_query = z.strictObject({ q: text.optional(), limit: z.int().min(1).max(50).default(20) });
 export const recall_query = memory_query.extend({ q: text });
 export const personal_recall_path = "/v1/personal/recall";
@@ -21,7 +28,7 @@ export const memory_record = z.strictObject({ event_ref: z.uuid(), session_ref: 
 export const personal_memory = z.strictObject({
   retrieval: z.enum(["literal", "literal_and_sentence_embedding"]).optional(),
   memories: z.array(z.strictObject({ record_ref: z.uuid(), revision: z.int().positive(), kind, text, expires_at_ms,
-    sources: z.array(memory_record), counterexamples: z.array(memory_record), created_at_ms: z.int() })),
+    sources: z.array(memory_record), counterexamples: z.array(memory_record), correction: memory_record.optional(), created_at_ms: z.int() })),
   records: z.array(memory_record), more: z.boolean(), entry_review: entry_review.optional(),
 });
 export type PersonalMemory = z.infer<typeof personal_memory>;
@@ -34,6 +41,7 @@ export const personal_recall = z.strictObject({
     matches: z.array(z.enum(["literal", "semantic", "source", "counterexample"])),
     sources: z.array(recall_source),
     counterexamples: z.array(recall_source),
+    correction: recall_source.optional(),
   })),
   more: z.boolean(),
 });
