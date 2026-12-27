@@ -14,6 +14,7 @@ export const settings = z.strictObject({ enabled: z.boolean(), morning: time, ev
   weekly_day: z.int().min(1).max(7), quiet_start: time, quiet_end: time, utc_offset: z.int().min(-720).max(840) });
 export const briefing_change = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("feedback"), id: seq, feedback }),
+  z.strictObject({ action: z.literal("undo_feedback"), id: seq, feedback_revision: z.int().positive() }),
   z.strictObject({ action: z.literal("read"), through: seq }),
   z.strictObject({ action: z.literal("configure"), revision: seq, settings }),
 ]);
@@ -21,7 +22,7 @@ const scheduled_kinds = ["morning", "evening", "weekly"] as const;
 const kind = z.enum([...scheduled_kinds, "update", "catchup"]);
 const titles = { morning: "早间简报", evening: "晚间回顾", weekly: "周复盘", update: "进展记录", catchup: "恢复检查 · 合并补报" };
 const schedule_counts = z.strictObject({ morning: seq, evening: seq, weekly: seq });
-const reduction = z.union([seq, z.strictObject({ until: seq, level: z.int().min(1).max(3) })]);
+const reduction = z.union([seq, z.strictObject({ until: seq, level: z.int().min(1).max(3), notice_id: seq.optional() })]);
 export const briefing_state = z.strictObject({ revision: seq, settings, checked_at_ms: seq.nullable(), through: seq,
   latest: seq, known: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(512), deferred: z.array(kind).max(5),
   pending: keys.optional(), backlog: schedule_counts.optional(),
@@ -29,7 +30,7 @@ export const briefing_state = z.strictObject({ revision: seq, settings, checked_
   reduced: z.record(source_key, reduction).optional(),
   notices: z.array(z.strictObject({ id: seq, kind, created_at_ms: seq, sources: keys.optional(),
     studies: z.array(study_selector).max(100).optional(), important: z.boolean().optional(), partial: z.boolean().optional(),
-    missed: schedule_counts.optional(), feedback: feedback.optional() })).max(64) });
+    missed: schedule_counts.optional(), feedback: feedback.optional(), feedback_revision: z.int().positive().optional() })).max(64) });
 type State = z.infer<typeof briefing_state>;
 export function create_briefing_state(): State {
   return { revision: 0, settings: { enabled: false, morning: "08:30", evening: "20:30", weekly_day: 7,
@@ -59,7 +60,9 @@ type View = { items: TodayItem[]; more: boolean;
   watch_conclusions?: ({ subject: string; conclusion: string } | null)[] };
 
 function are_progress_reminders_enabled(config: State["settings"]) {
-  return config.proactive ?? (config.enabled && config.updates !== false);
+  // Legacy settings use the schedule as the opt-in. Their ordinary update
+  // toggle still leaves important changes eligible for the quiet-hours policy.
+  return config.proactive ?? config.enabled;
 }
 
 export function is_briefing_active(config: State["settings"]) {
@@ -100,11 +103,27 @@ export function record_briefing_feedback(state: State, id: number, value: z.infe
         const previous_level = prior !== undefined && get_reduction_end(prior) + week > now
           ? (typeof prior === "number" ? 1 : prior.level) : 0;
         const level = Math.min(previous_level + 1, reduction_days.length);
-        state.reduced[key] = { until: now + reduction_days[level - 1]! * day, level };
+        state.reduced[key] = { until: now + reduction_days[level - 1]! * day, level, notice_id: id };
       }
     }
   }
-  notice.feedback = value;
+  if (notice.feedback !== value) {
+    notice.feedback = value;
+    notice.feedback_revision = (notice.feedback_revision ?? 0) + 1;
+  }
+  return true;
+}
+
+export function undo_briefing_feedback(state: State, id: number, revision: number) {
+  const notice = state.notices.find(n => n.id === id);
+  if (!notice?.feedback || notice.feedback_revision !== revision) return false;
+  // This reverses the user's own reduction even when the original evidence
+  // is gone. A later reduction in the same scope has a different notice ID.
+  for (const [key, value] of Object.entries(state.reduced ?? {})) {
+    if (typeof value !== "number" && value.notice_id === id) delete state.reduced![key];
+  }
+  delete notice.feedback;
+  notice.feedback_revision++;
   return true;
 }
 
@@ -135,8 +154,8 @@ export function record_briefing_check(state: State, now: number, events: (string
     }
   }
   const has_backlog = scheduled_kinds.some(slot => backlog[slot] > 0);
-  const pending = new Set(are_progress_reminders_enabled(config) ? updates.filter(key => state.pending?.includes(key) ||
-    (state.checked_at_ms !== null && !state.known.includes(key))) : []);
+  const pending = new Set(are_progress_reminders_enabled(config) && (config.updates !== false || view) ?
+    updates.filter(key => state.pending?.includes(key) || (state.checked_at_ms !== null && !state.known.includes(key))) : []);
   for (const [key, value] of Object.entries(state.reduced ?? {})) {
     if (get_reduction_end(value) + week <= now) delete state.reduced![key];
   }

@@ -4,7 +4,8 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
-import { briefing_state, create_briefing_state, get_briefing_inbox, record_briefing_check, record_briefing_feedback } from "../../src/runtime/briefings.js";
+import { briefing_state, create_briefing_state, get_briefing_inbox, record_briefing_check, record_briefing_feedback,
+  undo_briefing_feedback } from "../../src/runtime/briefings.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 
 const update = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -139,6 +140,36 @@ test("frequency feedback respects scope, revocation and importance without dupli
   assert.deepEqual(state.notices.slice(5).map(n => [n.kind, n.important]), [["catchup", undefined], ["update", true]]);
 });
 
+test("undoing old feedback preserves the newer reduction in that scope", () => {
+  const state = create_briefing_state();
+  Object.assign(state.settings, { proactive: true, quiet_end: state.settings.quiet_start });
+  const at = sunday + 601 * minute;
+  const clock_day = 1440 * minute;
+  const item = { kind: "watch", session_ref: "A", reminder_topic: "candle_close:BTC", title: "Close" };
+  const view = { items: [{ ...item, detail: "Original sample" }, { ...item, detail: "Later sample" }], more: false };
+  const events = [update("first"), update("later")];
+  record_briefing_check(state, at - minute, [], { items: [], more: false });
+  record_briefing_check(state, at, events.slice(0, 1), { ...view, items: view.items.slice(0, 1) });
+  assert.equal(record_briefing_feedback(state, 1, "irrelevant", at, view, events), true);
+  record_briefing_check(state, at + clock_day, events, view);
+  assert.equal(record_briefing_feedback(state, 2, "irrelevant", at + clock_day, view, events), true);
+  assert.equal(record_briefing_feedback(state, 2, "irrelevant", at + clock_day + minute, view, events), true);
+  assert.equal(state.notices.find(n => n.id === 2)?.feedback_revision, 1);
+  const restored = briefing_state.parse(JSON.parse(JSON.stringify(state)));
+  assert.equal(undo_briefing_feedback(restored, 1, 1), true);
+  assert.equal(undo_briefing_feedback(restored, 1, 1), false);
+  const next_events = [update("new sample"), ...events];
+  const next_view = { ...view, items: [{ ...item, detail: "New sample" }, ...view.items] };
+  record_briefing_check(restored, at + clock_day + 2 * minute, next_events, next_view);
+  assert.equal(restored.latest, 2);
+  assert.equal(undo_briefing_feedback(restored, 2, 1), true);
+  record_briefing_check(restored, at + clock_day + 3 * minute, [update("new event"), ...events], next_view);
+  assert.equal(restored.latest, 3);
+  assert.equal(record_briefing_feedback(restored, 2, "irrelevant", at + clock_day + 4 * minute, view, events), true);
+  assert.equal(restored.notices.find(n => n.id === 2)?.feedback_revision, 3);
+  assert.equal(undo_briefing_feedback(restored, 2, 1), false);
+});
+
 test("quiet hours can show important changes once before releasing ordinary changes", () => {
   const state = create_briefing_state();
   Object.assign(state.settings, { enabled: true, quiet_important: true });
@@ -219,6 +250,7 @@ test("Core Today enforces local authentication, CAS, offline catch-up and explic
   assert.equal((await post(feedback)).status, 200);
   assert.equal((await get()).through, 0);
   after.notices[0]!.feedback = "useful";
+  after.notices[0]!.feedback_revision = 1;
   assert.equal((await post({ action: "read", through: 2 })).status, 409);
   assert.equal((await post({ action: "read", through: 1 })).status, 200);
   assert.equal((await post({ action: "read", through: 0 })).status, 200);

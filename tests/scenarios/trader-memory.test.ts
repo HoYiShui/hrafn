@@ -84,6 +84,21 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
   using db = new DatabaseSync(app.db, { timeout: 2000 });
 
+  async function restart_roles_for_tests(while_stopped?: () => void) {
+    const previous = { core: core.child.pid, agent: agent.child.pid };
+    assert.equal(core.child.kill("SIGTERM"), true);
+    assert.equal(agent.child.kill("SIGTERM"), true);
+    for (const { status, signal } of await Promise.all([core.finished, agent.finished])) {
+      assert.deepEqual({ status, signal }, { status: 0, signal: null });
+    }
+    while_stopped?.();
+    core = await app.start(tools);
+    agent = app.launch(agent_env, undefined, "agent");
+    await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
+    assert.notEqual(core.child.pid, previous.core);
+    assert.notEqual(agent.child.pid, previous.agent);
+  }
+
   async function create_session_for_tests(name: string) {
     const response = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name } });
     assert.equal(response.status, 200);
@@ -247,6 +262,27 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   const recall_by_counterexample = await recall_for_tests("山杏");
   assert.deepEqual(recall_by_counterexample.memories.map(item => [item.record_ref, item.matches]),
     [[revised.record_ref, ["counterexample"]]]);
+
+  await restart_roles_for_tests();
+  const after_restart = await send_for_tests(target, "AZUREBTC restored read");
+  await finish_for_tests(after_restart);
+  const restored = views_for_tests(after_restart);
+  assert.deepEqual(restored.initial_body.personal_memory?.memories, current.initial_body.personal_memory?.memories);
+  assert.deepEqual(restored.tool_body.personal_memory?.memories, current.tool_body.personal_memory?.memories);
+  assert.doesNotMatch(JSON.stringify(requests_for_tests(after_restart)), stale_texts);
+  const restored_note = (await recall_for_tests("山杏")).memories.find(item => item.record_ref === revised.record_ref);
+  assert.ok(restored_note?.correction);
+  for (const [link, expected] of [[restored_note.sources[0]!, support],
+    [restored_note.counterexamples[0]!, retained], [restored_note.counterexamples[1]!, other],
+    [restored_note.correction, { event_ref: changed, text: correction }]] as const) {
+    const response = await app.api(link.source_path);
+    assert.equal(response.status, 200);
+    assert.partialDeepStrictEqual(await response.json(), { ...expected, partial: false });
+  }
+  t.diagnostic(JSON.stringify({ clock: "natural", core_pid: core.child.pid, agent_pid: agent.child.pid,
+    correction: revised, reader_session: target_session, evidence_sessions: [support.session_ref, retained.session_ref, other.session_ref],
+    source_statuses: [200, 200, 200, 200] }));
+
   const counterexample_note = (await edit_for_tests({ action: "create", kind: "judgment", text: "INDIGOLIMIT leave the condition open",
     source_refs: [retained.event_ref], counterexample_refs: [other.event_ref] }))!;
   const counterexample_read = await send_for_tests(target, "INDIGOLIMIT boundary read");
@@ -256,18 +292,10 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
     assert.partialDeepStrictEqual(view.personal_memory?.memories[0], { ...counterexample_note,
       sources: [{ event_ref: retained.event_ref }], counterexamples: [{ event_ref: other.event_ref }] });
   }
-  const old_core_pid = core.child.pid;
-  const old_agent_pid = agent.child.pid;
-  core.child.kill("SIGTERM");
-  agent.child.kill("SIGTERM");
-  await Promise.all([core.finished, agent.finished]);
-  db.prepare("UPDATE trading_sessions SET status='archived',archived_at=created_at WHERE id IN (?,?)")
-    .run(support.session_ref, other.session_ref);
-  core = await app.start(tools);
-  agent = app.launch(agent_env, undefined, "agent");
-  await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
-  assert.notEqual(core.child.pid, old_core_pid);
-  assert.notEqual(agent.child.pid, old_agent_pid);
+  await restart_roles_for_tests(() => {
+    db.prepare("UPDATE trading_sessions SET status='archived',archived_at=created_at WHERE id IN (?,?)")
+      .run(support.session_ref, other.session_ref);
+  });
   for (const source of [support, other]) {
     assert.equal((await app.api(`${memory_path}/source?event_ref=${source.event_ref}`)).status, 404);
   }
@@ -340,6 +368,7 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   assert.match(JSON.stringify(requests_for_tests(before_delete)), /optional-one-off/);
   const deletion = await edit_for_tests({ action: "delete", record_ref: removable.record_ref, expected_revision: removable.revision });
   assert.equal(deletion?.revision, 2);
+  await restart_roles_for_tests();
   const after_delete = await send_for_tests(target, "COBALTBTC after deletion read");
   await finish_for_tests(after_delete);
   assert.equal(views_for_tests(after_delete).initial_body.personal_memory, undefined);

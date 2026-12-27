@@ -366,9 +366,10 @@ const watch_input = z.object({ input_ref: z.uuid(), active: z.boolean(), event: 
 const sampled_candle = z.object({ kind: z.literal("candles"), status: z.literal("current"),
   candles: z.tuple([z.object({ open_time_ms: z.int(), close: z.string() })]) });
 
-async function create_chart_watch_session_for_tests(fixture: Awaited<ReturnType<typeof create_http_watch_fixture_for_tests>>) {
+async function create_chart_watch_session_for_tests(fixture: Awaited<ReturnType<typeof create_http_watch_fixture_for_tests>>,
+  name = "Synthetic HTTP Watch chart") {
   const { db, f, post_for_tests, create_for_tests } = fixture;
-  const session_ref = await create_for_tests("Synthetic HTTP Watch chart");
+  const session_ref = await create_for_tests(name);
   const path = `/v1/sessions/${session_ref}`;
   const proposal = await post_for_tests(path, { kind: "system_version", content: { trading_logic: "Synthetic logic",
     entry_exit_conditions: "Synthetic conditions", position_management: "Synthetic management" } });
@@ -872,6 +873,114 @@ test("Core Today follows new conclusions without enabling scheduled briefings", 
   assert.equal(db.prepare(`SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json<>'{"channel":"http"}'`).get()?.n, 0);
   t.diagnostic(JSON.stringify({ quiet: 0, released: 1, other_topic: 1, reduced_btc: 0, restored_btc: 1,
     repeated_conclusions: 0, revoked_feedback: 409, important_approval: 1, scheduled: 0, stopped: true }));
+});
+
+test("Core Today undoes persisted feedback without reviving its source or suppressing important changes", { timeout: 30000 }, async t => {
+  const fixture = await create_http_watch_fixture_for_tests(t);
+  const { close, db, f, post_for_tests, restart_core_for_tests } = fixture;
+  const first = await create_chart_watch_session_for_tests(fixture, "First feedback source");
+  const second = await create_chart_watch_session_for_tests(fixture, "Second feedback source");
+  const trigger = { kind: "candle_close", instrument: "BTC", interval: "15m" };
+  const first_watch = await first.register_watch_for_tests("First BTC close", trigger);
+  const today = "/v1/personal/today";
+  const shape = z.object({ items: z.array(z.object({ session_ref: z.uuid(), kind: z.string(), watch_ref: z.uuid().optional(),
+    view_ref: z.uuid().optional(), watch_sample: z.object({ as_of_ms: z.int() }).optional() })),
+  notices: z.array(z.object({ id: z.int(), kind: z.string(), important: z.boolean().optional(), feedback: z.string().optional(),
+    feedback_revision: z.int().optional(), feedback_available: z.boolean().optional(), source_indices: z.array(z.int()).optional() })) });
+  const settings = { enabled: true, updates: true, system: false, quiet_important: true, morning: "08:30", evening: "20:30",
+    weekly_day: 7, quiet_start: "00:20", quiet_end: "00:25", utc_offset: 0 };
+  let revision = 0;
+  const post = async (body: object) => shape.parse(await post_for_tests(today, body));
+  const check = () => post({ action: "configure", settings, revision: revision++ });
+  const feedback = (id: number) => post({ action: "feedback", id, feedback: "irrelevant" });
+  const source = (result: z.infer<typeof shape>, id: number) => result.notices.find(n => n.id === id)?.source_indices
+    ?.map(i => result.items[i]);
+  const ordinary = (result: z.infer<typeof shape>) => result.notices.filter(n => n.kind === "update" && !n.important);
+  const sampled = db.prepare("SELECT count(*) n FROM market_watch_state WHERE checked_slot_ms=?");
+  async function advance(minutes: number, count: number) {
+    const slot = close + minutes * 60000;
+    t.mock.timers.setTime(slot + 11000);
+    await wait_for_for_tests(() => sampled.get(slot)?.n === count);
+    return check();
+  }
+  const get = async () => {
+    const response = await f.api(today);
+    assert.equal(response.status, 200);
+    return shape.parse(await response.json());
+  };
+  assert.deepEqual((await check()).notices, []);
+  const initial = await advance(0, 1);
+  const [first_notice] = ordinary(initial);
+  assert.ok(first_notice);
+  assert.deepEqual(source(initial, first_notice.id)?.map(item => item?.watch_ref), [first_watch]);
+  const saved = await feedback(first_notice.id);
+  assert.partialDeepStrictEqual(saved.notices[0], { id: first_notice.id, feedback: "irrelevant", feedback_revision: 1 });
+  const second_watch = await second.register_watch_for_tests("Second BTC close", trigger);
+  const intents = () => db.prepare("SELECT id, intent_json, pinned_version_id FROM watches ORDER BY id").all();
+  const original_intents = intents();
+  await restart_core_for_tests(close + 60000);
+  const reloaded = await get();
+  assert.equal(reloaded.notices.length, 1);
+  assert.partialDeepStrictEqual(reloaded.notices[0], { id: first_notice.id, feedback: "irrelevant", feedback_revision: 1 });
+  assert.deepEqual(source(reloaded, first_notice.id), source(saved, first_notice.id));
+
+  const reduced = await advance(15, 2);
+  const [second_notice, historical] = ordinary(reduced);
+  assert.ok(second_notice && historical);
+  assert.equal(historical.id, first_notice.id);
+  assert.equal(historical.feedback_available, false);
+  assert.equal(source(reduced, first_notice.id), undefined);
+  assert.deepEqual(source(reduced, second_notice.id)?.map(item => [item?.session_ref, item?.watch_ref]), [[second.session_ref, second_watch]]);
+  assert.equal(reduced.items.find(item => item.watch_ref === first_watch)?.watch_sample?.as_of_ms, close + 15 * 60000);
+  await feedback(second_notice.id);
+  const stale_edit = { action: "feedback", id: first_notice.id, feedback: "useful" };
+  assert.equal((await f.api(today, { method: "POST", body: stale_edit })).status, 409);
+
+  settings.updates = false;
+  await check();
+  t.mock.timers.setTime(close + 21 * 60000);
+  const pending = z.object({ approve: z.object({ args: z.object({ view_ref: z.uuid() }) }) }).parse(await post_for_tests(first.path, {
+    kind: "arrangement", arrangement: { judgment: "Pending review", capital: "No capital", risk: "No order" },
+  }));
+  await restart_core_for_tests(close + 22 * 60000);
+  const quiet = await get();
+  const important = quiet.notices.filter(n => n.important);
+  assert.equal(important.length, 1);
+  assert.deepEqual(source(quiet, important[0]!.id)?.map(item => [item?.session_ref, item?.kind, item?.view_ref]),
+    [[first.session_ref, "approval", pending.approve.args.view_ref]]);
+  const before_undo_ids = quiet.notices.map(n => n.id);
+  const undo = { action: "undo_feedback", id: first_notice.id, feedback_revision: saved.notices[0]!.feedback_revision };
+  assert.equal((await f.api(today, { method: "POST", body: undo, authorized: false })).status, 401);
+  const undone = await post(undo);
+  assert.deepEqual(undone.notices.map(n => n.id), before_undo_ids);
+  assert.equal(undone.notices.find(n => n.id === first_notice.id)?.feedback, undefined);
+  assert.equal(source(undone, first_notice.id), undefined);
+  assert.equal(undone.notices.find(n => n.id === second_notice.id)?.feedback, "irrelevant");
+  assert.equal((await f.api(today, { method: "POST", body: undo })).status, 409);
+  settings.updates = true;
+  await check();
+  await restart_core_for_tests(close + 26 * 60000);
+  assert.deepEqual((await get()).notices, undone.notices);
+
+  const restored = await advance(30, 2);
+  assert.deepEqual(ordinary(restored).slice(1).map(n => n.id), [second_notice.id, first_notice.id]);
+  const [latest] = ordinary(restored);
+  assert.ok(latest && latest.id > important[0]!.id);
+  assert.deepEqual(source(restored, latest.id)?.map(item => [item?.session_ref, item?.watch_ref]), [[first.session_ref, first_watch]]);
+  assert.equal(restored.items.find(item => item.watch_ref === second_watch)?.watch_sample?.as_of_ms, close + 30 * 60000);
+  for (const [origin, watch_ref] of [[first, first_watch], [second, second_watch]] as const) {
+    const history = await f.api(`${origin.path}?desktop=1&limit=100`);
+    assert.equal(history.status, 200);
+    const { watches } = z.object({ watches: z.array(z.object({ watch_ref: z.uuid() })) }).parse(await history.json());
+    assert.deepEqual(watches.map(w => w.watch_ref), [watch_ref]);
+  }
+  assert.deepEqual(intents(), original_intents);
+  assert.equal(db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  assert.equal(db.prepare(`SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json<>'{"channel":"http"}'`).get()?.n, 0);
+  t.diagnostic(JSON.stringify({ clock: "simulated Date", scope: { first: first.session_ref, second: second.session_ref },
+    new_ordinary_by_close: ["first", "second", "first"], important_in_quiet_with_ordinary_off: important.length,
+    stale_new_feedback: 409, undo: 200, stale_undo: 409, model_calls: 0, order_attempts: 0, non_http_outbox: 0 }));
 });
 
 const combo_interval = candle_interval_ms["15m"];

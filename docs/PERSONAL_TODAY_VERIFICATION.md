@@ -2,6 +2,36 @@
 
 目标是让用户打开「今日」就能核对晨报、晚报、周复盘和新增进展，知道哪些来源仍有权限、哪些数据不足，并能反馈、回查和管理提醒。
 
+## Night 21 反馈撤销与跨会话恢复
+
+基线 `8dba8ae` 已完成积压恢复及逐次延长降频。用户选「有用」可提前恢复，但要求原样本仍能复核。同主题 Watch 后续采样替换原证据后，原通知继续显示「不相关」，用户无法撤销。旧定时简报配置只设 `updates=false` 时，Core 也会漏掉独立重要变化。
+
+| 路径 | 隔离运行结果 |
+| --- | --- |
+| 反馈实际影响下一次提醒 | 第一场 TradingSession 的 BTC Watch 产出首条通知。反馈「不相关」后重启 Core。下一次收盘两个会话都取得样本，只有第二场的通知新增。第一场原通知已无法回查，新反馈返回 409。 |
+| 撤销与再次恢复 | 用原通知的 `feedback_revision` 撤销返回 200，旧样本依然不可回查。未鉴权请求返回 401，重放同一撤销返回 409。第二场随后提交的降频继续有效。再次重启后两个 Watch 都取得样本，只有第一场恢复新增通知。两场原会话分别返回对应 Watch，逐项比对其意图与固定系统版本一致。同会话同主题另测先撤销旧卡，较新卡的降频继续生效。 |
+| 无模型时的重要变化 | 旧设置关闭普通进展、静默期间显式允许重要变化时，Core 启动心跳仍显示一条独立待确认，来源与第一场的原提案展示 ID 匹配。该运行的模型调用、订单尝试及非 HTTP Outbox 都是 0。关联的模拟执行回归也通过，保护不足回执的 `message_ref` 与原会话一致，撤权后从 Today 隐藏。 |
+| 纠正与跨会话来源 | General 的纠正经真实工具写入第 3 版 `judgment`。保持权限不变，以 `SIGTERM` 停止 Core 和 Agent，并以新 PID 启动。另一 TradingSession 的首轮模型请求、后续 `build_session_context` 回执继续使用第 3 版。支持原话、两条反例和 General 纠正全文均返回 200。归档两个来源并再次重启后，被撤权入口返回 404，依赖该来源的笔记和旧回复从后续请求移除，仍授权的独立反例可打开。显式删除独立笔记后再重启，复问和 Recall 省去该笔记，独立反例仍返回 200。 |
+
+Today 的收盘和静默边界使用进程内模拟 `Date`，调用生产 `start_core`、回环 HTTP 和同一临时 SQLite 旁的简报状态文件。等待、数据库线程和 Memory 子进程重启使用自然时间。Memory 的模型响应由回环夹具脚本提供，证据覆盖模型实际收到的上下文、成功工具行和来源 HTTP 响应。真实模型选择工具的质量、系统通知送达和自然等待多日的调频仍待验证。
+
+桌面接入显式撤销时，读取通知的反馈版本并调用新的撤销接口。已有「有用」入口适用于仍可复核的来源。[Today HTTP API](../src/adapters/http/README.md#个人助手与-general)
+
+卡片反馈已实测影响下一次普通提醒，私有自然语言纠正也已实测影响后续 Memory 读取。W09-a 的聊天路径仍待接续，包括理解提醒反馈的自然语言范围、保存其 Memory 来源并据此调频。[W09-a](UseCaseAnalysis.md#path-w09)
+
+使用 Node `24.13.1`，17 项 Today 检查和 3 项 Memory 与执行回执回归均通过，定向严格 TypeScript 检查通过。全仓 `mise exec -- pnpm check` 由主会话统一运行。在 `.local/night21-personal` 中复跑，只读取隔离实例的合成样本。
+
+```sh
+NODE_NO_WARNINGS=1 mise exec -- env -u TEST_PERSONAL_EMBEDDING_SOCKET node --import tsx --test \
+  --test-concurrency=1 --test-reporter=tap \
+  --test-name-pattern='briefing|matching authorized|frequency feedback|undoing old feedback|quiet hours|revoked deferred|Core Today|Trader-aware Session requests|Private trader memory|HTTP and the CLI process can read' \
+  tests/recovery/today.test.ts tests/scenarios/watch-market.test.ts tests/scenarios/trader-memory.test.ts \
+  tests/scenarios/personal-memory.test.ts tests/scenarios/execution-notifications.test.ts
+mise exec -- node ../../node_modules/typescript/bin/tsc --noEmit --pretty false --target ES2024 --lib ES2024 \
+  --module NodeNext --moduleResolution NodeNext --types node --strict --exactOptionalPropertyTypes --noUncheckedIndexedAccess \
+  src/adapters/http/today.ts tests/recovery/today.test.ts tests/scenarios/trader-memory.test.ts tests/scenarios/watch-market.test.ts
+```
+
 ## 关闭定时简报时跟进新结论
 
 基线 `858adf0` 的主动进展由定时简报总开关驱动。普通进展开关也会关掉独立的审批与执行提醒。Watch 在每次触发时增加修订号，即使连续收盘的观察结论一致，Today 也会将每次采样当作新进展。

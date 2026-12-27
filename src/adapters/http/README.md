@@ -33,6 +33,16 @@
 
 ## 个人助手与 General
 
+`GET /v1/personal/today` 返回简报收件箱和当前授权来源。`source_indices` 是同一响应中 `items` 的下标。普通进展的反馈绑定原通知首条来源，来源不可复核时 `feedback_available` 为 `false`，提交新反馈返回 `409 BRIEFING_CHANGED`。
+
+`POST /v1/personal/today` 接受 `{"action":"feedback","id":12,"feedback":"irrelevant"}` 或 `"useful"`。新选择以 `feedback_revision` 标识，重试同一选择沿用原版本。已保存反馈同时带有 `feedback` 和 `feedback_revision` 时，可提交以下请求撤销，即使当时的来源已不可复核。
+
+```json
+{"action":"undo_feedback","id":12,"feedback_revision":1}
+```
+
+撤销清除该通知的选择，也解除它仍生效的降频。同一会话和主题由更新通知设定的降频继续有效。撤销「有用」只清除选择。旧反馈若缺少 `feedback_revision`，可在来源可复核时用原反馈入口修改。通知已滚出收件箱、反馈已撤销或反馈版本已变化时，撤销返回 `409 BRIEFING_CHANGED`，客户端可重新读取收件箱。新版 Core 可读取旧简报状态文件。写入反馈版本后，旧版 Core 的严格状态解析会返回 `503 BRIEFING_UNAVAILABLE`。
+
 `GET /v1/personal/overview` 使用本机 API 令牌，不接受查询参数。Core 只读已有交易所观察，按原 HTTP 会话权限、活跃绑定和当前账户读授权筛选。仅有 Topic 对话权限、撤权、解绑或归档的来源不列出。结果只返回请求方，不写入 General、群聊或模型上下文。
 
 ```json

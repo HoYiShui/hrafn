@@ -3,7 +3,7 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
 import { briefing_change, briefing_state, create_briefing_state, get_briefing_inbox, is_briefing_active, list_briefing_studies,
-  record_briefing_check, record_briefing_feedback } from "../../runtime/briefings.js";
+  record_briefing_check, record_briefing_feedback, undo_briefing_feedback } from "../../runtime/briefings.js";
 import type { Database } from "../../store/db.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
 
@@ -85,6 +85,8 @@ export function create_today(path: string, db: Database, mode: SessionRuntime["o
         if (!record_briefing_feedback(next, input.id, input.feedback, Date.now(), view, updates)) {
           reject_http(409, "BRIEFING_CHANGED");
         }
+      } else if (input.action === "undo_feedback") {
+        if (!undo_briefing_feedback(next, input.id, input.feedback_revision)) reject_http(409, "BRIEFING_CHANGED");
       } else {
         if (input.through > next.latest) reject_http(409, "BRIEFING_CHANGED");
         next.through = Math.max(input.through, next.through);
