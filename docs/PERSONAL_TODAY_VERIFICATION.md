@@ -2,6 +2,30 @@
 
 目标是让用户打开「今日」就能核对晨报、晚报、周复盘和新增进展，知道哪些来源仍有权限、哪些数据不足，并能反馈、回查和管理提醒。
 
+## 关闭定时简报时跟进新结论
+
+基线 `858adf0` 的主动进展由定时简报总开关驱动。普通进展开关也会关掉独立的审批与执行提醒。Watch 在每次触发时增加修订号，即使连续收盘的观察结论一致，Today 也会将每次采样当作新进展。
+
+在「今日 → 时段与通知」开启「跟进新结论」，早间简报、晚间回顾和周复盘可保持关闭。普通进展可单独关闭。「不相关」仅减少首条来源同一会话、类别和主题的普通进展，期限依近期反馈为 24 小时、48 小时或七天。同一反馈的重试不顺延，原证据仍可复核时可选「有用」提前恢复。重要变化的反馈只作记录，审批、执行回执和其他重要变化继续按静默设置判断何时显示。系统通知保留独立开关及原有静默规则。停用后停止跟进，当前来源仍可随时手动查看。
+
+结论去重使用 Watch 注册、固定依据和恢复时间，同一结论的新样本仍可在当前来源查看。通知绑定当时的证据指纹。静默期间若同一待发结论有新样本，释放使用仍授权的最近样本。已发原样本被替换、过期或撤权后，Today 收起旧证据和反馈操作，保留通知记录。合并通知可按来源编号逐条核对，首条来源失效时反馈不会转给其他来源。继续使用既有的 100 条当前来源和 64 条通知上限。只在两次检查之间出现的短暂状态，以及替换后的旧 Watch 快照，可能无法在 Today 复核。
+
+使用 mise Node `24.13.1`，最终串行运行 14 项定向测试，全部通过。较早并行验证中本地 Core 启动一次超时，独立重试和最终串行批次均通过。测试都使用独立临时 SQLite 和回环 HTTP。Watch 对照在生产 `start_core` 中推进时间，账户回执对照由独立 Core 进程和本地模拟执行器实际生成。现有跨周用例独立复查定时补报。没有连接正式实例或外部投递渠道。
+
+```sh
+NODE_NO_WARNINGS=1 mise exec -- node --import tsx --test --test-concurrency=1 --test-reporter=spec --test-name-pattern='Core Today|private briefing|matching authorized|frequency feedback|quiet hours|revoked deferred|HTTP and the CLI process can read' tests/recovery/today.test.ts tests/scenarios/watch-market.test.ts tests/scenarios/execution-notifications.test.ts
+mise exec -- pnpm exec tsc --noEmit --pretty false --target ES2024 --lib ES2024 --module NodeNext --moduleResolution NodeNext --types node --strict --exactOptionalPropertyTypes --noUncheckedIndexedAccess src/adapters/http/today.ts tests/recovery/today.test.ts tests/scenarios/watch-market.test.ts tests/scenarios/execution-notifications.test.ts
+cd desktop
+CARGO_PROFILE_DEV_DEBUG=0 cargo build -j1 --locked --offline --features replay-gpu,progress-replay --example window
+HRAFN_REPLAY_TODAY=1 mise exec -- node scripts/replay-personal.mjs target/today-personal-checkin-final
+CARGO_PROFILE_DEV_DEBUG=0 cargo test -j1 --locked --offline --bin hrafn-desktop desktop::today::tests
+```
+
+- 生产 Core 时间对照中，静默期 0 条，释放时 1 条。BTC 降频时新同类结论 0 条，ETH 新结论 1 条。选择「有用」后新 BTC 结论 1 条。同一 Watch 再收盘，样本由 101 变为 102，新增通知仍为 0 条。撤回前 ETH 证据与反馈有效，撤回后响应无 ETH 来源，旧反馈返回 409。静默期显式允许重要变化时，普通进展关闭仍收到 1 条审批。定时简报 0 条，停用后重启无新增。逐项比较 Watch 意图与固定版本一致，非 HTTP Outbox 记录和订单尝试均为 0 条。
+- 独立 Core 与本地模拟执行器在普通进展关闭时产生 1 条待确认与匹配原会话消息 ID 的保护不足回执。重复检查不增加通知。账户撤权后回执详情和来源索引消失，旧反馈返回 409。跨周回归仍生成含晨报 8 次、晚间回顾 8 次、周复盘 1 次的补报，独立审批与已读游标均保留。
+- Computer Use 依次读取本机 Alma 和 Hrafn。`CGSSessionScreenIsLocked=Yes`，两者均返回 `No SCWindow with id 0`。修复回放夹具后，740 × 635 客户区在原生 GPUI Metal 回放中走完重要变化模式、撤回隐藏旧动作、停用、反馈与原会话返回。回环夹具有 23 次读取、5 次设置、1 次已读、1 次反馈及 0 次桌面聊天提交。3 项 Rust Today 单测、`rustfmt --check` 和定向严格 TypeScript 检查通过。
+- 1480 × 1270 的回放帧 SHA-256 分别为 `today-quiet-importance.png` 的 `4d138d8cd34a68831c1908fd238972da26ef94c78acbf278b5abcb99fddb8c5d`、`today-important-only.png` 的 `c0e26a00f6da45f5cc95f0b067acbfe0f87446c2aa25fc7125cd1d7c0387a293`、`today-proactive-revoked.png` 的 `4a1a7b700586347923d5db30d57fa057dc974ceec307557596d7a548e2942c6d`。系统通知送达、解锁窗口操作、实盘成交与全仓检查不在本次验证范围内。
+
 ## 跨周静默、多日积压和反馈调频
 
 基线 `ae3649c` 的 Core 在跨日休眠后只保留补报标记。当恢复时唯一来源已单独生成重要提醒，补报也被跳过。普通进展的「不相关」每次只设置 24 小时，重复提交同一反馈还会重置期限。

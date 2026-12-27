@@ -10,7 +10,7 @@ const source_key = z.hash("sha256");
 const keys = z.array(source_key).max(100);
 const study_selector = z.strictObject({ key: source_key, source: study_source });
 export const settings = z.strictObject({ enabled: z.boolean(), morning: time, evening: time,
-  updates: z.boolean().optional(), system: z.boolean().optional(), quiet_important: z.boolean().optional(),
+  updates: z.boolean().optional(), proactive: z.boolean().optional(), system: z.boolean().optional(), quiet_important: z.boolean().optional(),
   weekly_day: z.int().min(1).max(7), quiet_start: time, quiet_end: time, utc_offset: z.int().min(-720).max(840) });
 export const briefing_change = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("feedback"), id: seq, feedback }),
@@ -25,6 +25,7 @@ const reduction = z.union([seq, z.strictObject({ until: seq, level: z.int().min(
 export const briefing_state = z.strictObject({ revision: seq, settings, checked_at_ms: seq.nullable(), through: seq,
   latest: seq, known: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(512), deferred: z.array(kind).max(5),
   pending: keys.optional(), backlog: schedule_counts.optional(),
+  watch_conclusions: z.record(source_key, z.strictObject({ conclusion: source_key, event: source_key.nullable() })).optional(),
   reduced: z.record(source_key, reduction).optional(),
   notices: z.array(z.strictObject({ id: seq, kind, created_at_ms: seq, sources: keys.optional(),
     studies: z.array(study_selector).max(100).optional(), important: z.boolean().optional(), partial: z.boolean().optional(),
@@ -54,7 +55,16 @@ function count_due_briefings(config: State["settings"], last: number, now: numbe
 
 // Keep only schedule metadata, deduplication keys and immutable study references.
 // Source text is reconstructed under current permissions on a private GET.
-type View = { items: TodayItem[]; more: boolean };
+type View = { items: TodayItem[]; more: boolean;
+  watch_conclusions?: ({ subject: string; conclusion: string } | null)[] };
+
+function are_progress_reminders_enabled(config: State["settings"]) {
+  return config.proactive ?? (config.enabled && config.updates !== false);
+}
+
+export function is_briefing_active(config: State["settings"]) {
+  return config.enabled || are_progress_reminders_enabled(config);
+}
 function get_source_key(item: TodayItem, event: string | null | undefined) {
   return createHash("sha256").update(JSON.stringify([event, item.kind, item.session_ref, item.task_ref,
     item.revision, item.title, item.detail])).digest("hex");
@@ -98,10 +108,10 @@ export function record_briefing_feedback(state: State, id: number, value: z.infe
   return true;
 }
 
-export function record_briefing_check(state: State, now: number, events: (string | null)[], view?: View) {
+export function record_briefing_check(state: State, now: number, events: (string | null)[], view?: View, start_schedule = false) {
   const updates = events.filter(key => key !== null);
   const config = state.settings;
-  if (!config.enabled || (state.checked_at_ms !== null && now < state.checked_at_ms)) return;
+  if (!is_briefing_active(config) || (state.checked_at_ms !== null && now < state.checked_at_ms)) return;
   const last = state.checked_at_ms ?? now;
   const offset = config.utc_offset * minute;
   const local = now + offset;
@@ -109,19 +119,21 @@ export function record_briefing_check(state: State, now: number, events: (string
   const clock = Math.floor((local - start) / minute);
   const from = minutes(config.quiet_start), to = minutes(config.quiet_end);
   const quiet = from < to ? clock >= from && clock < to : from > to && (clock >= from || clock < to);
-  const due = new Set(state.deferred);
-  const backlog = count_due_briefings(config, last, now);
-  // Older state records at most one of each deferred slot.
-  for (const slot of scheduled_kinds) backlog[slot] += state.backlog?.[slot] ?? Number(due.has(slot));
-  const has_backlog = scheduled_kinds.some(slot => backlog[slot] > 0);
-  if (now - last >= day || due.has("catchup") || scheduled_kinds.some(slot => backlog[slot] > 1)) {
-    due.clear();
-    due.add("catchup");
-  } else {
-    for (const slot of scheduled_kinds) if (backlog[slot]) due.add(slot);
+  const due = new Set(config.enabled && !start_schedule ? state.deferred : []);
+  const backlog = count_due_briefings(config, config.enabled && !start_schedule ? last : now, now);
+  if (config.enabled && !start_schedule) {
+    // Older state records at most one of each deferred slot.
+    for (const slot of scheduled_kinds) backlog[slot] += state.backlog?.[slot] ?? Number(due.has(slot));
+    if (now - last >= day || due.has("catchup") || scheduled_kinds.some(slot => backlog[slot] > 1)) {
+      due.clear();
+      due.add("catchup");
+    } else {
+      for (const slot of scheduled_kinds) if (backlog[slot]) due.add(slot);
+    }
   }
-  const pending = new Set(updates.filter(key => config.updates !== false && (state.pending?.includes(key) ||
-    (state.checked_at_ms !== null && !state.known.includes(key)))));
+  const has_backlog = scheduled_kinds.some(slot => backlog[slot] > 0);
+  const pending = new Set(are_progress_reminders_enabled(config) ? updates.filter(key => state.pending?.includes(key) ||
+    (state.checked_at_ms !== null && !state.known.includes(key))) : []);
   for (const [key, value] of Object.entries(state.reduced ?? {})) {
     if (get_reduction_end(value) + week <= now) delete state.reduced![key];
   }
@@ -139,13 +151,31 @@ export function record_briefing_check(state: State, now: number, events: (string
   };
   const important = new Map<string, string>();
   const ordinary = new Map<string, string>();
-  for (const { item, event, key } of rows ?? []) {
-    if (!event || !pending.has(event)) continue;
+  const conclusions: NonNullable<State["watch_conclusions"]> = {};
+  for (const [index, { item, event, key }] of (rows ?? []).entries()) {
+    const watch = config.proactive === true ? view?.watch_conclusions?.[index] : undefined;
+    if (watch) {
+      const previous = state.watch_conclusions?.[watch.subject];
+      conclusions[watch.subject] = { conclusion: watch.conclusion, event: event ?? null };
+      if (event && !is_important(item) && state.watch_conclusions === undefined && !state.pending?.includes(event)) pending.delete(event);
+      if (event && !is_important(item) && previous?.conclusion === watch.conclusion) {
+        // A newer sample can refresh a deferred conclusion while quiet, but
+        // cannot publish the same conclusion a second time.
+        if (previous.event && state.pending?.includes(previous.event)) pending.add(event);
+        else pending.delete(event);
+      }
+    }
+    if (!event) continue;
+    if (config.proactive === true && state.checked_at_ms === null && item.kind === "approval" && item.stage !== "expired"
+      && !state.notices.some(notice => notice.important && notice.sources?.includes(key))) pending.add(event);
+    if (!pending.has(event)) continue;
     if (is_important(item)) {
       if (!quiet || config.quiet_important === true) important.set(event, key);
-    } else if (!item.muted && get_reduction_end(state.reduced?.[get_frequency_key(item)]) <= now) ordinary.set(event, key);
-    else pending.delete(event);
+    } else if (config.updates !== false && !item.muted && get_reduction_end(state.reduced?.[get_frequency_key(item)]) <= now) {
+      ordinary.set(event, key);
+    } else pending.delete(event);
   }
+  state.watch_conclusions = config.proactive === true ? conclusions : undefined;
   for (const event of important.keys()) pending.delete(event);
   if (pending.size) due.add("update");
   else due.delete("update");
@@ -211,6 +241,7 @@ export function get_briefing_inbox(state: State, view?: View, events: (string | 
         return sources?.includes(key) && (readable_urls.has(url) || matched.some(row => row.key === key)) ? [url] : [];
       });
       const base = { ...notice, title: notice.important ? "重要变化 · 请核对" : titles[notice.kind],
+        ...(notice.kind === "update" && { feedback_available: matched.some(row => row.key === sources?.[0]) }),
         ...(study_urls.length && { study_urls }) };
       const missed_line = missed && scheduled_kinds.map(slot => `${titles[slot]} ${missed[slot]} 次`).join(" · ");
       if (!focus) {
@@ -249,10 +280,12 @@ export function get_briefing_inbox(state: State, view?: View, events: (string | 
         gaps.push(`全部来源编号 ${source_indices.map(i => i + 1).join("、")} · 可在当前来源逐条核对`);
       }
       if (notice.kind === "update" && !notice.important && !is_important(item) && focus.key === sources?.[0]) {
-        gaps.push(get_reduction_end(state.reduced?.[get_frequency_key(item)]) > (checked_at_ms ?? 0)
-          ? "首条来源同类进展暂仅汇入定时简报，选「有用」恢复"
-          : "选「不相关」后，首条来源同会话同类普通进展先降频 24 小时，近期反复反馈最长降频七天");
+        const until = get_reduction_end(state.reduced?.[get_frequency_key(item)]);
+        gaps.push(until > (checked_at_ms ?? 0)
+          ? `首条来源同类进展降频至 ${new Date(until).toISOString().slice(0, 16).replace("T", " ")} UTC · 选「有用」恢复`
+          : "选「不相关」会对首条来源同会话同类普通进展降频，首次 24 小时，近期反复反馈最长七天");
       }
+      if (notice.important) gaps.push("反馈只记录感受，重要变化仍按静默设置提醒");
       return { ...base, source_index: index, source_indices, summary: [missed_line, lead, `来源 ${index + 1} · ${excerpt}`, ...gaps,
         questions.get(item.kind) ?? "要回原会话核对执行记录吗？"].filter(Boolean).join("\n") };
     }).reverse() };

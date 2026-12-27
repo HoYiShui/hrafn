@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
-import { briefing_change, briefing_state, create_briefing_state, get_briefing_inbox, list_briefing_studies,
+import { briefing_change, briefing_state, create_briefing_state, get_briefing_inbox, is_briefing_active, list_briefing_studies,
   record_briefing_check, record_briefing_feedback } from "../../runtime/briefings.js";
 import type { Database } from "../../store/db.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
@@ -30,7 +30,7 @@ export function create_today(path: string, db: Database, mode: SessionRuntime["o
   }
   async function heartbeat(signal: AbortSignal) {
     while (!signal.aborted) {
-      if (state?.settings.enabled) {
+      if (state && is_briefing_active(state.settings)) {
         const current = state;
         try {
           const { updates, ...view } = await db.execute("get_today", mode, signal);
@@ -54,7 +54,7 @@ export function create_today(path: string, db: Database, mode: SessionRuntime["o
     const change = request.method === "POST" ? briefing_change.safeParse(await request.read_json()) : undefined;
     if (change && !change.success) reject_http(400, "INVALID_BRIEFING_CHANGE");
     if (!state) reject_http(503, "BRIEFING_UNAVAILABLE");
-    const { updates, readable_studies, ...view } = await db.execute("get_today_with_study_sources", {
+    const { updates, readable_studies, watch_conclusions, ...view } = await db.execute("get_today_with_study_sources", {
       mode, sources: list_briefing_studies(state),
     }, request.signal);
     request.signal.throwIfAborted();
@@ -63,20 +63,24 @@ export function create_today(path: string, db: Database, mode: SessionRuntime["o
       const input = change.data;
       if (input.action === "configure") {
         if (state.revision !== input.revision) reject_http(409, "BRIEFING_CHANGED");
+        const now = Date.now();
+        const snapshot = { ...view, watch_conclusions };
         if (state.settings.enabled && input.settings.enabled) {
           next.settings.updates = input.settings.updates;
+          next.settings.proactive = input.settings.proactive;
           if (input.settings.quiet_important !== true) next.settings.quiet_important = input.settings.quiet_important;
-          record_briefing_check(next, Date.now(), updates, view);
+          record_briefing_check(next, now, updates, snapshot);
         }
         next.revision++;
         next.settings = input.settings;
-        if (!input.settings.enabled) {
+        if (!is_briefing_active(input.settings)) {
           next.checked_at_ms = null;
           next.known = [];
           next.deferred = [];
           next.pending = [];
           delete next.backlog;
-        } else record_briefing_check(next, Date.now(), updates, view);
+          delete next.watch_conclusions;
+        } else record_briefing_check(next, now, updates, snapshot, !state.settings.enabled && input.settings.enabled);
       } else if (input.action === "feedback") {
         if (!record_briefing_feedback(next, input.id, input.feedback, Date.now(), view, updates)) {
           reject_http(409, "BRIEFING_CHANGED");
@@ -88,7 +92,7 @@ export function create_today(path: string, db: Database, mode: SessionRuntime["o
       commit(next);
     }
     const inbox = get_briefing_inbox(state, view, updates, readable_studies);
-    return { status: 200, body: { ...inbox, ...view, now_ms: Date.now(),
+    return { status: 200, body: { ...inbox, ...view, proactive_supported: true, now_ms: Date.now(),
       more: view.more || (state.notices[0]?.id ?? 0) > state.through + 1 } };
   }
   return { heartbeat, route };

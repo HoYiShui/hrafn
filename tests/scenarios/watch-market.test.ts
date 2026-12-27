@@ -677,6 +677,102 @@ test("Core Today widens repeated feedback across restart while keeping important
     seven_day_reduction_checks: [4, 6, 9], important_while_quiet: important.length, scheduled_observations: 1, old_feedback: 409 }));
 });
 
+test("Core Today follows new conclusions without enabling scheduled briefings", { timeout: 30000 }, async t => {
+  const close = Date.UTC(2026, 4, 4);
+  const fixture = await create_http_watch_fixture_for_tests(t, { close_at_ms: close, candles_at: ({ coin, interval, endTime }) => [{
+    s: coin, i: interval, t: endTime + 1 - candle_interval_ms[interval], T: endTime, o: "100", h: "103", l: "99",
+    c: endTime < close + hour - 1 ? "101" : "102", v: "1",
+  }] });
+  const { db, f, post_for_tests, create_for_tests, restart_core_for_tests } = fixture;
+  const { path, register_watch_for_tests } = await create_chart_watch_session_for_tests(fixture);
+  const today = "/v1/personal/today";
+  const shape = z.object({ revision: z.int(), checked_at_ms: z.int().nullable(),
+    settings: z.looseObject({ enabled: z.literal(false), proactive: z.boolean().optional() }),
+    items: z.array(z.looseObject({ kind: z.string(), watch_ref: z.uuid().optional() })),
+    notices: z.array(z.object({ id: z.int(), kind: z.literal("update"), summary: z.string(), important: z.boolean().optional(),
+      feedback_available: z.boolean(), source_indices: z.array(z.int()).optional() })) });
+  const get = async () => {
+    const response = await f.api(today);
+    assert.equal(response.status, 200);
+    return shape.parse(await response.json());
+  };
+  const settings = { enabled: false, proactive: true, updates: true, system: false, morning: "00:05", evening: "00:40",
+    weekly_day: 1, quiet_start: "23:00", quiet_end: "00:01", utc_offset: 0, quiet_important: false };
+  const check = async () => shape.parse(await post_for_tests(today, { action: "configure", settings, revision: (await get()).revision }));
+  const feedback = async (id: number, value: string) => shape.parse(await post_for_tests(today, { action: "feedback", id, feedback: value }));
+  const sampled = db.prepare("SELECT checked_slot_ms FROM market_watch_state WHERE watch_id=?");
+  const unchanged_intent = db.prepare("SELECT intent_json,pinned_version_id FROM watches WHERE id=?");
+  const move_to_sample = async (minutes: number, refs: string[]) => {
+    const slot = close + minutes * 60000;
+    t.mock.timers.setTime(slot + 11000);
+    await wait_for_for_tests(() => refs.every(ref => sampled.get(ref)?.checked_slot_ms === slot));
+    return check();
+  };
+  const sources = (result: z.infer<typeof shape>, notice: z.infer<typeof shape>["notices"][number]) =>
+    notice.source_indices?.map(index => result.items[index]);
+  const btc = await register_watch_for_tests("Original BTC evidence", { kind: "candle_close", instrument: "BTC", interval: "1h" });
+  const original = unchanged_intent.get(btc);
+  assert.deepEqual((await check()).notices, []);
+  assert.deepEqual((await move_to_sample(0, [btc])).notices, []);
+  await restart_core_for_tests(close + 60000);
+  const released = await get();
+  assert.equal(released.notices.length, 1);
+  const [first] = released.notices;
+  assert.ok(first?.feedback_available);
+  assert.deepEqual(sources(released, first)?.map(row => row?.watch_ref), [btc]);
+  assert.match((await feedback(first.id, "irrelevant")).notices[0]!.summary, /降频至 .* UTC/);
+
+  const btc2 = await register_watch_for_tests("Reduced BTC conclusion", { kind: "candle_close", instrument: "BTC", interval: "15m" });
+  const eth = await register_watch_for_tests("Unrelated ETH conclusion", { kind: "candle_close", instrument: "ETH", interval: "15m" });
+  const reduced = await move_to_sample(15, [btc2, eth]);
+  assert.equal(reduced.notices.length, 2);
+  const [unrelated] = reduced.notices;
+  assert.ok(unrelated);
+  assert.deepEqual(sources(reduced, unrelated)?.map(row => row?.watch_ref), [eth]);
+  assert.equal(unrelated.feedback_available, true);
+  await post_for_tests(path, { kind: "cancel_watch", args: { kind: "observation", watch_ref: eth, reason: "Withdraw ETH evidence",
+    expected_revision: db.prepare("SELECT revision FROM watches WHERE id=?").get(eth)?.revision } });
+  const revoked = await get();
+  assert.doesNotMatch(JSON.stringify(revoked), /ETH/);
+  assert.equal(revoked.notices.find(n => n.id === unrelated.id)?.feedback_available, false);
+  assert.equal((await f.api(today, { method: "POST", body: { action: "feedback", id: unrelated.id, feedback: "irrelevant" } })).status, 409);
+  assert.match(String(reduced.items.find(row => row.watch_ref === btc2)?.detail), /最近采样已触发/);
+  assert.match((await feedback(first.id, "useful")).notices.find(n => n.id === first.id)!.summary, /首次 24 小时/);
+  const btc3 = await register_watch_for_tests("Restored BTC conclusion", { kind: "candle_close", instrument: "BTC", interval: "15m" });
+  const restored = await move_to_sample(30, [btc2, btc3]);
+  assert.equal(restored.notices.length, 3);
+  assert.deepEqual(sources(restored, restored.notices[0]!)?.map(row => row?.watch_ref), [btc3]);
+  const same_conclusion = await move_to_sample(60, [btc, btc2, btc3]);
+  assert.equal(same_conclusion.notices.length, 3);
+  assert.match(String(same_conclusion.items.find(row => row.watch_ref === btc)?.detail), /最近采样已触发 · 102 · .*T01:00:00/);
+  await restart_core_for_tests(close + 61 * 60000);
+  assert.deepEqual((await get()).notices.map(n => n.id), same_conclusion.notices.map(n => n.id));
+
+
+  Object.assign(settings, { updates: false, quiet_important: true, quiet_start: "01:02", quiet_end: "02:00" });
+  await check();
+  const approval = await create_for_tests("Approval while ordinary updates are off");
+  await post_for_tests(`/v1/sessions/${approval}`, { kind: "system_version", content: { trading_logic: "Synthetic logic",
+    entry_exit_conditions: "Synthetic conditions", position_management: "Synthetic management" } });
+  await restart_core_for_tests(close + 63 * 60000);
+  const important = await get();
+  assert.equal(important.notices.length, 4);
+  assert.equal(important.notices[0]?.important, true);
+  assert.deepEqual(sources(important, important.notices[0]!)?.map(row => row?.kind), ["approval"]);
+  assert.match((await feedback(important.notices[0]!.id, "irrelevant")).notices[0]!.summary, /重要变化仍按静默设置提醒/);
+  settings.proactive = false;
+  const stopped = await check();
+  assert.equal(stopped.checked_at_ms, null);
+  await restart_core_for_tests(close + 62 * hour, { wait_for_today: false });
+  assert.deepEqual((await get()).notices.map(n => n.id), stopped.notices.map(n => n.id));
+  assert.equal((await get()).checked_at_ms, null);
+  assert.deepEqual(unchanged_intent.get(btc), original);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  assert.equal(db.prepare(`SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json<>'{"channel":"http"}'`).get()?.n, 0);
+  t.diagnostic(JSON.stringify({ quiet: 0, released: 1, other_topic: 1, reduced_btc: 0, restored_btc: 1,
+    repeated_conclusions: 0, revoked_feedback: 409, important_approval: 1, scheduled: 0, stopped: true }));
+});
+
 const combo_interval = candle_interval_ms["15m"];
 const combo_trigger = { kind: "candle_close_all", interval: "15m", conditions: {
   BTC: { operator: "gt", price: "100" }, ETH: { operator: "lte", price: "10" },

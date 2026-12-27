@@ -20,6 +20,8 @@ export type TodayItem = {
   watch_ref?: string; stage?: string; record_ref?: string; touch_ref?: string; close_ref?: string; interruption_ref?: string;
 };
 
+type WatchConclusion = { subject: string; conclusion: string };
+
 export const get_today_with_study_sources = define_operation("read", z.strictObject({ mode: session_navigation_request,
   sources: z.array(study_source).max(6400) }), (db, { mode, sources }) => ({
   ...get_today.run(db, mode),
@@ -38,10 +40,12 @@ export const get_today = define_operation("read", session_navigation_request, (d
   const names = new Map(sessions.map(s => [s.session_ref, s.name]));
   const items: TodayItem[] = [];
   const updates: (string | null)[] = [];
-  const add = (item: TodayItem, key?: string) => {
+  const watch_conclusions: (WatchConclusion | null)[] = [];
+  const add = (item: TodayItem, key?: string, watch_conclusion?: WatchConclusion) => {
     if (!names.has(item.session_ref)) return;
     items.push(item);
     updates.push(key ? createHash("sha256").update(key).digest("hex") : null);
+    watch_conclusions.push(watch_conclusion ?? null);
   };
   for (const { session_ref, name } of sessions) {
     for (const { view_ref, deadline_at_ms, expired } of approvals.get(session_ref) ?? []) {
@@ -116,13 +120,14 @@ export const get_today = define_operation("read", session_navigation_request, (d
     JSON.stringify(["account", grant.id, grant.revision, risk.status, partial, positions.map(p => `${p.market}:${p.side}`).sort()]));
   }
   const watch = list_operator_observations(db);
-  const source = db.prepare(`SELECT w.session_id, ${effective_ordinary_reminders} enabled, w.registration_json->>'paused' paused
+  const source = db.prepare(`SELECT w.session_id, w.pinned_version_id, w.intent_json,
+    ${effective_ordinary_reminders} enabled, w.registration_json->>'paused' paused, w.registration_json->>'resumed_at_ms' resumed_at_ms
     FROM watches w JOIN conversation_scopes c ON c.session_id=w.session_id AND c.kind='session' WHERE w.id=?`);
   for (const row of watch.observations) {
     if (row.stage === "expired") continue;
     const origin = source.get(row.watch_ref);
-    const session_ref = origin?.session_id;
-    if (typeof session_ref !== "string") continue;
+    if (!origin || typeof origin.session_id !== "string") continue;
+    const { session_id: session_ref } = origin;
     const check = row.last_check;
     const hit = check && check.kind !== "unknown" && check.disposition === "triggered"
       && (row.trigger.kind !== "chart_retest" || row.stage === "retested");
@@ -148,7 +153,12 @@ export const get_today = define_operation("read", session_navigation_request, (d
         check?.skipped_slots && `缺 ${check.skipped_slots} 次`].filter(Boolean).join(" · ") },
     gap ? `gap:${row.watch_ref}:${row.revision}:${row.interruption_ref ?? row.record_ref ?? row.status}`
       : hit ? `watch:${row.watch_ref}:${row.revision}:${check.as_of_ms}`
-      : next && (row.close_ref || row.touch_ref) ? `watch-review:${row.watch_ref}:${row.revision}:${row.stage}:${row.close_ref ?? row.touch_ref}` : undefined);
+      : next && (row.close_ref || row.touch_ref) ? `watch-review:${row.watch_ref}:${row.revision}:${row.stage}:${row.close_ref ?? row.touch_ref}` : undefined,
+    // Watch revision advances on a trigger. The registration and basis define
+    // the same observation while individual receipt fingerprints keep their revisions.
+    { subject: createHash("sha256").update(JSON.stringify([row.watch_ref, origin.pinned_version_id, origin.intent_json,
+        origin.resumed_at_ms])).digest("hex"),
+      conclusion: createHash("sha256").update(JSON.stringify([row.stage ?? row.status, gap, !!hit])).digest("hex") });
   }
   const research = list_personal_studies(db);
   const status = { completed: "研究完成", failed: "研究失败", running: "研究中", queued: "排队中", cancelled: "已取消" };
@@ -181,5 +191,5 @@ export const get_today = define_operation("read", session_navigation_request, (d
       detail: `${new Date(Number(row.finished_at)).toISOString()} · 回看原计划与实际执行` }, `review:${row.id}`);
   }
   return { items: items.slice(0, 100), more: items.length > 100 || ended.length > 20 || watch.more || research.more.length > 0,
-    updates: updates.slice(0, 100) };
+    updates: updates.slice(0, 100), watch_conclusions: watch_conclusions.slice(0, 100) };
 });
