@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { candle_query, combined_close_sample, parse_watch_candle, type MarketWatchSample } from "../contracts/market-watch.js";
-import { candle_close_all_trigger, channel_close_trigger } from "../contracts/watch.js";
+import { candle_close_all_trigger, candle_close_streak_trigger, channel_close_trigger } from "../contracts/watch.js";
+import { candle_interval_ms } from "../contracts/market.js";
+import { close_streak_evidence, format_streak_condition } from "./close-streak.js";
 import { parallel_channel } from "../contracts/session-dialogue.js";
 import { evaluate_channel_close, format_channel_condition } from "./channel-close.js";
 import { format_close_conditions } from "./combined-close.js";
@@ -32,6 +34,19 @@ export function get_closed_candle_check(check: unknown) {
   return sample.status === "current" && sample.kind === "candles" ? { ...parsed.data, sample } : null;
 }
 
+const streak_check = candle_check.extend({ disposition: z.literal("triggered"), trigger: candle_close_streak_trigger,
+  streak: close_streak_evidence });
+
+export function get_close_streak_check(check: unknown) {
+  const parsed = streak_check.safeParse(check);
+  if (!parsed.success) return null;
+  const { query, trigger, streak } = parsed.data;
+  if (query.instrument !== trigger.instrument || query.interval !== trigger.interval || streak.count !== trigger.count
+    || (query.as_of_ms - streak.first_close_time_ms) / candle_interval_ms[query.interval] !== streak.count - 1) return null;
+  const sample = parse_watch_candle(query, parsed.data.sample);
+  return sample.status === "current" && sample.kind === "candles" ? { ...parsed.data, sample } : null;
+}
+
 export function format_close_time_utc(close_time_ms: ClosedCandle["close_time_ms"]) {
   return new Date(close_time_ms).toISOString();
 }
@@ -52,6 +67,9 @@ export function build_market_watch_display_for_model(event: unknown) {
         return { query, sample: { ...close, candles: close.candles.map(build_candle_display) } };
       }) } };
     }
+    const streak = get_close_streak_check(check);
+    if (streak) return { ...streak, streak: { ...streak.streak, first_close_time_utc: format_close_time_utc(streak.streak.first_close_time_ms) },
+      sample: { ...streak.sample, candles: streak.sample.candles.map(build_candle_display) } };
     const closed = get_closed_candle_check(check);
     if (!closed) return check;
     const { sample } = closed;
@@ -78,6 +96,12 @@ export function build_market_watch_close_label(event: unknown) {
     if (reclaim?.disposition === "triggered" && reclaim.sample.status === "current") {
       const { open, high, low, close, close_time_ms } = reclaim.sample.candles[0];
       conditions.add(`Core 已验收盘扫回（UTC）${format_close_time_utc(close_time_ms)} · ${format_reclaim_condition(reclaim.trigger)} · 开 ${open}、高 ${high}、低 ${low}、收 ${close}`);
+      continue;
+    }
+    const streak = get_close_streak_check(check);
+    if (streak) {
+      const { close, close_time_ms } = streak.sample.candles[0];
+      conditions.add(`Core 已验连续收盘（UTC）${format_close_time_utc(streak.streak.first_close_time_ms)} 至 ${format_close_time_utc(close_time_ms)} · ${format_streak_condition(streak.trigger)} · 最后一根收 ${close}`);
       continue;
     }
     const closed = get_closed_candle_check(check);

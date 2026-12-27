@@ -45,7 +45,11 @@ export const channel_close_trigger = candle_close_trigger.extend({ kind: z.liter
   event_ref: z.uuid(), annotation_index: z.int().min(0).max(7), as_of_ms: instant,
   rail: z.enum(["upper", "lower"]), direction: price_cross_trigger.shape.direction });
 export type ChannelClose = z.infer<typeof channel_close_trigger>;
-export const sampled_watch_triggers = [channel_close_trigger, ...market_watch_trigger.options, chart_retest_trigger, candle_close_all_trigger] as const;
+export const candle_close_streak_trigger = candle_close_trigger.extend({ kind: z.literal("candle_close_streak"),
+  direction: price_cross_trigger.shape.direction, price: price_cross_trigger.shape.price, count: z.int().positive() });
+export type CandleCloseStreak = z.infer<typeof candle_close_streak_trigger>;
+export const sampled_watch_triggers = [channel_close_trigger, ...market_watch_trigger.options, chart_retest_trigger,
+  candle_close_all_trigger, candle_close_streak_trigger] as const;
 export const observation = z.strictObject({ kind: z.literal("observation"), system_version_ref: z.uuid(),
   scope: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("session"), session_ref: z.uuid() }),
     z.strictObject({ kind: z.literal("episodes"), episode_refs: z.tuple([z.uuid()]) })]),

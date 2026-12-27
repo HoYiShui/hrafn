@@ -168,6 +168,7 @@ const catalog = {
     + `Use candle_close for Hyperliquid Mainnet UTC closed candles (${candle_interval.options.join(", ")}). `
     + "Use one candle_close_all for BTC and ETH price conditions that must both hold at the same UTC candle close. "
     + "Set one interval and both conditions.BTC and conditions.ETH with decimal string prices and operators gt, gte, lt, lte or eq. "
+    + "Use candle_close_streak for one instrument and interval, an explicit positive integer count, an exact decimal string price, and direction up for strictly above or down for strictly below. Ask for missing inputs. No default count or level. "
     + "Put any additional qualitative question in condition. "
     + "Use channel_close for the first strict close above (up) or below (down) the upper or lower rail of a user parallel_channel. Copy event_ref, zero-based annotation_index, as_of_ms, instrument and interval from the original input and discussion. Segment only. "
     + "Use candle_reclaim for one BTC or ETH Hyperliquid Mainnet perpetual closed candle at an explicit decimal string price, with interval, direction and cooldown_ms. "

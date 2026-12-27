@@ -72,10 +72,47 @@ Telegram 遇到限流后，core 在再次发送前核对原 Topic、发送权限
 | --- | --- |
 | `review` | `condition` 写在 `draft` 上。到 `due_at_ms` 提醒人工复核，不取新行情。可用 `interval_ms` 指定周期，最短 60 秒。下一期到点时上一期提醒失效。停机错过多期时合并为一次检查，说明缺失时段，沿原节奏继续。 |
 | `candle_close` | 观察 Hyperliquid 主网 BTC、ETH、SOL 永续的 UTC `15m`、`1h`、`4h`、`1d` 收盘。把要复核的问题写在 `condition`，例如 BTC 15m 收盘后 EMA 趋势判断是否仍成立。截止时间为收盘边界。停机错过的收盘记为未知，从下一次可取得的收盘继续。同一 Session 同刻收盘合并为一次评估，模型可静默。 |
+| `candle_close_streak` | 观察同一标的连续 `count` 根已收盘成交 K 线，全部严格高于或严格低于给定价位时提醒并发起复评。见[连续收盘](#连续收盘)。 |
 | `price_cross` | 每分钟采样 Hyperliquid 主网永续的买一价。连续两次有效采样由阈值下方到达或越过上方为 `up`，由上方到达或越过下方为 `down`。`cooldown_ms` 限制重复提醒。缺样后下一次有效读数只重建基准，采样间的触碰可能漏掉。 |
 | `btc_bid_below` | 指定 `exchange`、`network` 和十进制字符串 `price`。仅使用与登记来源一致的 [08 盘口](READ_ONLY_FACTS.md)。陈旧报价不触发。有效 BTC 买一价严格低于阈值时完成一次观察。采样间隔内的行情未知。 |
 | `mark_replay` | `signal` 固定为 `btc_hour_reclaim_previous_utc_day_low`，省略 `condition`。仅对 `replay_mark` 提交的合成 Backpack BTC Mark 小时线核对下破并收回前一 UTC 日低点。没有实时订阅。 |
 | `unsupported` | 在 `trigger.source` 写明缺少的来源。core 显示能力限制，不生成条件成立的提醒。 |
+
+## 连续收盘
+
+在已确认系统版本的会话里说「BTC 永续连续 3 根 15 分钟 K 线都严格收在 70000 上方才提醒我，并重新评估原来的突破判断」。缺少标的、周期、根数、水平价或方向时，先补足条件。根数和价格沿用用户明确给出的值。结构化接口沿用 `register_watch`，用以下对象作为 `draft.trigger`。
+
+```json
+{
+  "kind": "candle_close_streak",
+  "instrument": "BTC",
+  "interval": "15m",
+  "count": 3,
+  "price": "70000",
+  "direction": "up"
+}
+```
+
+`up` 对应严格大于，`down` 对应严格小于。Core 只计入注册后逐次核验的 Hyperliquid 主网永续 UTC 收盘。压线、反向收盘或缺失样本会打断连续计数，错过的收盘无法用后来返回的历史蜡烛补成命中。暂停后恢复和替换条件都从零开始。重启后若下一次采样与上次有效收盘相邻，则接续计数。
+
+每轮首次达到目标根数会唤起原会话复评。条件持续满足期间保持同一轮，打断后可以重新累计。原生 Watch 卡显示条件、进度和最后一次采样状态。原会话提醒带有首尾 UTC 收盘时间、末根收盘价、`record_ref` 和行情来源。检查凭证里的 `streak.first_record_ref` 和 `streak.previous_record_ref` 可追到同一轮每根合格收盘。图表标注可引用本次触发的末根。该观察仅用于提醒和分析。
+
+从工作树根目录复跑生产 Core、Agent 工具执行和 HTTP 发布链路。默认用可控行情及本地模型替身。加 `HRAFN_VERIFY_PUBLIC_WATCH=1` 会额外从 Hyperliquid 只读接口取得实际已收盘数据，用测试时钟重放这些截止时间。
+
+```sh
+HRAFN_VERIFY_PUBLIC_WATCH=1 mise exec -- node --import tsx --test \
+  --test-name-pattern='Consecutive close Watch' tests/scenarios/watch-market.test.ts
+```
+
+原生验收使用现有 GPUI/Metal 回放程序，运行前指定尚不存在的输出目录。
+
+```sh
+(cd desktop && cargo build --locked --features replay-gpu --example window)
+HRAFN_NATIVE_STREAK_FRAMES="$PWD/.local/watch-streak-metal" mise exec -- node --import tsx --test \
+  --test-name-pattern='Consecutive close Watch.*controlled closes' tests/scenarios/watch-market.test.ts
+```
+
+复测实际模型时，在[独立 HTTP 会话](SESSION_BINDINGS.md#启动独立服务)开启 `HRAFN_MARKET=hyperliquid`，接入已授权的 Astra，确认系统版本后发送上面的自然语言请求。复测用的价位和根数应由测试者明确指定。用原会话历史核对注册和 `follow_up`，并比对公开 K 线截止时间和价格。再用缺少价位或根数的表述确认模型会追问，检查没有新增 Watch。实际模型回答和实际跨边界等待须由该复测记录。
 
 ## 穿越后核对收盘
 

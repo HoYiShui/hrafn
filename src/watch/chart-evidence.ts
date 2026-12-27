@@ -6,8 +6,9 @@ import { book_stale_after_ms, candle_interval_ms } from "../contracts/market.js"
 import { market_watch_query, market_watch_sample, market_watch_slot_ms, parse_watch_candle } from "../contracts/market-watch.js";
 import { is_annotation_price_valid } from "../contracts/session-dialogue.js";
 import type { SessionInput } from "../contracts/session.js";
-import { chart_retest_trigger, instant, market_watch_source, market_watch_trigger } from "../contracts/watch.js";
+import { candle_close_streak_trigger, chart_retest_trigger, instant, market_watch_source, market_watch_trigger } from "../contracts/watch.js";
 import { get_candle_reclaim_check } from "./candle-reclaim.js";
+import { get_close_streak_check } from "./close-display.js";
 import { current_market_watch } from "./lifecycle.js";
 import { get_market_watch_slot } from "./market.js";
 import { api_principal } from "../adapters/http/protocol.js";
@@ -17,7 +18,7 @@ const draw_chart_args = chart_catalog.draw_chart[0];
 type DrawChartArgs = z.infer<typeof draw_chart_args>;
 type WatchChartInput = Pick<SessionInput, "scope_ref" | "session_ref" | "input_ref">;
 const triggered_check = z.looseObject({ record_ref: z.uuid(), watch_ref: z.uuid(), system_version_ref: z.uuid(),
-  disposition: z.literal("triggered"), query: market_watch_query, trigger: z.union([market_watch_trigger, chart_retest_trigger]), sample: market_watch_sample });
+  disposition: z.literal("triggered"), query: market_watch_query, trigger: z.union([market_watch_trigger, chart_retest_trigger, candle_close_streak_trigger]), sample: market_watch_sample });
 const evidence_row = z.object({ check_json: z.string(), receipt_json: z.string(), trigger_json: z.string(), slot_ms: instant,
   observed_at: instant, checked_at_ms: instant, received_at: instant });
 
@@ -31,13 +32,14 @@ function get_watch_chart_evidence(row: z.infer<typeof evidence_row>) {
   if (!isDeepStrictEqual(JSON.parse(row.receipt_json), { ...original_check, slot_ms, checked_at_ms })
     || !isDeepStrictEqual(trigger, JSON.parse(row.trigger_json)) || trigger.instrument !== query.instrument
     || (trigger.kind === "chart_retest" ? query.kind !== "price_cross" || parsed.data.stage !== "retested"
-      : trigger.kind === "candle_reclaim" ? !get_candle_reclaim_check(raw) : trigger.kind !== query.kind)
+      : trigger.kind === "candle_reclaim" ? !get_candle_reclaim_check(raw)
+      : trigger.kind === "candle_close_streak" ? !get_close_streak_check(raw) : trigger.kind !== query.kind)
     || sample.status !== "current" || sample.instrument !== query.instrument || sample.observed_at_ms !== row.observed_at
     || sample.observed_at_ms > checked_at_ms || sample.source_time_ms > sample.observed_at_ms || checked_at_ms > row.received_at
     || query.as_of_ms !== slot_ms || slot_ms !== get_market_watch_slot(checked_at_ms)) return;
 
   if (query.kind === "candle_close") {
-    if ((trigger.kind !== "candle_close" && trigger.kind !== "candle_reclaim") || trigger.interval !== query.interval) return;
+    if ((trigger.kind !== "candle_close" && trigger.kind !== "candle_reclaim" && trigger.kind !== "candle_close_streak") || trigger.interval !== query.interval) return;
     const closed = parse_watch_candle(query, sample);
     if (closed.status !== "current" || closed.kind !== "candles") return;
     return { record_ref, instrument: query.instrument, interval: query.interval, as_of_ms: query.as_of_ms,

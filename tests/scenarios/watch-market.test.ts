@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { Decimal } from "decimal.js";
 import { z } from "zod";
 import { parse_role_config } from "../../src/bootstrap/config.js";
 import { start_core } from "../../src/bootstrap/core.js";
@@ -984,6 +985,212 @@ for (const live of [false, true]) test(`BTC/ETH same-close Watch through HTTP an
     assert.equal(llm.requests.length, 3);
   }
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
+const streak_frames = process.env.HRAFN_NATIVE_STREAK_FRAMES;
+for (const live of [false, true]) test(`Consecutive close Watch through HTTP and Core (${live ? "public candles" : "controlled closes"})`,
+  { timeout: 95_000, skip: live && !process.env.HRAFN_VERIFY_PUBLIC_WATCH }, async t => {
+  const interval = "15m";
+  const duration = candle_interval_ms[interval];
+  const direction = live ? "down" : "up";
+  const count = 3;
+  // Core uses a controlled clock. Keep every test slot before the Agent worker's real clock.
+  const start = Math.floor(Date.now() / duration) * duration - (live ? 4 : 22) * duration;
+  const public_prices = new Map<number, string>();
+  if (live) {
+    const response = await fetch("https://api.hyperliquid.xyz/info", { method: "POST", credentials: "omit",
+      headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({ type: "candleSnapshot", req: { coin: "BTC", interval, startTime: start - duration, endTime: start + 2 * duration - 1 } }) });
+    assert.equal(response.status, 200);
+    const bars = z.array(z.object({ s: z.literal("BTC"), i: z.literal(interval), t: z.int(), T: z.int(), c: z.string() })).parse(await response.json());
+    for (const bar of bars) if (bar.t + duration === bar.T + 1 && bar.t >= start - duration && bar.T < start + 2 * duration) {
+      public_prices.set(bar.T + 1, bar.c);
+    }
+    assert.equal(public_prices.size, count);
+  }
+  const price = live ? Decimal.max(...public_prices.values()).ceil().plus(1).toFixed(0) : "100";
+  const strict_close = "100.0000000000000000001";
+  const fixture = await create_http_watch_fixture_for_tests(t, { close_at_ms: start, public_candles: live,
+    candles_at: ({ coin, interval, endTime }) => {
+      const cutoff = endTime + 1;
+      const index = (cutoff - start) / duration;
+      const bar = (end: number, close: string) => ({ s: coin, i: interval, t: end - duration, T: end - 1,
+        o: "100", h: "102", l: "98", c: close, v: "1" });
+      const previous = bar(cutoff - duration, strict_close);
+      const forming = bar(cutoff + duration, strict_close);
+      const current = bar(cutoff, [3, 15].includes(index) ? "100" : index === 11 ? "99" : strict_close);
+      if (index === 1) return [previous, forming];
+      if (index === 4) return [previous, current, { ...current, c: "99" }, forming];
+      return [previous, current, forming];
+    } });
+  const { db, f, llm, post_for_tests, start_agent_for_tests, restart_core_for_tests, create_for_tests } = fixture;
+  const { path, session_ref, version_ref, get_follow_up_for_tests, get_delivery_for_tests } = await create_chart_watch_session_for_tests(fixture);
+  const other = await create_for_tests("Unrelated Watch Session");
+  const trigger = { kind: "candle_close_streak", instrument: "BTC", interval, price, direction, count };
+  const draft = { kind: "observation", trigger, purpose: "达到连续收盘条件后提醒并重评突破判断" };
+  const text = `请观察 BTC 永续 15 分钟 K 线，连续 3 根已收盘 K 线都严格${direction === "up" ? "高于" : "低于"} ${price} 才提醒，并重评我的突破判断。仅讨论。`;
+  const response = await f.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(), body: { text } });
+  assert.equal(response.status, 201);
+  const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await response.json());
+  start_agent_for_tests();
+  const input = await llm.next(0);
+  assert.match(input.body.system, /candle_close_streak/);
+  input.send([tool("streak", "register_watch", { kind: "create", draft }), tool("retry", "register_watch", { kind: "create", draft })]);
+  const saved = await llm.next(1);
+  const receipt = get_tool_result_for_tests(saved, "streak");
+  assert.equal(receipt.error, false);
+  assert.deepEqual(get_tool_result_for_tests(saved, "retry"), receipt);
+  const { watch_ref } = z.object({ watch_ref: z.uuid(), registration: z.literal("pending") }).parse(receipt.value);
+  saved.send([{ type: "text", text: "已提交连续收盘观察。" }], "end_turn");
+  const state = (ref = watch_ref) => db.prepare(`SELECT status,revision,trigger_generation,registration_json->>'$.input_ref' source FROM watches WHERE id=?`).get(ref);
+  const checks = (ref = watch_ref) => db.prepare(`SELECT id,source_revision,content_json FROM context_records
+    WHERE source=? AND scope_json->>'watch_ref'=? ORDER BY rowid`).all(market_watch_source, ref);
+  const wakes = () => db.prepare("SELECT count(*) n FROM inbox_events WHERE source=?").get(market_watch_source)?.n;
+  const read_check = (row: ReturnType<typeof checks>[number] | undefined) => JSON.parse(String(row?.content_json));
+  const cutoff_at = (index: number) => start + index * duration;
+  async function sample_close_for_tests(index: number, disposition: string, streak_count: number | null, ref = watch_ref) {
+    const cutoff = cutoff_at(index);
+    t.mock.timers.setTime(cutoff + 11_000);
+    await wait_for_for_tests(() => checks(ref).at(-1)?.source_revision === String(cutoff), 8000);
+    const check = read_check(checks(ref).at(-1));
+    assert.equal(check.disposition, disposition);
+    assert.equal(check.streak?.count ?? null, streak_count);
+    return check;
+  }
+  async function assert_streak_reply_for_tests(model_step: number, first_index: number, final_index: number) {
+    const review = await llm.next(model_step).catch((error: unknown) => {
+      t.diagnostic(JSON.stringify({ events: db.prepare("SELECT source,seq,received_at,semantic_status FROM inbox_events").all(),
+        jobs: db.prepare("SELECT kind,status,available_at FROM jobs").all(),
+        requests: llm.requests.length }));
+      throw error;
+    });
+    assert.match(review.body.system, /For candle_close_streak report/);
+    const { input_ref, event } = get_watch_input_for_tests(review);
+    const check = event.checks[0]!;
+    const first = cutoff_at(first_index);
+    const cutoff = cutoff_at(final_index);
+    const rows = checks();
+    const chain = rows.slice(-count);
+    const [first_row, ...rest] = chain;
+    assert.equal(check.watch_ref, watch_ref);
+    assert.equal(check.record_ref, rows.at(-1)?.id);
+    for (const [index, row] of chain.entries()) {
+      const end = first + index * duration;
+      assert.equal(row.source_revision, String(end));
+      assert.partialDeepStrictEqual(read_check(row), { trigger, streak: { count: index + 1, first_close_time_ms: first,
+        first_record_ref: first_row?.id, previous_record_ref: index === 0 ? null : chain[index - 1]?.id },
+      sample: { venue: "hyperliquid", network: "MAINNET", basis: "perpetual_trade_ohlcv", source_time_ms: end,
+        candles: [{ close_time_ms: end, close: public_prices.get(end) ?? strict_close }] } });
+    }
+    assert.equal(rest.length, count - 1);
+    assert.partialDeepStrictEqual(check.sample, { source_time_ms: cutoff, candles: [
+      { close: public_prices.get(cutoff) ?? strict_close, close_time_utc: new Date(cutoff).toISOString() },
+    ] });
+    const model_view = JSON.parse(z.string().parse(review.body.messages[0]?.content));
+    assert.equal(model_view.inputs.find((entry: { active: boolean }) => entry.active).event.checks[0].streak.first_close_time_utc,
+      new Date(first).toISOString());
+    let reply_step = review;
+    if (live) {
+      const { candles: [bar] } = sampled_candle.parse(check.sample);
+      const drawing = build_watch_drawing_for_tests(bar.open_time_ms, bar.close, "连续收盘的末根已收盘样本");
+      review.send([tool("streak-mark", "draw_chart", { context_ref: check.record_ref, drawings: [drawing] })]);
+      reply_step = await llm.next(model_step + 1);
+      assert.partialDeepStrictEqual(get_accepted_drawings_for_tests(reply_step, "streak-mark"), [
+        { ...drawing, annotation: { ...drawing.annotation, price: new Decimal(bar.close).toFixed() },
+          instrument: "BTC", interval, as_of_ms: cutoff },
+      ]);
+    }
+    const reanalysis = "连续收盘支持重新评估突破判断，后续能否维持仍待观察。";
+    reply_step.send([{ type: "text", text: reanalysis }], "end_turn");
+    await wait_for_for_tests(() => get_delivery_for_tests(input_ref)?.kind === "api_available");
+    const published = (await get_follow_up_for_tests()).at(-1);
+    assert.equal(published?.input_ref, input_ref);
+    assert.match(published?.text ?? "", /Core 已验连续收盘/);
+    assert.ok(published?.text.includes(reanalysis));
+    if (live) assert.equal(published?.chart_drawings?.length, 1);
+    const desktop = http_history.parse(await (await f.api(`${path}?limit=100&desktop=1`)).json());
+    assert.partialDeepStrictEqual(desktop.follow_up.at(-1)?.event, { sources: [{ event_ref }], checks: [{ watch_ref,
+      record_ref: check.record_ref, sample: { kind: "candle_close_streak", count, source_time_ms: cutoff } }] });
+    const unrelated = http_history.parse(await (await f.api(`/v1/sessions/${other}`)).json());
+    assert.deepEqual(unrelated.follow_up, []);
+    t.diagnostic(JSON.stringify({ source: live ? "Hyperliquid MAINNET public candles" : "controlled Hyperliquid response",
+      session_ref, event_ref, watch_ref, record_ref: check.record_ref, input_ref, message_ref: published?.message_ref, trigger,
+      samples: chain.map(row => ({ record_ref: row.id, source_time_ms: Number(row.source_revision), close: read_check(row).sample.candles[0].close })),
+      delivery: "isolated HTTP api_available" }));
+  }
+  await wait_for_for_tests(() => state()?.status === "active"
+    && db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event_ref)?.semantic_status === "processed"
+    && !db.prepare("SELECT 1 FROM agent_runs WHERE status='running'").get());
+  assert.equal(state()?.source, event_ref);
+  assert.equal(db.prepare("SELECT count(*) n FROM watches").get()?.n, 1);
+  await sample_close_for_tests(0, "counting", 1);
+  assert.equal(wakes(), 0);
+  if (live) {
+    await sample_close_for_tests(1, "counting", 2);
+    assert.equal(wakes(), 0);
+    await sample_close_for_tests(2, "triggered", 3);
+    await assert_streak_reply_for_tests(2, 0, 2);
+  } else {
+    for (const [index, disposition, progress] of [[1, "unknown", null], [2, "counting", 1], [3, "not_met", null],
+      [4, "unknown", null], [5, "counting", 1], [7, "counting", 1], [8, "counting", 2]] as const) {
+      const check = await sample_close_for_tests(index, disposition, progress);
+      if (index === 7) assert.equal(check.skipped_slots, 1);
+      assert.equal(wakes(), 0);
+    }
+    await restart_core_for_tests(cutoff_at(8) + 12_000, { wait_for_today: false });
+    await sample_close_for_tests(9, "triggered", 3);
+    await assert_streak_reply_for_tests(2, 7, 9);
+    await wait_for_for_tests(() => !db.prepare("SELECT 1 FROM agent_runs WHERE status='running'").get());
+    await restart_core_for_tests(cutoff_at(9) + 12_000, { wait_for_today: false });
+    await sample_close_for_tests(10, "already_triggered", 4);
+    assert.equal(wakes(), 1);
+    assert.equal(checks().filter(row => row.source_revision === String(cutoff_at(9))).length, 1);
+    for (const [index, disposition, progress] of [[11, "not_met", null], [12, "counting", 1], [13, "counting", 2]] as const) {
+      await sample_close_for_tests(index, disposition, progress);
+      assert.equal(wakes(), 1);
+    }
+    await sample_close_for_tests(14, "triggered", 3);
+    await assert_streak_reply_for_tests(3, 12, 14);
+    await sample_close_for_tests(15, "not_met", null);
+    await sample_close_for_tests(16, "counting", 1);
+    const control = (kind: string, extra = {}) => post_for_tests(path, { kind, args: { kind: "observation", watch_ref,
+      expected_revision: state()?.revision, reason: "核对计数重置", ...extra } });
+    if (streak_frames) {
+      const replay = await start_watch_control_replay_for_tests(t, f, [session_ref, other], streak_frames);
+      await replay.until(s => s.ready, "original session connected");
+      await replay.inspect("button,toggle-watch");
+      await replay.until(s => s.watch_controls.includes("watch-observations"), "Watch loaded");
+      await replay.inspect("shot,01-reminders", "button,watch-observations");
+      const pause = "watch-pause-" + watch_ref;
+      const resume = "watch-resume-" + watch_ref;
+      await replay.until(s => s.watch_controls.includes(pause), "streak card controls available");
+      await replay.inspect("shot,02-progress", "button," + pause);
+      await replay.until(s => s.watch_controls.includes(resume), "streak card paused");
+      await replay.inspect("shot,03-paused", "button," + resume);
+      await replay.until(s => s.watch_controls.includes(pause), "streak card resumed");
+      await replay.inspect("shot,04-resumed", "button,watch-source-" + watch_ref);
+      await replay.until(s => s.index === 0 && s.dialogue_target === event_ref, "original Watch request selected");
+      await replay.inspect("shot,05-original-request");
+      assert.deepEqual(replay.requests.map(row => [row.body.kind, row.body.args.watch_ref]), [["pause_watch", watch_ref], ["resume_watch", watch_ref]]);
+      await replay.finish();
+    } else {
+      assert.equal((await control("pause_watch")).state, "paused");
+      assert.equal((await control("resume_watch")).state, "resumed");
+    }
+    await sample_close_for_tests(17, "counting", 1);
+    await sample_close_for_tests(18, "counting", 2);
+    const replacement = await control("replace_watch", { draft: { ...draft, trigger: { ...trigger, price: "99" },
+      system_version_ref: version_ref, scope: { kind: "session", session_ref } } });
+    const replacement_ref = z.uuid().parse(replacement.watch_ref);
+    await wait_for_for_tests(() => state(replacement_ref)?.status === "active");
+    assert.equal(state()?.status, "superseded");
+    await sample_close_for_tests(19, "counting", 1, replacement_ref);
+    assert.equal(wakes(), 2);
+  }
+  assert.equal(state()?.trigger_generation, live ? 1 : 2);
+  assert.equal(llm.requests.length, 4);
+  for (const table of ["orders", "order_attempts"]) assert.equal(db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
 });
 
 test("Core retries a late 15m candle at the original cutoff and publishes a single Watch reply", { timeout: 20_000 }, async t => {

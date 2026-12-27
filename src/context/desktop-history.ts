@@ -1,10 +1,11 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
-import { candle_reclaim_trigger, channel_close_trigger, chart_retest_trigger } from "../contracts/watch.js";
+import { candle_close_streak_trigger, candle_reclaim_trigger, channel_close_trigger, chart_retest_trigger } from "../contracts/watch.js";
+import { close_streak_evidence, format_streak_condition } from "../watch/close-streak.js";
 import { format_reclaim_condition, get_candle_reclaim_check } from "../watch/candle-reclaim.js";
 import { get_latest_candle_reclaim_check } from "./reclaim-check.js";
 import { get_watch_chart_line } from "../watch/submitted-line.js";
-import { get_closed_candle_check, get_combined_close_check } from "../watch/close-display.js";
+import { get_closed_candle_check, get_close_streak_check, get_combined_close_check } from "../watch/close-display.js";
 import { source_version } from "../contracts/facts.js";
 import { market_watch_sample } from "../contracts/market-watch.js";
 import { history_episode } from "../contracts/session-history.js";
@@ -61,11 +62,12 @@ function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: stri
   const control = watch.applicable === 1 && watch.controllable === 1 && !expired
     ? watch.status === "active" && watch.paused !== 1 ? "pause" : user_paused ? "resume" : undefined
     : undefined;
+  const streak = typeof watch.trigger_json === "string" && candle_close_streak_trigger.safeParse(JSON.parse(watch.trigger_json)).data;
   return { ...(rail && { trigger_details: rail }), ...(line_origin && { origin: { event_ref: line_origin.event_ref, seq: line_origin.seq } }), ...(chart_line && { chart_line }),
     episode_ref: watch.episode_ref, ...check, ...(stage && { stage }), ...(control && { control }),
     ...(stage === "expired" && { status: "completed", detail: "观察已到期" }),
     ...(stage === "unsampled" && watch.status === "active" && { detail: "等待有效采样" }),
-    checked_slot_ms: trigger && !check ? null : watch.checked_slot_ms, applicable: watch.applicable === 1, user_paused,
+    checked_slot_ms: trigger && !check ? null : watch.checked_slot_ms, applicable: watch.applicable === 1, user_paused, streak,
     reclaim: typeof watch.trigger_json === "string" ? candle_reclaim_trigger.safeParse(JSON.parse(watch.trigger_json)).data : undefined };
 }
 
@@ -73,10 +75,10 @@ export function project_desktop_watch(db: DatabaseSync, session_ref: string, row
   if (typeof row.watch_ref !== "string") return null;
   const watch = get_watch_source(db, session_ref, row.watch_ref);
   if (!watch) return null;
-  const { applicable, user_paused, reclaim, ...references } = watch;
+  const { applicable, user_paused, reclaim, streak, ...references } = watch;
   const reclaim_check = applicable && reclaim ? get_latest_candle_reclaim_check(db, row.watch_ref) : undefined;
-  const detail = reclaim ? format_reclaim_condition(reclaim) : undefined;
-  return { ...row, ...references, ...(reclaim && { trigger_details: reclaim }),
+  const detail = reclaim ? format_reclaim_condition(reclaim) : streak ? format_streak_condition(streak) : undefined;
+  return { ...row, ...references, ...((reclaim || streak) && { trigger_details: reclaim || streak }),
     ...(reclaim_check && { reclaim_check }),
     ...(detail && (typeof row.detail !== "string" || !row.detail.startsWith(detail))
       && { detail: [detail, row.detail].filter(Boolean).join(" · ") }), ...(!applicable && (user_paused || row.status === "active" || row.status === "pending") && {
@@ -90,7 +92,7 @@ const follow_up_event = z.object({ kind: z.string(), watch_ref: z.uuid().optiona
   checks: z.array(z.object({ watch_ref: z.uuid(), record_ref: z.uuid().optional(), disposition: z.enum(["triggered", "baseline", "no_crossing", "cooldown", "unknown", "invalidated"]).optional(),
     stage: z.enum(["waiting", "touched", "confirmed", "interrupted", "invalidated", "retested"]).optional(),
     channel: z.unknown().optional(), projected_price: z.string().optional(),
-    sample: z.unknown(), query: z.unknown().optional(), trigger: z.unknown().optional(),
+    sample: z.unknown(), query: z.unknown().optional(), trigger: z.unknown().optional(), streak: close_streak_evidence.optional(),
     cooldown_until_ms: z.int().nonnegative().nullable().optional() })).optional() });
 
 export function project_topic_price_alert(db: DatabaseSync, session_ref: string, payload_json: string) {
@@ -129,7 +131,7 @@ export function project_desktop_follow_up(db: DatabaseSync, session_ref: string,
   if (!refs.size) return;
   const sources = [...refs].map(ref => get_watch_source(db, session_ref, ref));
   if (sources.some(source => !source || source.stage === "expired")) return;
-  const checks_public = checks?.map(({ sample, channel, projected_price, record_ref, query, trigger, cooldown_until_ms, ...fields }) => {
+  const checks_public = checks?.map(({ sample, channel, projected_price, record_ref, query, trigger, cooldown_until_ms, streak, ...fields }) => {
     const combined = get_combined_close_check({ sample, query, trigger, disposition: fields.disposition });
     if (combined) return { ...fields, record_ref, sample: { kind: "candle_close_all", status: "current",
       interval: combined.query.interval, source_time_ms: combined.query.as_of_ms, observed_at_ms: combined.sample.observed_at_ms,
@@ -143,6 +145,13 @@ export function project_desktop_follow_up(db: DatabaseSync, session_ref: string,
       return { ...fields, record_ref, trigger: reclaim.trigger, query: reclaim.query,
         sample: { kind: "candle_reclaim", status: "current", instrument, interval, venue, network, basis,
           observed_at_ms, source_time_ms, ...bar } };
+    }
+    const streak_check = get_close_streak_check({ query, sample, trigger, streak, disposition: fields.disposition });
+    if (streak_check) {
+      const { instrument, interval, venue, network, basis, observed_at_ms, source_time_ms, candles: [bar] } = streak_check.sample;
+      return { ...fields, record_ref, trigger: streak_check.trigger, streak: streak_check.streak,
+        sample: { kind: "candle_close_streak", status: "current", instrument, interval, venue, network, basis, observed_at_ms,
+          source_time_ms, close: bar.close, count: streak_check.streak.count } };
     }
     const rail = channel_close_trigger.safeParse(trigger).data;
     if (rail && fields.disposition === "triggered") {
