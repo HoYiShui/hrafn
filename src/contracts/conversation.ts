@@ -4,7 +4,7 @@ import { research_catalog, is_research_tool, skill_result, web_result } from "./
 import { tool_search_args, tool_search_result } from "./tool-search.js";
 import { chart_catalog, chart_context_result, chart_drawing_result, is_chart_tool } from "./chart.js";
 import { evidence } from "./evidence.js";
-import { assistant_blocks, completion, general_access_request, general_work, parse_complete_message, response } from "./general.js";
+import { assistant_blocks, standard_completion as completion, general_access_request, general_work, parse_complete_message, response } from "./general.js";
 import { candle_interval, is_market_tool, market_catalog, public_market_result } from "./market.js";
 import { market_study_args, market_study_receipt, market_studies_result } from "./study.js";
 export { market_study_args, market_study_receipt, market_studies_result } from "./study.js";

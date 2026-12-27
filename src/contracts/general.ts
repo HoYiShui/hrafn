@@ -14,7 +14,7 @@ const reply = z.strictObject({ content: text });
 const reply_outcome = z.strictObject({ kind: z.literal("reply"), reply });
 const silent_outcome = z.strictObject({ kind: z.literal("no_reply"), reason: z.enum(["no_action_required", "already_addressed"]), explanation: text });
 const memory_outcome = z.strictObject({ kind: z.literal("personal_memory_edit"), edit: memory_correction, quote: memory_quote, reply });
-const standard_completion = z.strictObject({ basis: text, outcome: z.discriminatedUnion("kind", [reply_outcome, silent_outcome]) });
+export const standard_completion = z.strictObject({ basis: text, outcome: z.discriminatedUnion("kind", [reply_outcome, silent_outcome]) });
 export const completion = standard_completion.extend({
   outcome: z.discriminatedUnion("kind", [reply_outcome, silent_outcome, memory_outcome]),
 });

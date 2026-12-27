@@ -8,6 +8,16 @@ const read = { type: "tool_use", id: "one", name: "build_session_context", input
 const reply = (blocks: object[], stop_reason = "tool_use") => JSON.stringify({ role: "assistant", type: "message",
   id: "synthetic", usage: { input_tokens: 1, output_tokens: 1 }, content: [signed, ...blocks], stop_reason });
 
+test("TradingSession neither advertises nor accepts a valid Personal Memory edit", () => {
+  const input = { basis: "Explicit correction", outcome: { kind: "personal_memory_edit", quote: "删除这条判断",
+    edit: { action: "delete", record_ref: "c3c02510-5c48-4df8-b9af-92201f365190", expected_revision: 2 },
+    reply: { content: "已删除" } } };
+  const call = { ...read, name: "record_general_input_processing", input };
+  assert.equal(parse_general_reply(reply([call])).tools.length, 1);
+  assert.doesNotMatch(JSON.stringify(session_tools), /personal_memory_edit/);
+  assert.throws(() => parse_session_reply(reply([{ ...call, name: "record_input_processing", input: { kind: "done", ...input } }])));
+});
+
 test("Session evidence exposes bounded sources and record assessments without dependent selection", () => {
   const tools = JSON.parse(JSON.stringify(session_tools));
   const schema = tools.find((tool: { name: string }) => tool.name === "record_evidence").input_schema;
