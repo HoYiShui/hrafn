@@ -363,7 +363,6 @@ impl Desktop {
 
     window_replay_fixture!(
         inspect,
-        #[cfg(all(target_os = "macos", feature = "replay-gpu"))]
         pub(in crate::desktop) fn replay_personal_study(&self) -> Option<serde_json::Value> {
             let c = self.sessions[self.current].studies.control.as_ref()?;
             self.personal_study_client(self.current, c)?;
