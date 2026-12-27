@@ -105,6 +105,12 @@ function reply(res: ServerResponse, body: unknown) {
   res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
 }
 
+function is_first_reconciliation_requeued_for_tests(f: Fixture) {
+  // A claim can commit between reads, so check both fields from the same row.
+  const job = f.job.get();
+  return job?.status === "queued" && job.claim_generation === 1;
+}
+
 function assert_no_resend(f: Fixture) {
   const send = f.db.prepare("SELECT status,claim_generation FROM jobs WHERE kind='submit_order'").get();
   assert.deepEqual({ ...send }, { status: "succeeded", claim_generation: 1 });
@@ -119,7 +125,7 @@ test("standalone reconciler discovers a filled order through events after the si
   assert.equal((await f.reader.get_history(f.ref)).kind, "unknown");
   assert.deepEqual(await f.reader.list_events(f.ref), []);
   const run = start_reconciler_for_tests(t, f.path, access);
-  await wait_for_for_tests(() => f.job.get()?.status === "queued" && f.job.get()?.claim_generation === 1);
+  await wait_for_for_tests(() => is_first_reconciliation_requeued_for_tests(f));
   assert.equal(f.attempt.get()?.status, "response_lost");
   assert.equal(f.order.get(), undefined);
   assert.deepEqual(f.fills.all(), []);
@@ -157,11 +163,7 @@ test("merge a fill before its snapshot across restart and add a late fill after 
     else reply(res, { kind: "unknown", observed_at_ms: Date.now() });
   });
   const first_run = start_reconciler_for_tests(t, f.path, access);
-  await wait_for_for_tests(() => {
-    // A claim can commit between reads, so check both fields from the same row.
-    const job = f.job.get();
-    return job?.status === "queued" && job.claim_generation === 1;
-  });
+  await wait_for_for_tests(() => is_first_reconciliation_requeued_for_tests(f));
   assert.deepEqual(f.fills.all(), []);
   assert.equal(f.order.get()?.status, "unknown");
   assert.equal(f.db.prepare("SELECT count(*) AS n FROM context_records WHERE source='simulator:fill_event'").get()?.n, 1);
@@ -218,7 +220,10 @@ for (const unavailable of ["/events", "/history"]) {
       else reply(res, await f.reader.list_events(f.ref));
     });
     const run = start_reconciler_for_tests(t, f.path, access);
-    await wait_for_for_tests(() => f.job.get()?.claim_generation === 1 && f.job.get()?.status !== "running");
+    await wait_for_for_tests(() => {
+      const job = f.job.get();
+      return job?.claim_generation === 1 && job.status !== "running";
+    });
     await run.stop();
     assert.equal(f.job.get()?.status, "succeeded");
     assert.deepEqual(access.requests, ["GET /history", "GET /events"]);
