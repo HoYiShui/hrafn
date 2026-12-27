@@ -65,8 +65,13 @@ fn coverage(files: &Files, run: &Analysis) -> Option<Vec<String>> {
     Some(lines)
 }
 
-fn validate_report(study: &Study, run: &Analysis) -> Result<(), Source> {
-    let report = run.result.as_ref().ok_or(Source::Incomplete)?;
+enum ReportError {
+    Incomplete,
+    Conflict,
+}
+
+fn validate_report(study: &Study, run: &Analysis) -> Result<(), ReportError> {
+    let report = run.result.as_ref().ok_or(ReportError::Incomplete)?;
     let source = &report["source"];
     let expected = json!({"task_ref": study.task_ref, "revision": study.revision,
         "interval": study.interval, "instruments": study.instruments});
@@ -78,13 +83,13 @@ fn validate_report(study: &Study, run: &Analysis) -> Result<(), Source> {
             .iter()
             .any(|(key, value)| !source[key].is_null() && source[key] != *value)
     {
-        return Err(Source::Conflict);
+        return Err(ReportError::Conflict);
     }
-    let code = run.code.as_ref().ok_or(Source::Incomplete)?;
+    let code = run.code.as_ref().ok_or(ReportError::Incomplete)?;
     if !report["script_sha256"].is_null()
         && report["script_sha256"] != format!("{:x}", Sha256::digest(code.as_bytes()))
     {
-        return Err(Source::Conflict);
+        return Err(ReportError::Conflict);
     }
     if [
         "task_ref",
@@ -111,7 +116,7 @@ fn validate_report(study: &Study, run: &Analysis) -> Result<(), Source> {
         .iter()
         .any(|key| report[*key].is_null())
     {
-        return Err(Source::Incomplete);
+        return Err(ReportError::Incomplete);
     }
     Ok(())
 }
@@ -132,7 +137,10 @@ impl Desktop {
         };
         if let Err(reason) = validate_report(study, run) {
             if let Some(w) = &mut self.sessions[index].studies.analysis {
-                w.evidence = Some(reason);
+                w.evidence = Some(match reason {
+                    ReportError::Incomplete => Source::Incomplete,
+                    ReportError::Conflict => Source::Conflict,
+                });
             }
             return;
         }
