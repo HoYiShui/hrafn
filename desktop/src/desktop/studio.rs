@@ -220,6 +220,16 @@ impl Desktop {
                             .clone()
                             .unwrap_or_else(|| "正在读取历史行情".into()),
                     )
+                    .when(snapshot.retry.is_some(), |panel| {
+                        let request = snapshot.request;
+                        panel.child(
+                            button(p, "retry-snapshot", false)
+                                .child("重试读取原图")
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.retry_snapshot(request, cx);
+                                })),
+                        )
+                    })
                     .child(restore_button(cx));
             } else if !s.ready && s.history_error.is_none() {
                 // The first history page selects the chart. No price request has failed yet.

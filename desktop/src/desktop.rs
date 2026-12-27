@@ -69,6 +69,7 @@ struct HistoryChart {
     mark: Annotation,
     as_of_ms: i64,
     window_cutoff_ms: i64,
+    retry: Option<(Discussion, Option<Annotation>)>,
     chart: Option<Entity<Chart>>,
     error: Option<String>,
 }
@@ -509,6 +510,7 @@ impl Desktop {
             mark,
             as_of_ms: discussion.as_of_ms,
             window_cutoff_ms: discussion.as_of_ms,
+            retry: None,
             chart,
             error,
         });
@@ -545,13 +547,52 @@ impl Desktop {
         }
         self.workspace.show_history(width);
         cx.notify();
-        let (Some((client, _)), Some(key)) = (session.remote.clone(), key) else {
+        if session.remote.is_some() && key.is_some() {
+            self.load_snapshot(request, discussion, original, cx);
+        }
+    }
+
+    fn retry_snapshot(&mut self, request: Uuid, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.sessions[self.current]
+            .history_chart
+            .as_mut()
+            .filter(|snapshot| snapshot.request == request)
+        else {
             return;
         };
-        let task =
-            cx.background_spawn(async move { client.get_discussion_candles(&discussion, mark) });
+        if let Some((discussion, original)) = snapshot.retry.take() {
+            snapshot.error = None;
+            self.load_snapshot(request, discussion, original, cx);
+            cx.notify();
+        }
+    }
+
+    fn load_snapshot(
+        &mut self,
+        request: Uuid,
+        discussion: Discussion,
+        original: Option<Annotation>,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self.current;
+        let session = &self.sessions[index];
+        let (Some((client, _)), Some(key), Some(snapshot)) = (
+            session.remote.clone(),
+            discussion.supported_key(),
+            session
+                .history_chart
+                .as_ref()
+                .filter(|s| s.request == request),
+        ) else {
+            return;
+        };
+        let mark = snapshot.mark;
+        let task = cx.background_spawn(async move {
+            let result = client.get_discussion_candles(&discussion, mark);
+            (result, discussion)
+        });
         cx.spawn(async move |this, cx| {
-            let response = task.await;
+            let (response, discussion) = task.await;
             let _ = this.update(cx, |app, cx| {
                 let Some(snapshot) = app.sessions[index]
                     .history_chart
@@ -573,7 +614,10 @@ impl Desktop {
                         snapshot.chart = Some(Self::create_chart(chart, None, cx));
                         snapshot.error = warmup_warning;
                     }
-                    Err(error) => snapshot.error = Some(error),
+                    Err(error) => {
+                        snapshot.error = Some(error);
+                        snapshot.retry = Some((discussion, original));
+                    }
                 }
                 cx.notify();
             });

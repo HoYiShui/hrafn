@@ -26,6 +26,7 @@ async function start_pair_core_for_tests(t, root) {
   const socket = new WebSocketServer({host:'127.0.0.1', port:0});
   await once(socket, 'listening');
   const requests = [];
+  let failSnapshot = false;
   const gap = slot(Date.now(), 4*hour) - 32*hour;
   let release;
   const slow = new Promise(resolve => { release = resolve; });
@@ -54,6 +55,7 @@ async function start_pair_core_for_tests(t, root) {
       overtaken = true;
     }
     if (publicMarket) return upstream(url, options);
+    if (failSnapshot && interval==='4h') return new Response(null,{status:503});
     const step = intervals[interval];
     const bars = [];
     for (let time = startTime; time <= endTime; time += step) {
@@ -99,7 +101,8 @@ async function start_pair_core_for_tests(t, root) {
     catch (error) { if (Date.now()>=deadline) throw error; }
     await delay(60);
   }
-  return {port, token, api, gap, requests, publicMarket, release, held:()=>held, overtaken:()=>overtaken};
+  return {port, token, api, gap, requests, publicMarket, release, held:()=>held, overtaken:()=>overtaken,
+    set_snapshot_failure_for_tests:enabled=>{failSnapshot=enabled;}};
 }
 
 function start_pair_window_for_tests(t, root, core, sessions, name) {
@@ -215,8 +218,21 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
   const history = await core.api(messagePath(sessions[0]));
   assert.equal(history.messages.length,1);
   assert.deepEqual(history.messages[0].discussion,attachment);
+  if (!core.publicMarket) core.set_snapshot_failure_for_tests(true);
   dispatch('button,snapshot-0');
-  const snapshot = await until(s=>s.history && s.chart?.history_mark,'open the Core history snapshot');
+  const opened = await until(s=>s.history && (s.history_chart_error || s.chart?.history_mark),'open the Core history snapshot');
+  if (!core.publicMarket) assert(opened.history_chart_error && !opened.chart);
+  let snapshot = opened;
+  if (opened.history_chart_error && !opened.chart) {
+    const failedRequest = core.requests.findLast(r=>r.interval==='4h');
+    dispatch('shot,05b-history-error');
+    core.set_snapshot_failure_for_tests(false);
+    const offset = core.requests.length;
+    dispatch('button,retry-snapshot');
+    snapshot = await until(s=>s.history && s.chart?.history_mark,'retry the same history snapshot');
+    assert.deepEqual(core.requests.slice(offset).find(r=>r.interval==='4h'),failedRequest);
+    console.log('Recovered original 4h request', failedRequest);
+  }
   assert.equal(snapshot.chart.interval_ms,4*hour);
   assert.equal(snapshot.chart.as_of_ms,attachment.as_of_ms);
   assert.deepEqual(snapshot.chart.history_mark,attachment.annotations[0]);
