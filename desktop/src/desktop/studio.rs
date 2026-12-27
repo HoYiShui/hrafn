@@ -90,12 +90,12 @@ fn tools(p: &'static Palette, entity: &Entity<Chart>, c: &Chart) -> Stateful<Div
         ("趋势线 · 拖动两个端点", TREND, Some(Tool::Trend)),
         ("矩形 · 拖动标记区间", ZONE, Some(Tool::Rectangle)),
         (
-            "多头仓位 · 从入场拖至目标",
+            "多头风险收益 · 从入场向上拖到目标",
             LONG,
             Some(Tool::Position(Direction::Long)),
         ),
         (
-            "空头仓位 · 从入场拖至目标",
+            "空头风险收益 · 从入场向下拖到目标",
             SHORT,
             Some(Tool::Position(Direction::Short)),
         ),
@@ -432,8 +432,8 @@ impl Desktop {
                 Some(Tool::Trend) => "拖出趋势线",
                 Some(Tool::Rectangle) => "拖出价格区间",
                 Some(Tool::Text) => "单击放置文字",
-                Some(Tool::Position(Direction::Long)) => "多头 · 从入场拖至目标",
-                Some(Tool::Position(Direction::Short)) => "空头 · 从入场拖至目标",
+                Some(Tool::Position(Direction::Long)) => "多头 · 从入场向上拖到目标",
+                Some(Tool::Position(Direction::Short)) => "空头 · 从入场向下拖到目标",
                 Some(Tool::Measure) => "拖动测量 · 不附到对话",
                 None => "",
             };
@@ -443,6 +443,8 @@ impl Desktop {
                     s.selected_instrument().label(),
                     s.selected_interval().label()
                 ));
+            } else if let Some(error) = c.position_error {
+                foot = foot.child(div().text_color(rgb(p.negative)).child(error));
             } else if !label.is_empty() {
                 foot = foot.child(div().text_color(rgb(p.accent)).child(label));
             } else if d.selected.is_some_and(|i| d.is_text(i)) {

@@ -22,6 +22,13 @@ impl Direction {
         }
     }
 
+    pub(crate) fn price_order(self) -> &'static str {
+        match self {
+            Self::Long => "多头需满足：止损 < 入场 < 目标",
+            Self::Short => "空头需满足：目标 < 入场 < 止损",
+        }
+    }
+
     pub fn sign(self) -> i64 {
         match self {
             Self::Long => 1,
@@ -71,9 +78,23 @@ impl Position {
                 .all(|p| p.is_valid_for(instrument))
     }
 
-    pub fn reward_risk(self) -> f64 {
-        self.take_profit.difference_units(self.entry).abs() as f64
-            / self.entry.difference_units(self.stop_loss).abs() as f64
+    pub fn risk_per_unit(self) -> Price {
+        self.entry
+            .max(self.stop_loss)
+            .difference(self.entry.min(self.stop_loss))
+    }
+
+    pub fn reward_per_unit(self) -> Price {
+        self.entry
+            .max(self.take_profit)
+            .difference(self.entry.min(self.take_profit))
+    }
+
+    pub fn reward_risk_label(self) -> String {
+        let risk = self.entry.difference_units(self.stop_loss).abs();
+        let reward = self.take_profit.difference_units(self.entry).abs();
+        let hundredths = (100 * reward + risk / 2) / risk;
+        format!("{}.{:02}×", hundredths / 100, hundredths % 100)
     }
 }
 
@@ -533,7 +554,7 @@ mod tests {
         let Annotation::Position(position) = marks[0] else {
             panic!("expected legacy position");
         };
-        assert_eq!(position.reward_risk(), 2.);
+        assert_eq!(position.reward_risk_label(), "2.00×");
         assert_eq!(serde_json::to_value(marks).unwrap(), wire);
     }
 

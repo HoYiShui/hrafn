@@ -1136,7 +1136,7 @@ fn plot_position(
     let entry = a.price.at(m.entry.as_f64());
     let mut levels = [
         (
-            "TP",
+            "目标",
             m.take_profit,
             ChartPalette::UP,
             p.positive,
@@ -1144,7 +1144,7 @@ fn plot_position(
         ),
         (m.direction.label(), m.entry, p.text, p.text, p.subtle),
         (
-            "SL",
+            "止损",
             m.stop_loss,
             ChartPalette::DOWN,
             p.negative,
@@ -1189,16 +1189,14 @@ fn plot_position(
             if let Some(y) = center {
                 let price = group_price(&level.to_string());
                 let text = if level == m.entry {
-                    format!("{name}  {price} · R:R {:.2}", m.reward_risk())
+                    format!("{name}入场 {price} · 收益/风险 {}", m.reward_risk_label())
                 } else {
-                    let delta = level.difference(m.entry);
-                    let percent = 100. * delta.as_f64().abs() / m.entry.as_f64();
-                    let amount = level.max(m.entry).difference(level.min(m.entry));
-                    let kind = if level == m.stop_loss {
-                        "风险"
+                    let (kind, amount) = if level == m.stop_loss {
+                        ("风险", m.risk_per_unit())
                     } else {
-                        "收益"
+                        ("收益", m.reward_per_unit())
                     };
+                    let percent = 100. * amount.as_f64() / m.entry.as_f64();
                     format!("{name} {price} · {kind} {amount} ({percent:.2}%)")
                 };
                 let width = (12. + 7.5 * text.chars().count() as f32).min(edge - 8.);

@@ -27,7 +27,12 @@ const server = createServer(async (req, res) => {
     for await (const chunk of req) bytes += chunk;
     const message = JSON.parse(bytes);
     const event_ref = randomUUID();
-    received.push({message, event_ref, seq: received.length + 1, request_id: req.headers['idempotency-key']});
+    const positions = message.discussion.annotations.filter(mark => mark.direction);
+    const text = positions.length ? positions.map(mark =>
+      `${mark.direction === 'long' ? '多头' : '空头'}入场 ${mark.entry}、止损 ${mark.stop_loss}、目标 ${mark.take_profit}`).join('；')
+      : '已收到标注';
+    received.push({message, event_ref, seq: received.length + 1, request_id: req.headers['idempotency-key'],
+      result: {state: 'reply', text}});
     return send(201, {schema_version: 1, kind: 'accepted', event_ref, seq: received.length, scope_ref: `session:${session}`});
   }
   if (req.method !== 'GET') {
@@ -37,10 +42,16 @@ const server = createServer(async (req, res) => {
   if (url.pathname === `/v1/sessions/${session}/messages`) {
     return send(200, {schema_version: 1, session_ref: session, name: '绘图编辑回放', next_before: null,
       messages: received.map(({message, ...row}) => ({...message, ...row, session_ref: session,
-        received_at_ms: cutoff + row.seq * 1000, result: {state: 'reply', text: '已收到标注'}}))});
+        received_at_ms: cutoff + row.seq * 1000}))});
+  }
+  if (url.pathname.startsWith('/v1/results/')) {
+    const row = received.find(row => url.pathname.endsWith(`/${row.request_id}`));
+    return row ? send(200, {schema_version: 1, kind: 'result', event_ref: row.event_ref, ...row.result}) : send(404, {});
   }
   if (url.pathname !== '/v1/market/candles') return send(503, {});
   const interval = url.searchParams.get('interval');
+  const instrument = url.searchParams.get('instrument');
+  assert(['BTC', 'SOL'].includes(instrument));
   const count = Number(url.searchParams.get('limit'));
   const as_of_ms = Number(url.searchParams.get('as_of_ms') ?? cutoff);
   const close = Math.floor(as_of_ms / hour) * hour;
@@ -48,10 +59,12 @@ const server = createServer(async (req, res) => {
     const open_time_ms = close - (count - i) * hour;
     const turn = Math.floor(open_time_ms / hour) % 18;
     const price = 51_000 + Math.min(turn, 18 - turn) * 44;
-    return {open_time_ms, close_time_ms: open_time_ms + hour, open: String(price - 35),
-      high: String(price + 160), low: String(price - 150), close: String(price), volume: '12'};
+    const prices = instrument === 'SOL'
+      ? { open: '8.1234', high: '8.129', low: '8.119', close: '8.124' }
+      : { open: String(price - 35), high: String(price + 160), low: String(price - 150), close: String(price) };
+    return {open_time_ms, close_time_ms: open_time_ms + hour, ...prices, volume: '12'};
   });
-  send(200, {kind: 'candles', venue: 'hyperliquid', network: 'MAINNET', instrument: 'BTC',
+  send(200, {kind: 'candles', venue: 'hyperliquid', network: 'MAINNET', instrument,
     instrument_type: 'perpetual', basis: 'perpetual_trade_ohlcv', interval, as_of_ms,
     observed_at_ms: cutoff + 1000, requested_count: count, status: close === as_of_ms ? 'current' : 'stale',
     source_time_ms: close, forming_excluded: false, missing_count: 0, candles});
@@ -117,8 +130,58 @@ try {
   assert.equal(received.length, 1);
   assert.equal(received[0].message.text, '讨论这条支撑线');
   assert.deepEqual(received[0].message.discussion.annotations, annotations);
+  const longTool = 'button,多头风险收益 · 从入场向上拖到目标';
+  const shortTool = 'button,空头风险收益 · 从入场向下拖到目标';
+  const editPrice = 'button,drawing-coordinates';
+  const setField = value => ['stroke,cmd-a', `commit,${value}`];
+  const [wrongSide, long, wrongStop, editedLong, reversed, undoneDirection, short, undoneShort, redoneShort,
+    blockedSwitch, sol, restored] = await replay('positions',
+    'button,focus-chart', longTool,
+    'down,400,390', 'drag,595,460', 'up,595,460', 'inspect-chart', 'shot,01-wrong-side',
+    'down,400,390', 'drag,595,310', 'up,595,310', 'inspect-chart',
+    editPrice, ...setField('51200'), 'stroke,tab', ...setField('51300'),
+    'stroke,enter', 'inspect-chart', 'shot,02-invalid-stop',
+    ...setField('51100'), 'stroke,tab', ...setField('51401'), 'stroke,enter',
+    'inspect-chart', 'shot,03-edited-long',
+    editPrice, 'button,position-short', 'stroke,enter', 'inspect-chart', 'shot,04-flipped',
+    'button,撤销', 'inspect-chart',
+    shortTool, 'down,650,385', 'drag,840,480', 'up,840,480', 'inspect-chart', 'shot,05-short',
+    'button,撤销', 'inspect-chart', 'button,重做', 'inspect-chart',
+    'button,chart-instrument', 'button,SOL', 'wait,350', 'inspect-chart',
+    'button,discuss-drawings', 'commit,复核这两个假设头寸的风险和收益', 'key,enter',
+    'wait,700', 'shot,06-discussion',
+    'button,chart-instrument', 'button,SOL', 'wait,600', 'inspect-chart', 'shot,07-sol',
+    'button,chart-instrument', 'button,BTC', 'wait,600', 'inspect-chart');
+  assert.equal(wrongSide.user_marks, 2);
+  assert.equal(wrongSide.attachments, 0);
+  const draw = long.annotations.at(-1);
+  assert.equal(draw.direction, 'long');
+  assert.deepEqual(wrongStop.annotations, long.annotations);
+  const position = { ...draw, entry: '51200', stop_loss: '51100', take_profit: '51401' };
+  assert.deepEqual(editedLong.annotations.at(-1), position);
+  assert.deepEqual(reversed.annotations.at(-1), { ...position, direction: 'short', stop_loss: '51401', take_profit: '51100' });
+  assert.deepEqual(undoneDirection.annotations, editedLong.annotations);
+  const down = short.annotations.at(-1);
+  assert.equal(down.direction, 'short');
+  assert(Number(down.take_profit) < Number(down.entry) && Number(down.entry) < Number(down.stop_loss));
+  assert.deepEqual(undoneShort.annotations, editedLong.annotations);
+  assert.deepEqual(redoneShort.annotations, short.annotations);
+  assert.equal(blockedSwitch.instrument, 'BTC');
+  assert.equal(blockedSwitch.attachments, 2);
+  assert.equal(received.length, 2);
+  const sent = received[1].message;
+  assert.equal(sent.text, '复核这两个假设头寸的风险和收益');
+  assert.equal(sent.chart_context.instrument, 'BTC');
+  assert.deepEqual(sent.discussion, {venue: 'hyperliquid', network: 'MAINNET', instrument_type: 'perpetual',
+    instrument: 'BTC', interval: '1h', as_of_ms: cutoff, annotations: [position, down]});
+  assert.equal(sol.instrument, 'SOL');
+  assert.equal(sol.user_marks, 0);
+  assert.equal(sol.attachments, 0);
+  assert.equal(restored.instrument, 'BTC');
+  assert.deepEqual(restored.annotations, short.annotations);
+  assert.equal(restored.attachments, 0);
   assert.equal(unexpectedWrites, 0);
-  console.log('PASS native drawing coordinates, styles, input focus, layers, reopen undo/redo and message price');
+  console.log('PASS native drawing controls, position levels and direction, invalid prices, undo/redo, market ownership and exact discussion');
 } finally {
   server.close();
   server.closeAllConnections();

@@ -58,11 +58,11 @@ pub(super) fn coordinate_fields(mark: Annotation) -> Vec<(&'static str, String)>
             ("终点价格", end_price.to_string()),
         ],
         Annotation::Position(p) => vec![
+            ("入场", p.entry.to_string()),
+            ("止损", p.stop_loss.to_string()),
+            ("目标", p.take_profit.to_string()),
             ("起始时间", utc(p.start_ms)),
             ("结束时间", utc(p.end_ms)),
-            ("入场", p.entry.to_string()),
-            ("止盈", p.take_profit.to_string()),
-            ("止损", p.stop_loss.to_string()),
         ],
     }
 }
@@ -108,14 +108,27 @@ pub(super) fn parse_coordinates(
             end_ms: time(2)?,
             end_price: price(3)?,
         },
-        Annotation::Position(p) => Annotation::Position(Position {
-            direction: p.direction,
-            start_ms: time(0)?,
-            end_ms: time(1)?,
-            entry: price(2)?,
-            take_profit: price(3)?,
-            stop_loss: price(4)?,
-        }),
+        Annotation::Position(p) => {
+            let position = Position {
+                direction: p.direction,
+                entry: price(0)?,
+                stop_loss: price(1)?,
+                take_profit: price(2)?,
+                start_ms: time(3)?,
+                end_ms: time(4)?,
+            };
+            if position.end_ms <= position.start_ms {
+                return Err("结束时间必须晚于起始时间");
+            }
+            let (low, high) = match position.direction {
+                crate::annotation::Direction::Long => (position.stop_loss, position.take_profit),
+                crate::annotation::Direction::Short => (position.take_profit, position.stop_loss),
+            };
+            if !(low < position.entry && position.entry < high) {
+                return Err(position.direction.price_order());
+            }
+            Annotation::Position(position)
+        }
     };
     next.is_valid_for(instrument)
         .then_some(next)
@@ -317,17 +330,19 @@ impl Chart {
                 } else {
                     end.ms
                 };
-                let target = if (from.1 - to.1).abs() < 12. {
-                    let distance = (axes.price.domain.1 - axes.price.domain.0) * 0.20;
+                let take_profit = if distance(from, to) < DRAG_THRESHOLD {
+                    let span = (axes.price.domain.1 - axes.price.domain.0) * 0.20;
                     self.instrument
-                        .round_price(start.price.as_f64() + distance)?
+                        .round_price(start.price.as_f64() + direction.sign() as f64 * span)?
                 } else {
                     end.price
                 };
-                let (take_profit, stop_loss) =
-                    start
-                        .price
-                        .position_levels(self.instrument, direction.sign(), target)?;
+                if take_profit.difference_units(start.price).signum()
+                    != i128::from(direction.sign())
+                {
+                    return None;
+                }
+                let stop_loss = start.price.initial_stop(self.instrument, take_profit)?;
                 Annotation::Position(Position {
                     direction,
                     start_ms: start.ms.min(end_ms),

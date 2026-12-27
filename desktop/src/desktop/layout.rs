@@ -105,29 +105,40 @@ fn adjustment_label(
         .text_size(px(12.))
         .text_color(rgb(p.accent))
         .child(text)
+        .when(matches!(mark, Annotation::Position(_)), |detail| {
+            detail.child(levels(p, mark))
+        })
 }
 
 fn levels(p: &'static Palette, mark: Annotation) -> Div {
     row().gap_x(px(10.)).flex_wrap().min_w_0().children(
         match mark {
             Annotation::Position(position) => vec![
-                (position.direction.label(), position.entry, p.text),
-                ("TP", position.take_profit, p.positive),
-                ("SL", position.stop_loss, p.negative),
+                (
+                    "入场",
+                    format!("{} {}", position.direction.label(), position.entry),
+                    p.text,
+                ),
+                ("止损", position.stop_loss.to_string(), p.negative),
+                ("目标", position.take_profit.to_string(), p.positive),
+                ("收益/风险", position.reward_risk_label(), p.text),
             ],
-            Annotation::Horizontal { price, .. } => vec![("水平线", price, p.accent)],
+            Annotation::Horizontal { price, .. } => vec![("水平线", price.to_string(), p.accent)],
             Annotation::Trend {
                 start_price,
                 end_price,
                 ..
-            } => vec![("趋势线", start_price, p.accent), ("→", end_price, p.muted)],
+            } => vec![
+                ("趋势线", start_price.to_string(), p.accent),
+                ("→", end_price.to_string(), p.muted),
+            ],
             Annotation::Rectangle {
                 start_price,
                 end_price,
                 ..
             } => vec![
-                ("区间", start_price.min(end_price), p.accent),
-                ("–", start_price.max(end_price), p.muted),
+                ("区间", start_price.min(end_price).to_string(), p.accent),
+                ("–", start_price.max(end_price).to_string(), p.muted),
             ],
         }
         .into_iter()
@@ -148,7 +159,7 @@ fn levels(p: &'static Palette, mark: Annotation) -> Div {
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(p.text))
-                        .child(price.to_string()),
+                        .child(price),
                 )
         }),
     )

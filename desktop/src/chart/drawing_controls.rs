@@ -1,5 +1,8 @@
 use super::*;
-use crate::{annotation::StrokePattern, palette::Palette};
+use crate::{
+    annotation::{Direction, StrokePattern},
+    palette::Palette,
+};
 use ely_core::forms::{InputEvent, TextInput};
 use ely_core::primitives::FocusScope;
 use gpui::prelude::FluentBuilder;
@@ -29,6 +32,7 @@ enum Panel {
 enum Command {
     Show(Panel),
     Coordinates,
+    Direction(Direction),
     Text,
     Color(Option<u32>),
     Width(u8),
@@ -51,6 +55,7 @@ struct Properties {
     focus: FocusHandle,
     fields: Vec<(&'static str, Entity<TextInput>)>,
     is_text: bool,
+    direction: Option<Direction>,
     error: Option<&'static str>,
 }
 
@@ -211,12 +216,18 @@ impl Chart {
             .collect();
         let first = fields[0].1.read(cx).focus().clone();
         window.defer(cx, move |window, cx| window.focus(&first, cx));
+        self.position_error = None;
         self.controls.panel = None;
+        let direction = match self.drawings.marks[index] {
+            Annotation::Position(mark) if !is_text => Some(mark.direction),
+            _ => None,
+        };
         self.controls.properties = Some(Properties {
             id,
             focus: cx.focus_handle(),
             fields,
             is_text,
+            direction,
             error: None,
         });
         self.hover = None;
@@ -249,7 +260,13 @@ impl Chart {
             style.text = values[0].trim().to_owned();
             self.drawings.update_style(index, style);
         } else {
-            match drawing::parse_coordinates(self.drawings.marks[index], &values, self.instrument) {
+            let mut original = self.drawings.marks[index];
+            if let Annotation::Position(position) = &mut original
+                && let Some(direction) = properties.direction
+            {
+                position.direction = direction;
+            }
+            match drawing::parse_coordinates(original, &values, self.instrument) {
                 Ok(mark) => {
                     if !self.drawings.replace(index, mark, self.instrument) {
                         properties.error = Some("请检查通道另一侧的锁定状态和价格精度");
@@ -323,6 +340,29 @@ impl Chart {
         }
         if matches!(command, Command::Apply) && !self.apply_drawing_properties(cx) {
             cx.notify();
+            return;
+        }
+        if let Command::Direction(direction) = command {
+            if let Some(properties) = &mut self.controls.properties
+                && let Some(previous) = properties.direction
+                && previous != direction
+                && properties
+                    .fields
+                    .iter()
+                    .all(|(_, input)| !input.read(cx).edits().1)
+            {
+                let stop = &properties.fields[1].1;
+                let target = &properties.fields[2].1;
+                let stop_text = stop.read(cx).committed().to_owned();
+                let target_text = target.read(cx).committed().to_owned();
+                stop.update(cx, |input, cx| input.set_text(target_text, cx));
+                target.update(cx, |input, cx| input.set_text(stop_text, cx));
+                properties.direction = Some(direction);
+                properties.error = None;
+                let entry = properties.fields[0].1.read(cx).focus().clone();
+                window.defer(cx, move |window, cx| window.focus(&entry, cx));
+                cx.notify();
+            }
             return;
         }
         self.focus_drawing_controls(window, cx);
@@ -543,34 +583,60 @@ impl Chart {
                 );
                 bar = bar.child(window_button_probe!(div(), "extend-trend").child(extend));
             }
-            overlays = overlays.child(
-                bar.child(control(
+            let position =
+                selected.filter(|&i| matches!(self.drawings.marks[i], Annotation::Position(_)));
+            if let Some(i) = position {
+                let attached = self.drawings.attached.contains(&i);
+                let label = if attached {
+                    "已加入草稿"
+                } else {
+                    "加入草稿"
+                };
+                let attachment = control(
                     p,
-                    "coordinates",
-                    "坐标",
-                    false,
-                    !locked,
-                    Command::Coordinates,
-                    cx,
-                ))
-                .child(control(
-                    p,
-                    "text",
-                    "文字",
-                    false,
-                    !locked,
-                    Command::Text,
-                    cx,
-                ))
-                .child(control(
-                    p,
-                    "drawing-menu",
-                    "⋯",
-                    locked,
+                    "position-attachment",
+                    label,
+                    attached,
                     true,
-                    Command::Show(Panel::Menu(None)),
+                    Command::Attachment,
                     cx,
-                )),
+                );
+                bar =
+                    bar.child(window_button_probe!(div(), "position-attachment").child(attachment));
+            }
+            let coordinates = control(
+                p,
+                "coordinates",
+                if position.is_some() {
+                    "改价"
+                } else {
+                    "坐标"
+                },
+                false,
+                !locked,
+                Command::Coordinates,
+                cx,
+            );
+            overlays = overlays.child(
+                bar.child(window_button_probe!(div(), "drawing-coordinates").child(coordinates))
+                    .child(control(
+                        p,
+                        "text",
+                        "文字",
+                        false,
+                        !locked,
+                        Command::Text,
+                        cx,
+                    ))
+                    .child(control(
+                        p,
+                        "drawing-menu",
+                        "⋯",
+                        locked,
+                        true,
+                        Command::Show(Panel::Menu(None)),
+                        cx,
+                    )),
             );
         }
         if let Some(properties) = &self.controls.properties {
@@ -859,10 +925,35 @@ impl Chart {
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(
                             if properties.is_text {
                                 "图上文字"
+                            } else if properties.direction.is_some() {
+                                "头寸风险收益"
                             } else {
                                 "精确坐标 · UTC"
                             },
                         ))
+                        .when_some(properties.direction, |panel, chosen| {
+                            panel.child(
+                                div().flex().gap(px(4.)).children(
+                                    [
+                                        (Direction::Long, "position-long"),
+                                        (Direction::Short, "position-short"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(direction, id)| {
+                                        let button = control(
+                                            p,
+                                            id,
+                                            direction.label(),
+                                            chosen == direction,
+                                            true,
+                                            Command::Direction(direction),
+                                            cx,
+                                        );
+                                        window_button_probe!(div(), id).child(button)
+                                    }),
+                                ),
+                            )
+                        })
                         .child(fields)
                         .when_some(properties.error, |panel, error| {
                             panel.child(div().text_color(rgb(p.negative)).child(error))

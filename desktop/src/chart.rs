@@ -17,11 +17,27 @@ mod viewport;
 use drawing::{Edit, Measurement};
 
 pub(crate) fn adjustment_changes(original: Annotation, adjusted: Annotation) -> Vec<String> {
-    drawing::coordinate_fields(original)
+    let direction_change = match (original, adjusted) {
+        (Annotation::Position(before), Annotation::Position(after))
+            if before.direction != after.direction =>
+        {
+            Some(format!(
+                "方向 {} → {}",
+                before.direction.label(),
+                after.direction.label()
+            ))
+        }
+        _ => None,
+    };
+    direction_change
         .into_iter()
-        .zip(drawing::coordinate_fields(adjusted))
-        .filter(|((_, before), (_, after))| before != after)
-        .map(|((name, before), (_, after))| format!("{name} {before} → {after}"))
+        .chain(
+            drawing::coordinate_fields(original)
+                .into_iter()
+                .zip(drawing::coordinate_fields(adjusted))
+                .filter(|((_, before), (_, after))| before != after)
+                .map(|((name, before), (_, after))| format!("{name} {before} → {after}")),
+        )
         .collect()
 }
 pub use viewport::Settings;
@@ -76,6 +92,7 @@ pub struct Chart {
     hover: Option<(f32, f32)>,
     drag: Option<(Drag, (f32, f32), Axes)>,
     measurement: Option<Measurement>,
+    pub(crate) position_error: Option<&'static str>,
     controls: drawing_controls::DrawingControls,
     pub(crate) can_edit_drawings: bool,
 }
@@ -108,6 +125,7 @@ impl Chart {
             hover: None,
             drag: None,
             measurement: None,
+            position_error: None,
             controls: drawing_controls::DrawingControls::default(),
             can_edit_drawings: true,
         }
@@ -209,6 +227,7 @@ impl Chart {
         self.clear_pointer();
         self.tool = None;
         self.measurement = None;
+        self.position_error = None;
         self.controls.close();
     }
 
@@ -399,6 +418,7 @@ impl Chart {
     }
 
     fn begin(&mut self, pos: (f32, f32)) {
+        self.position_error = None;
         let axes = self.axes();
         let drag = if pos.0 > axes.time.range.1 {
             if !(axes.price.range.1..=axes.price.range.0).contains(&pos.1) {
@@ -502,10 +522,14 @@ impl Chart {
                 self.scale_time(axes, axes.time.range.1, (f64::from(x - x0) * 0.005).exp())
             }
             Drag::Edit(mut edit) => {
-                if let Some(mark) = self.update_edit(edit, axes, (x0, y0), (x, y)) {
+                let next = self.update_edit(edit, axes, (x0, y0), (x, y));
+                if let Annotation::Position(position) = edit.base {
+                    self.position_error = next.is_none().then(|| position.direction.price_order());
+                    edit.preview = next.unwrap_or(edit.base);
+                } else if let Some(mark) = next {
                     edit.preview = mark;
-                    self.drag = Some((Drag::Edit(edit), (x0, y0), axes));
                 }
+                self.drag = Some((Drag::Edit(edit), (x0, y0), axes));
             }
             Drag::Draw(_) | Drag::Adjust(_) => {}
         }
@@ -569,6 +593,8 @@ impl Chart {
                         self.drawings.add(mark);
                     }
                     self.tool = None;
+                } else if let Tool::Position(direction) = tool {
+                    self.position_error = Some(direction.price_order());
                 }
             }
             _ => {}
@@ -1012,6 +1038,38 @@ mod tests {
     }
 
     #[test]
+    fn position_keeps_the_dragged_target_and_rejects_crossing_entry() {
+        let mut chart = chart_for_tests();
+        chart.settings.magnet = false;
+        chart.view.price = Some((47_000., 53_000.));
+        let axes = chart.axes();
+        let entry = axes.price.at(50_000.);
+        let target = axes.price.at(52_010.);
+        chart.select_tool(Some(Tool::Position(Direction::Long)));
+        chart.begin((240., entry));
+        chart.finish((490., axes.price.at(49_000.)));
+        assert!(chart.drawings.snapshot().is_empty());
+        assert_eq!(chart.position_error, Some(Direction::Long.price_order()));
+
+        chart.begin((240., entry));
+        chart.finish((490., target));
+        let original = chart.drawings.snapshot()[0];
+        assert_eq!(position(original).take_profit.to_string(), "52010");
+        assert_eq!(position(original).stop_loss.to_string(), "48995");
+        let from = super::drawing::grip_point(chart.axes(), original, super::Grip::Profit);
+        chart.begin(from);
+        chart.update_drag((from.0, from.1 + 20.));
+        assert_ne!(chart.displayed_mark(0), original);
+        chart.finish((from.0, chart.axes().price.at(49_000.)));
+        assert_eq!(chart.drawings.snapshot(), [original]);
+        assert_eq!(chart.position_error, Some(Direction::Long.price_order()));
+        chart.undo();
+        assert!(chart.drawings.snapshot().is_empty());
+        chart.redo();
+        assert_eq!(chart.drawings.snapshot(), [original]);
+    }
+
+    #[test]
     fn release_past_the_plot_commits_at_the_edge_unless_cancelled() {
         let mut chart = chart_for_tests();
         chart.settings.magnet = false;
@@ -1040,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_draw_and_invalid_drag_keep_the_last_valid_price() {
+    fn wide_draw_and_invalid_drag_keep_the_original_price() {
         let mut c = Chart::example();
         c.bounds = Bounds::new(point(px(0.), px(0.)), size(px(860.), px(440.)));
         c.zoom((400., 220.), 4.);
@@ -1056,7 +1114,8 @@ mod tests {
         assert!(position(edited).take_profit < position(mark).take_profit);
         assert_eq!(c.drawings.snapshot(), vec![mark]);
         c.finish((400., 245.));
-        assert_eq!(c.drawings.snapshot(), vec![edited]);
+        assert_eq!(c.drawings.snapshot(), vec![mark]);
+        assert_eq!(c.position_error, Some(Direction::Long.price_order()));
     }
     #[test]
     fn draw_edit_zoom_replay_both_directions() {
@@ -1065,7 +1124,7 @@ mod tests {
             chart.bounds = Bounds::new(point(px(0.), px(0.)), size(px(860.), px(440.)));
             chart.select_tool(Some(Tool::Position(direction)));
             chart.begin((200., 200.));
-            chart.finish((490., 120.));
+            chart.finish((490., 200. - 80. * direction.sign() as f32));
             let mark = chart.drawings.snapshot()[0];
             let axes = chart.axes();
             let y = axes.price.at(position(mark).take_profit.as_f64());
@@ -1264,9 +1323,12 @@ mod tests {
             let mut chart = chart_for_tests();
             chart.settings.magnet = false;
             let axes = chart.axes();
-            let original = chart
-                .preview_drawing(tool, axes, (140., 270.), (360., 140.))
-                .unwrap();
+            let (from, to) = if tool == Tool::Position(Direction::Short) {
+                ((140., 140.), (360., 270.))
+            } else {
+                ((140., 270.), (360., 140.))
+            };
+            let original = chart.preview_drawing(tool, axes, from, to).unwrap();
             let id = uuid::Uuid::new_v4();
             chart.agent_marks.push(super::AgentMark {
                 dialogue: true,
@@ -1473,13 +1535,18 @@ mod tests {
             chart.drawings = Default::default();
             chart.select_tool(Some(tool));
             chart.begin(start);
+            let end = if tool == Tool::Position(Direction::Short) {
+                (end.0, axes.price.at(8.1214))
+            } else {
+                end
+            };
             chart.finish(end);
             let mark = chart.drawings.snapshot()[0];
             assert!(mark.is_valid_for(Instrument::Sol));
             assert!(!mark.is_valid_for(Instrument::Eth));
             if let Annotation::Position(p) = mark {
                 assert_eq!(p.entry, price("8.1234"));
-                assert_eq!(p.reward_risk(), 2.);
+                assert_eq!(p.reward_risk_label(), "2.00×");
             }
             let from = drawing::grip_point(axes, mark, grip);
             assert_eq!(from.1, axes.price.at(price(original).as_f64()));

@@ -129,26 +129,22 @@ impl Price {
         })
     }
 
-    pub(crate) fn position_levels(
-        self,
-        instrument: Instrument,
-        sign: i64,
-        target: Self,
-    ) -> Option<(Self, Self)> {
-        let gain = target
-            .difference_units(self)
-            .abs()
-            .max(2 * self.step_units(instrument))
-            * i128::from(sign);
-        let profit = self.checked_shift(gain)?.rounded(instrument)?;
-        // Floor to the smallest unit first. A half-unit only affects rounding at the finest tick.
-        let stop = self.checked_shift((-gain).div_euclid(2))?;
-        let stop = if stop.step_units(instrument) == 1 && gain % 2 != 0 {
-            stop.checked_shift(1)?
+    pub(crate) fn initial_stop(self, instrument: Instrument, target: Self) -> Option<Self> {
+        let gain = target.difference_units(self);
+        let offset = (-gain).signum();
+        let raw = self.checked_shift((-gain).div_euclid(2))?;
+        let stop = if raw.step_units(instrument) == 1 && gain % 2 != 0 {
+            raw.checked_shift(1)?
         } else {
-            stop.rounded(instrument)?
+            raw.rounded(instrument)?
         };
-        Some((profit, stop))
+        if stop != self {
+            return Some(stop);
+        }
+        // One target tick can round half the distance back to entry. Use the first
+        // available stop tick on the opposite side, including across price bands.
+        let adjacent = self.checked_shift(offset)?;
+        self.checked_shift(offset * adjacent.step_units(instrument))
     }
 
     fn from_units(units: i128) -> Option<Self> {
