@@ -360,6 +360,7 @@ impl Desktop {
         let uncertain = panel.needs_receipt_retry();
         let mut choices = div()
             .id("order-items")
+            .h_full()
             .w(relative(0.49))
             .max_w(px(432.))
             .min_h_0()
