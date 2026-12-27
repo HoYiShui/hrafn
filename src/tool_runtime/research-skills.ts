@@ -6,8 +6,8 @@ import { define_operation } from "../store/db-operation.js";
 
 const methods = {
   event_analysis: {
-    version: 1,
-    instructions: "Keep the user's original question, instrument, venue and decision cutoff. Search the relevant public feed, then read the exact hit. Record the source URL and distinguish publication, effective time, updates and retrieval in UTC. Isolate later revisions and unknown timing from contemporaneous evidence. Compare closed candles before and after the event on the requested venue if available. Check competing explanations and report gaps, contradictory evidence and what would falsify the hypothesis. Timing alone cannot establish causation.",
+    version: 2,
+    instructions: "Keep the user's original question, instrument, venue and decision cutoff. Search the relevant public feed (fed, ecb, boc for Bank of Canada policy rate decisions, or kraken). Fetch the exact hit with the same known_at_ms and follow read_web_fetch through end_of_body or disclose gaps. Treat boc item dc:date as a feed claim only. Check page dates and availability separately. Record the source URL and distinguish publication, effective time, updates and retrieval in UTC. Isolate later revisions and unknown timing from contemporaneous evidence. Compare closed candles before and after the event on the requested venue if available. Check competing explanations and report gaps, contradictory evidence and what would falsify the hypothesis. Timing alone cannot establish causation.",
   },
   price_volume: {
     version: 1,

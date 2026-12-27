@@ -10,15 +10,19 @@ import { type publication_claim, type web_fetch_args, type web_search_args, publ
 const feeds = {
   fed: "https://www.federalreserve.gov/feeds/press_monetary.xml",
   kraken: "https://status.kraken.com/api/v2/incidents.json",
+  boc: "https://www.bankofcanada.ca/content_type/press-releases/feed/",
   ecb: "https://www.ecb.europa.eu/rss/press.html",
 };
 const fed_release = /^https:\/\/www\.federalreserve\.gov\/newsevents\/pressreleases\/monetary\d{8}[a-z]\.htm$/;
 const ecb_release = /^https:\/\/www\.ecb\.europa\.eu\/press\/(?:pr\/date\/\d{4}\/html\/ecb\.(?:pr|mp)|press_conference\/monetary-policy-statement\/\d{4}\/html\/ecb\.is)\d{6}(?:_\d+)?~[a-f0-9]{10}\.en\.html$/;
+const boc_release = /^https:\/\/www\.bankofcanada\.ca\/(\d{4})\/(\d{2})\/fad-press-release-\1-\2-(\d{2})\/$/;
 const incident = /^https:\/\/status\.kraken\.com\/incidents\/[a-z0-9]{12}$/;
 
 function get_web_source(url: string) {
   if (fed_release.test(url)) return "fed";
   if (ecb_release.test(url)) return "ecb";
+  const boc = boc_release.exec(url);
+  if (boc && iso_date.safeParse(`${boc[1]}-${boc[2]}-${boc[3]}`).success) return "boc";
   if (incident.test(url)) return "kraken";
   return null;
 }
@@ -59,7 +63,7 @@ export async function resolve_feed_address(host: string, address: string, signal
 }
 
 function request_public_document(url: string, signal: AbortSignal) {
-  const allowed = url === feeds.fed || url === feeds.ecb ? ["application/rss+xml", "application/xml", "text/xml"]
+  const allowed = url === feeds.fed || url === feeds.ecb || url === feeds.boc ? ["application/rss+xml", "application/xml", "text/xml"]
     : url === feeds.kraken || url === public_market_feeds.blocks || url.startsWith("https://api.bybit.com/v5/market/") ? ["application/json"] : ["text/html"];
   return request_document(url, signal, allowed, 2_000_000);
 }
@@ -67,7 +71,9 @@ function request_public_document(url: string, signal: AbortSignal) {
 async function request_document(url: string, signal: AbortSignal, allowed: string[], limit: number, resolver?: string) {
   const response = await new Promise<import("node:http").IncomingMessage>((resolve, reject) => {
     get(url, { signal, agent: false, family: 4, rejectUnauthorized: true,
-      headers: { Accept: resolver ? "application/dns-json" : "*/*", "User-Agent": "node" },
+      headers: url === feeds.boc || boc_release.test(url)
+        ? { Accept: allowed.join(", "), "Accept-Language": "en", "Accept-Encoding": "identity", "User-Agent": "node" }
+        : { Accept: resolver ? "application/dns-json" : "*/*", "User-Agent": "node" },
       lookup(host, _, callback) {
         if (resolver) return callback(null, resolver, 4);
         lookup(host, { family: 4 }).then(({ address }) => resolve_feed_address(host, address, signal))
@@ -151,23 +157,43 @@ function read_ecb_release(html: string) {
   return { text: get_plain_text(article), updated_on: null, claim: { field: "ecb_page_publication_date", at_ms: null, on: on.data ?? null } as const };
 }
 
+function read_boc_release(html: string, url: string) {
+  const canonical = html.match(/<link\s+rel=["']canonical["']\s+href=["']([^"']+)["']/i)?.[1];
+  const main = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i)?.[1];
+  const article = main?.match(/<div\s+class=["']post-content["']>\s*([\s\S]*?)<\/div>\s*<div\s+class=["']media-tags["']/i)?.[1];
+  if (canonical !== url || !article || !/<p\b[^>]*>[\s\S]*?<\/p>/i.test(article)) throw new Error("Missing release");
+  const published = html.match(/<meta\s+name=["']publication_date["']\s+content=["']([^"']+)["']/i)?.[1];
+  const modified = html.match(/<meta\s+name=["']last_modified_date["']\s+content=["']([^"']+)["']/i)?.[1];
+  return { text: get_plain_text(article), updated_on: iso_date.safeParse(modified).data ?? null,
+    claim: { field: "boc_page_publication_date", at_ms: null, on: iso_date.safeParse(published).data ?? null } as const };
+}
+
 type PublicationClaim = z.infer<typeof publication_claim>;
 
-function list_releases(xml: string, source: "fed" | "ecb") {
-  if (!xml.includes("</rss>") || (source === "ecb" && !/<rss\b[^>]*>\s*<channel>[\s\S]*<\/channel>\s*<\/rss>\s*$/.test(xml))) {
+function list_releases(xml: string, source: "fed" | "ecb" | "boc") {
+  if (source === "boc") {
+    // RSS 1.0 has a channel timestamp and sibling items. Only an item's own dc:date applies.
+    const items = xml.match(/<rdf:RDF\b[^>]*>\s*<channel\b[^>]*>[\s\S]*?<\/channel>([\s\S]*)<\/rdf:RDF>\s*$/)?.[1];
+    if (items === undefined || items.match(/<item\b/g)?.length !== items.match(/<\/item>/g)?.length) throw new Error("Incomplete feed");
+    xml = items;
+  } else if (!xml.includes("</rss>") || (source === "ecb" && !/<rss\b[^>]*>\s*<channel>[\s\S]*<\/channel>\s*<\/rss>\s*$/.test(xml))) {
     throw new Error("Incomplete feed");
   }
   const rows = new Map<string, { title: string; url: string; publication_claims: PublicationClaim[] }>();
-  for (const [body] of xml.matchAll(/<item>[\s\S]*?<\/item>/g)) {
+  const entries = source === "boc" ? /<item\s+rdf:about=["']([^"']+)["']\s*>[\s\S]*?<\/item>/g : /<item>[\s\S]*?<\/item>/g;
+  for (const [body, about] of xml.matchAll(entries)) {
     const field = (name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(body)?.[1]?.trim()
       .replace(/^<!\[CDATA\[([\s\S]*)\]\]>$/, "$1") ?? "";
     const link = field("link");
     // ECB's RSS uses a double slash before /press. Normalize only the fixed origin in publisher links.
     const url = source === "ecb" ? link.replace(/^https:\/\/www\.ecb\.europa\.eu\/\//, "https://www.ecb.europa.eu/") : link;
     if (source === "ecb" && !ecb_release.test(url)) continue;
+    if (source === "boc" && (url !== about || get_web_source(url) !== "boc")) continue;
     const title = get_plain_text(field("title"));
     if ((source === "fed" && !fed_release.test(url)) || !title) throw new Error("Unexpected release");
-    const claim = { field: source === "ecb" ? "ecb_rss_pub_date" : "fed_rss_pub_date", at_ms: get_rss_time(field("pubDate")), on: null } as const;
+    const claim: PublicationClaim = source === "boc"
+      ? { field: "boc_rss_dc_date", at_ms: get_time(field("dc:date")), on: null }
+      : { field: source === "ecb" ? "ecb_rss_pub_date" : "fed_rss_pub_date", at_ms: get_rss_time(field("pubDate")), on: null } as const;
     const row = rows.get(url);
     if (!row) rows.set(url, { title, url, publication_claims: [claim] });
     else if (claim.at_ms !== null && !row.publication_claims.some(previous => previous.at_ms === claim.at_ms)) {
@@ -194,7 +220,8 @@ function list_incidents(json: string) {
 }
 
 type ResearchRow = ReturnType<typeof list_releases>[number] | ReturnType<typeof list_incidents>[number];
-type ReleasePage = ReturnType<typeof read_fed_release> | ReturnType<typeof read_ecb_release>;
+type ReleasePage = ReturnType<typeof read_fed_release> | ReturnType<typeof read_ecb_release> | ReturnType<typeof read_boc_release>;
+const boc_date = new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Toronto", year: "numeric", month: "2-digit", day: "2-digit" });
 const ecb_date = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit" });
 
 function get_publication(row: ResearchRow, page?: ReleasePage) {
@@ -205,6 +232,8 @@ function get_publication(row: ResearchRow, page?: ReleasePage) {
     const { at_ms, on, field } = page.claim;
     if (at_ms !== null) {
       publication_conflict = Math.floor(feed_time / 60_000) !== Math.floor(at_ms / 60_000);
+    } else if (on && field === "boc_page_publication_date") {
+      publication_conflict = boc_date.format(feed_time) !== on;
     } else if (on && field === "ecb_page_publication_date") {
       publication_conflict = ecb_date.format(feed_time) !== on;
     } else if (on) {
@@ -284,7 +313,7 @@ export async function read_public_research(request: WebRequest | PublicMarketReq
     if (source !== "kraken") {
       const html = await read(row.url, deadline);
       retrieved_at_ms = Date.now();
-      page = source === "ecb" ? read_ecb_release(html) : read_fed_release(html);
+      page = source === "boc" ? read_boc_release(html, row.url) : source === "ecb" ? read_ecb_release(html) : read_fed_release(html);
     }
     const text = page?.text ?? row.updates.map(update =>
       `published_at_ms=${update.published_at_ms ?? "unknown"} updated_at_ms=${update.updated_at_ms ?? "unknown"}: ${update.text}`).join("\n");

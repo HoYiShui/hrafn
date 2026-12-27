@@ -11,7 +11,7 @@ const keywords = {
   compare_perpetuals: "derivatives funding rate funding_rate open interest open_interest OI cross coin comparison 衍生品 永续 资金费率 未平仓量 持仓量 跨币比较 跨币对比 涨跌幅 排名",
   get_order_book: "orderbook depth bids asks derivatives 永续 盘口深度 订单簿 买卖盘",
   get_bitcoin_blocks: "BTC on-chain onchain chain statistics 比特币 链上统计 区块 交易数",
-  web_search: "websearch news Fed FOMC exchange announcements events 新闻 搜索 市场公告 事件 美联储 交易所 欧央行 欧洲央行",
+  web_search: "websearch news Fed FOMC exchange announcements events 新闻 搜索 市场公告 事件 美联储 交易所 欧央行 欧洲央行 加拿大央行 加拿大银行 利率决议 BoC Bank of Canada",
   web_fetch: "webfetch source read article 读取 原文 来源 网页 公告正文",
   read_web_fetch: "continue next page coverage 续读 下一页 覆盖",
   load_skill: "skills 交易研究 方法 技能",

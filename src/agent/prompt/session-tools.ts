@@ -17,7 +17,7 @@ const when_to_use = {
   compare_perpetuals: "Compare public perpetuals in one response. Check intervals before comparing rates. Nulls and missing symbols are gaps. Later retrieval is hindsight.",
   get_order_book: "Inspect visible depth at generation time. A later snapshot cannot reconstruct an earlier book.",
   get_bitcoin_blocks: "Check recent Bitcoin activity. Block header time does not establish availability at a decision cutoff.",
-  web_search: "Find recent public announcements or outages by source and English keywords. Use ecb for ECB press releases and monetary policy statements with Q&A. Pass the decision cutoff and check whether a match came from current incident updates.",
+  web_search: "Find recent public announcements or outages by source and English keywords. Use boc for Bank of Canada policy rate releases and ecb for ECB press releases and monetary policy statements with Q&A. Pass the decision cutoff and check whether a match came from current incident updates.",
   web_fetch: "Verify the exact source URL from a search hit and retain the same cutoff. Check freshness.availability, body coverage and whether another page is available.",
   read_web_fetch: "Pass coverage.next_page_ref as page_ref to continue this snapshot. Use the returned range and end_of_body to report actual coverage.",
   load_skill: "Choose a relevant method from skills and pass its skill and version. Search again if unavailable.",

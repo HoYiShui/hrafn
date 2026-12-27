@@ -289,3 +289,70 @@ test("blocked URLs never reach transport, invalid feeds and failures supply no e
   }
   await assert.rejects(read_public_research(search, AbortSignal.abort(), read), { name: "AbortError" });
 });
+
+const boc_feed = "https://www.bankofcanada.ca/content_type/press-releases/feed/";
+const boc_url = "https://www.bankofcanada.ca/2026/12/fad-press-release-2026-12-09/";
+const boc_time = "2026-12-09T09:47:11+00:00";
+const boc_entry = `<item rdf:about="${boc_url}"><title>Bank of Canada raises the policy rate</title><link>${boc_url}</link>
+  <dc:date>${boc_time}</dc:date><cb:occurrenceDate>2026-12-09</cb:occurrenceDate></item>`;
+const boc_xml = `<rdf:RDF><channel rdf:about="${boc_feed}"><dc:date>2026-12-26T16:15:06+00:00</dc:date></channel>${boc_entry}</rdf:RDF>`;
+const boc_html = `<link rel="canonical" href="${boc_url}"/><meta name="publication_date" content="2026-12-09"/>
+  <meta name="last_modified_date" content="2026-12-23"/><main>Share<div class='post-content'><p>Rate&nbsp;decision</p>
+  <h2>Information note</h2><p>Next date.</p></div><div class='media-tags'>Related</div></main>`;
+
+test("BoC keeps item time, page dates and observation separate across cutoffs", async () => {
+  const at = Date.parse(boc_time);
+  const fetch = (known_at_ms: number, feed = boc_xml, html = boc_html) => read_public_research({ tool_name: "web_fetch",
+    args: { url: boc_url, known_at_ms } }, signal, async url => url === boc_feed ? feed : html);
+  const page = await fetch(at);
+  assert.ok("text" in page);
+  assert.equal(page.text, "Rate decision Information note Next date.");
+  assert.equal(page.item.published_at_ms, at);
+  assert.equal(page.item.publication, "by_cutoff");
+  assert.equal(page.item.freshness?.availability, "unverified");
+  assert.equal(page.item.freshness?.updated_on, "2026-12-23");
+  assert.equal(page.item.updated_at_ms, null);
+  assert.equal(page.item.freshness?.event_at_ms, null);
+  const before = await fetch(at - 1);
+  assert.ok("item" in before && before.item.freshness?.availability === "publication_after_cutoff");
+  const missing = await fetch(at, boc_xml.replace(boc_time, "2026-12-09"));
+  assert.ok("item" in missing && missing.item.published_at_ms === null && missing.item.publication === "unknown");
+  const local = await fetch(at, boc_xml.replace(boc_time, "2026-12-10T03:00:00Z"));
+  assert.ok("item" in local && local.item.freshness?.publication_conflict === false);
+  for (const feed of [boc_xml.replace(boc_time, "2026-12-10T05:00:00Z"),
+    boc_xml.replace(boc_entry, boc_entry + boc_entry.replace("09:47:11", "09:47:12"))]) {
+    const conflict = await fetch(at, feed);
+    assert.ok("item" in conflict && conflict.item.freshness?.publication_conflict);
+    assert.equal(conflict.item.published_at_ms, null);
+    assert.equal(conflict.item.freshness.availability, "unverified");
+  }
+  for (const html of [boc_html.replace(boc_url, "other"), boc_html.split("media-tags")[0]!, ""]) {
+    const bad = await fetch(at, boc_xml, html);
+    assert.ok("error" in bad && bad.error === "source_unavailable");
+  }
+});
+
+test("BoC restricts discovery and fetch to matching current rate releases", async () => {
+  const request = JSON.stringify({ tools: build_session_model_tools("discussion", false) });
+  for (const query of ["加拿大央行", "Bank of Canada", "BoC"]) {
+    assert.deepEqual(search_research_tools(request, { query }), { matches: ["web_search"] });
+  }
+  assert.equal(load_research_skill("event_analysis").version, 2);
+  const calls: string[] = [];
+  const read = async (url: string) => { calls.push(url); return boc_xml.replace(boc_entry,
+    boc_entry.replace(boc_url, "other") + boc_entry.replaceAll("fad-press-release", "other")); };
+  for (const url of [boc_url + "?x", boc_url.replace("/12/", "/11/"), boc_url.replace("-09/", "-32/"),
+    boc_url.replace(".ca/", ".ca.example/"), boc_url.replace("https:", "http:")]) {
+    const bad = await read_public_research({ tool_name: "web_fetch", args: { url } }, signal, read);
+    assert.ok("error" in bad && bad.error === "unsupported_url");
+  }
+  assert.equal(calls.length, 0);
+  const search = await read_public_research({ tool_name: "web_search", args: { source: "boc" } }, signal, read);
+  assert.ok("items" in search && !search.items.length);
+  const gone = await read_public_research({ tool_name: "web_fetch", args: { url: boc_url } }, signal, read);
+  assert.ok("error" in gone && gone.error === "item_unavailable");
+  assert.deepEqual(calls, [boc_feed, boc_feed]);
+  const broken = await read_public_research({ tool_name: "web_search", args: { source: "boc" } }, signal,
+    async () => boc_xml.replace("</rdf:RDF>", ""));
+  assert.ok("error" in broken && broken.error === "source_unavailable");
+});
