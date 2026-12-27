@@ -788,11 +788,16 @@ test("native Watch card controls one exact HTTP chart observation", { skip: !nat
   const pause = "watch-pause-" + ref;
   const resume = "watch-resume-" + ref;
   const painted = (id: string) => (s: { watch_controls: string[] }) => s.watch_controls.includes(id);
+  async function show_control(id: string) {
+    let state = await r.inspect();
+    for (let i = 0; i < 5 && !painted(id)(state); i++) state = await r.inspect("scroll,960,360,-125");
+    assert.ok(painted(id)(state), JSON.stringify(state));
+  }
   await r.until(s => s.index === 0 && s.ready, "connected to chart session");
   await r.inspect("button,toggle-watch");
   await r.until(painted("watch-observations"), "observations section loaded");
   await r.inspect("button,watch-observations");
-  await r.until(painted(pause), "one native Pause control");
+  await show_control(pause);
   await r.inspect("shot,01-active");
   const release_pause = r.hold_response();
   await r.inspect("button," + pause, "no-button," + pause, "no-button," + resume, "shot,02-submitting");
@@ -815,24 +820,24 @@ test("native Watch card controls one exact HTTP chart observation", { skip: !nat
   await r.inspect("button,toggle-watch");
   await r.until(painted("watch-observations"), "observations section loaded");
   await r.inspect("button,watch-observations");
-  await r.until(painted(resume), "restored the chart follow-up card");
+  await show_control(resume);
   const release_resume = r.hold_response();
   await r.inspect("button," + resume, "no-button," + resume);
   await wait_for_for_tests(() => r.requests.length === 2);
   assert.equal(r.requests[1]?.body.args.expected_revision, paused.revision);
-  await r.inspect("click,93,157");
+  await r.inspect("button,session-open-1");
   await r.until(s => s.index === 1 && s.ready, "another session before receipt");
   await r.inspect("button,toggle-watch");
   release_resume();
   const empty = await r.inspect("wait,350", "shot,05-other-session");
   assert.equal(empty.watch_control_notice, null);
   assert.ok(!painted(pause)(empty) && !painted(resume)(empty));
-  await r.inspect("click,93,118");
+  await r.inspect("button,session-open-0");
   await r.until(s => s.index === 0 && s.ready, "back to original session");
   await r.inspect("button,toggle-watch");
   await r.until(painted("watch-observations"), "observations section loaded");
   await r.inspect("button,watch-observations");
-  await r.until(painted(pause), "resumed card waits for a new baseline");
+  await show_control(pause);
   assert.partialDeepStrictEqual(await read_watch(ref), { stage: "unsampled", checked_slot_ms: null, chart_line: original.chart_line });
   await r.inspect("shot,06-waiting-for-baseline");
   await advance(0);
