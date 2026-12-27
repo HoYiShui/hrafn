@@ -104,4 +104,6 @@ HRAFN_ITEM_REVIEW_FRAMES="$PWD/../night19-item-view-evidence/replay-$(date +%s)"
 
 回放只转发测试会话的读取。它使用临时 Core、独立 reconciler 和本地模拟器。`01-original/04-narrow-three-markets.png` 对应 650 × 690 点的三币同屏，`01-original/06-btc-evidence.png` 保留逐笔与终态，`02-restarted/02-before-terminal.png` 显示同一笔可见成交在终态回报前的截面，`02-restarted/04-legacy-core.png` 保存旧端对照。`review-evidence.json` 记录每个请求的范围、截面、逐项证据和桌面写入计数。本次三币组仅产生一笔模拟提交和一笔模拟成交，桌面写入请求与非 HTTP 出站消息均为零。
 
+回放还从 ETH 的来源页返回同一项详情。该合成命令有来源引用，Core 没有返回可读的讨论原文。`08a-source.png` 保存不可读取提示，`08b-eth-decisions.png` 和 `09a-sol-decisions.png` 保存两个不同的决定序列。
+
 锁屏时回放以原生控件坐标投递 GPUI 事件，用 Metal 保存客户区画面。系统窗口截图和 Computer Use 点击未验，Alma 长消息的详情展开与返回也未验。

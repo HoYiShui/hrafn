@@ -135,7 +135,10 @@ export async function replay_order_item_review_for_tests(app: Core, evidence: st
     await first.shot("06-btc-evidence", "resize,800,1040", "scroll,490,610,-950");
     await first.shot("07-return-to-group", back, "resize,650,690");
     await first.shot("08-eth-detail", "button,review-item-1");
+    await first.shot("08a-source", "button,review-item-source");
+    await first.shot("08b-eth-decisions", "button,review-back", "wait,500", "scroll,480,580,-600");
     await first.shot("09-sol-detail", back, "button,review-item-2");
+    await first.shot("09a-sol-decisions", "scroll,480,580,-600");
     await first.shot("10-after-session-switch", "button,review-exit", "key,cmd-k", "commit,隔离空会话", "key,enter",
       "nav,active,隔离空会话", "wait,450", open, "wait,450", orders, "wait,500", "no-button,review-item-0");
     assert.equal(reads.findLast(read => read.page.session_ref === other)?.page.order_item_reviews.length, 0);
