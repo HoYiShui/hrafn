@@ -423,9 +423,16 @@ export function read_http_proposal_view(db: DatabaseSync, args: {
   const version_ref = z.uuid().nullable().parse(db.prepare("SELECT default_version_id FROM trading_sessions WHERE id=?")
     .get(session_ref)?.default_version_id);
   const choices = list_current_order_choices(db, { ...args, version_ref, now: Date.now(), simulate: args.simulate === true }, view_ref);
-  const actionable_item_refs = approval.data.args.item_refs.filter((_, index) => choices.includes(index + 1));
+  const items = z.array(z.object({ item_ref: z.uuid(), status: z.string() })).parse(view.items);
+  const actionable_item_refs = items.flatMap(({ item_ref }, index) => choices.includes(index + 1) ? [item_ref] : []);
+  const revocable_item_refs = view.current ? items.flatMap(({ item_ref, status }) =>
+    status === "approved" && !has_started_submission(db, item_ref) ? [item_ref] : []) : [];
+  const decision_receipts = db.prepare(`SELECT result_json FROM proposal_decisions
+    WHERE session_id=? AND view_id=? AND outcome='accepted' ORDER BY rowid`).all(session_ref, view_ref)
+    .map(row => order_receipt.safeParse(JSON.parse(z.string().parse(row.result_json))))
+    .flatMap(receipt => receipt.success ? [receipt.data] : []);
   const { approve: _, ...display } = view;
-  return { ...display, actionable_item_refs, ...(actionable_item_refs.length > 0 && {
+  return { ...display, actionable_item_refs, revocable_item_refs, decision_receipts, ...(actionable_item_refs.length > 0 && {
     approve: { ...approval.data, args: { ...approval.data.args, item_refs: actionable_item_refs } },
   }) };
 }

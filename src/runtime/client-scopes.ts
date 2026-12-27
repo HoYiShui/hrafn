@@ -37,9 +37,16 @@ const client_result_request = z.object({ event_ref: z.uuid(), scope_ref: z.strin
 export const client_result_input = `(c.kind='general' OR (c.kind='session' AND (
   json_extract(e.processing_json,'$.kind') IN ('session_command','withdrawn_text')
   OR (e.kind='user_message' AND e.run_id IS NOT NULL))))`;
+export const client_order_view = `(c.kind='session' AND e.source='http' AND o.status='sent'
+  AND o.delivery_result_json->>'$.kind'='api_available' AND EXISTS (
+    SELECT 1 FROM proposal_views v WHERE v.id=o.view_id AND v.session_id=c.session_id
+      AND v.sealed_at IS NOT NULL AND v.calculation_basis_json->>'$.input_ref'=e.id
+      AND v.id=o.content_json->>'$.session_view' AND v.display_json->>'$.text'=o.content_json->>'$.text'
+      AND v.display_json->>'$.approve.kind'='record_order_confirmation'))`;
 export const client_result_columns = `c.kind, e.semantic_status, r.status AS run_status, o.status, o.attempts, o.finished_at,
   ${failed_session_input} AS input_failed, r.error_json->>'$.kind' AS run_error, o.id AS message_ref,
   json_extract(o.content_json,'$.text') AS text, json_extract(o.delivery_result_json,'$.kind') AS delivery,
+  CASE WHEN ${client_order_view} THEN o.view_id END AS order_view_ref,
   CASE WHEN o.status='sent' AND o.delivery_result_json->>'$.kind'='sent' AND o.result_remote_message_id IS NOT NULL
     THEN o.delivery_result_json->>'$.replacement_text' END AS replacement_text,
   CASE WHEN json_type(o.delivery_result_json,'$.replacement_text')='text' THEN EXISTS (
@@ -58,7 +65,7 @@ export const client_result_joins = `LEFT JOIN agent_runs r ON r.id=e.run_id
 
 type ReplyDelivery = Omit<z.infer<typeof reply_delivery>, "status"> & { status: z.infer<typeof outbox_status> | "available" };
 export type ClientResult =
-  | { state: "reply"; text: string; delivery: ReplyDelivery; chart_drawings?: ChartDrawing[];
+  | { state: "reply"; text: string; delivery: ReplyDelivery; chart_drawings?: ChartDrawing[]; order_view_ref?: string;
     reply_to?: { event_ref: string; part: "reply" }; notice?: never }
   | { state: "failed"; notice?: string; text?: never }
   | ({ state: "stopped"; text?: never } & Partial<ReturnType<typeof get_stopped_text_recovery>>)
@@ -81,7 +88,9 @@ export function project_client_result(db: DatabaseSync, row: Record<string, SQLO
     const drawings = row.kind === "session" && original && has_original_chart_reply(db, args.event_ref)
       ? list_input_chart_drawings(db, args.event_ref) : [];
     const origin = row.disposition === "session_command" ? get_telegram_decision_origin(db, args.event_ref) : undefined;
+    const order_view_ref = original ? z.uuid().safeParse(row.order_view_ref).data : undefined;
     return { state: "reply" as const, text, ...(drawings.length && { chart_drawings: drawings }),
+      ...(order_view_ref && { order_view_ref }),
       ...(origin?.event_ref && { reply_to: { event_ref: origin.event_ref, part: "reply" as const } }),
       delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
   }

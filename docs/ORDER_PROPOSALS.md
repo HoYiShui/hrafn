@@ -40,6 +40,33 @@ first=$(order10 session "$sid" --view "$view" | jq -ce '
 
 Session 工具 `get_proposal_view`、`create_proposal`、`replace_proposal_items` 和 `record_order_confirmation` 使用同一套 core 业务逻辑。`record_order_confirmation` 模型工具只接受 HTTP 输入。该渠道支持的自然语言确认绑定原用户输入和宿主持久快照。Telegram 回复可关联原展示以修改参数，决定由原卡按钮提交。core 提交前复核更新的用户消息、原输入、当前展示、绑定代次和计算依据。阶段 10 的批准止于登记待办，没有模型发单工具。[入口协议](../src/contracts/order-proposals.ts) · [审批事务](../src/trading/order-proposals.ts) · [Session 工具适配](../src/tool_runtime/order-proposals.ts)
 
+## 在原 Hrafn Desktop 会话选择
+
+在发布订单的回复中打开「查看订单提案」。右栏保留 Core 封存的原文，左栏按原序号列出各项。选择一项的「确认」「拒绝」或「暂缓」，核对项号和动作，再点「提交选择」。已批准且尚未开始发送的项可按同样流程撤回。用「选择回执」核对 Core 记录的决定。重开窗口仍可从原回复读回已受理的回执。切换会话或重启会丢弃只在桌面选中、尚未提交的选择。
+
+消息结果可附带 `order_view_ref`。Desktop 用它读取封存展示，并将所选 `item_ref` 连同原 `view_ref` 提交给 Core。展示读回可附带 `revocable_item_refs` 和 `decision_receipts`。旧 Core 未提供 `order_view_ref` 时，桌面照常显示回复正文。
+
+### A11 三项原生回放
+
+在工作树根目录运行这两条命令。回放用本机真实 Core、隔离数据库及 `demo-open` 的合成持仓。Core 通过既有结构化指令生成 A11，原生 GPUI/Ely 窗口读取同一份封存展示并派发点击事件。
+
+```sh
+(cd desktop && cargo build --locked --offline -j 2 --bin hrafn-desktop --example window --features replay-gpu)
+HRAFN_ORDER_CARD_FRAMES="$(mktemp -d "${TMPDIR:-/tmp}/hrafn-order-card.XXXXXX")" \
+  mise exec -- node --disable-warning=ExperimentalWarning --import tsx --test tests/scenarios/session-cutoff-replay.test.ts
+```
+
+| 操作 | Core 持久结果 |
+| --- | --- |
+| 只选 BTC，切换会话，再重启桌面与 Core | 0 个决定，0 条提交待办 |
+| 两次点击提交 BTC 确认，再重投同一请求 | 1 个批准回执，1 条 BTC 待办 |
+| 拒绝 ETH，暂缓 SOL | 3 个回执分别对应 BTC、ETH、SOL，仍只有 1 条 BTC 待办 |
+| 撤回 BTC 批准 | 原 BTC 待办取消，0 次订单尝试 |
+| 先选 SOL 确认，再通过 Core 启用新系统版本，最后提交旧选择 | Core 返回 `binding_or_basis_changed`，无新增批准或待办 |
+| 再次启动窗口，从原回复打开回执 | 读回 4 个已受理决定，0 个可批准项，0 次订单尝试 |
+
+输出目录含原生 Metal 帧及 `evidence.json`，其中的会话、展示、项目和决定 ID 来自同一次运行。锁屏期间 Alma 和 Hrafn 的 Computer Use 窗口均返回 ID 0，尚未验证可见桌面的系统点击。真实模型在集成环境另测。[复跑场景](../tests/scenarios/session-cutoff-replay.test.ts) · [原生点击与持久断言](../tests/scenarios/order-card-desktop.ts)
+
 ## 重放与验收证据
 
 在仓库根目录运行。测试会为 HTTP、Telegram 和模型替身启动本机回环，为每个场景创建隔离数据库并自动清理。

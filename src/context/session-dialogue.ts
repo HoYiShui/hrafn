@@ -13,7 +13,7 @@ import { session_listing, session_messages_request, session_navigation_listing, 
 import { list_order_approval_choices } from "../trading/order-proposals.js";
 import { get_session_approval_status } from "../trading/session-proposals.js";
 import { max_api_response_bytes } from "../contracts/session-history.js";
-import { client_result_columns, client_result_input, client_result_joins, project_client_result } from "../runtime/client-scopes.js";
+import { client_order_view, client_result_columns, client_result_input, client_result_joins, project_client_result } from "../runtime/client-scopes.js";
 import { define_operation } from "../store/db-operation.js";
 import { create_session_reply_reader } from "./conversation.js";
 import { telegram_message_id } from "../adapters/telegram/protocol.js";
@@ -23,7 +23,7 @@ import { get_dialogue_access, http_session, operator_sessions, session_tables } 
 const personal = personal_binding.optional();
 export { can_read_client_session } from "./dialogue-access.js";
 const message_row = z.object({
-  event_ref: z.uuid(), request_id: z.string(), seq: z.int().positive(), received_at_ms: z.int(), input_text: z.string(),
+  event_ref: z.uuid(), request_id: z.string(), seq: z.int().positive(), received_at_ms: z.int(), input_text: z.string().nullable(),
 });
 
 const navigation_request = session_navigation_request.extend({ personal });
@@ -117,7 +117,8 @@ export const session_dialogue_operations = {
       e.payload_json->'dialogue_parent' parent, e.payload_json->'forum_audience' IS NOT NULL shared,
       e.source, o.target_snapshot_json->>'$.channel' reply_channel, o.result_remote_message_id, ${client_result_columns}
       ${session_tables} JOIN inbox_events e ON c.id=e.scope_id ${client_result_joins}
-      WHERE e.scope_id=:scope_ref AND e.seq<=:last_seq AND ${access.input}
+      WHERE e.scope_id=:scope_ref AND e.seq<=:last_seq AND (${access.input} OR (
+        e.principal_json=:principal AND e.processing_json->>'$.kind'='session_command' AND ${client_order_view}))
         AND NOT EXISTS (SELECT 1 FROM study_analyses sa WHERE sa.event_ref=e.id)
       ORDER BY e.seq DESC LIMIT :count`)
       .all({ ...access.params, scope_ref: z.string().parse(session.scope_ref), last_seq, count: limit + 1 });
@@ -142,7 +143,7 @@ export const session_dialogue_operations = {
       const result = !telegram ? projected : projected?.state === "reply" && projected.text === sent_text
         ? { state: "reply" as const, text: projected.text, delivery: projected.delivery } : null;
       const body = telegram ? { origin: "telegram" as const, request_id: `tg-${input.event_ref}`, text: input_text, discussion: null }
-        : restore_user_message(input_text);
+        : input_text === null ? { text: null, discussion: null } : restore_user_message(input_text);
       const message: SessionMessage = { session_ref, ...input, ...body, ...get_dialogue_metadata(row),
         result: result ?? { state: row.run_id === null && row.semantic_status === "pending" ? "received" : "unavailable" } };
       const memories = telegram ? [] : list_memories(input.event_ref);
