@@ -3,7 +3,6 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { is_discussion_input, restore_user_message } from "../adapters/http/protocol.js";
 import { are_study_reads_current, get_market_study_request, study_operations } from "../research/tasks.js";
-import { is_study_analysis_read_current } from "../research/analysis-recall.js";
 import { study_analysis_read_result } from "../contracts/study.js";
 import { get_owned_study_input } from "./market-study.js";
 import { market_studies_result, parse_session_reply, session_assistant_content, session_context_args, watch_registration_receipt } from "../contracts/conversation.js";
@@ -37,6 +36,7 @@ import { get_previous_watch_chart } from "./watch-charts.js";
 import { create_delivered_watch_close_reader, get_watch_request_contexts, type LegacyWatchBatch, type WatchReadReceipt } from "./watch-closes.js";
 import { build_watch_feedback_context, is_watch_feedback_context_current, type WatchFeedbackReader } from "./watch-feedback.js";
 import { list_watch_streak_closes } from "../watch/streak-receipts.js";
+import { is_study_analysis_read_current } from "../research/analysis-recall.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
   OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;

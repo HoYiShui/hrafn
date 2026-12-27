@@ -4,7 +4,7 @@ import { z } from "zod";
 import { study_analysis_read_result, study_limit, type ReadStudyAnalysisArgs } from "../contracts/study.js";
 import { build_text_page } from "../contracts/text-page.js";
 import { get_saved_analysis_report, get_previous_study_analysis_ref, get_study_analysis_run, is_study_analysis_readable,
-  list_study_analysis_refs } from "./analysis-store.js";
+  list_study_analysis_refs } from "./analysis-read.js";
 import { get_study_export_artifact } from "./export.js";
 import { study_operations } from "./tasks.js";
 
