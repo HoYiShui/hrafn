@@ -1126,6 +1126,46 @@ mod tests {
     }
 
     #[test]
+    fn position_r_tracks_each_grip_before_release_and_preserves_sent_levels() {
+        for direction in [Direction::Long, Direction::Short] {
+            for (grip, offset, expected) in [
+                (super::Grip::Profit, 1_005., "1.01R"),
+                (super::Grip::Stop, -500., "4.00R"),
+                (super::Grip::Entry, 500., "1.00R"),
+            ] {
+                let mut chart = chart_for_tests();
+                chart.settings.magnet = false;
+                chart.view.price = Some((47_000., 53_000.));
+                let axes = chart.axes();
+                let y = |delta| axes.price.at(50_000. + direction.sign() as f64 * delta);
+                chart.select_tool(Some(Tool::Position(direction)));
+                chart.begin((240., y(0.)));
+                chart.finish((490., y(2_000.)));
+                let sent = chart.drawings.snapshot()[0];
+                let from = super::drawing::grip_point(chart.axes(), sent, grip);
+                let to = (from.0, y(offset));
+                chart.begin(from);
+                chart.update_drag(to);
+                let preview = chart.displayed_mark(0);
+                assert_eq!(position(preview).reward_risk_label(), expected);
+                assert_eq!(chart.drawings.snapshot(), [sent]);
+                chart.finish(to);
+                assert_eq!(chart.drawings.snapshot(), [preview]);
+                chart.undo();
+                assert_eq!(chart.drawings.snapshot(), [sent]);
+                chart.redo();
+                chart.locate(sent);
+                assert_eq!(
+                    position(chart.history.unwrap()).reward_risk_label(),
+                    "2.00R"
+                );
+                chart.restore();
+                assert_eq!(chart.drawings.snapshot(), [preview]);
+            }
+        }
+    }
+
+    #[test]
     fn position_keeps_the_dragged_target_and_rejects_crossing_entry() {
         let mut chart = chart_for_tests();
         chart.settings.magnet = false;
@@ -1634,7 +1674,7 @@ mod tests {
             assert!(!mark.is_valid_for(Instrument::Eth));
             if let Annotation::Position(p) = mark {
                 assert_eq!(p.entry, price("8.1234"));
-                assert_eq!(p.reward_risk_label(), "2.00×");
+                assert_eq!(p.reward_risk_label(), "2.00R");
             }
             let from = drawing::grip_point(axes, mark, grip);
             assert_eq!(from.1, axes.price.at(price(original).as_f64()));

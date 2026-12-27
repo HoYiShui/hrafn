@@ -425,7 +425,7 @@ impl Desktop {
             .border_color(rgb(p.border))
             .text_size(px(12.))
             .text_color(rgb(p.muted));
-        let chosen = c.history.or_else(|| d.selected.map(|i| d.marks[i]));
+        let chosen = c.history.or_else(|| c.selected_preview(cx));
         if history {
             foot = foot
                 .child("历史快照")

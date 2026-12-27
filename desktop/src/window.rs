@@ -104,6 +104,10 @@ macro_rules! window_replay_fixture {
                         "hide_original": c.hide_original,
                         "hide_adjusted": c.hide_adjusted,
                         "history_mark": c.history,
+                        "position_preview": match c.history.or_else(|| c.selected_preview(cx)) {
+                            Some(crate::annotation::Annotation::Position(pos)) => Some((pos, pos.reward_risk_label())),
+                            _ => None,
+                        },
                         "fibonacci_start": c.has_fibonacci_start(),
                         "channel_baseline": c.has_channel_baseline(),
                         "drawing_error": c.drawing_error,

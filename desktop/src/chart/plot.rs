@@ -715,12 +715,13 @@ impl Chart {
                 .selected
                 .filter(|&i| visible(i) && moving != Some(i))
             {
+                let selected = self.selected_preview(cx);
                 content = plot_mark_with_style(
                     p,
                     content,
                     a,
-                    self.displayed_mark(i),
-                    true,
+                    selected.unwrap_or(self.drawings.marks[i]),
+                    selected.is_some(),
                     !self.drawings.is_locked(i),
                     MarkAppearance::Drawing(self.drawings.style(i)),
                 );
@@ -816,7 +817,7 @@ fn mark_label_centers(levels: [f32; 3], top: f32, bottom: f32) -> [Option<f32>; 
     let mut remaining = ((max - min) / gap).floor() as usize + 1;
     let mut previous = min - gap;
     let mut centers = levels.map(|y| {
-        if !(top..=bottom).contains(&y) || remaining == 0 {
+        if remaining == 0 {
             return None;
         }
         remaining -= 1;
@@ -1260,9 +1261,17 @@ fn plot_position(
         );
         for ((name, level, _, ink, tint), center) in levels.into_iter().zip(centers) {
             if let Some(y) = center {
+                let level_y = a.price.at(level.as_f64());
+                let arrow = if level_y < top {
+                    "↑ "
+                } else if level_y > bottom {
+                    "↓ "
+                } else {
+                    ""
+                };
                 let price = group_price(&level.to_string());
                 let text = if level == m.entry {
-                    format!("{name}入场 {price} · 收益/风险 {}", m.reward_risk_label())
+                    format!("{arrow}{name}入场 {price} · {}", m.reward_risk_label())
                 } else {
                     let (kind, amount) = if level == m.stop_loss {
                         ("风险", m.risk_per_unit())
@@ -1270,9 +1279,15 @@ fn plot_position(
                         ("收益", m.reward_per_unit())
                     };
                     let percent = 100. * amount.as_f64() / m.entry.as_f64();
-                    format!("{name} {price} · {kind} {amount} ({percent:.2}%)")
+                    format!("{arrow}{name} {price} · {kind} {amount} ({percent:.2}%)")
                 };
-                let width = (12. + 7.5 * text.chars().count() as f32).min(edge - 8.);
+                // Leave room for full-width labels even when prices have few digits.
+                let width = (12.
+                    + text
+                        .chars()
+                        .map(|c| if c.is_ascii() { 8. } else { 12. })
+                        .sum::<f32>())
+                .min(edge - 8.);
                 layer = layer.child(
                     label(p, label_lane(left, right, edge, width), y, text)
                         .max_w(px(width))
@@ -1376,7 +1391,9 @@ mod tests {
         let centers = mark_label_centers([260., 275., 285.], 28., 288.);
         assert_eq!(centers, [Some(232.), Some(254.), Some(276.)]);
         let centers = mark_label_centers([24., 125., 165.], 28., 288.);
-        assert_eq!(centers, [None, Some(125.), Some(165.)]);
+        assert_eq!(centers, [Some(40.), Some(125.), Some(165.)]);
+        let centers = mark_label_centers([-200., -100., 310.], 28., 288.);
+        assert_eq!(centers, [Some(40.), Some(62.), Some(276.)]);
     }
 
     #[test]

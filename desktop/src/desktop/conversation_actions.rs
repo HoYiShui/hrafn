@@ -524,11 +524,12 @@ fn build_discussion_draft(message: &Message) -> String {
                     c.upper_start_price, c.upper_end_price, c.lower_start_price, c.lower_end_price
                 ),
                 Annotation::Position(pos) => format!(
-                    "{} · 入场 {} · 止盈 {} · 止损 {}",
+                    "{} · 入场 {} · 止盈 {} · 止损 {} · 收益/风险 {}",
                     pos.direction.label(),
                     pos.entry,
                     pos.take_profit,
-                    pos.stop_loss
+                    pos.stop_loss,
+                    pos.reward_risk_label()
                 ),
             };
             context_text.push_str(&format!("> {label}\n"));

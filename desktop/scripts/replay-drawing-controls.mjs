@@ -76,7 +76,7 @@ const saved = async () => JSON.parse(await readFile(resolve(output, `127.0.0.1-$
 
 async function replay(name, ...commands) {
   const child = spawn('target/debug/examples/window', ['--watch', '--gpu', resolve(output, name), 'wait,1200', ...commands], {
-    stdio: ['ignore', 'pipe', 'inherit'], timeout: 40_000,
+    stdio: ['ignore', 'pipe', 'inherit'], timeout: name === 'positions' ? 120_000 : 40_000,
     env: {...process.env, API_AUTH_TOKEN: token, API_PORT: String(port), HRAFN_DESKTOP_SESSIONS: session,
       HRAFN_DESKTOP_BACKGROUND: '1', HRAFN_DESKTOP_STATE_DIR: output},
   });
@@ -90,6 +90,13 @@ async function replay(name, ...commands) {
 
 console.log(output);
 try {
+  await replay_drawings();
+} finally {
+  server.close();
+  server.closeAllConnections();
+}
+
+async function replay_drawings() {
   const [created, edited, styled, withText, layered] = await replay('wide',
     'click,1056,32', 'click,36,159', 'click,700,380',
     'assert,counts,0,1,1,0,0', 'inspect-chart', 'shot,01-selected',
@@ -134,14 +141,16 @@ try {
   const shortTool = 'button,空头风险收益 · 从入场向下拖到目标';
   const editPrice = 'button,drawing-coordinates';
   const setField = value => ['stroke,cmd-a', `commit,${value}`];
-  const [wrongSide, long, wrongStop, editedLong, reversed, undoneDirection, short, undoneShort, redoneShort,
-    blockedSwitch, sol, restored] = await replay('positions',
+  const [wrongSide, long, dragging, dragged, undoDrag, wrongStop, preview, editedLong, reversed, undoneDirection, short, undoneShort, redoneShort,
+    blockedSwitch, revised, frozen, live, sol, restored] = await replay('positions',
     'button,focus-chart', longTool,
     'down,400,390', 'drag,595,460', 'up,595,460', 'inspect-chart', 'shot,01-wrong-side',
     'down,400,390', 'drag,595,310', 'up,595,310', 'inspect-chart',
-    editPrice, ...setField('51200'), 'stroke,tab', ...setField('51300'),
+    'shot,01-long', 'down,497,310', 'drag,497,260', 'inspect-chart', 'shot,01-dragging-target', 'up,497,260', 'inspect-chart',
+    'button,撤销', 'inspect-chart', 'shot,01-undo-target',
+    editPrice, ...setField('51200'), 'stroke,tab', ...setField('51200'),
     'stroke,enter', 'inspect-chart', 'shot,02-invalid-stop',
-    ...setField('51100'), 'stroke,tab', ...setField('51401'), 'stroke,enter',
+    ...setField('51100'), 'stroke,tab', ...setField('51401'), 'inspect-chart', 'shot,02-preview', 'stroke,enter',
     'inspect-chart', 'shot,03-edited-long',
     editPrice, 'button,position-short', 'stroke,enter', 'inspect-chart', 'shot,04-flipped',
     'button,撤销', 'inspect-chart',
@@ -150,15 +159,30 @@ try {
     'button,chart-instrument', 'button,SOL', 'wait,350', 'inspect-chart',
     'button,discuss-drawings', 'commit,复核这两个假设头寸的风险和收益', 'key,enter',
     'wait,700', 'shot,06-discussion',
+    'button,focus-chart', 'down,745,480', 'drag,745,535', 'up,745,535', 'inspect-chart', 'shot,06-revised',
+    'button,restore-layout', 'button,snapshot-9', 'move,600,36', 'wait,900', 'inspect-chart', 'shot,06-history',
+    'button,restore', 'inspect-chart', 'button,撤销',
     'button,chart-instrument', 'button,SOL', 'wait,600', 'inspect-chart', 'shot,07-sol',
     'button,chart-instrument', 'button,BTC', 'wait,600', 'inspect-chart');
   assert.equal(wrongSide.user_marks, 2);
   assert.equal(wrongSide.attachments, 0);
   const draw = long.annotations.at(-1);
   assert.equal(draw.direction, 'long');
+  const moved = dragged.annotations.at(-1);
+  assert.notEqual(moved.take_profit, draw.take_profit);
+  assert.deepEqual(moved, {...draw, take_profit: moved.take_profit});
+  assert.deepEqual(dragged.discussion.annotations, [moved]);
+  assert.deepEqual(undoDrag.annotations, long.annotations);
   assert.deepEqual(wrongStop.annotations, long.annotations);
   const position = { ...draw, entry: '51200', stop_loss: '51100', take_profit: '51401' };
+  assert.deepEqual(dragging.position_preview, dragged.position_preview);
+  assert.notEqual(dragging.position_preview[1], long.position_preview[1]);
+  assert.deepEqual(dragging.discussion, long.discussion);
+  assert.equal(wrongStop.position_preview, null);
+  assert.deepEqual(preview.position_preview, [position, '2.01R']);
+  assert.deepEqual(preview.discussion, long.discussion);
   assert.deepEqual(editedLong.annotations.at(-1), position);
+  assert.equal(reversed.position_preview[1], '0.50R');
   assert.deepEqual(reversed.annotations.at(-1), { ...position, direction: 'short', stop_loss: '51401', take_profit: '51100' });
   assert.deepEqual(undoneDirection.annotations, editedLong.annotations);
   const down = short.annotations.at(-1);
@@ -168,6 +192,12 @@ try {
   assert.deepEqual(redoneShort.annotations, short.annotations);
   assert.equal(blockedSwitch.instrument, 'BTC');
   assert.equal(blockedSwitch.attachments, 2);
+  assert.notEqual(revised.annotations.at(-1).take_profit, down.take_profit);
+  assert.deepEqual(frozen.history_mark, down);
+  assert.deepEqual(frozen.position_preview, short.position_preview);
+  assert.notEqual(frozen.position_preview[1], revised.position_preview[1]);
+  assert.equal(frozen.as_of_ms, cutoff);
+  assert.deepEqual(live.annotations, revised.annotations);
   assert.equal(received.length, 2);
   const sent = received[1].message;
   assert.equal(sent.text, '复核这两个假设头寸的风险和收益');
@@ -180,7 +210,10 @@ try {
   assert.equal(restored.instrument, 'BTC');
   assert.deepEqual(restored.annotations, short.annotations);
   assert.equal(restored.attachments, 0);
-  console.log('PASS native drawing controls, position levels and direction, invalid prices, undo/redo, market ownership and exact discussion');
+  assert.equal(unexpectedWrites, 0);
+  console.log('PASS native position preview, invalid stop, undo/redo, exact discussion and frozen history',
+    long.position_preview, dragging.position_preview, revised.position_preview, frozen.position_preview);
+  if (process.argv.includes('--positions-only')) return;
 
   const fibTool = 'button,斐波那契回撤 · 点选两个锚点 · F';
   const levelTool = 'button,水平线 · 单击标出支撑或阻力';
@@ -332,7 +365,4 @@ try {
     drawingsRetained: channelSent.user_marks,
   }, null, 2));
   console.log('PASS native parallel channel, invalid anchors and width, zoom, direction, undo/redo, market isolation, exact history and attachment limit');
-} finally {
-  server.close();
-  server.closeAllConnections();
 }

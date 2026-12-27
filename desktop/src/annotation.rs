@@ -95,10 +95,14 @@ impl Position {
     }
 
     pub fn reward_risk_label(self) -> String {
-        let risk = self.entry.difference_units(self.stop_loss).abs();
-        let reward = self.take_profit.difference_units(self.entry).abs();
+        let sign = i128::from(self.direction.sign());
+        let risk = self.entry.difference_units(self.stop_loss) * sign;
+        let reward = self.take_profit.difference_units(self.entry) * sign;
+        if risk <= 0 || reward <= 0 {
+            return "—".into();
+        }
         let hundredths = (100 * reward + risk / 2) / risk;
-        format!("{}.{:02}×", hundredths / 100, hundredths % 100)
+        format!("{}.{:02}R", hundredths / 100, hundredths % 100)
     }
 }
 
@@ -582,8 +586,34 @@ mod tests {
         let Annotation::Position(position) = marks[0] else {
             panic!("expected legacy position");
         };
-        assert_eq!(position.reward_risk_label(), "2.00×");
+        assert_eq!(position.reward_risk_label(), "2.00R");
         assert_eq!(serde_json::to_value(marks).unwrap(), wire);
+    }
+
+    #[test]
+    fn position_r_uses_exact_price_units_and_requires_ordered_levels() {
+        for (instrument, entry, stop, target, expected) in [
+            (Instrument::Btc, "51200", "51100", "51401", "2.01R"),
+            (Instrument::Eth, "800.01", "799.98", "800.06", "1.67R"),
+            (Instrument::Sol, "8.1234", "8.1231", "8.1238", "1.33R"),
+        ] {
+            let mut p = Position {
+                start_ms: 1_800_000_000_000,
+                end_ms: 1_800_003_600_000,
+                direction: Direction::Long,
+                entry: entry.parse().unwrap(),
+                stop_loss: stop.parse().unwrap(),
+                take_profit: target.parse().unwrap(),
+            };
+            assert!(p.is_valid_for(instrument));
+            assert_eq!(p.reward_risk_label(), expected);
+            p.direction = Direction::Short;
+            assert_eq!(p.reward_risk_label(), "—");
+            p.stop_loss = p.entry;
+            assert_eq!(p.reward_risk_label(), "—");
+            p.direction = Direction::Long;
+            assert_eq!(p.reward_risk_label(), "—");
+        }
     }
 
     #[test]

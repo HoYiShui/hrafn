@@ -60,6 +60,27 @@ struct Properties {
     error: Option<&'static str>,
 }
 
+impl Properties {
+    fn parse_coordinates(
+        &self,
+        mut original: Annotation,
+        instrument: Instrument,
+        cx: &App,
+    ) -> Result<Annotation, &'static str> {
+        if let Annotation::Position(position) = &mut original
+            && let Some(direction) = self.direction
+        {
+            position.direction = direction;
+        }
+        let values: Vec<_> = self
+            .fields
+            .iter()
+            .map(|(_, input)| input.read(cx).committed())
+            .collect();
+        drawing::parse_coordinates(original, &values, instrument)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DrawingControls {
     pub(super) focus: Option<FocusHandle>,
@@ -210,6 +231,12 @@ impl Chart {
                     |chart, _, event: &InputEvent, window, cx| {
                         if *event == InputEvent::Submit {
                             chart.apply_drawing_command(Command::Apply, window, cx);
+                        } else if *event == InputEvent::Changed
+                            && let Some(properties) = &mut chart.controls.properties
+                            && properties.direction.is_some()
+                        {
+                            properties.error = None;
+                            cx.notify();
                         }
                     },
                 )
@@ -236,6 +263,23 @@ impl Chart {
         self.hover = None;
     }
 
+    /// Only the chart and its footer follow uncommitted edits. Attachments use saved marks.
+    pub(crate) fn selected_preview(&self, cx: &App) -> Option<Annotation> {
+        let index = self.drawings.selected?;
+        if let Some(properties) = &self.controls.properties
+            && properties.direction.is_some()
+            && self.drawings.drawing_id(index) == Some(properties.id)
+        {
+            return properties
+                .parse_coordinates(self.drawings.marks[index], self.instrument, cx)
+                .ok();
+        }
+        if self.drawing_error.is_some() && matches!(self.drag, Some((Drag::Edit(_), ..))) {
+            return None;
+        }
+        Some(self.displayed_mark(index))
+    }
+
     fn apply_drawing_properties(&mut self, cx: &App) -> bool {
         let Some(properties) = &mut self.controls.properties else {
             return false;
@@ -253,23 +297,17 @@ impl Chart {
         {
             return false;
         }
-        let values: Vec<_> = properties
-            .fields
-            .iter()
-            .map(|(_, input)| input.read(cx).committed())
-            .collect();
         if properties.is_text {
             let mut style = self.drawings.style(index).cloned().unwrap_or_default();
-            style.text = values[0].trim().to_owned();
+            style.text = properties.fields[0]
+                .1
+                .read(cx)
+                .committed()
+                .trim()
+                .to_owned();
             self.drawings.update_style(index, style);
         } else {
-            let mut original = self.drawings.marks[index];
-            if let Annotation::Position(position) = &mut original
-                && let Some(direction) = properties.direction
-            {
-                position.direction = direction;
-            }
-            match drawing::parse_coordinates(original, &values, self.instrument) {
+            match properties.parse_coordinates(self.drawings.marks[index], self.instrument, cx) {
                 Ok(mark) => {
                     if !self.drawings.replace(index, mark, self.instrument) {
                         properties.error = Some("请检查通道另一侧的锁定状态和价格精度");
@@ -999,27 +1037,40 @@ impl Chart {
                             },
                         ))
                         .when_some(properties.direction, |panel, chosen| {
-                            panel.child(
-                                div().flex().gap(px(4.)).children(
-                                    [
-                                        (Direction::Long, "position-long"),
-                                        (Direction::Short, "position-short"),
-                                    ]
-                                    .into_iter()
-                                    .map(|(direction, id)| {
-                                        let button = control(
-                                            p,
-                                            id,
-                                            direction.label(),
-                                            chosen == direction,
-                                            true,
-                                            Command::Direction(direction),
-                                            cx,
-                                        );
-                                        window_button_probe!(div(), id).child(button)
-                                    }),
+                            let summary = match self.selected_preview(cx) {
+                                Some(Annotation::Position(pos)) => format!(
+                                    "每单位风险 {} · 收益 {} · {}",
+                                    pos.risk_per_unit(),
+                                    pos.reward_per_unit(),
+                                    pos.reward_risk_label()
                                 ),
-                            )
+                                _ => "收益/风险 — · 请检查价位与时间".into(),
+                            };
+                            panel
+                                .child(div().text_color(rgb(p.accent)).child(summary))
+                                .child(
+                                    div().flex().gap(px(4.)).children(
+                                        [
+                                            (Direction::Long, "position-long"),
+                                            (Direction::Short, "position-short"),
+                                        ]
+                                        .into_iter()
+                                        .map(
+                                            |(direction, id)| {
+                                                let button = control(
+                                                    p,
+                                                    id,
+                                                    direction.label(),
+                                                    chosen == direction,
+                                                    true,
+                                                    Command::Direction(direction),
+                                                    cx,
+                                                );
+                                                window_button_probe!(div(), id).child(button)
+                                            },
+                                        ),
+                                    ),
+                                )
                         })
                         .child(fields)
                         .when_some(properties.error, |panel, error| {
