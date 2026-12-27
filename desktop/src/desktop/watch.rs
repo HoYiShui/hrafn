@@ -74,6 +74,23 @@ impl Default for WatchPanel {
 }
 
 impl WatchPanel {
+    pub(super) fn active_line_count(&self, event_ref: Uuid, seq: i64) -> usize {
+        let (ReadState::Idle, Some((_, snapshot))) = (&self.read, &self.last) else {
+            return 0;
+        };
+        snapshot
+            .watches
+            .iter()
+            .filter(|watch| {
+                watch.status == "active"
+                    && watch.chart_line.is_some()
+                    && watch
+                        .origin
+                        .is_some_and(|source| source.event_ref == event_ref && source.seq == seq)
+            })
+            .count()
+    }
+
     pub(super) fn remove_dialogue_sources(&mut self, removed: &HashSet<Uuid>) {
         // Discard a read started under the previous grant without dropping
         // unrelated Watch records or their last-sync status.
@@ -1267,6 +1284,26 @@ mod tests {
         delivery_status, follow_up_details, follow_up_times,
     };
     use serde_json::json;
+
+    #[test]
+    fn active_line_summary_requires_current_origin() {
+        let event = Uuid::new_v4();
+        let mut panel = WatchPanel::default();
+        let mut page = WatchSnapshot::default();
+        for status in ["active", "completed", "cancelled"] {
+            page.watches.push(serde_json::from_value(json!({
+                "watch_ref":Uuid::new_v4(),"revision":2,"kind":"observation","status":status,
+                "origin":{"event_ref":event,"seq":4},"chart_line":{"annotation_index":1,
+                    "instrument":"BTC","interval":"15m","as_of_ms":900000,"start_ms":0,"price":"101","direction":"up"}
+            })).unwrap());
+        }
+        panel.apply_read(Ok(page), Timestamp::now());
+        assert_eq!(panel.active_line_count(event, 4), 1);
+        assert_eq!(panel.active_line_count(event, 5), 0);
+        assert_eq!(panel.active_line_count(Uuid::new_v4(), 4), 0);
+        panel.remove_dialogue_sources(&[event].into());
+        assert_eq!(panel.active_line_count(event, 4), 0);
+    }
 
     #[test]
     fn groups_identical_samples_and_keeps_each_outcome() {

@@ -67,11 +67,15 @@ impl Message {
             .map(|text| self.question_document.get(text))
     }
 
+    pub fn has_hidden_reply(&self) -> bool {
+        // Older Core versions return the same redacted body without a reason code.
+        matches!(&self.state, MessageState::Reply { text } if text == "当前无法查看这条回复。请重新查询。")
+    }
+
     pub fn reply_document(&self) -> Option<std::rc::Rc<Document>> {
         if let MessageState::Reply { text } = &self.state {
-            // Older Core versions return the same redacted body without a reason code.
-            let visible = if text == "当前无法查看这条回复。请重新查询。" {
-                "这条回复的来源目前不可用。观察已取消或访问权限变更时，相关回答会隐藏。你可以重新提问。"
+            let visible = if self.has_hidden_reply() {
+                "原回复的依据已变化或无法核实，内容已隐藏。你可以重新查询。"
             } else {
                 text.as_str()
             };
