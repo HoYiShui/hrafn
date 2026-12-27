@@ -2,7 +2,7 @@ import https from "node:https";
 import { syncBuiltinESMExports } from "node:module";
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
-import { setTimeout } from "node:timers/promises";
+import { setImmediate, setTimeout } from "node:timers/promises";
 
 const ecb = process.env.HRAFN_TEST_RESEARCH_SOURCE === "ecb";
 const base = ecb ? "https://www.ecb.europa.eu" : "https://www.federalreserve.gov";
@@ -24,7 +24,8 @@ const coinbase_record = { id: "example12345", name: "Funding delays", started_at
 const coinbase_failed_id = "example12346";
 const coinbase_failed_url = `${coinbase_api}/${coinbase_failed_id}.json`;
 const parallel = process.env.HRAFN_TEST_RESEARCH_SOURCE === "parallel";
-const live = process.env.HRAFN_TEST_RESEARCH_SOURCE === "parallel_live";
+const mixed_live = process.env.HRAFN_TEST_RESEARCH_SOURCE === "mixed_live";
+const live = process.env.HRAFN_TEST_RESEARCH_SOURCE === "parallel_live" || mixed_live;
 const binance = parallel || process.env.HRAFN_TEST_RESEARCH_SOURCE === "binance_spot";
 const binance_api = "https://data-api.binance.vision/api/v3";
 const candle_start = Date.UTC(2026, 1, 6);
@@ -46,14 +47,30 @@ const coinbase_responses = new Map([
   [coinbase_failed_url, { error: "Controlled unavailable incident" }],
 ]);
 
-function trace(kind, url) {
-  console.log(JSON.stringify({ kind, url, at_ms: Date.now() }));
+const attempts = new Map();
+const deadlines = new Map();
+
+function trace(kind, url, fields = {}) {
+  console.log(JSON.stringify({ kind, url, at_ms: Date.now(), ...fields }));
+}
+
+function reset_for_tests() {
+  return Object.assign(new Error("Controlled connection reset"), { code: "ECONNRESET" });
 }
 
 const real_get = https.get;
-// The source adapter always consumes and parses the stream. Live mode observes HTTPS without replacing it.
+// Live requests use the original HTTPS transport. Mixed mode stalls only the Coinbase detail.
 https.get = (url, options, callback) => {
   const target = String(url);
+  const request = new EventEmitter();
+  if (mixed_live && target.startsWith(`${coinbase_api}/`)) {
+    trace("research_fixture_start", target);
+    void setTimeout(60_000, undefined, { signal: options.signal, ref: false }).catch(error => {
+      trace("research_fixture_aborted", target, { phase: "headers" });
+      request.emit("error", error);
+    });
+    return request;
+  }
   if (live) {
     trace("research_fixture_start", target);
     return real_get(url, options, response => {
@@ -62,7 +79,12 @@ https.get = (url, options, callback) => {
     });
   }
   if (parallel) trace("research_fixture_start", target);
-  const request = new EventEmitter();
+  const attempt = (attempts.get(target) ?? 0) + 1;
+  if (coinbase) {
+    attempts.set(target, attempt);
+    if (!deadlines.has(options.signal)) deadlines.set(options.signal, deadlines.size + 1);
+    trace("research_fixture_request", target, { method: options.method ?? "GET", deadline: deadlines.get(options.signal) });
+  }
   queueMicrotask(async () => {
     const is_feed = target === feed;
     const body = parallel && target === candle_url ? JSON.stringify(candle)
@@ -74,6 +96,10 @@ https.get = (url, options, callback) => {
     try {
       options.signal.throwIfAborted();
       if (body === null) throw new Error("Unexpected fixture request");
+      if (coinbase && target === `${coinbase_api}.json` && attempt === 1) {
+        trace("research_fixture_reset", target, { phase: "headers" });
+        throw reset_for_tests();
+      }
       if (delay_ms && (target === release || target === candle_url || (binance && target === `${binance_depth}?symbol=BTCUSDT&limit=5`))) {
         await setTimeout(delay_ms, undefined, { signal: options.signal });
       }
@@ -82,8 +108,15 @@ https.get = (url, options, callback) => {
       request.emit("error", error);
       return;
     }
-    trace("research_fixture_read", target);
-    const response = Readable.from([Buffer.from(body)]);
+    const reset_body = coinbase && target === `${coinbase_api}/${coinbase_record.id}.json` && attempt === 1;
+    const response = reset_body ? Readable.from((async function* () {
+      yield Buffer.from('{"incident":{"name":"Incomplete attempt",');
+      await setImmediate();
+      trace("research_fixture_reset", target, { phase: "body" });
+      throw reset_for_tests();
+    })()) : Readable.from([Buffer.from(body)]);
+    response.complete = !reset_body;
+    if (!reset_body) trace("research_fixture_read", target);
     response.statusCode = (coinbase && target === coinbase_failed_url) || (binance && target === binance_failed_url)
       || (parallel && candle_failed && target === candle_url) ? 503 : 200;
     response.headers = { "content-type": is_feed ? "application/rss+xml" : coinbase || binance ? "application/json" : "text/html" };

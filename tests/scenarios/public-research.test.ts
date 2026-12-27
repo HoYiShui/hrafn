@@ -5,11 +5,11 @@ import { writeFile } from "node:fs/promises";
 import type { SessionMessagesPage } from "../../src/contracts/session-dialogue.js";
 import { test } from "node:test";
 import { z } from "zod";
-import { web_fetch_page, web_result } from "../../src/contracts/research.js";
+import { public_source_read_timeout_ms, web_fetch_page, web_result } from "../../src/contracts/research.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { start_model_for_tests, tool } from "./watch-model-fixture.js";
 
-const results = z.array(z.object({ content: z.string().transform(text => JSON.parse(text)) }));
+const results = z.array(z.object({ tool_use_id: z.string(), content: z.string().transform(text => JSON.parse(text)) }));
 
 test("Core edits local methods while a Session discovers summaries and retains original load receipts", async t => {
   const app = await create_core_fixture_for_tests(t);
@@ -355,6 +355,22 @@ async function read_coinbase_for_tests(t: import("node:test").TestContext, fixtu
     assert.ok(head.truncated);
     assert.equal(body.slice(body.indexOf(": ") + 2), fixture_body);
     assert.equal(core.stdout.split("\n").filter(line => line.includes('"kind":"research_fixture_read"')).length, 5);
+    const traffic = core.stdout.split("\n").filter(line => line.includes('"kind":"research_fixture_request"'))
+      .map(line => JSON.parse(line));
+    assert.ok(traffic.every(entry => entry.method === "GET"));
+    const deadlines = new Map<number, string[]>();
+    for (const { deadline, url } of traffic) deadlines.set(deadline, [...(deadlines.get(deadline) ?? []), new URL(url).pathname]);
+    const feed_path = "/api/v2/incidents.json";
+    const detail_path = (url: string) => `/api/v2${new URL(url).pathname}.json`;
+    const search_requests = [feed_path, feed_path];
+    const successful_requests = [feed_path, detail_path(hit.url), detail_path(hit.url)];
+    const failed_requests = [feed_path, detail_path(failing_hit!.url)];
+    assert.deepEqual([...deadlines.values()].map(urls => urls.join(" ")).sort(),
+      [search_requests, successful_requests, failed_requests].map(urls => urls.join(" ")).sort());
+    const resets = core.stdout.split("\n").filter(line => line.includes('"kind":"research_fixture_reset"'))
+      .map(line => JSON.parse(line).phase);
+    assert.deepEqual(resets, ["headers", "body"]);
+    t.diagnostic(`Controlled Coinbase GETs by deadline ${JSON.stringify([...deadlines.values()])}; resets ${resets.join(", ")}`);
   }
   t.diagnostic(`Coinbase ${hit.url} feed ${search.feed_url}`);
   t.diagnostic(`Coinbase timing ${JSON.stringify({ event_at_ms: head.item.freshness.event_at_ms,
@@ -383,6 +399,60 @@ async function read_coinbase_for_tests(t: import("node:test").TestContext, fixtu
   }
   assert.doesNotMatch(JSON.stringify(evidence), /retained_tail|next_page_ref|"text":/);
 }
+
+test("Session Agent separates a failed Coinbase detail from a live Fed body in the same turn",
+  { skip: process.env.HRAFN_TEST_MIXED_PUBLIC_RESEARCH !== "1" }, async t => {
+  const app = await create_core_fixture_for_tests(t);
+  const llm = await start_model_for_tests(t);
+  const runtime = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const core = await app.start({ ...runtime, NODE_OPTIONS: "--import=./tests/scenarios/public-research-transport.mjs",
+    HRAFN_TEST_RESEARCH_SOURCE: "mixed_live" }, "src/bootstrap/role-process.ts");
+  app.launch({ ...runtime, ...llm.env }, undefined, "agent");
+  const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "Official research" } });
+  const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
+  const posted = await app.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(),
+    body: { text: "分别检索 Coinbase Status 和美联储，读完可用的官方正文。" } });
+  assert.equal(posted.status, 201);
+  const first = await llm.next(0);
+  first.send([tool("coinbase-search", "web_search", { source: "coinbase" }),
+    tool("fed-search", "web_search", { source: "fed", query: "FOMC" })]);
+  await wait_for_for_tests(() => llm.requests.length > 1, 12_000);
+  const found = await llm.next(1);
+  const [coinbase, fed] = results.parse(found.body.messages.at(-1)?.content).map(entry => web_result.parse(entry.content));
+  assert.ok(coinbase && "items" in coinbase && coinbase.items[0], JSON.stringify(coinbase));
+  assert.ok(fed && "items" in fed && fed.items[0], JSON.stringify(fed));
+  const coinbase_url = coinbase.items[0].url;
+  const fed_url = fed.items[0].url;
+  found.send([tool("coinbase-detail", "web_fetch", { url: coinbase_url }), tool("fed-body", "web_fetch", { url: fed_url })]);
+  await wait_for_for_tests(() => llm.requests.length > 2, 12_000);
+  const reply = await llm.next(2);
+  const receipts = results.parse(reply.body.messages.at(-1)?.content);
+  assert.deepEqual(receipts.map(entry => entry.tool_use_id), ["coinbase-detail", "fed-body"]);
+  assert.equal(receipts[0]!.content.error, "source_unavailable");
+  const parsed = web_fetch_page.safeParse(receipts[1]!.content);
+  assert.ok(parsed.success, JSON.stringify(receipts[1]!.content));
+  const page = parsed.data;
+  assert.equal(page.source, "fed");
+  assert.equal(page.item.url, fed_url);
+  assert.ok(page.text.length > 100);
+  assert.deepEqual([page.coverage.start, page.coverage.end, page.coverage.total, page.coverage.end_of_body],
+    [0, page.text.length, page.text.length, true]);
+  const transport = core.stdout.split("\n").filter(line => line.includes('"kind":"research_fixture_')).map(line => JSON.parse(line));
+  const detail_url = `${new URL(coinbase_url).origin}/api/v2${new URL(coinbase_url).pathname}.json`;
+  const [started, aborted] = transport.filter(entry => entry.url === detail_url);
+  assert.deepEqual(transport.filter(entry => entry.url === detail_url).map(entry => entry.kind),
+    ["research_fixture_start", "research_fixture_aborted"]);
+  const feed_started = transport.findLast(entry => entry.kind === "research_fixture_start" && entry.url === coinbase.feed_url);
+  const elapsed_ms = aborted.at_ms - feed_started.at_ms;
+  assert.ok(elapsed_ms >= public_source_read_timeout_ms - 100 && elapsed_ms < public_source_read_timeout_ms + 750, `${elapsed_ms}ms`);
+  assert.ok(aborted.at_ms - started.at_ms < elapsed_ms);
+  for (const [url, count] of [[coinbase.feed_url, 2], [fed.feed_url, 2], [fed_url, 1]] as const) {
+    assert.equal(transport.filter(entry => entry.kind === "research_fixture_read" && entry.url === url).length, count);
+  }
+  t.diagnostic(`Same model turn: controlled Coinbase detail ${detail_url} source_unavailable at ${elapsed_ms}ms; real Fed ${fed_url}, ${page.text.length} characters, EOF=true`);
+  t.diagnostic(JSON.stringify(transport));
+  reply.send([{ type: "text", text: "Coinbase 详情读取失败，美联储公告已读完。" }], "end_turn");
+});
 
 test("Session Agent reads a slow five-page ECB WebFetch through EOF and rejects unrelated references", async t => {
   const app = await create_core_fixture_for_tests(t);

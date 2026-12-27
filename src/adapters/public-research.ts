@@ -1,6 +1,6 @@
 import { public_market_feeds, read_public_market } from "./public-market.js";
 import type { PublicMarketRequest } from "../contracts/public-market.js";
-import { get } from "node:https";
+import { Agent, get } from "node:https";
 import { lookup } from "node:dns/promises";
 import { isIPv4 } from "node:net";
 import { z } from "zod";
@@ -41,11 +41,11 @@ export function is_public_address(address: string) {
     && !(a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) && !(a === 203 && b === 0 && c === 113);
 }
 
-async function read_public_document(url: string, signal: AbortSignal) {
+async function read_public_document(url: string, signal: AbortSignal, agent: Agent | false = false) {
   for (let attempt = 1; ; attempt++) {
     signal.throwIfAborted();
     try {
-      return await request_public_document(url, signal);
+      return await request_public_document(url, signal, agent);
     } catch (error) {
       if (attempt >= 3 || !(error instanceof Error) || !("code" in error) || error.code !== "ECONNRESET") throw error;
     }
@@ -59,14 +59,14 @@ export async function resolve_feed_address(host: string, address: string, signal
   if (is_public_address(address)) return address;
   if (!isIPv4(address) || !/^198\.(18|19)\./.test(address)) throw new Error("Unavailable source");
   const url = `https://cloudflare-dns.com/dns-query?name=${host}&type=A`;
-  const json = await request_document(url, signal, ["application/dns-json"], 16384, "1.1.1.1");
+  const json = await request_document(url, signal, ["application/dns-json"], 16384, { resolver: "1.1.1.1" });
   const response = z.object({ Status: z.literal(0), Answer: z.array(z.object({ type: z.number(), data: z.string() })) }).parse(JSON.parse(json));
   const answer = response.Answer.find(row => row.type === 1 && is_public_address(row.data));
   if (!answer) throw new Error("No public address");
   return answer.data;
 }
 
-function request_public_document(url: string, signal: AbortSignal) {
+function request_public_document(url: string, signal: AbortSignal, agent: Agent | false) {
   const allowed = url === feeds.fed || url === feeds.ecb || url === feeds.boc ? ["application/rss+xml", "application/xml", "text/xml"]
     : url === feeds.kraken || url === feeds.coinbase || coinbase_incident_api.test(url)
       || url === public_market_feeds.blocks || url.startsWith("https://api.bybit.com/v5/market/")
@@ -74,12 +74,13 @@ function request_public_document(url: string, signal: AbortSignal) {
       || url.startsWith(`${public_market_feeds.binance_spot_klines}?`)
       || url === public_market_feeds.backpack_markets || url.startsWith(`${public_market_feeds.backpack_klines}?`)
       ? ["application/json"] : ["text/html"];
-  return request_document(url, signal, allowed, 2_000_000);
+  return request_document(url, signal, allowed, 2_000_000, { agent });
 }
 
-async function request_document(url: string, signal: AbortSignal, allowed: string[], limit: number, resolver?: string) {
+async function request_document(url: string, signal: AbortSignal, allowed: string[], limit: number,
+  { agent = false, resolver }: { agent?: Agent | false; resolver?: string } = {}) {
   const response = await new Promise<import("node:http").IncomingMessage>((resolve, reject) => {
-    get(url, { signal, agent: false, family: 4, rejectUnauthorized: true,
+    get(url, { signal, agent, family: 4, rejectUnauthorized: true,
       headers: url === feeds.boc || boc_release.test(url)
         ? { Accept: allowed.join(", "), "Accept-Language": "en", "Accept-Encoding": "identity", "User-Agent": "node" }
         : { Accept: resolver ? "application/dns-json" : "*/*", "User-Agent": "node" },
@@ -102,6 +103,8 @@ async function request_document(url: string, signal: AbortSignal, allowed: strin
     if (size > limit) throw new Error("Oversize source");
     chunks.push(chunk);
   }
+  if (!response.complete) throw new Error("Incomplete response");
+  signal.throwIfAborted();
   return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
 }
 
@@ -312,8 +315,11 @@ export function is_public_research_request(request: { tool_name: string }): requ
   return is_public_source_tool(request.tool_name);
 }
 
-export async function read_public_research(request: PublicResearchRequest, signal: AbortSignal, read = read_public_document): Promise<z.infer<typeof public_research_observation>> {
-  if (request.tool_name !== "web_search" && request.tool_name !== "web_fetch") return read_public_market(request, signal, read);
+export async function read_public_research(request: PublicResearchRequest, signal: AbortSignal,
+  read?: (url: string, signal: AbortSignal) => Promise<string>): Promise<z.infer<typeof public_research_observation>> {
+  if (request.tool_name !== "web_search" && request.tool_name !== "web_fetch") {
+    return read_public_market(request, signal, read ?? read_public_document);
+  }
   const { tool_name: research_tool, args } = request;
   const attempted_at_ms = Date.now();
   const source = "source" in args ? args.source : get_web_source(args.url);
@@ -321,13 +327,16 @@ export async function read_public_research(request: PublicResearchRequest, signa
   const feed_url = feeds[source];
   const known_at_ms = args.known_at_ms ?? null;
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(public_source_read_timeout_ms)]);
+  // The verified feed and detail share an origin. Keep their socket local to this read.
+  const agent = !read && research_tool === "web_fetch" && source !== "kraken" ? new Agent({ keepAlive: true }) : null;
+  const read_document = read ?? ((url: string, signal: AbortSignal) => read_public_document(url, signal, agent ?? false));
   function observation(retrieved_at_ms: number) {
     return { research_tool, source, feed_url, known_at_ms, retrieved_at_ms, untrusted: true,
       observed_after_cutoff: known_at_ms !== null && retrieved_at_ms > known_at_ms };
   }
   try {
     deadline.throwIfAborted();
-    const body = await read(feed_url, deadline);
+    const body = await read_document(feed_url, deadline);
     let retrieved_at_ms = Date.now();
     const rows = source === "kraken" || source === "coinbase" ? list_incidents(body, source) : list_releases(body, source);
     if (!rows.length && source === "fed") throw new Error("Missing feed items");
@@ -347,12 +356,12 @@ export async function read_public_research(request: PublicResearchRequest, signa
     if ("id" in row) {
       if (source === "coinbase") {
         const detail_url = new URL(`/api/v2/incidents/${row.id}.json`, feed_url).href;
-        const json = await read(detail_url, deadline);
+        const json = await read_document(detail_url, deadline);
         retrieved_at_ms = Date.now();
         row = read_coinbase_incident(json, row);
       }
     } else {
-      const html = await read(row.url, deadline);
+      const html = await read_document(row.url, deadline);
       retrieved_at_ms = Date.now();
       page = source === "boc" ? read_boc_release(html, row.url) : source === "ecb" ? read_ecb_release(html) : read_fed_release(html);
     }
@@ -363,5 +372,7 @@ export async function read_public_research(request: PublicResearchRequest, signa
   } catch {
     signal.throwIfAborted();
     return { research_tool, attempted_at_ms, error: "source_unavailable" };
+  } finally {
+    agent?.destroy();
   }
 }
