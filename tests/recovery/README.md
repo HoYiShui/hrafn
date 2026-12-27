@@ -14,6 +14,16 @@ STUDY_MODEL_LIVE=1 STUDY_PYTHON_LIVE=1 mise exec -- node --import tsx --test --t
 
 第三条命令使用环境中的 `ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL` 和 `LLM_MODEL`，产生真实模型用量。`STUDY_PYTHON_LIVE` 使用已有的 omarchy SSH 配置执行 Bubblewrap 和 seccomp 隔离脚本。测试用本地 HTTP 中转控制返回顺序，真实模型处理前台提问和样本计数脚本，研究请求保持打开直到同会话插话完成。研究附件、Personal 来源回复、错误格式、慢脚本、分组修改及撤权竞态使用固定样本或受控回复。检查来源、环境、脚本和报告摘要，Core 在回复持久化后被杀死并重启，已提交回复只消费一次。此用例不验证供应商已收到请求但本地尚未收到回复时的计费次数。
 
+在 Omarchy 本机用已授权的 Astra 与 Linux Python 沙箱复跑原会话追问。环境变量沿用上文。固定样本来自 [study_evidence](../../ops/test_study_evidence.py) 的 `fixture()`，包含 21 根 BTC 日线。分段对照基于同一批输入，每三根一组，得出 7 个完整样本。
+
+```sh
+sample_dir=$(mktemp -d)
+STUDY_MODEL_LIVE=1 STUDY_PYTHON_LOCAL=1 HRAFN_STUDY_RECALL_EVIDENCE="$sample_dir/recall.json" \
+  mise exec -- node --import tsx --test --test-name-pattern='Study analysis binds' tests/recovery/session-stream.test.ts
+```
+
+JSON 样本包含原研究、Desktop 保存的结果、原会话新输入及读取收据。测试启动独立 Core 和 Agent，重启后提交「刚才的统计跑完了吗，样本数与结果是什么？依据呢？」并查验实际工具回执。
+
 ## 04 接续同一会话
 
 从仓库根目录运行本地重放。`pnpm test:recovery` 已通过通配符注册这两个测试文件。
