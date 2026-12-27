@@ -126,8 +126,9 @@ pub(super) fn plot_badges(
     }
     for (x, y, mark) in badges {
         let (id, revision) = (mark.drawing_ref, mark.revision);
+        let badge = rect(x, y - top, BADGE_WIDTH, BADGE_HEIGHT);
         layer = layer.child(
-            rect(x, y - top, BADGE_WIDTH, BADGE_HEIGHT)
+            window_button_probe!(badge, format!("agent-badge-{id}-{revision}"))
                 .id(id)
                 .role(Role::Button)
                 .cursor_pointer()
