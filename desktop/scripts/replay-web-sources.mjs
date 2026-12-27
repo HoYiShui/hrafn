@@ -12,7 +12,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const [historyPath, outputPath] = process.argv.slice(2);
 assert(historyPath && outputPath, 'Expected a history fixture and a frame output directory');
-const { full, partial, revoked } = JSON.parse(await readFile(historyPath, 'utf8'));
+const data = JSON.parse(await readFile(historyPath, 'utf8'));
+const bea = process.argv.includes('--bea');
+const { full, partial, revoked } = bea ? { full: data } : data;
 const output = resolve(outputPath);
 const state = await mkdtemp(resolve('target/web-sources-state-'));
 const token = randomUUID();
@@ -27,7 +29,7 @@ const long = structuredClone(full);
 long.messages[0].result.text = '## 分页核对\n\n' + '逐段核对公告内容及发布时间。\n\n'.repeat(60) + message.result.text;
 const earlier = { ...structuredClone(message), seq: message.seq - 1, event_ref: randomUUID(), request_id: randomUUID(), evidence: undefined };
 long.messages.unshift(earlier);
-let history = long;
+let history = bea ? full : long;
 let reads = 0;
 const server = createServer((req, res) => {
   assert.equal(req.method, 'GET');
@@ -82,8 +84,24 @@ async function wait_for_history(previous = 0) {
 const source = `reply-sources-${event_ref}`;
 const tab = call => `button,source-tab-${call.tool_call_ref}`;
 const link = call => `button,source-copy-${call.tool_call_ref}-0`;
-try {
-  const index = await wait_for_history();
+async function verifyBEA() {
+  const pages = evidence.web_sources.filter(call => call.receipt.coverage);
+  const [pce, gdp, continuation] = pages;
+  assert.equal(pages.length, 3);
+  assert(pages.every(({receipt}) => receipt.source === 'bea'));
+  assert.notEqual(pce.receipt.item.url, gdp.receipt.item.url);
+  assert.equal(gdp.receipt.item.url, continuation.receipt.item.url);
+  assert.equal(gdp.receipt.coverage.end, continuation.receipt.coverage.start);
+  assert.equal(continuation.receipt.coverage.end, continuation.receipt.coverage.total);
+  await run('resize,1340,940', 'shot,00-session', `button,${source}`);
+  for (const [i, page] of pages.entries()) {
+    await run(tab(page), `shot,0${i + 1}-bea`);
+    assert.equal((await run(link(page))).copied, page.receipt.item.url);
+  }
+  await run(`button,${source}`, `no-button,source-copy-${continuation.tool_call_ref}-0`, 'shot,04-closed');
+  console.log('Metal BEA sources verified: PCE, GDP, continuation, exact links, collapse');
+}
+async function verifyFivePages(index) {
   await run('resize,1340,940', `no-button,activity-${event_ref}`, `assert,scroll,${index},save`,
     'shot,long-end', `button,${source}`, 'shot,long-open');
   const pages = evidence.web_sources.filter(call => call.receipt.coverage);
@@ -121,9 +139,14 @@ try {
   history = legacy;
   await wait_for_history(previous);
   await run(`no-button,${source}`, `button,dialogue-evidence-${event_ref}`, 'shot,07-legacy');
+  console.log('Metal Sources replay passed: long answer, five pages, collapse anchor, short answer, exact copy, tool card, incomplete, revoked, legacy');
+}
+try {
+  const index = await wait_for_history();
+  if (bea) await verifyBEA();
+  else await verifyFivePages(index);
   child.stdin.end();
   assert.deepEqual(await exit, [0, null]);
-  console.log('Metal Sources replay passed: long answer, five pages, collapse anchor, short answer, exact copy, tool card, incomplete, revoked, legacy');
 } finally {
   child.kill();
   server.close();
