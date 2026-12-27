@@ -52,18 +52,20 @@ export const observation = z.strictObject({ kind: z.literal("observation"), syst
   return trigger.kind !== "mark_replay" && trigger.kind !== "btc_bid_below" || condition === undefined;
 });
 export const mark_scope = "仅合成回放，Backpack BTC Mark 小时线下破并收回前一 UTC 日低点，无实时监测";
-const cancellation = z.strictObject({ kind: z.literal("observation"), watch_ref: z.uuid(),
+export const watch_control_args = z.strictObject({ kind: z.literal("observation"), watch_ref: z.uuid(),
   expected_revision: z.int().positive(), reason: note });
+export const watch_control_receipt = z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(),
+  status: z.enum(["paused", "resumed"]) });
 export const watch_command = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("register_watch"), args: z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("create"), draft: observation }),
     z.strictObject({ kind: z.literal("existing"), watch_ref: z.uuid() }),
   ]) }),
-  z.strictObject({ kind: z.literal("pause_watch"), args: cancellation }),
-  z.strictObject({ kind: z.literal("resume_watch"), args: cancellation }),
-  z.strictObject({ kind: z.literal("cancel_watch"), args: cancellation }),
-  z.strictObject({ kind: z.literal("replace_watch"), args: cancellation.extend({ draft: observation }) }),
-  z.strictObject({ kind: z.literal("cancel_discussion_timer"), args: cancellation.extend({ kind: z.literal("discussion_timer") }) }),
+  z.strictObject({ kind: z.literal("pause_watch"), args: watch_control_args }),
+  z.strictObject({ kind: z.literal("resume_watch"), args: watch_control_args }),
+  z.strictObject({ kind: z.literal("cancel_watch"), args: watch_control_args }),
+  z.strictObject({ kind: z.literal("replace_watch"), args: watch_control_args.extend({ draft: observation }) }),
+  z.strictObject({ kind: z.literal("cancel_discussion_timer"), args: watch_control_args.extend({ kind: z.literal("discussion_timer") }) }),
   z.strictObject({ kind: z.literal("list_watches") }),
 ]);
 export type WatchCommand = z.infer<typeof watch_command>;

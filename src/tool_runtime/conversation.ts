@@ -176,7 +176,10 @@ function get_current_session_receipt(db: DatabaseSync, request: SessionTool, sav
   const stale_drawing = is_chart_tool(tool_name) && "chart_drawings" in value
     && (market_watch ? !is_watch_chart_result_current(db, { ...host.scope, input_ref: host.input_ref }, request.args, value)
       : !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, value));
-  return stale_memory || stale_evidence || stale_drawing ? receipt(request, { kind: "rejected", reason: "item_not_applicable" }) : saved;
+  const stale_control = (tool_name === "pause_watch" || tool_name === "resume_watch")
+    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, value);
+  return stale_memory || stale_evidence || stale_drawing || stale_control
+    ? receipt(request, { kind: "rejected", reason: "item_not_applicable" }) : saved;
 }
 
 function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_instance: string, market_watch: boolean) {

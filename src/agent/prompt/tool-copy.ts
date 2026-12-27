@@ -147,7 +147,7 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
   } },
   list_watches: { description: "Read Watch status, revision, scope, due time and pinned SystemVersion to check current coverage or locate an existing Watch before registering again.", fields: {
     limit: page_limit, offset: page_offset, kind: "Filter ordinary observations separately from discussion timers.",
-    status: "Filter to the recorded lifecycle state. Omit to include pending, active, interrupted and terminal states.",
+    status: "Use paused for observations explicitly suspended by the user, expired for observations past their deadline, or omit to include every state.",
   } },
   get_proposal_view: { description: "Read the exact items and order from a sealed Session display. Check the active user's actual reference and decision separately.", fields: {
     view_ref: "ViewRef of the original delivered display. Use its exact value from the active reply or visible context.",

@@ -7,7 +7,7 @@ import { market_watch_query, market_watch_sample, market_watch_slot_ms, parse_wa
 import { is_annotation_price_valid } from "../contracts/session-dialogue.js";
 import type { SessionInput } from "../contracts/session.js";
 import { chart_retest_trigger, instant, market_watch_source, market_watch_trigger } from "../contracts/watch.js";
-import { applicable } from "./lifecycle.js";
+import { current_market_watch } from "./lifecycle.js";
 import { get_market_watch_slot } from "./market.js";
 import { api_principal } from "../adapters/http/protocol.js";
 import { get_watch_chart_line } from "./submitted-line.js";
@@ -71,7 +71,7 @@ export function list_watch_chart_evidence(db: DatabaseSync, input: WatchChartInp
         WHEN 'chart_retest' THEN w.intent_json->>'$.trigger.line.event_ref' END
     WHERE e.id=? AND e.scope_id=? AND e.kind='watch' AND e.source=? AND e.principal_json IS NULL
       AND e.payload_json->>'$.kind'='market_observation' AND e.payload_json->'$.target'=s.route_json
-      AND entry.value->>'$.disposition'='triggered' AND (? IS NULL OR r.id=?) AND ${applicable}
+      AND entry.value->>'$.disposition'='triggered' AND (? IS NULL OR r.id=?) AND ${current_market_watch}
       AND NOT EXISTS (SELECT 1 FROM context_records newer WHERE newer.supersedes_id=r.id)`)
     .all(input.session_ref, JSON.stringify(api_principal), input.input_ref, input.scope_ref, market_watch_source,
       context_ref ?? null, context_ref ?? null);

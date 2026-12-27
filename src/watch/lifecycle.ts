@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
-import { instant, mark_scope, mark_signal, market_watch_reply, market_watch_source, observation, type ObservationDraft, type WatchCommand } from "../contracts/watch.js";
+import { instant, mark_scope, mark_signal, market_watch_reply, market_watch_source, observation, watch_control_receipt,
+  type ObservationDraft, type WatchCommand } from "../contracts/watch.js";
 import { finish_idle_session_driver } from "../runtime/ingress.js";
 import { enqueue_market_watch_recheck, market_watch_recheck_key } from "../runtime/market-watch.js";
 import { define_operation } from "../store/db-operation.js";
@@ -34,6 +35,13 @@ const current_scope = `EXISTS (SELECT 1 FROM trading_sessions s
 export const invalidation_reason = `CASE WHEN NOT ${current_scope} THEN 'scope_exited'
   WHEN NOT ${current_version} THEN 'version_obsolete' END`;
 export const applicable = `(${invalidation_reason} IS NULL)`;
+export const sampled_observation = `w.kind='observation'
+  AND w.intent_json->>'$.trigger.kind' IN ('candle_close','price_cross','chart_retest')`;
+export const is_retest_expired_at = (time: string) => `w.finished_at IS NULL AND w.intent_json->>'$.trigger.kind'='chart_retest'
+  AND w.intent_json->>'$.trigger.expires_at_ms'<=${time}`;
+export const watch_list_stage = `CASE
+  WHEN (w.status='completed' AND w.registration_json->>'$.reason'='expired') OR (${is_retest_expired_at(":now")}) THEN 'expired'
+  WHEN w.status='interrupted' AND w.registration_json->>'$.paused'=1 THEN 'paused' END`;
 
 export const current_follow_up = `EXISTS (SELECT 1 FROM watches w JOIN conversation_scopes c ON c.session_id=w.session_id
   WHERE c.id=e.scope_id AND w.id=json_extract(e.payload_json,'$.watch_ref') AND w.status IN ('active','completed')
@@ -54,7 +62,9 @@ const applicable_market_watch_check = `EXISTS (
     AND w.kind='observation' AND (w.status='active' OR (w.status='completed'
       AND w.intent_json->>'$.trigger.kind'='chart_retest'
       AND w.registration_json->>'$.terminal_record_ref'=check_entry.value->>'$.record_ref'))
-    AND (w.registration_json->>'$.resumed_at_ms' IS NULL OR e.payload_json->>'$.slot_ms'>w.registration_json->>'$.resumed_at_ms')
+    AND CASE WHEN w.registration_json->>'$.control_revision' IS NOT NULL AND check_entry.value->>'$.watch_revision' IS NOT NULL
+      THEN check_entry.value->>'$.watch_revision'>=w.registration_json->>'$.control_revision'
+      ELSE w.registration_json->>'$.resumed_at_ms' IS NULL OR e.payload_json->>'$.slot_ms'>w.registration_json->>'$.resumed_at_ms' END
     AND (check_entry.value->>'$.interruption' IS NOT 1 OR EXISTS (
       SELECT 1 FROM market_watch_state m WHERE m.watch_id=w.id
         AND m.baseline_json->>'$.interruption_ref'=check_entry.value->>'$.record_ref'))
@@ -109,19 +119,16 @@ export const session_watch_columns = `id watch_ref,kind,status,revision,trigger_
     json_extract(intent_json,'$.trigger.network') network,timezone time_zone,json_extract(registration_json,'$.detail') detail,
     json_extract(registration_json,'$.registration') registration`;
 
-function list_watches(db: DatabaseSync, session_ref: string) {
-  return db.prepare(`SELECT ${session_watch_columns} FROM watches WHERE session_id=? ORDER BY rowid`).all(session_ref);
-}
-
-export function build_watch_list(db: DatabaseSync, session_ref: string, version_ref: string | null) {
-  const lines = list_watches(db, session_ref).reverse().slice(0, 8).map(w =>
-    `${w.kind} ${w.watch_ref} v${w.revision} ${w.status} ${w.detail ?? ""} ${String(w.purpose).slice(0, 100)}`);
+export function build_watch_list(db: DatabaseSync, session_ref: string, version_ref: string | null, now = Date.now()) {
+  const lines = db.prepare(`SELECT ${session_watch_columns},${watch_list_stage} stage FROM watches w
+    WHERE session_id=:session ORDER BY rowid DESC LIMIT 8`).all({ session: session_ref, now }).map(w =>
+    `${w.kind} ${w.watch_ref} v${w.revision} ${w.stage ?? w.status} ${w.stage === "expired" ? "观察已到期" : w.detail ?? ""} ${String(w.purpose).slice(0, 100)}`);
   return [`系统版本 ${version_ref ?? "尚未确认"}，最近 8 项`, ...lines].join("\n");
 }
 
 export function apply_watch_command(db: DatabaseSync, input: SessionInput, command: WatchCommand, tool_call_ref?: string): SessionResult {
   if (command.kind === "list_watches") {
-    return { state: "watches", text: build_watch_list(db, input.session_ref, input.version_ref) };
+    return { state: "watches", text: build_watch_list(db, input.session_ref, input.version_ref, input.now) };
   }
   if (command.kind === "register_watch" && command.args.kind === "existing") {
     const { watch_ref } = command.args;
@@ -144,11 +151,11 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
   if (command.kind === "pause_watch" || command.kind === "resume_watch") {
     const { watch_ref, expected_revision, reason } = command.args;
     const pause = command.kind === "pause_watch";
-    const text = pause ? "已暂停观察" : "已恢复观察，重新等待触碰";
+    const text = pause ? "已暂停观察" : "已恢复观察，等待新采样";
     const changed = db.prepare(`UPDATE watches AS w SET revision=revision+1,status=?,capability_status='degraded',
-      registration_json=json_set(registration_json,'$.paused',?,'$.detail',?,'$.reason',?,'$.control_input_ref',?,
-        '$.market_registered_at_ms',?,'$.resumed_at_ms',?)
-      WHERE id=? AND session_id=? AND revision=? AND status=? AND intent_json->>'$.trigger.kind'='chart_retest'
+      registration_json=json_set(json_remove(registration_json,'$.market_bid_baseline'),'$.paused',?,'$.detail',?,'$.reason',?,'$.control_input_ref',?,
+        '$.control_revision',revision+1,'$.market_registered_at_ms',?,'$.resumed_at_ms',?)
+      WHERE id=? AND session_id=? AND revision=? AND status=? AND finished_at IS NULL AND ${sampled_observation}
         AND coalesce(registration_json->>'$.paused',0)=?
         AND (intent_json->>'$.trigger.expires_at_ms' IS NULL OR intent_json->>'$.trigger.expires_at_ms'>?) AND ${applicable}`)
       .run(pause ? "interrupted" : "active", Number(pause), text, reason, input.input_ref, input.now, pause ? null : input.now,
@@ -179,6 +186,18 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
   return { state: "registered", watch_ref, revision: 1, registration: "pending", requested_at_ms: input.now,
     ...("expected_revision" in args && { previous_watch_ref: args.watch_ref, previous_revision: args.expected_revision + 1 }),
     text: `已提交观察 ${watch_ref} 的注册申请。可以直接问我注册进度。${args.draft.trigger.kind === "mark_replay" ? mark_scope : "未确认注册前不保证监测"}。` };
+}
+
+export function list_input_watch_controls(db: DatabaseSync, session_ref: string, input_ref: string) {
+  const rows = db.prepare(`SELECT w.id watch_ref,t.result_json->>'$.revision' revision,t.result_json->>'$.status' status
+    FROM tool_calls t JOIN watches w ON w.id=t.result_json->>'$.watch_ref' AND w.session_id=?
+    WHERE t.input_id=? AND t.tool_name IN ('pause_watch','resume_watch') AND t.status='succeeded' AND t.canonical_call_id IS NULL
+      AND w.registration_json->>'$.control_input_ref'=t.input_id AND w.registration_json->>'$.control_revision'=t.result_json->>'$.revision'
+      AND (w.intent_json->>'$.trigger.expires_at_ms' IS NULL OR w.intent_json->>'$.trigger.expires_at_ms'>?)
+      AND (t.result_json->>'$.status'='paused' AND w.status='interrupted' AND w.registration_json->>'$.paused'=1
+        OR t.result_json->>'$.status'='resumed' AND (w.status='active' OR w.registration_json->>'$.terminal_record_ref' IS NOT NULL))
+      AND ${applicable} ORDER BY t.rowid`).all(session_ref, input_ref, Date.now());
+  return z.array(watch_control_receipt).parse(rows);
 }
 
 const stale_fixed_follow_up = `e.source='core:follow' AND e.kind='watch' AND e.semantic_status='pending'

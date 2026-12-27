@@ -24,7 +24,7 @@ const progress = z.discriminatedUnion("stage", [
   z.object({ stage: z.literal("waiting"), previous: evidence.optional() }),
   z.object({ stage: z.literal("touched"), touch: evidence }),
   z.object({ stage: z.literal("confirmed"), touch: evidence, close: evidence.extend({ volume: z.string() }) }),
-  z.object({ stage: z.literal("interrupted"), interruption_ref: z.uuid() }),
+  z.object({ stage: z.literal("interrupted"), interruption_ref: z.uuid(), previous: evidence.optional() }),
 ]);
 type Progress = z.infer<typeof progress>;
 
@@ -46,15 +46,19 @@ const details = {
 };
 
 export function evaluate_retest(trigger: ChartRetest, state: Progress, sample: MarketWatchSample, skipped_slots: number,
-  record_ref: string) {
+  record_ref: string, resumed: boolean) {
   const result = (next: Progress | { stage: "invalidated" | "retested" }) => ({
     stage: next.stage, prior: state, next, detail: `${trigger.instrument} ${trigger.direction === "up" ? "向上" : "向下"} ${trigger.price} · ${trigger.interval} · ${details[next.stage]}`,
     disposition: next.stage === "retested" ? "triggered" : next.stage === "invalidated" ? "invalidated"
       : next.stage === "interrupted" ? "unknown" : "baseline",
     interruption: next.stage === "interrupted" && state.stage !== "interrupted",
   });
-  if (sample.status === "unknown" || skipped_slots > 0) {
-    return result(state.stage === "interrupted" ? state : { stage: "interrupted", interruption_ref: record_ref });
+  const interruption_ref = state.stage === "interrupted" ? state.interruption_ref : record_ref;
+  if (sample.status === "unknown") return result({ stage: "interrupted", interruption_ref });
+  if (skipped_slots > 0) {
+    // Keep the outage visible, but use a fresh post-gap bid as the new baseline.
+    const previous = sample.kind === "best_bid" ? { record_ref, price: sample.price, source_time_ms: sample.source_time_ms } : undefined;
+    return result({ stage: "interrupted", interruption_ref, previous });
   }
   const price = sample.kind === "candles" ? sample.candles[0].close : sample.price;
   const point = { record_ref, price, source_time_ms: sample.source_time_ms };
@@ -71,7 +75,8 @@ export function evaluate_retest(trigger: ChartRetest, state: Progress, sample: M
       : result({ stage: "invalidated" });
   }
   if (state.stage === "waiting" || state.stage === "interrupted") {
-    const previous = state.stage === "waiting" && state.previous;
+    const previous = state.previous;
+    if (resumed || (state.stage === "interrupted" && !previous)) return result({ stage: "waiting", previous: point });
     return side(price) === 0 || (previous && side(previous.price) < 0 && side(price) > 0)
       ? result({ stage: "touched", touch: point }) : result({ stage: "waiting", previous: point });
   }

@@ -40,7 +40,8 @@ function read_check(db: DatabaseSync, watch: string, at: number, include_deliver
       AND r.content_json->>'$.query.instrument'=w.intent_json->>'$.trigger.instrument'
       AND r.content_json->>'$.query.interval' IS w.intent_json->>'$.trigger.interval'
       AND r.created_at=r.content_json->>'checked_at_ms'
-    WHERE w.id=? AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id) LIMIT 2`)
+    WHERE w.id=? AND (w.registration_json->>'$.resumed_at_ms' IS NULL OR r.content_json->>'$.query.as_of_ms'>w.registration_json->>'$.resumed_at_ms')
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id) LIMIT 2`)
     .all(market_watch_source, String(at), at, at, watch);
   if (matches.length !== 1 || typeof matches[0]?.content_json !== "string") return;
   const value = receipt.safeParse(JSON.parse(matches[0].content_json));

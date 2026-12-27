@@ -9,7 +9,7 @@ import { instant, observation, watch_invalidation } from "../contracts/watch.js"
 import { are_ordinary_reminders_enabled, build_reminder_delivery } from "../delivery/ordinary-reminders.js";
 import { ensure_live_session_driver, event_ref, finish_idle_session_driver } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
-import { applicable, dismiss_stale_events, invalidation_reason, stale_follow_up } from "./lifecycle.js";
+import { applicable, dismiss_stale_events, invalidation_reason, is_retest_expired_at, stale_follow_up } from "./lifecycle.js";
 import { discussion_time } from "./timer.js";
 
 export function enqueue_follow_up(db: DatabaseSync, session_ref: string, key: string,
@@ -103,8 +103,7 @@ function invalidate_watch_if_inapplicable(db: DatabaseSync, command: WatchInvali
   return { kind: "accepted", value: { watch_ref, revision: expected_revision, disposition: "still_applicable" } };
 }
 
-const expired_retest = `w.finished_at IS NULL AND w.intent_json->>'$.trigger.kind'='chart_retest'
-  AND w.intent_json->>'$.trigger.expires_at_ms'<=?`;
+const expired_retest = is_retest_expired_at("?");
 const invalid = `w.finished_at IS NULL AND NOT ${applicable}`;
 const ticket = watch_row.pick({ id: true, revision: true });
 export const watch_operations = {

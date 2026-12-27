@@ -19,7 +19,10 @@ function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: stri
   const watch = db.prepare(`SELECT w.registration_json->>'$.input_ref' origin_ref,w.intent_json->'basis' basis,
       w.intent_json->'$.trigger' trigger_json,w.status,w.registration_json->>'paused' paused,
       w.registration_json->>'reason' reason,w.registration_json->>'terminal_record_ref' terminal,
-      w.episode_id episode_ref,${applicable} applicable,s.checked_slot_ms checked_slot_ms
+      w.episode_id episode_ref,${applicable} applicable,
+      CASE WHEN w.registration_json->>'$.paused' IS NOT 1
+        AND (w.registration_json->>'$.resumed_at_ms' IS NULL OR s.checked_slot_ms>w.registration_json->>'$.resumed_at_ms')
+        THEN s.checked_slot_ms END checked_slot_ms
     FROM watches w LEFT JOIN market_watch_state s ON s.watch_id=w.id WHERE w.id=? AND w.session_id=?`).get(watch_ref, session_ref);
   if (typeof watch?.origin_ref !== "string") return;
   const input_ref = watch.origin_ref;
@@ -41,8 +44,8 @@ function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: stri
     || (watch.status === "active" || watch.status === "pending" || watch.status === "interrupted")
       && trigger.expires_at_ms !== undefined && trigger.expires_at_ms <= Date.now());
   const check = trigger && watch.applicable === 1 && !expired ? get_retest_check(db, watch_ref) : undefined;
-  const stage = !trigger || watch.applicable !== 1 ? undefined : expired ? "expired" : watch.status === "interrupted" && watch.paused === 1
-    ? "paused" : check?.stage ?? (watch.status === "active" || watch.status === "pending" ? "unsampled" : undefined);
+  const stage = watch.applicable !== 1 ? undefined : expired ? "expired" : watch.status === "interrupted" && watch.paused === 1
+    ? "paused" : check?.stage ?? (trigger && (watch.status === "active" || watch.status === "pending") ? "unsampled" : undefined);
   return { ...(line_origin && { origin: { event_ref: line_origin.event_ref, seq: line_origin.seq } }), ...(chart_line && { chart_line }),
     episode_ref: watch.episode_ref, ...check, ...(stage && { stage }),
     ...(stage === "expired" && { status: "completed", detail: "观察已到期" }),

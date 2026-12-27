@@ -9,7 +9,7 @@ import { instant, market_watch_source, observation, positive_price, type price_c
 import { enqueue_market_watch_input } from "../runtime/market-watch.js";
 import { define_operation } from "../store/db-operation.js";
 import { evaluate_retest, get_retest_progress, get_retest_query } from "./chart-retest.js";
-import { applicable } from "./lifecycle.js";
+import { applicable, sampled_observation } from "./lifecycle.js";
 
 // Allow the exchange to publish the bar while keeping the query cutoff at the close.
 const publication_delay_ms = 10_000;
@@ -21,20 +21,20 @@ const reading = z.strictObject({ query: market_watch_query, sample: market_watch
 const commit = scan.extend({ checked_at_ms: instant, tickets: z.array(ticket), readings: z.array(reading) });
 const bid_baseline = z.strictObject({ price: positive_price, source_time_ms: instant });
 const row = z.object({ watch_ref: z.uuid(), session_id: z.uuid(), pinned_version_id: z.uuid(), revision: z.int().positive(),
-  capability_status: z.string(), detail: z.string().nullable(), registered_at_ms: instant, previous_slot: instant.nullable(),
+  capability_status: z.string(), detail: z.string().nullable(), registered_at_ms: instant, resumed_at_ms: instant.nullable(), previous_slot: instant.nullable(),
   legacy_trigger_slot: instant.nullable(),
   last_trigger_source_time_ms: instant.nullable(), baseline_json: z.string().nullable(), intent_json: z.string() });
 type Watch = z.infer<typeof row>;
 const active_market_watches = `SELECT w.id watch_ref,w.session_id,w.pinned_version_id,w.revision,w.intent_json,w.capability_status,
     json_extract(w.registration_json,'$.market_registered_at_ms') registered_at_ms,
+    json_extract(w.registration_json,'$.resumed_at_ms') resumed_at_ms,
     json_extract(w.registration_json,'$.detail') detail,
     coalesce(s.checked_slot_ms,json_extract(w.registration_json,'$.market_checked_slot_ms')) previous_slot,
     CASE WHEN s.watch_id IS NULL THEN json_extract(w.registration_json,'$.market_last_trigger_at_ms') END legacy_trigger_slot,
     s.last_trigger_source_time_ms,
     CASE WHEN s.watch_id IS NULL THEN json_extract(w.registration_json,'$.market_bid_baseline') ELSE s.baseline_json END baseline_json
   FROM watches w LEFT JOIN market_watch_state s ON s.watch_id=w.id
-  WHERE w.kind='observation' AND w.status='active'
-    AND json_extract(w.intent_json,'$.trigger.kind') IN ('candle_close','price_cross','chart_retest') AND ${applicable}`;
+  WHERE w.status='active' AND ${sampled_observation} AND ${applicable}`;
 
 function get_due_check(watch: Watch, slot: number) {
   const { trigger, purpose, condition } = observation.parse(JSON.parse(watch.intent_json));
@@ -44,10 +44,11 @@ function get_due_check(watch: Watch, slot: number) {
   const as_of_ms = slot - slot % duration;
   const since = Math.max(watch.previous_slot ?? 0, watch.registered_at_ms - watch.registered_at_ms % duration);
   if (as_of_ms <= since) return null;
+  const skipped_slots = (as_of_ms - since) / duration - 1;
   const query: Ticket["query"] = trigger.kind === "candle_close" ? { ...trigger, as_of_ms }
-    : trigger.kind === "chart_retest" ? get_retest_query(trigger, get_retest_progress(watch.baseline_json), as_of_ms)
+    : trigger.kind === "chart_retest" ? get_retest_query(trigger, get_retest_progress(skipped_slots ? null : watch.baseline_json), as_of_ms)
     : { kind: trigger.kind, instrument: trigger.instrument, as_of_ms };
-  return { query, trigger, purpose, condition, skipped_slots: (as_of_ms - since) / duration - 1 };
+  return { query, trigger, purpose, condition, skipped_slots };
 }
 
 export function get_query_key(query: Ticket["query"]) {
@@ -140,8 +141,9 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
     const sample = get_current_sample(due.query, by_query.get(get_query_key(due.query)), slot, checked_at_ms);
     const last_trigger_source_time_ms = due.trigger.kind === "price_cross" ? get_last_trigger_source_time(db, watch) : null;
     const record_ref = randomUUID();
+    const resumed = watch.resumed_at_ms !== null && (watch.previous_slot ?? -1) <= watch.resumed_at_ms;
     const retest = due.trigger.kind === "chart_retest"
-      ? evaluate_retest(due.trigger, get_retest_progress(watch.baseline_json), sample, due.skipped_slots, record_ref) : null;
+      ? evaluate_retest(due.trigger, get_retest_progress(watch.baseline_json), sample, due.skipped_slots, record_ref, resumed) : null;
     const evaluation = retest ?? (due.trigger.kind === "price_cross" && sample.status === "current" && sample.kind === "best_bid"
       ? evaluate_crossing(watch, due.trigger, slot, sample, last_trigger_source_time_ms)
       : { disposition: sample.status === "current" ? "triggered" : "unknown" });
@@ -149,7 +151,7 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
     const terminal = !!retest && (triggered || retest.stage === "invalidated");
     const current = sample.status === "current";
     const baseline = current && sample.kind === "best_bid" ? { price: sample.price, source_time_ms: sample.source_time_ms } : null;
-    const check = { ...due, watch_ref, ...(retest && { watch_revision: revision }), system_version_ref: watch.pinned_version_id, sample, ...evaluation };
+    const check = { ...due, watch_ref, watch_revision: revision, system_version_ref: watch.pinned_version_id, sample, ...evaluation };
     db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,source_revision,revision,content_json,
       schema_version,observed_at,created_at) VALUES (?,'receipt',?,?,?,?,1,?,1,?,?)`)
       .run(record_ref, watch.session_id, JSON.stringify({ watch_ref, system_version_ref: watch.pinned_version_id }), market_watch_source,

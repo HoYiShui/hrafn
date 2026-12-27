@@ -9,7 +9,7 @@ import { candle_interval, is_market_tool, market_catalog, public_market_result }
 import { market_study_args, market_study_receipt, market_studies_result } from "./study.js";
 export { market_study_args, market_study_receipt, market_studies_result } from "./study.js";
 import { session_draft } from "./session.js";
-import { chart_retest_trigger, instant, market_watch_trigger, note, observation } from "./watch.js";
+import { chart_retest_trigger, instant, market_watch_trigger, note, observation, watch_control_args, watch_control_receipt } from "./watch.js";
 import { model_order_intent, order_confirmation, order_intent, order_publication, order_receipt, order_replacement } from "./order-proposals.js";
 import { parse_revision, parse_timestamp_ms } from "./parsers.js";
 import { get_episode_args, is_session_read_tool, list_episodes_args, list_watches_args, search_context_args } from "./session-search.js";
@@ -83,7 +83,7 @@ const register_watch = z.strictObject({ kind: z.literal("create"), draft: z.unio
   watch_draft.extend({ trigger: z.strictObject({ kind: z.literal("review"), due_at_ms: instant }) }),
   watch_draft.extend({ trigger: z.discriminatedUnion("kind", [...market_watch_trigger.options, chart_retest_trigger]), condition: note.optional() }),
 ]) });
-const cancel = z.strictObject({ kind: z.literal("observation"), watch_ref: z.uuid(), expected_revision: z.int().positive(), reason: note });
+const cancel = watch_control_args;
 function attribution_ref<T extends string>() {
   return z.uuid().pipe(z.custom<T>(value => z.uuid().safeParse(value).success));
 }
@@ -127,7 +127,7 @@ export function is_telegram_session_tool(name: string) {
   return name === "present_session_proposal" || name === "get_session_options" || name === "get_account_facts" || name === "read_recap";
 }
 export function requires_http_input(name: string) {
-  return name === "read_market_studies" || name === "start_market_study" || name === "record_order_confirmation" || name === "register_watch" || name === "cancel_watch" || name === "record_fact_attribution";
+  return name === "read_market_studies" || name === "start_market_study" || name === "record_order_confirmation" || name === "register_watch" || name === "cancel_watch" || name === "pause_watch" || name === "resume_watch" || name === "record_fact_attribution";
 }
 const catalog = {
   ...research_catalog,
@@ -174,6 +174,8 @@ const catalog = {
     + "be the exact {record_ref, revision} of a current, unsuperseded evidence or correction record in this Session. "
     + "Input, SystemVersion, Watch and Proposal IDs cannot be used as record_ref. A pending receipt confirms the request was saved. Registration grants no trading authority."],
   cancel_watch: [cancel, "Cancel an ordinary observation at its expected revision. Cannot cancel a discussion timer."],
+  pause_watch: [watch_control_args, "Pause one sampled observation only when explicitly requested by the active HTTP user. Find its Watch reference and current revision with list_watches. Retain the source and stop sampling."],
+  resume_watch: [watch_control_args, "Resume one paused sampled observation only when explicitly requested by the active HTTP user. Find its Watch reference and current revision with list_watches. Wait for a fresh sample and rebuild the baseline."],
   record_clarification_resolution: [resolution, "Close only named open questions explicitly clarified or abandoned by the current user without business changes."],
   record_input_processing: [processing, "Finish the active input once. Ask a blocking question only about an existing pending proposal or item."],
 } as const;
@@ -226,7 +228,8 @@ export const session_request = z.discriminatedUnion("tool_name", [
   command("get_chart_context"), command("draw_chart"), command("update_drawing"), command("remove_drawing"),
   command("build_session_context"), command("search_context"), command("list_episodes"), command("get_episode"), command("list_watches"),
   command("record_evidence"), command("record_memory"), command("register_watch"),
-  command("cancel_watch"), command("record_clarification_resolution"), command("record_fact_attribution"), command("record_input_processing"),
+  command("cancel_watch"), command("pause_watch"), command("resume_watch"),
+  command("record_clarification_resolution"), command("record_fact_attribution"), command("record_input_processing"),
   command("get_proposal_view"), command("create_proposal").extend({ args: compatible_proposal }),
   command("replace_proposal_items").extend({ args: compatible_replacement }),
   command("record_order_confirmation").extend({ args: z.union([order_choices, order_confirmation.shape.args]) }),
@@ -244,7 +247,7 @@ const result = z.union([
   z.strictObject({ kind: z.literal("blocking_clarification"), clarification_ref: z.uuid(), targets, question_message_ref: z.uuid() }),
   z.strictObject({ closures: z.array(z.strictObject({ clarification_ref: z.uuid(), resolved_by_input_ref: z.uuid() })).min(1) }),
   reference, record_evidence_receipt,
-  watch_registration_receipt,
+  watch_registration_receipt, watch_control_receipt,
   z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), status: z.literal("cancelled") }),
   z.strictObject({ context_json: z.string() }),
   fact_attribution_receipt,
@@ -286,6 +289,10 @@ export const session_receipt = z.strictObject({ schema_version: z.literal(1), ki
           && !!drawing && drawing.revision > 1 && drawing.removed === (tool_name === "remove_drawing");
     }
     if (is_chart_tool(tool_name)) return false;
+    const control = watch_control_receipt.safeParse(value);
+    if (control.success || tool_name === "pause_watch" || tool_name === "resume_watch") {
+      return control.success && tool_name === (control.data.status === "paused" ? "pause_watch" : "resume_watch");
+    }
     return "attribution_record_ref" in value
       ? tool_name === "record_fact_attribution" && value.input_ref === input_ref
       : tool_name !== "record_fact_attribution";

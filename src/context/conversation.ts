@@ -7,8 +7,8 @@ import { get_owned_study_input } from "./market-study.js";
 import { market_studies_result, parse_session_reply, session_assistant_content, session_context_args, watch_registration_receipt } from "../contracts/conversation.js";
 import { episode_evidence_source } from "../contracts/session-history.js";
 import type { SessionHistoryQuery } from "../contracts/session-search.js";
-import { market_watch_source } from "../contracts/watch.js";
-import { current_follow_up, current_watch_input } from "../watch/lifecycle.js";
+import { market_watch_source, watch_control_receipt } from "../contracts/watch.js";
+import { current_follow_up, current_watch_input, list_input_watch_controls } from "../watch/lifecycle.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { list_attribution_facts } from "../trading/fact-attribution.js";
 import { get_stored_session_account_facts } from "./facts.js";
@@ -401,6 +401,8 @@ const register_watch_use = z.object({ type: z.literal("tool_use"), name: z.liter
 function get_tool_context(result: unknown): unknown[] {
   const value = tool_context.safeParse(result);
   if (value.success) return [JSON.parse(value.data.context_json)];
+  const watch_control = watch_control_receipt.safeParse(result);
+  if (watch_control.success) return [{ watch_controls: [watch_control.data] }];
   if (typeof result !== "object" || result === null) return [];
   return ("kind" in result && result.kind === "chart_context") || "chart_drawings" in result || "session_data" in result || "studies" in result ? [result] : [];
 }
@@ -802,6 +804,11 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
           : reader.get_watch_closes;
         if (!isDeepStrictEqual(snapshot.delivered_watch_closes, get_closes(active))) return false;
       }
+    }
+    if (typeof snapshot === "object" && snapshot !== null && "watch_controls" in snapshot) {
+      const saved = z.array(watch_control_receipt).safeParse(snapshot.watch_controls);
+      const current = list_input_watch_controls(db, session, active);
+      if (!saved.success || saved.data.some(control => !current.some(row => isDeepStrictEqual(row, control)))) return false;
     }
     if (typeof snapshot === "object" && snapshot !== null && "watch_registrations" in snapshot) {
       const saved = z.array(watch_registration_receipt).safeParse(snapshot.watch_registrations);

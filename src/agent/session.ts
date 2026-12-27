@@ -20,6 +20,7 @@ import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { is_session_batch_revoked } from "../runtime/session-queue.js";
 import { is_fact_attribution_input } from "../trading/fact-attribution.js";
 import { is_watch_chart_result_current, list_watch_chart_evidence } from "../watch/chart-evidence.js";
+import { list_input_watch_controls } from "../watch/lifecycle.js";
 import { build_market_watch_display_for_model } from "../watch/close-display.js";
 import { build_candle_display_for_model } from "./market-display.js";
 import { build_session_prompt, type SessionPromptMode } from "./prompt/session.js";
@@ -48,6 +49,8 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const chart_evidence = http_market_watch ? list_watch_chart_evidence(db, watch_input) : [];
   const registrations = list_input_watch_registrations(db, session_ref, active);
   const registered_watches = new Set(registrations.map(receipt => receipt.watch_ref));
+  const controls = active_input?.kind === "user_message" && active_input.channel === "http"
+    ? list_input_watch_controls(db, session_ref, active) : [];
   const attachment = discussion && restore_user_message(active_input.text).discussion;
   const verified_adjustments = attachment && attachment.adjustments?.length
     ? get_verified_adjustments(db, active, attachment, create_session_reply_reader(db, session_ref)) : undefined;
@@ -63,6 +66,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     ...(research_tools.length && { research_tools }),
     ...(verified_adjustments && { verified_adjustments }),
     ...(registrations.length && { watch_registrations: registrations.slice(0, 32) }),
+    ...(controls.length && { watch_controls: controls.slice(-32) }),
     ...(get_input_memory_failure(db, active) && { memory_save_failed: true }) };
   const basis = get_session_basis(db, session_ref, active);
   const messages: MessageParam[] = [];

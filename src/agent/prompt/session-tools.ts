@@ -111,8 +111,8 @@ export function build_session_model_tools(mode: SessionPromptMode, has_chart_evi
       if (memory.replace) guidance.push("Use the replace target with its current record reference and revision for a change to the same judgment.");
       if (memory.close) guidance.push("Use the close target with its current record reference and revision when the user retires the judgment.");
     }
-    if (memory.feedback && ["record_memory", "register_watch", "replace_watch", "cancel_watch", "present_session_proposal"].includes(tool.name)) {
-      guidance.push("For a change only to reporting frequency or relevance, use one record_memory call with watch_feedback and the user's exact words. Do not register, replace or cancel the observation for reporting feedback alone.");
+    if (memory.feedback && ["record_memory", "register_watch", "replace_watch", "cancel_watch", "pause_watch", "resume_watch", "present_session_proposal"].includes(tool.name)) {
+      guidance.push("For a change only to reporting frequency or relevance, use one record_memory call with watch_feedback and the user's exact words. Do not register, replace or cancel the observation for reporting feedback alone. Pause and resume require an explicit lifecycle request.");
     }
     return [{ ...selected, description: [selected.description, ...guidance].join(" ") }];
   });

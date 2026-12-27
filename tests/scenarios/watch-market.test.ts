@@ -299,7 +299,7 @@ async function create_http_watch_fixture_for_tests(t: TestContext, options: { ac
   let core = start_core(core_config);
   void core.catch(() => {});
   t.after(async () => { process.emit("disconnect"); await core; });
-  async function restart_core_for_tests(now: number) {
+  async function restart_core_for_tests(now: number, { wait_for_today = true } = {}) {
     process.emit("disconnect");
     await core;
     t.mock.timers.setTime(now);
@@ -308,9 +308,9 @@ async function create_http_watch_fixture_for_tests(t: TestContext, options: { ac
     const started = performance.now();
     // Observe the startup heartbeat before any POST can cause its own schedule check.
     for (;;) {
-      const response = await f.api("/v1/personal/today").catch(() => null);
-      if (response?.ok && z.object({ checked_at_ms: z.int().nullable() }).parse(await response.json()).checked_at_ms === now) break;
-      assert.ok(performance.now() - started < 7000, "Core did not resume Today's schedule");
+      const response = await f.api(wait_for_today ? "/v1/personal/today" : "/v1/health").catch(() => null);
+      if (response?.ok && (!wait_for_today || z.object({ checked_at_ms: z.int().nullable() }).parse(await response.json()).checked_at_ms === now)) break;
+      assert.ok(performance.now() - started < 7000, "Core did not become ready after restart");
       await new Promise<void>(resolve => setTimeout(resolve, 20));
     }
   }
@@ -736,6 +736,187 @@ test("HTTP chart retest with simulated market data links each stage to the submi
   assert.equal(revoked.state, "cancelled");
   assert.deepEqual((await history()).follow_up, []);
   assert.doesNotMatch(await today(), /采样中断/);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
+test("Core restarts a paused source-backed Watch and replaces a stale batched wake exactly once", { timeout: 35_000 }, async t => {
+  const minute = 60_000;
+  let bid = "99";
+  const fixture = await create_http_watch_fixture_for_tests(t, { start_before_ms: 2 * minute + 20_000,
+    best_bid_at: now => ({ time: now - 7000, price: bid }) });
+  const { close, f, db, llm, post_for_tests, restart_core_for_tests, start_agent_for_tests } = fixture;
+  const { session_ref, path, register_watch_for_tests, get_follow_up_for_tests, get_delivery_for_tests } =
+    await create_chart_watch_session_for_tests(fixture);
+  const annotation = (price: string) => ({ kind: "horizontal_line", start_ms: close - hour, price });
+  const source = await f.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(), body: {
+    text: "Synthetic source with two different lines", discussion: { instrument: "BTC", instrument_type: "perpetual",
+      venue: "hyperliquid", network: "MAINNET", interval: "1h", as_of_ms: Date.now(), annotations: [annotation("100"), annotation("105")] },
+  } });
+  assert.equal(source.status, 201);
+  const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await source.json());
+  const chart = { kind: "chart_retest", instrument: "BTC", interval: "15m", direction: "up" };
+  const controlled = await register_watch_for_tests("Paused original line", { ...chart, price: "100", line: { event_ref, annotation_index: 0 } });
+  const revised = await register_watch_for_tests("Original line to revise", { ...chart, price: "105", line: { event_ref, annotation_index: 1 } });
+  const closing = await register_watch_for_tests("Independent close", { kind: "candle_close", instrument: "BTC", interval: "15m" });
+  const expired = await register_watch_for_tests("Paused until expiry", { ...chart, price: "108", expires_at_ms: close });
+  await register_watch_for_tests("Independent high line", { ...chart, price: "109" });
+  await register_watch_for_tests("Independent higher line", { ...chart, price: "110" });
+  const state = (ref: string) => db.prepare(`SELECT w.revision,w.status,w.trigger_generation,w.intent_json,w.registration_json,
+    s.checked_slot_ms,s.baseline_json->>'$.stage' stage FROM watches w LEFT JOIN market_watch_state s ON s.watch_id=w.id WHERE w.id=?`).get(ref);
+  const target = (watch_ref: string) => ({ kind: "observation", watch_ref, expected_revision: state(watch_ref)?.revision, reason: "Synthetic user request" });
+  const count_checks = (ref: string) => db.prepare(`SELECT count(*) n FROM context_records WHERE source=? AND scope_json->>'$.watch_ref'=?`)
+    .get(market_watch_source, ref)?.n;
+  async function advance(index: number, ref: string) {
+    const slot = close + index * minute;
+    t.mock.timers.setTime(slot + 11000);
+    await wait_for_for_tests(() => state(ref)?.checked_slot_ms === slot);
+  }
+  async function history() {
+    return z.object({ watches: z.array(z.looseObject({ watch_ref: z.uuid() })) })
+      .parse(await (await f.api(`${path}?desktop=1&limit=100`)).json()).watches;
+  }
+  start_agent_for_tests();
+  (await llm.next(0)).send([{ type: "text", text: "Synthetic chart sources received" }], "end_turn");
+  await advance(-2, controlled);
+  const original = state(controlled);
+  const pause = { kind: "pause_watch", args: target(controlled) };
+  const key = randomUUID();
+  async function send_pause() {
+    const response = await f.api(path, { method: "POST", body: pause, id: key });
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  const paused = await send_pause();
+  assert.equal(paused.state, "paused");
+  assert.deepEqual(await send_pause(), paused);
+  assert.equal((await post_for_tests(path, pause)).state, "refused");
+  await post_for_tests(path, { kind: "pause_watch", args: target(expired) });
+  bid = "101";
+  await advance(-1, revised);
+  assert.equal(count_checks(controlled), 1);
+  await restart_core_for_tests(close + 11_000, { wait_for_today: false });
+  const mixed = await llm.next(1);
+  const original_wake = get_watch_input_for_tests(mixed);
+  assert.ok(original_wake.event.checks.some(check => check.watch_ref === revised));
+  assert.equal(count_checks(controlled), 1);
+  assert.partialDeepStrictEqual((await history()).find(row => row.watch_ref === controlled), { stage: "paused", origin: { event_ref } });
+  assert.partialDeepStrictEqual((await history()).find(row => row.watch_ref === expired), { stage: "expired" });
+  assert.match(String((await post_for_tests(path, { kind: "list_watches" })).text), new RegExp(`${expired} v\\d+ expired`));
+  assert.equal((await post_for_tests(path, { kind: "resume_watch", args: target(expired) })).state, "refused");
+  const old_intent = JSON.parse(z.string().parse(state(revised)?.intent_json));
+  const replacement = await post_for_tests(path, { kind: "replace_watch", args: { ...target(revised),
+    draft: { ...old_intent, purpose: "Revised line", trigger: { ...chart, price: "106" } },
+  } });
+  const replacement_ref = z.uuid().parse(replacement.watch_ref);
+  assert.equal(state(revised)?.status, "superseded");
+  mixed.send([{ type: "text", text: "Stale mixed wake must not publish" }], "end_turn");
+  const recheck = await llm.next(2);
+  const corrected = get_watch_input_for_tests(recheck);
+  assert.notEqual(corrected.input_ref, original_wake.input_ref);
+  assert.ok(corrected.event.checks.every(check => check.watch_ref !== revised && check.watch_ref !== replacement_ref));
+  assert.deepEqual(corrected.event.checks.find(check => check.watch_ref === closing), original_wake.event.checks.find(check => check.watch_ref === closing));
+  recheck.send([{ type: "text", text: "Current sibling close" }], "end_turn");
+  await wait_for_for_tests(() => get_delivery_for_tests(corrected.input_ref)?.status === "sent");
+  assert.equal(get_delivery_for_tests(original_wake.input_ref), undefined);
+  assert.deepEqual((await get_follow_up_for_tests()).map(row => row.input_ref), [corrected.input_ref]);
+  await restart_core_for_tests(close + 11_000, { wait_for_today: false });
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE source=?").get(market_watch_source)?.n, 2);
+  const resume = await post_for_tests(path, { kind: "resume_watch", args: target(controlled) });
+  assert.equal(resume.state, "resumed");
+  assert.equal(state(controlled)?.intent_json, original?.intent_json);
+  assert.equal(JSON.parse(z.string().parse(state(controlled)?.registration_json)).input_ref,
+    JSON.parse(z.string().parse(original?.registration_json)).input_ref);
+  assert.equal(count_checks(controlled), 1);
+  await advance(1, controlled);
+  assert.equal(state(controlled)?.stage, "waiting");
+  assert.equal(state(controlled)?.trigger_generation, 0);
+  bid = "99";
+  await advance(3, controlled);
+  assert.equal(state(controlled)?.stage, "interrupted");
+  bid = "101";
+  await advance(4, controlled);
+  assert.equal(state(controlled)?.stage, "touched");
+  assert.equal(state(controlled)?.trigger_generation, 0);
+  const episode = randomUUID();
+  const opening = randomUUID();
+  const closure = randomUUID();
+  for (const id of [opening, closure]) db.prepare(`INSERT INTO context_records
+    (id,kind,session_id,scope_json,source,source_revision,revision,content_json,schema_version,created_at)
+    VALUES (?,'evidence',?,'{}','synthetic','1',1,'{}',1,?)`).run(id, session_ref, close);
+  db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,
+    closure_record_id,started_at,finished_at) SELECT ?,id,system_id,default_version_id,'ended',?,?,?,? FROM trading_sessions WHERE id=?`)
+    .run(episode, opening, closure, close, Date.now(), session_ref);
+  const next = await post_for_tests(path, { kind: "system_version", completed_episode_refs: [episode], content: { trading_logic: "Revised synthetic logic",
+    entry_exit_conditions: "Synthetic observations", position_management: "Synthetic management" } });
+  assert.equal(next.state, "presented", JSON.stringify(next));
+  assert.equal((await post_for_tests(path, z.looseObject({}).parse(next.approve))).state, "confirmed");
+  await wait_for_for_tests(() => state(controlled)?.status === "cancelled");
+  assert.deepEqual(await get_follow_up_for_tests(), []);
+  for (const table of ["orders", "order_attempts"]) assert.equal(db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+});
+
+test("HTTP Agent pauses and resumes one Watch with canonical retries and lists expired Watches", { timeout: 25_000 }, async t => {
+  const fixture = await create_http_watch_fixture_for_tests(t, { best_bid_at: now => ({ time: now - 7000, price: "101" }) });
+  const { close, f, db, llm, start_agent_for_tests } = fixture;
+  const { session_ref, register_watch_for_tests } = await create_chart_watch_session_for_tests(fixture);
+  const trigger = { kind: "chart_retest", instrument: "BTC", interval: "15m", direction: "up", price: "100" };
+  const watch_ref = await register_watch_for_tests("Chosen line", trigger);
+  const sibling = await register_watch_for_tests("Separate line", { ...trigger, price: "105" });
+  const expired = await register_watch_for_tests("Past deadline", { ...trigger, expires_at_ms: close });
+  const state = (ref: string) => db.prepare(`SELECT revision,status,registration_json->>'$.input_ref' source,
+    registration_json->>'$.control_input_ref' control FROM watches WHERE id=?`).get(ref);
+  t.mock.timers.setTime(close);
+  await wait_for_for_tests(() => state(expired)?.status === "completed");
+  start_agent_for_tests();
+  async function send_text(text: string) {
+    const response = await f.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(), body: { text } });
+    assert.equal(response.status, 201);
+    return z.object({ event_ref: z.uuid() }).parse(await response.json()).event_ref;
+  }
+  const list_rows = (step: WatchModelStep, id: string) => {
+    const result = get_tool_result_for_tests(step, id);
+    assert.equal(result.error, false);
+    return z.object({ watches: z.array(z.looseObject({ watch_ref: z.uuid(), status: z.string(), revision: z.int() })) })
+      .parse(JSON.parse(z.object({ context_json: z.string() }).parse(result.value).context_json)).watches;
+  };
+  const is_processed = (ref: string) => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(ref)?.semantic_status === "processed";
+  const original_source = state(watch_ref)?.source;
+  const independent = state(sibling);
+  const pause_input = await send_text("Pause the Chosen line, and list expired observations.");
+  const pause_list = await llm.next(0);
+  for (const name of ["pause_watch", "resume_watch", "list_watches"]) assert.ok(pause_list.body.tools.some(tool => tool.name === name));
+  pause_list.send([tool("find-active", "list_watches", { status: "active" }), tool("find-expired", "list_watches", { status: "expired" })]);
+  const pause = await llm.next(1);
+  const chosen = list_rows(pause, "find-active").find(row => row.watch_ref === watch_ref);
+  assert.partialDeepStrictEqual(chosen, { purpose: "Chosen line", price: "100" });
+  assert.deepEqual(list_rows(pause, "find-expired").map(row => [row.watch_ref, row.status]), [[expired, "expired"]]);
+  const pause_args = { kind: "observation", watch_ref, expected_revision: chosen?.revision, reason: "The user paused this line" };
+  pause.send([tool("pause", "pause_watch", pause_args), tool("pause-retry", "pause_watch", pause_args)]);
+  const paused = await llm.next(2);
+  assert.partialDeepStrictEqual(state(watch_ref), { status: "interrupted", source: original_source, control: pause_input });
+  const controls = (step: WatchModelStep) => JSON.parse(z.string().parse(step.body.messages[0]?.content)).context.watch_controls;
+  assert.deepEqual(controls(paused), [{ watch_ref, revision: (chosen?.revision ?? 0) + 1, status: "paused" }]);
+  const effects = (name: string) => db.prepare(`SELECT id,canonical_call_id,status FROM tool_calls WHERE tool_name=? ORDER BY rowid`).all(name);
+  assert.equal(effects("pause_watch").length, 2);
+  assert.equal(effects("pause_watch")[1]?.canonical_call_id, effects("pause_watch")[0]?.id);
+  paused.send([{ type: "text", text: "The Chosen line is paused." }], "end_turn");
+  await wait_for_for_tests(() => is_processed(pause_input));
+  const resume_input = await send_text("Resume the Chosen line.");
+  (await llm.next(3)).send([tool("find-paused", "list_watches", { status: "paused" })]);
+  const resume = await llm.next(4);
+  const paused_rows = list_rows(resume, "find-paused");
+  assert.deepEqual(paused_rows.map(row => [row.watch_ref, row.status]), [[watch_ref, "paused"]]);
+  const resume_args = { kind: "observation", watch_ref, expected_revision: paused_rows[0]?.revision, reason: "The user resumed this line" };
+  resume.send([tool("resume", "resume_watch", resume_args), tool("resume-retry", "resume_watch", resume_args)]);
+  const resumed = await llm.next(5);
+  assert.deepEqual(controls(resumed), [{ watch_ref, revision: (paused_rows[0]?.revision ?? 0) + 1, status: "resumed" }]);
+  assert.partialDeepStrictEqual(state(watch_ref), { status: "active", source: original_source, control: resume_input });
+  assert.deepEqual(state(sibling), independent);
+  assert.equal(effects("resume_watch").length, 2);
+  assert.equal(effects("resume_watch")[1]?.canonical_call_id, effects("resume_watch")[0]?.id);
+  resumed.send([{ type: "text", text: "The Chosen line is active and awaiting fresh data." }], "end_turn");
+  await wait_for_for_tests(() => is_processed(resume_input));
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 });
 

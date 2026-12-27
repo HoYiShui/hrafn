@@ -242,6 +242,13 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
         system_version_ref: version_ref, scope: { kind: "session", session_ref } } } });
       return saved.state === "registered" ? { registration: saved.registration, watch_ref: saved.watch_ref, revision: saved.revision } : null;
     }
+    case "pause_watch":
+    case "resume_watch": {
+      if (kind !== "user") return null;
+      const saved = apply_watch_command(db, input, { kind: request.tool_name, args: request.args });
+      return saved.state === "paused" || saved.state === "resumed"
+        ? { status: saved.state, watch_ref: saved.watch_ref, revision: saved.revision } : null;
+    }
     case "cancel_watch": {
       if (kind !== "user") return null;
       const saved = apply_watch_command(db, input, { kind: "cancel_watch", args: request.args }, request.host.tool_call_ref);

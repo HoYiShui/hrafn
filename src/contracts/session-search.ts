@@ -6,7 +6,7 @@ const limit = z.int().min(1).max(12).optional();
 const page = { limit, offset: z.int().min(0).max(10000).optional() };
 const episode_status = z.enum(["ongoing", "ended"]);
 const watch_kind = z.enum(["observation", "discussion_timer"]);
-const watch_status = z.enum(["pending", "active", "interrupted", "cancelled", "completed", "superseded"]);
+const watch_status = z.enum(["pending", "active", "interrupted", "paused", "expired", "cancelled", "completed", "superseded"]);
 
 const phrase = z.string().trim().min(1).max(160);
 export const search_context_args = z.strictObject({ query: phrase.describe("The original phrase to look up."),
