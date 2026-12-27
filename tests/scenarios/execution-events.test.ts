@@ -157,7 +157,11 @@ test("merge a fill before its snapshot across restart and add a late fill after 
     else reply(res, { kind: "unknown", observed_at_ms: Date.now() });
   });
   const first_run = start_reconciler_for_tests(t, f.path, access);
-  await wait_for_for_tests(() => f.job.get()?.status === "queued" && f.job.get()?.claim_generation === 1);
+  await wait_for_for_tests(() => {
+    // A claim can commit between reads, so check both fields from the same row.
+    const job = f.job.get();
+    return job?.status === "queued" && job.claim_generation === 1;
+  });
   assert.deepEqual(f.fills.all(), []);
   assert.equal(f.order.get()?.status, "unknown");
   assert.equal(f.db.prepare("SELECT count(*) AS n FROM context_records WHERE source='simulator:fill_event'").get()?.n, 1);
