@@ -257,7 +257,9 @@ test("Core binds submitted channel, checks once per close and retains terminal e
   assert.partialDeepStrictEqual(history.follow_up[0], { event: { sources: [{ event_ref }],
     checks: [{ trigger, projected_price: expected, channel: mark }] } });
   if (native) {
-    const [history_chart] = await replay_for_tests("history", "button,toggle-watch", "wait,1300", "button,watch-observations", "wait,350", "shot,watch",
+    const message_ref = z.uuid().parse(history.follow_up[0]?.message_ref);
+    const [history_chart] = await replay_for_tests("history", "shot,loaded", `button,watch-result-${event_ref}-${message_ref}`,
+      "wait,500", "shot,result", "button,watch-observations", "wait,350", "shot,watch",
       "button,watch-source-" + upper, "wait,800", "button,snapshot-0",
       "wait,1200", "inspect-chart", "shot,original");
     assert.deepEqual(history_chart.history_mark, mark);
