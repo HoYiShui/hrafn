@@ -1867,11 +1867,20 @@ test("register_watch advertises 15m closes and preserves the existing instrument
     .parse(registration.input_schema).properties.draft;
   const trigger = z.object({ properties: z.object({ trigger: z.object({ oneOf: z.array(z.unknown()) }) }) })
     .parse(draft.anyOf[1]).properties.trigger;
-  const candle = z.object({ properties: z.object({ kind: z.object({ const: z.literal("candle_close") }),
-    instrument: z.object({ enum: z.array(z.string()) }), interval: z.object({ enum: z.array(z.string()) }) }) })
-    .parse(trigger.oneOf[0]).properties;
-  assert.deepEqual(candle.instrument.enum, ["BTC", "ETH", "SOL"]);
-  assert.deepEqual(candle.interval.enum, ["15m", "1h", "4h", "1d"]);
+  const variants = z.array(z.object({ properties: z.looseObject({ kind: z.object({ const: z.string() }) }) }))
+    .parse(trigger.oneOf);
+  for (const kind of ["candle_close", "channel_close"]) {
+    const matches = variants.filter(v => v.properties.kind.const === kind);
+    assert.equal(matches.length, 1, `expected one ${kind} schema`);
+    const properties = matches[0]!.properties;
+    const enumeration = z.object({ enum: z.array(z.string()) });
+    assert.deepEqual(enumeration.parse(properties.instrument).enum, ["BTC", "ETH", "SOL"]);
+    assert.deepEqual(enumeration.parse(properties.interval).enum, ["15m", "1h", "4h", "1d"]);
+    if (kind === "channel_close") {
+      assert.deepEqual(enumeration.parse(properties.rail).enum, ["upper", "lower"]);
+      assert.deepEqual(enumeration.parse(properties.direction).enum, ["up", "down"]);
+    }
+  }
   assert.match(registration.description, /\b15m\b/);
 });
 
