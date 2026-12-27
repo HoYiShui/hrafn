@@ -18,7 +18,8 @@ import { define_operation } from "../store/db-operation.js";
 import { scope_selector } from "../adapters/http/protocol.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { inbound_record_request, ingress_operations } from "./ingress.js";
-import { can_read_personal_study_reply } from "../context/personal.js";
+import { can_read_personal_reply } from "../context/personal.js";
+import { personal_binding } from "../contracts/personal.js";
 import { can_access_analysis_input } from "../research/tasks.js";
 
 const scope_row = z.object({ id: z.string(), kind: z.enum(["general", "session"]) });
@@ -30,7 +31,7 @@ const topic_text = inbound_record_request.omit({ event: true }).extend({
 const topic_receipt_grace_ms = 2000;
 const unavailable_reply = "当前无法查看这条回复。请重新查询。";
 const client_result_request = z.object({ event_ref: z.uuid(), scope_ref: z.string(),
-  simulate: z.boolean().optional(), testnet: testnet_grants.optional() });
+  simulate: z.boolean().optional(), testnet: testnet_grants.optional(), personal: personal_binding.optional() });
 
 export const client_result_input = `(c.kind='general' OR (c.kind='session' AND (
   json_extract(e.processing_json,'$.kind') IN ('session_command','withdrawn_text')
@@ -63,12 +64,12 @@ export type ClientResult =
 
 export function project_client_result(db: DatabaseSync, row: Record<string, SQLOutputValue>,
   args: Omit<z.infer<typeof client_result_request>, "scope_ref">,
-  is_reply_current = (input_ref: string) => is_session_reply_current(db, input_ref)): ClientResult | null {
+  is_reply_current = (input_ref: string) => is_session_reply_current(db, input_ref, args.personal)): ClientResult | null {
   if (row.status) {
     const delivery = reply_delivery.parse(row);
     const recap = get_recap_command_receipt(db, args.event_ref);
     const original = recap === undefined && typeof row.replacement_text !== "string" && is_reply_current(args.event_ref)
-      && (row.kind !== "general" || can_read_personal_study_reply(db, args.event_ref));
+      && (row.kind !== "general" || can_read_personal_reply(db, args.event_ref, args.personal));
     // A replacement in a successful delivery receipt is the body that was sent.
     const text = recap !== undefined ? recap?.result.text ?? recap_receipt_unavailable
       : typeof row.replacement_text === "string" ? (row.replacement_readable === 1 ? row.replacement_text : unavailable_reply)

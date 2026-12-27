@@ -209,11 +209,13 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
     const bound = get_binding(claim, prior);
     if (prior.provider === "anthropic" || plan.provider === "anthropic") {
       if (plan.provider !== prior.provider) throw new Error("Unexpected model provider");
-      const { allowed, receipts } = get_model_access(plan, bound.input);
+      const access = get_model_access(plan, bound.input);
+      const { allowed, receipts } = access;
       const active = bound.input.active_input_ref;
       const current = claim.scope.kind !== "session" || (active !== null
         && is_model_session_context_current(db, claim.scope.session_ref, active, prior.request_json,
-          { model_call_ref: prior.model_call_ref, include_watch_cancellations: prior.status === "succeeded" }));
+          { model_call_ref: prior.model_call_ref, include_watch_cancellations: prior.status === "succeeded",
+            personal: access.kind === "session_access" ? access.personal : undefined }));
       if (prior.status === "succeeded") {
         if (allowed && current && !(claim.scope.kind === "session" && is_session_batch_revoked(db, run, prior.model_call_ref))) {
           const batch = get_tool_batch(db, claim, prior);
@@ -297,7 +299,8 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
   const session_request = !("request_json" in plan) && claim.scope.kind === "session"
     ? build_session_request(db, claim, plan.model, identifier.parse(input.active_input_ref), input.visible_input_refs,
       plan.max_tokens, preferences, plan.access.kind === "session_access" ? plan.access.paired_history : undefined,
-      plan.access.kind === "session_access" && plan.access.paired === true)
+      plan.access.kind === "session_access" && plan.access.paired === true,
+      plan.access.kind === "session_access" ? plan.access.personal : undefined)
     : undefined;
   const model = "request_json" in plan ? plan : { provider: plan.provider, model: plan.model,
     request_json: session_request?.request_json ?? build_general_request(db, claim, plan.model, input.active_input_ref,

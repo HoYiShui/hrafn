@@ -1,4 +1,4 @@
-import { personal_turns } from "./personal.js";
+import { personal_binding, personal_turns } from "./personal.js";
 import { z } from "zod";
 import { research_catalog, is_research_tool, skill_result, web_result } from "./research.js";
 import { tool_search_args, tool_search_result } from "./tool-search.js";
@@ -303,7 +303,7 @@ export const session_batch_limit = 8;
 const batch_refs = z.array(z.uuid()).max(session_batch_limit);
 export const session_access = session_work.extend({ schema_version: z.literal(1), kind: z.literal("session_access"),
   input_ref: z.uuid().nullable(), allowed: z.boolean(), candidate_input_refs: batch_refs, visible_input_refs: batch_refs,
-  paired: z.literal(true).optional(), paired_history: personal_turns.optional(), receipts: z.array(session_receipt).max(32) });
+  paired: z.literal(true).optional(), personal: personal_binding.optional(), paired_history: personal_turns.optional(), receipts: z.array(session_receipt).max(32) });
 export const session_access_response = session_access.extend({ core_instance: z.uuidv4() });
 
 const use = z.strictObject({ type: z.literal("tool_use"), id: response.shape.id, name: z.string(),

@@ -4,7 +4,6 @@ import { api_principal } from "../adapters/http/protocol.js";
 import { get_stoppable_session_input, http_session_input_owner } from "./session-stop.js";
 import { get_pending_model_call } from "../agent/loop.js";
 import { http_personal_input_owner, personal_context_current } from "../context/personal.js";
-import { personal_binding } from "../contracts/personal.js";
 import type { GeneralRequest } from "../contracts/general.js";
 import type { SessionTool } from "../contracts/conversation.js";
 import { define_operation } from "../store/db-operation.js";
@@ -76,7 +75,7 @@ function list_session_tool_progress(db: DatabaseSync, event_ref: string) {
 
 const get_client_result = client_scope_operations.get_client_result;
 const progress_request = z.intersection(get_client_result.input, z.object({ preview_binding: session_preview_binding.optional(),
-  telegram: session_telegram_access.optional(), personal: personal_binding.optional(), general: z.boolean().optional() }));
+  telegram: session_telegram_access.optional(), general: z.boolean().optional() }));
 
 function is_session_preview_authorized(db: DatabaseSync, args: z.infer<typeof progress_request>) {
   if (!args.preview_binding) return false;

@@ -348,11 +348,11 @@ export async function route_api_request(
     : await get_inbound_receipt(db, grant, id, signal);
   if (outcome.kind !== "accepted") reject_http(404, "NOT_FOUND");
   if (is_result) {
-    const args = { event_ref: outcome.event_ref, scope_ref: scope.id, ...sessions.order_mode };
+    const args = { event_ref: outcome.event_ref, scope_ref: scope.id, ...sessions.order_mode, personal };
     if (progress === "1") {
       const active = previews?.get(outcome.event_ref);
       const snapshot = await db.execute("get_session_progress", { ...args, preview_binding: active?.binding,
-        personal, ...(scope.kind === "general" && { general: true }),
+        ...(scope.kind === "general" && { general: true }),
         telegram: active && telegram ? { source: telegram.source, users: [...telegram.users], chats: [...telegram.chats] } : null,
       }, signal);
       if (active && !snapshot?.preview_allowed) previews?.remove(outcome.event_ref, active);

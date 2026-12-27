@@ -15,7 +15,7 @@ import { is_watch_proposal_read_current } from "../context/watch-closes.js";
 import { parse_session_reply, record_evidence_receipt, watch_registration_receipt } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import { isDeepStrictEqual } from "node:util";
-import { get_saved_paired_history, type PersonalTurns } from "../contracts/personal.js";
+import { get_saved_paired_history, type PersonalBinding, type PersonalTurns } from "../contracts/personal.js";
 import type { ModelPreferences } from "../contracts/preferences.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { is_session_batch_revoked } from "../runtime/session-queue.js";
@@ -31,7 +31,7 @@ import { build_session_model_tools, build_tool_search_display } from "./prompt/s
 const stale_registration = z.strictObject({ kind: z.literal("rejected"), reason: z.literal("item_not_applicable") });
 
 export function build_session_request(db: DatabaseSync, claim: RunClaim, model: string, active: string, visible: readonly string[],
-  max_tokens?: number, preferences?: ModelPreferences, paired_history?: PersonalTurns, paired = false) {
+  max_tokens?: number, preferences?: ModelPreferences, paired_history?: PersonalTurns, paired = false, personal?: PersonalBinding) {
   if (claim.scope.kind !== "session") throw new Error("Expected Session scope");
   const { session_ref, scope_ref } = claim.scope;
   const inputs = visible.map(ref => {
@@ -64,7 +64,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     .filter(tool => tool.name !== "read_market_studies" || get_owned_study_input(db, watch_input)?.semantic_status === "pending");
   const research_tools = list_research_tools(tools);
   const position_metrics = attachment ? get_discussion_position_metrics(attachment) : [];
-  const context = { ...build_session_context(db, session_ref, scope_ref, active),
+  const context = { ...build_session_context(db, session_ref, scope_ref, active, personal),
     ...(research_tools.length && { research_tools }),
     ...(position_metrics.length && { position_metrics }),
     ...(verified_adjustments && { verified_adjustments }),
@@ -87,7 +87,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     const request_json = z.string().parse(row.request_json);
     const prior = get_saved_paired_history(request_json);
     if (prior !== undefined && !isDeepStrictEqual(prior, paired_history)) continue;
-    const current = is_model_session_context_current(db, session_ref, active, request_json, { model_call_ref });
+    const current = is_model_session_context_current(db, session_ref, active, request_json, { model_call_ref, personal });
     if (market_observation && !current) continue;
     const { content, tools: calls } = parse_session_reply(String(row.response_json));
     // The host completes text-only replies internally. If the input is still active,
@@ -96,7 +96,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     if (calls.some(call => is_research_tool(call.tool_name) && !tools.some(tool => tool.name === call.tool_name))) continue;
     const has_memory = calls.some(tool => tool.tool_name === "record_memory");
     const watch_context_current = current || is_model_session_context_current(db, session_ref, active, request_json,
-      { model_call_ref, include_watch_cancellations: true });
+      { model_call_ref, include_watch_cancellations: true, personal });
     if (!watch_context_current && !has_memory) continue;
     const refs = z.array(z.object({ tool_use_id: z.string(), tool_call_ref: z.uuid() })).parse(JSON.parse(String(row.tool_call_refs_json)));
     const results = calls.map((tool, index) => {
@@ -139,8 +139,8 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
         const receipt = record_evidence_receipt.safeParse(saved);
         if (!receipt.success || !can_reference_current_record(db, session_ref, receipt.data, active)) return false;
       }
-      return is_session_context_result_current(db, session_ref, active, saved)
-        || is_session_context_result_current(db, session_ref, active, saved, model_call_ref);
+      return is_session_context_result_current(db, session_ref, active, saved, undefined, personal)
+        || is_session_context_result_current(db, session_ref, active, saved, model_call_ref, personal);
     })) {
       messages.push({ role: "assistant", content }, { role: "user", content: results });
       if (market_observation) replayed_model_call_refs.push(model_call_ref);
@@ -171,12 +171,17 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       if (rejection.success) watch_registration_failures.push({ tool_use_id: result.tool_use_id, reason: rejection.data.reason });
     }
   }
-  // Preserve the shared queue in ordinary collaborative Topics. Paired sessions may also
-  // contain private Desktop messages. Generation requests belong only to their own turn.
+  // Keep ordinary collaborative Topics on their shared queue and isolate Desktop input across channels.
   const internal = new Set(inputs.length > 1 ? db.prepare(`SELECT event_ref FROM study_analyses
     WHERE event_ref IN (SELECT value FROM json_each(?))`).all(JSON.stringify(visible)).map(row => row.event_ref) : []);
-  const audience = inputs.filter(input => input.active || (!internal.has(active) && !internal.has(input.input_ref)
-    && (!paired || (active_input?.kind === "user_message" && input.kind === "user_message" && input.actor === active_input.actor))));
+  const audience = inputs.filter(input => {
+    if (input.active) return true;
+    if (internal.has(active) || internal.has(input.input_ref)) return false;
+    if (input.kind === "user_message" && active_input?.kind === "user_message") {
+      return input.channel === active_input.channel && (!paired || input.actor === active_input.actor);
+    }
+    return !paired;
+  });
   const model_inputs = chart_evidence.length ? audience.map(input => input.active ? { ...input, chart_evidence } : input) : audience;
   messages.unshift({ role: "user", content: JSON.stringify({ inputs: model_inputs, context: { ...context, paired_history,
     ...(watch_registration_failures.length && { watch_registration_failures }) }, basis }) });

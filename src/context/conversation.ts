@@ -13,7 +13,8 @@ import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { list_attribution_facts } from "../trading/fact-attribution.js";
 import { get_stored_session_account_facts } from "./facts.js";
 import { read_episode_recap } from "./active-recap.js";
-import { dialogue_parent } from "../contracts/personal.js";
+import { dialogue_parent, type PersonalBinding } from "../contracts/personal.js";
+import { can_read_paired_session_history } from "./paired-dialogue.js";
 import { chart_context, is_same_chart_market } from "../contracts/session-dialogue.js";
 import { chart_context_result, chart_drawing, type ChartDrawing } from "../contracts/chart.js";
 import { get_owned_chart_drawing, has_original_chart_reply, list_input_chart_drawings } from "./chart-drawings.js";
@@ -57,6 +58,7 @@ type ContextStatus = "current" | "legacy_memory_failure" | "stale";
 type MemoryDependencies = { depth: number | undefined };
 type ContextValidation = {
   memory_statuses: Map<string, { status: ContextStatus; depth: number }>;
+  personal?: PersonalBinding | undefined;
   order_recovery?: { missing_memory_failure: boolean } | undefined;
   recall_only?: true;
 };
@@ -360,8 +362,9 @@ function create_history_reader(db: DatabaseSync, session: string, reader: Sessio
   };
 }
 
-export function read_session_history(db: DatabaseSync, session: string, active: string, query: SessionHistoryQuery) {
-  return get_session_history_result(db, session, active, query, create_history_reader(db, session, create_session_context_reader(db, session)));
+export function read_session_history(db: DatabaseSync, session: string, active: string, query: SessionHistoryQuery, personal?: PersonalBinding) {
+  const reader = create_session_context_reader(db, session, { memory_statuses: new Map(), personal });
+  return get_session_history_result(db, session, active, query, create_history_reader(db, session, reader));
 }
 
 const protected_record_snapshot = z.object({ record_ref: z.uuid(), revision: z.int().positive(), content_json: z.string() });
@@ -728,6 +731,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
   const pending = contexts.map(snapshot => ({ active, snapshot, model_call_ref, historical }));
   const checked_replies = new Set<string>();
   for (const { active, snapshot, model_call_ref, historical } of pending) {
+    if (!can_read_paired_session_history(db, active, snapshot, validation.personal)) return false;
     let memory_successors: ReadonlySet<string> | undefined;
     if (model_call_ref && has_memory_revisions(db, session, reader)) {
       const view_key = `${model_call_ref}:${historical}`;
@@ -876,9 +880,10 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
   return true;
 }
 
-export function is_session_context_result_current(db: DatabaseSync, session: string, active: string, result: unknown, model_call_ref?: string) {
-  return are_session_contexts_current(db, session, create_session_context_reader(db, session), active, get_tool_context(result),
-    undefined, undefined, model_call_ref);
+export function is_session_context_result_current(db: DatabaseSync, session: string, active: string, result: unknown,
+  model_call_ref?: string, personal?: PersonalBinding) {
+  const reader = create_session_context_reader(db, session, { memory_statuses: new Map(), personal });
+  return are_session_contexts_current(db, session, reader, active, get_tool_context(result), undefined, undefined, model_call_ref);
 }
 
 function is_watch_request_current(db: DatabaseSync, session: string, reader: SessionContextReader, active: string, model_call_ref: string,
@@ -895,8 +900,8 @@ function is_watch_request_current(db: DatabaseSync, session: string, reader: Ses
 }
 
 export function is_model_session_context_current(db: DatabaseSync, session: string, active: string, request_json: string,
-  call?: { model_call_ref: string; include_watch_cancellations?: boolean }) {
-  const reader = create_session_context_reader(db, session);
+  call?: { model_call_ref: string; include_watch_cancellations?: boolean; personal?: PersonalBinding | undefined }) {
+  const reader = create_session_context_reader(db, session, { memory_statuses: new Map(), personal: call?.personal });
   if (call && db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND kind='watch' AND source=?").get(active, market_watch_source)) {
     return is_watch_request_current(db, session, reader, active, call.model_call_ref);
   }
@@ -911,12 +916,12 @@ function is_reply_disposition_current(db: DatabaseSync, session: string, input_r
 }
 
 function is_readable_session_reply_current(db: DatabaseSync, input_ref: string, reader?: SessionContextReader,
-  { require_request = false }: { require_request?: boolean } = {}) {
+  { require_request = false, personal }: { require_request?: boolean; personal?: PersonalBinding | undefined } = {}) {
   const saved = reader?.reply_statuses.get(input_ref);
   if (saved !== undefined) return saved;
   const row = get_reply_request(db, input_ref);
   if (!row) return !require_request;
-  reader ??= create_session_context_reader(db, row.session_id);
+  reader ??= create_session_context_reader(db, row.session_id, { memory_statuses: new Map(), personal });
   const current = row.revoked === 0
     && isDeepStrictEqual(row.memory_failure, get_input_memory_failure(db, input_ref, undefined, reader))
     && (row.market_watch ? is_watch_request_current(db, row.session_id, reader, input_ref, row.model_call_ref)
@@ -967,14 +972,14 @@ export function get_legacy_memory_clarification_reply(db: DatabaseSync, message_
   return `${build_memory_failure_summary(memory)}\n${memory_clarification_question}`;
 }
 
-export function is_session_reply_current(db: DatabaseSync, input_ref: string) {
-  return is_readable_session_reply_current(db, input_ref);
+export function is_session_reply_current(db: DatabaseSync, input_ref: string, personal?: PersonalBinding) {
+  return is_readable_session_reply_current(db, input_ref, undefined, { personal });
 }
 
-export function create_session_reply_reader(db: DatabaseSync, session_ref: string) {
+export function create_session_reply_reader(db: DatabaseSync, session_ref: string, personal?: PersonalBinding) {
   let reader: SessionContextReader | undefined;
   return (input_ref: string) => is_readable_session_reply_current(db, input_ref,
-    reader ??= create_session_context_reader(db, session_ref));
+    reader ??= create_session_context_reader(db, session_ref, { memory_statuses: new Map(), personal }));
 }
 
 export function get_session_basis(db: DatabaseSync, session: string, active: string,
@@ -999,7 +1004,7 @@ export function get_session_basis(db: DatabaseSync, session: string, active: str
   return { ...version, evidence_ref: null };
 }
 
-export function build_session_context(db: DatabaseSync, session: string, scope: string, active: string) {
+export function build_session_context(db: DatabaseSync, session: string, scope: string, active: string, personal?: PersonalBinding) {
   const system = db.prepare(`SELECT t.name,t.status,v.id version_ref,v.revision,v.definition_json,v.applicability_json,
     v.created_at created_at_ms FROM trading_sessions s JOIN trading_systems t ON t.id=s.system_id
     JOIN conversation_scopes c ON c.session_id=s.id AND c.kind='session'
@@ -1012,7 +1017,7 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     WHERE e.session_id=? AND e.status='ongoing'`).get(session) ?? null;
   const grants = get_episode_history_grants(db, session);
   // Projection, Memory provenance, and quoted replies share the reads for this operation.
-  const reader = create_session_context_reader(db, session);
+  const reader = create_session_context_reader(db, session, { memory_statuses: new Map(), personal });
   const records = ["'evidence','correction'", "'memory','summary','receipt'", "'observation'"].flatMap(kinds => {
     const rows = db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.kind IN (${kinds})
       AND NOT (${discussion_memory_copy})

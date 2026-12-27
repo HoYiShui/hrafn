@@ -81,7 +81,7 @@ export const get_personal_messages = define_operation("read", page_request, (db,
     const tg = row.source !== "http";
     const result = tg && row.status && row.delivered !== 1
       ? { state: row.status === "queued" || row.status === "sending" ? "pending" as const : "unavailable" as const }
-      : project_client_result(db, row, { event_ref: base.event_ref }, () => true);
+      : project_client_result(db, row, { event_ref: base.event_ref, personal: grant }, () => true);
     const message: SessionMessage = { ...base, session_ref, discussion: null, ...get_dialogue_metadata(row),
       ...(tg && { origin: "telegram" as const, request_id: `tg-${base.event_ref}` }), result: result ?? { state: "unavailable" } };
     if (!tg && result?.state === "reply") {
@@ -159,9 +159,24 @@ function get_answer_studies(db: DatabaseSync, event_ref: string) {
   if (request) return get_saved_studies(request);
 }
 
-export function can_read_personal_study_reply(db: DatabaseSync, event_ref: string) {
-  const saved = get_answer_studies(db, event_ref);
-  return !saved || can_read_studies(db, saved);
+export function can_read_personal_reply(db: DatabaseSync, event_ref: string, binding?: PersonalBinding) {
+  const request = get_answer_request(db, event_ref);
+  if (!request) return true;
+  const studies = get_saved_studies(request);
+  if (studies && !can_read_studies(db, studies)) return false;
+  const envelope = get_active_envelope(request);
+  if (!envelope || typeof envelope !== "object" || !("personal_history" in envelope)) return true;
+  const saved = personal_turns.safeParse(envelope.personal_history);
+  if (!saved.success) return false;
+  const sources = saved.data.filter(turn => turn.origin === "telegram");
+  if (!sources.length) return true;
+  const { grant } = get_personal_access(db, binding);
+  if (!grant) return false;
+  const source = db.prepare(`SELECT 1 ${from_general} ${client_result_joins}
+    WHERE c.kind='general' AND ${forum} AND ${forum_reply} AND e.id=:event_ref AND c.id=(SELECT scope_id FROM inbox_events WHERE id=:answer)
+      AND e.seq=:seq AND e.payload_json->>'text'=:question AND o.content_json->>'text'=:reply`);
+  const params = { source: grant.source, sender: JSON.stringify({ kind: "user", id: grant.user_id }), chat: grant.chat_id, answer: event_ref };
+  return sources.every(({ event_ref, seq, question, reply }) => !!source.get({ ...params, event_ref, seq, question, reply }));
 }
 
 export function can_delegate_study(db: DatabaseSync, key: Omit<StudySource, "revision"> & { revision?: number },

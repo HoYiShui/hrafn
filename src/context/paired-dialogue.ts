@@ -73,3 +73,13 @@ export function is_paired_history_current(db: DatabaseSync, active: string, requ
   const saved = get_saved_paired_history(request_json);
   return saved === undefined || isDeepStrictEqual(saved, get_paired_session_turns(db, active, binding));
 }
+
+export function can_read_paired_session_history(db: DatabaseSync, active: string, snapshot: unknown, binding?: PersonalBinding) {
+  if (!snapshot || typeof snapshot !== "object" || !("paired_history" in snapshot)) return true;
+  const saved = personal_turns.safeParse(snapshot.paired_history);
+  if (!saved.success) return false;
+  // Desktop answers can carry protected Telegram text through later Session history.
+  // Telegram answers that consumed shared Desktop questions are checked at dispatch and delivery.
+  return !saved.data.some(turn => turn.origin === "telegram")
+    || isDeepStrictEqual(saved.data, get_paired_session_turns(db, active, binding));
+}

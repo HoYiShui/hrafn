@@ -101,7 +101,7 @@ export function is_session_model_input_authorized(db: DatabaseSync, access: Sess
   model: { input_ref: string; visible_input_refs: readonly string[]; request_json: string; model_call_ref: string; include_watch_cancellations: boolean }) {
   return model.visible_input_refs.every(ref => get_origin(db, access, work, ref, work.run_ref, now))
     && is_paired_history_current(db, model.input_ref, model.request_json, access.personal)
-    && is_model_session_context_current(db, work.scope.session_ref, model.input_ref, model.request_json, model);
+    && is_model_session_context_current(db, work.scope.session_ref, model.input_ref, model.request_json, { ...model, personal: access.personal });
 }
 
 function get_identity(request: SessionTool) {
@@ -221,7 +221,7 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
   const snapshot = prior && z.object({ active_input_ref: z.uuid().nullable(), visible_input_refs: session_access.shape.visible_input_refs })
     .parse(JSON.parse(z.string().parse(prior.state_json)));
   if (prior?.input_kind === "watch" && snapshot?.active_input_ref) dismiss_fixed_watch_input_if_stale(db, work, snapshot.active_input_ref, now);
-  const access = { ...work, kind: "session_access", schema_version: 1 };
+  const access = { ...work, kind: "session_access", schema_version: 1, ...(args.personal && { personal: args.personal }) };
   if (prior?.step_status === "running" && snapshot) {
     const { active_input_ref: input_ref, visible_input_refs } = snapshot;
     const revoked = prior.status === "succeeded" && is_session_batch_revoked(db, work.run_ref, z.uuid().parse(prior.id));
@@ -364,7 +364,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
       || ((tool_name === "record_memory" || tool_name === "record_evidence" || tool_name === "read_web_fetch")
         && !visible_input_refs.every(ref => get_origin(db, args, host, ref, host.run_ref, now)))
       || !is_model_session_context_current(db, host.scope.session_ref, host.input_ref, z.string().parse(row?.request_json),
-        { model_call_ref, include_watch_cancellations });
+        { model_call_ref, include_watch_cancellations, personal: args.personal });
     const http_text = origin.input.channel === "http" && typeof row?.text === "string" ? row.text : "";
     const effect_blocked = (origin.input.channel === "telegram" && requires_http_input(tool_name))
       || (is_telegram_session_tool(tool_name) && (origin.input.channel !== "telegram" || origin.kind !== "user"))
@@ -391,7 +391,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
         : request.tool_name === "tool_search" ? search_research_tools(z.string().parse(row.request_json), request.args,
           () => list_research_skills(db))
         : is_market_tool(tool_name) ? parse_market_result(market_tool.parse(request), args.market_result)
-          : apply_session_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true } }, request, args.market_result)
+          : apply_session_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true } }, request, args.market_result, args.personal)
       : null;
     result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
       reason: stale && !effect_blocked ? "item_not_applicable" : "invalid_reference" });

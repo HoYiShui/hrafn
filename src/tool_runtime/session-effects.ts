@@ -13,6 +13,7 @@ import { evidence } from "../contracts/evidence.js";
 import { source_version } from "../contracts/facts.js";
 import type { SessionInput } from "../contracts/session.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
+import type { PersonalBinding } from "../contracts/personal.js";
 import { market_watch_reply } from "../contracts/watch.js";
 import { build_memory_failure_notice, build_memory_failure_summary, build_session_context, can_reference_current_record,
   count_input_clarification_closures, get_input_memory_failure, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
@@ -162,7 +163,8 @@ function record_memory(db: DatabaseSync, input: SessionInput, { args, host }: Ex
   return { record_ref, revision };
 }
 
-export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, request: SessionTool, market_result?: unknown) {
+export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, request: SessionTool, market_result?: unknown,
+  personal?: PersonalBinding) {
   const { input, kind } = origin;
   const { session_ref, version_ref, scope_ref, input_ref, now } = input;
   if (input.channel === "telegram" && requires_http_input(request.tool_name)) return null;
@@ -213,14 +215,14 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
     case "remove_drawing": return kind === "user" ? apply_chart_tool(db, input, request, market_result) : null;
     case "build_session_context": {
       const value = request.args.source ? get_readable_record(db, session_ref, request.args.source, input_ref)
-        : build_session_context(db, session_ref, scope_ref, input_ref);
+        : build_session_context(db, session_ref, scope_ref, input_ref, personal);
       return value ? { context_json: JSON.stringify(value) } : null;
     }
     case "search_context":
     case "list_episodes":
     case "get_episode":
     case "list_watches": {
-      const value = read_session_history(db, session_ref, input_ref, request);
+      const value = read_session_history(db, session_ref, input_ref, request, personal);
       return value ? { context_json: JSON.stringify(value) } : null;
     }
     case "record_input_processing": return record_input_processing(db, origin, request);

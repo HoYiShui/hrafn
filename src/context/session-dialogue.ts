@@ -123,7 +123,7 @@ export const session_dialogue_operations = {
     const page: SessionMessagesPage = { ...session_listing.parse({ session_ref, name: session.name }),
       ...("sender" in access.params && { binding_epoch }), messages: [], next_before: null };
     let bytes = Buffer.byteLength(JSON.stringify({ schema_version: 1, ...page }));
-    const is_reply_current = create_session_reply_reader(db, session_ref);
+    const is_reply_current = create_session_reply_reader(db, session_ref, binding);
     const list_memories = create_dialogue_memory_reader(db, session_ref);
     for (const [index, row] of rows.entries()) {
       if (index === limit) break;
