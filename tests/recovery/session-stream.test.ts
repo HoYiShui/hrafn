@@ -1160,10 +1160,27 @@ test("Personal controls live public studies across two Sessions, Core restart an
     begin(response);
     response.end(start_text() + text_delta(0, text) + block_stop(0) + stop());
   }
-  async function start(index: number, instrument: string, lookback_days: number) {
+  async function selection_for_chart(instrument: string) {
+    const url = `/v1/market/candles?instrument=${instrument}&interval=4h&limit=100&as_of_ms=${as_of_ms}`;
+    const page = z.object({ status: z.literal("current"), as_of_ms: z.literal(as_of_ms), instrument: z.literal(instrument),
+      interval: z.literal("4h"), candles: z.array(z.object({ open_time_ms: z.int(), low: z.string(), high: z.string() })) });
+    for (let i = 0; i < 4; i++) {
+      const result = page.safeParse(await (await app.api(url)).json());
+      if (!result.success) continue;
+      const bars = result.data.candles.filter(c => c.open_time_ms === start_ms || c.open_time_ms === end_ms);
+      assert.deepEqual(bars.map(c => c.open_time_ms), [start_ms, end_ms]);
+      const low = Math.min(...bars.map(c => Number(c.low)));
+      const high = Math.max(...bars.map(c => Number(c.high)));
+      assert.ok(high > low && low > 0);
+      return { start_price: String(low), end_price: String(high) };
+    }
+    assert.fail(`Cannot obtain the original ${instrument} 4h selection at ${as_of_ms}`);
+  }
+  const selections = { BTC: await selection_for_chart("BTC"), ETH: await selection_for_chart("ETH") };
+  async function start(index: number, instrument: keyof typeof selections, lookback_days: number) {
     const session = await create(`Study ${instrument}`, randomUUID(), { text: `研究 ${instrument} 选区`, discussion: {
       venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", instrument, interval: "4h", as_of_ms,
-      annotations: [{ kind: "rectangle", start_ms, end_ms, start_price: "100", end_price: "101" }],
+      annotations: [{ kind: "rectangle", start_ms, end_ms, ...selections[instrument] }],
     } });
     const res = await next(index);
     begin(res);
@@ -1296,7 +1313,7 @@ test("Personal controls live public studies across two Sessions, Core restart an
       control("chart"));
     assert.equal(chart.dialogue_target, a.event_ref);
     assert.equal(chart.chart?.as_of_ms, as_of_ms);
-    assert.deepEqual(chart.chart?.history_mark, { kind: "rectangle", start_ms, end_ms, start_price: "100", end_price: "101" });
+    assert.deepEqual(chart.chart?.history_mark, { kind: "rectangle", start_ms, end_ms, ...selections.BTC });
     await desktop.inspect("shot,06-original-chart", "button,restore");
     await desktop.until(personal_visible, "button,personal-session");
     await desktop.until(frame => frame.personal_study?.study?.revision === 3, `button,${entry}`);
