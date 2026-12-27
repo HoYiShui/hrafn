@@ -161,12 +161,16 @@ export function finish_idle_session_driver(db: DatabaseSync, scope_ref: string, 
 }
 
 export function ensure_live_session_driver(db: DatabaseSync, scope_ref: string, event: EventRef, received_at: number): void {
+  // The analysis receipt binds event_ref later in this transaction. Its private
+  // request_id already exists, so route the wakeup without trusting message text.
   db.prepare(`INSERT INTO jobs (id, kind, scope_id, dedupe_key, payload_json, schema_version,
-      status, available_at, max_attempts, created_at)
-    VALUES (?, 'session_driver', ?, ?, '{}', 1, 'queued', ?, 1, ?)
-    ON CONFLICT(scope_id) WHERE kind = 'session_driver' AND status IN ('queued', 'running')
+      status, available_at, max_attempts, created_at, research)
+    VALUES (?, 'session_driver', ?, ?, '{}', 1, 'queued', ?, 1, ?, EXISTS (
+      SELECT 1 FROM inbox_events e JOIN study_analyses a ON a.request_id=e.source_event_id
+      WHERE e.id=? AND e.source='http' AND a.status='queued'))
+    ON CONFLICT(scope_id,research) WHERE kind = 'session_driver' AND status IN ('queued', 'running')
     DO UPDATE SET available_at = excluded.available_at
     WHERE jobs.status = 'queued' AND jobs.available_at > excluded.available_at`).run(
-    randomUUID(), scope_ref, `session_driver:${event}`, received_at, received_at,
+    randomUUID(), scope_ref, `session_driver:${event}`, received_at, received_at, event,
   );
 }

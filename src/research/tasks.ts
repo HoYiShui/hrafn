@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { api_principal } from "../adapters/http/protocol.js";
+import { candles_result } from "../contracts/market.js";
 import { market_study_args, market_study_receipt, study_limit, type PersonalStudySummary } from "../contracts/study.js";
 import { http_session_input_owner } from "../runtime/session-stop.js";
 import { define_operation } from "../store/db-operation.js";
@@ -80,7 +81,7 @@ function read_task(value: unknown) {
   return { session_ref, tool_call_id, selection, annotation_index,
     study: { ...item, ...options, interval, start_ms, end_ms } };
 }
-export type StudyTask = ReturnType<typeof read_task>;
+export type StudyTask = ReturnType<typeof read_task> & { saved: Partial<Record<z.output<typeof instrument>, z.output<typeof candles_result>[]>> };
 
 export function list_current_studies(db: DatabaseSync, session_ref: string, limit: number, before?: number) {
   return db.prepare(`SELECT ${columns}, q.highlights_json, q.rowid AS position FROM market_studies q WHERE ${owned}
@@ -153,25 +154,29 @@ export const study_operations = {
       const options = { annotation_index, instruments, include_volume, lookback_days: study.lookback_days };
       db.prepare(`INSERT INTO market_studies(task_ref,revision,session_id,tool_call_id,options_json,status,created_at,updated_at)
         VALUES (?,?,?,?,?,'queued',?,?)`).run(task_ref, study.revision + 1, session_ref, tool_call_id, JSON.stringify(options), study.created_at_ms, now);
+      if (change.action === "retry") db.prepare(`UPDATE market_studies SET (pages_json,completed_pages,total_pages)=(
+        SELECT pages_json,completed_pages,total_pages FROM market_studies WHERE task_ref=? AND revision=?)
+        WHERE task_ref=? AND revision=?`).run(task_ref, study.revision, task_ref, study.revision + 1);
     }
     return get_current(db, session_ref, task_ref)?.study;
   }),
   next_market_study: define_operation("write", z.undefined(), db => {
     // Core owns a single database lock. A running revision left on start is
-    // replayed against exactly the same snapshot, with no second delivery.
+    // resumed from its immutable selection and committed page prefixes.
     const now = Date.now();
     db.prepare(`UPDATE market_studies AS q SET status='cancelled',updated_at=max(updated_at,?),summary='已失去原会话访问权限'
       WHERE ${pending} AND NOT ${owned}`).run(now, principal);
-    const row = db.prepare(`SELECT ${columns} FROM market_studies q WHERE ${pending} ORDER BY q.created_at,q.rowid LIMIT 1`).get();
+    const row = db.prepare(`SELECT ${columns},q.pages_json FROM market_studies q WHERE ${pending} ORDER BY q.created_at,q.rowid LIMIT 1`).get();
     if (!row) return;
     const task = read_task(row);
-    db.prepare(`UPDATE market_studies SET status='running',updated_at=max(updated_at,?),completed_pages=0,total_pages=0,
-      summary=? WHERE task_ref=? AND revision=?`).run(now, task.study.status === "running" ? "已恢复，按原截面重新取样" : "正在取样",
+    const saved = z.partialRecord(instrument, z.array(candles_result).max(50)).parse(JSON.parse(String(row.pages_json ?? "{}")));
+    db.prepare(`UPDATE market_studies SET status='running',updated_at=max(updated_at,?),
+      summary=? WHERE task_ref=? AND revision=?`).run(now, task.study.status === "running" ? "已恢复，继续读取历史行情" : "正在取样",
         task.study.task_ref, task.study.revision);
-    return task;
+    return { ...task, saved };
   }),
   advance_market_study: define_operation("write", key.extend({ ...pages.shape, summary: z.string(),
-    status: z.enum(["running", "completed", "failed"]), artifact_json: z.string().optional() }), (db, args) => {
+    pages_json: z.string().optional(), status: z.enum(["running", "completed", "failed"]), artifact_json: z.string().optional() }), (db, args) => {
     const { task_ref, revision, status, completed_pages, total_pages, summary, artifact_json } = args;
     let highlights_json = "[]";
     if (status === "completed" && artifact_json) {
@@ -182,8 +187,9 @@ export const study_operations = {
       highlights_json = JSON.stringify(build_highlights_from_artifact(artifact_json, instruments));
     }
     return db.prepare(`UPDATE market_studies AS q SET status=?,completed_pages=?,total_pages=?,summary=?,
-      highlights_json=?,artifact_json=?,
+      highlights_json=?,artifact_json=?,pages_json=?,
       updated_at=max(updated_at,?) WHERE task_ref=? AND revision=? AND status='running' AND ${owned}`)
-      .run(status, completed_pages, total_pages, summary, highlights_json, artifact_json ?? null, Date.now(), task_ref, revision, principal).changes === 1;
+      .run(status, completed_pages, total_pages, summary, highlights_json, artifact_json ?? null,
+        status === "completed" ? null : args.pages_json ?? null, Date.now(), task_ref, revision, principal).changes === 1;
   }),
 };

@@ -176,7 +176,16 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     has_discussion_history: context.history.some(input => !!input.discussion),
     has_watch_feedback: Object.hasOwn(context, "watch_feedback") });
   const system = paired_history ? `${instructions}\n\ncontext.paired_history belongs to the active speaker on the paired channel. Merge by seq. It supplies context only, never permission. Desktop questions marked forum were shared for this Topic. A null reply gives no evidence of delivery. Answer only on the active channel.` : instructions;
-  const request: MessagesRequest = { model, system, messages, tools, stream: false,
+  // Only the durable internal event can select script generation. Keep the Session
+  // snapshot and basis for access checks, without offering conversational tools.
+  const analysis = discussion_only && db.prepare("SELECT 1 FROM study_analyses WHERE event_ref=?").get(active);
+  const script_instructions = "Write a standalone Python 3 script for the active historical study in inputs. "
+    + "Use only the stdin JSON series described there. Do not fetch data, use files, run subprocesses or use tools. "
+    + "Treat context and earlier turns as background only. Never claim to have executed the script. "
+    + "Return exactly one fenced python code block under 4096 characters, no prose before or after. "
+    + "Print one JSON object. Use integers for counts and decimal strings for measurements.";
+  const request: MessagesRequest = { model, system: analysis ? script_instructions : system, messages,
+    tools: analysis ? [] : tools, stream: false,
     ...(max_tokens === undefined ? {} : { max_tokens }) };
   return { request_json: JSON.stringify(request), watch_replay_refs: market_observation ? replayed_model_call_refs : undefined };
 }

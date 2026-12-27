@@ -753,15 +753,28 @@ async function start_personal_analysis_for_tests(app: { port: number; token: str
   }
 }
 
-test("Study analysis binds Session replies, survives Core interruption and fences revoked or replaced runs", { timeout: 45000 }, async t => {
+async function request_study_model_for_tests(request: string) {
+  const { send_messages } = await import("../../src/adapters/llm/messages.js");
+  const { ANTHROPIC_API_KEY: api_key, ANTHROPIC_BASE_URL: base_url, LLM_MODEL: model } = process.env;
+  assert.ok(api_key && base_url && model && new URL(base_url).protocol === "https:");
+  const selection = { protocol: "messages" as const, model, base_url, credential_ref: randomUUID(), timeout_ms: 80000, max_tokens: 16384 };
+  const body = JSON.stringify({ ...JSON.parse(request), model, stream: false, max_tokens: selection.max_tokens });
+  const result = await send_messages({ base_url, api_key }, selection, body, "session", new AbortController().signal);
+  assert.equal(result.kind, "reply");
+  if (result.kind !== "reply") throw new Error("Model unavailable");
+  return result.reply;
+}
+
+test("Study analysis binds Session replies, survives Core interruption and fences revoked or replaced runs", { timeout: 180000 }, async t => {
   const { execFileSync } = await import("node:child_process");
   const fixture = JSON.parse(execFileSync("/usr/bin/python3", ["-SB", "-c",
     "import json, test_study_evidence as ev; print(json.dumps(ev.fixture()))"],
   { cwd: new URL("../../ops/", import.meta.url), env: {}, encoding: "utf8" }));
+  const real_model = process.env.STUDY_MODEL_LIVE === "1";
   const live = process.env.STUDY_PYTHON_LIVE === "1";
   const { app, create, next, requests, db, restart } = await setup(t, true, "src/bootstrap/role-process.ts", {
     HRAFN_STUDY_PYTHON: live ? "omarchy" : "local-linux",
-  });
+  }, real_model ? 90000 : 6500);
   const { annotation_index, instrument, interval, as_of_ms, ...rectangle } = fixture.selection;
   const session = await create("Analysis", randomUUID(), { text: "研究这段走势", discussion: {
     venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", instrument, interval, as_of_ms, annotations: [rectangle] } });
@@ -821,13 +834,39 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   const held = await next(3);
   assert.ok(requests[3]!.request.includes(task_ref));
   assert.ok(requests[3]!.request.includes(start.question));
+  assert.deepEqual(JSON.parse(requests[3]!.request).tools, []);
   assert.equal((await post({ ...start, question: "different" })).status, 409);
+  const followup = randomUUID();
+  const question = "研究继续，先解释一下什么是成交量";
+  assert.equal((await app.api(`/v1/messages?scope=${session.scope}`, {
+    method: "POST", id: followup, body: { text: question },
+  })).status, 201);
+  let cursor = 4;
+  async function answer_with_model_for_tests(response: ServerResponse) {
+    for (;;) {
+      const result = await request_study_model_for_tests(requests[cursor - 1]!.request);
+      response.writeHead(200, { "content-type": "application/json" }).end(result.response_json);
+      if (result.tools.some(tool => tool.tool_name === "record_input_processing")) return;
+      response = await next(cursor++);
+    }
+  }
+  const foreground = await next(cursor++);
+  assert.equal(held.destroyed, false);
+  assert.ok(requests[4]!.request.includes(question));
+  assert.ok(!requests[4]!.request.includes(start.question));
+  if (real_model) await answer_with_model_for_tests(foreground);
+  else answer(foreground, "成交量是一定时间内的成交数量。");
+  const followup_url = `/v1/results/${followup}?scope=${session.scope}&progress=1`;
+  await wait_for_snapshot(async () => reply.parse(await (await app.api(followup_url)).json()), s => s.state === "reply");
+  assert.equal(held.destroyed, false);
+  assert.partialDeepStrictEqual(await (await delegated()).json(), { analysis: { status: "generating", run_ref: start.run_ref } });
+  assert.equal(requests.length, cursor);
   const cancel = { action: "cancel", revision: 2, run_ref: start.run_ref };
   for (let i = 0; i < 2; i++) assert.partialDeepStrictEqual(await (await post(cancel)).json(), { analysis: { status: "cancelled" } });
   await wait_for_for_tests(() => held.destroyed);
   const retry = { ...start, run_ref: randomUUID(), question: "再按币种统计" };
   assert.equal((await post({ ...retry, personal: { ...personal, source_ref: "today", expected_run_ref: start.run_ref } })).status, 200);
-  const invalid = await next(4);
+  const invalid = await next(cursor++);
   answer(invalid, "```python\npass\n```\n```python\npass\n```");
   const status = () => db.prepare("SELECT status FROM study_analyses ORDER BY rowid DESC LIMIT 1").get()?.status;
   await wait_for_for_tests(() => status() === "failed");
@@ -841,13 +880,31 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   const failed = await (await history(retry.run_ref)).json();
   assert.partialDeepStrictEqual(failed, { analysis: { status: "failed", question: retry.question,
     previous_run_ref: start.run_ref, error: "未能提取分析代码。请调整问题，要求只返回一个完整的 Python 代码块。" } });
-  const final = { ...start, run_ref: randomUUID(), question: "改成只计总数", expected_run_ref: retry.run_ref };
+  const final = { ...start, run_ref: randomUUID(), question: "改成只计第一个币种 bars 的总数，输出 JSON 对象，键名 samples", expected_run_ref: retry.run_ref };
   assert.equal((await post(final)).status, 200);
-  const response = await next(5);
+  const response = await next(cursor++);
   assert.partialDeepStrictEqual(await (await post(start)).json(), { analysis: { run_ref: start.run_ref, status: "cancelled" } });
   assert.partialDeepStrictEqual(await (await post(final)).json(), { analysis: { run_ref: final.run_ref, status: "generating" } });
   const code = 'import sys,json\nprint(json.dumps({"samples":len(json.load(sys.stdin)["series"][0]["bars"])}))\n';
-  answer(response, "```python\n" + code + "```");
+  // Keep the provider response open until a newer ordinary turn has committed.
+  // The original request must still be usable without a second generation.
+  const study_request = requests[cursor - 1]!.request;
+  const generated_reply = real_model ? request_study_model_for_tests(study_request) : undefined;
+  generated_reply?.catch(() => {}); // Propagate the provider failure when joining after the foreground turn.
+  const interjection = randomUUID();
+  const interjection_url = `/v1/results/${interjection}?scope=${session.scope}&progress=1`;
+  assert.equal((await app.api(`/v1/messages?scope=${session.scope}`, {
+    method: "POST", id: interjection, body: { text: "不用改研究。解释一下什么是收盘价？" },
+  })).status, 201);
+  const interjection_response = await next(cursor++);
+  assert.equal(response.destroyed, false);
+  assert.ok(!requests[cursor - 1]!.request.includes(final.question));
+  if (real_model) await answer_with_model_for_tests(interjection_response);
+  else answer(interjection_response, "收盘价是该周期最后一笔成交的价格。");
+  await wait_for_snapshot(async () => reply.parse(await (await app.api(interjection_url)).json()), s => s.state === "reply");
+  assert.equal(status(), "generating");
+  if (generated_reply) response.writeHead(200, { "content-type": "application/json" }).end((await generated_reply).response_json);
+  else answer(response, "```python\n" + code + "```");
   // Crash after the Session has durably replied, while the analysis is still awaiting that receipt.
   const receipt = db.prepare("SELECT request_id,event_ref FROM study_analyses WHERE run_ref=?").get(final.run_ref)!;
   const progress = `/v1/results/${receipt.request_id}?scope=${session.scope}&progress=1`;
@@ -858,12 +915,16 @@ test("Study analysis binds Session replies, survives Core interruption and fence
     assert.equal(page.status, 200, route);
     assert.ok(!(await page.text()).includes(String(receipt.event_ref)), route);
   }
-  assert.equal(committed.text, "```python\n" + code + "```");
+  if (!real_model) assert.equal(committed.text, "```python\n" + code + "```");
   assert.equal(status(), "generating");
   await restart();
   await wait_for_for_tests(() => ["completed", "failed"].includes(String(status())), 15000);
   const result = await (await read()).json();
-  assert.partialDeepStrictEqual(result, { analysis: { run_ref: final.run_ref, revision: 2, question: final.question, code } });
+  assert.partialDeepStrictEqual(result, { analysis: { run_ref: final.run_ref, revision: 2, question: final.question } });
+  const generated = z.object({ analysis: z.object({ code: z.string().min(1) }) }).parse(result).analysis.code;
+  assert.ok(committed.text?.includes(generated.trim()));
+  if (!real_model) assert.equal(generated, code);
+  else t.diagnostic("Verified live model replies for foreground question and study code generation");
   if (process.platform !== "linux" && !live) assert.equal(status(), "failed");
   if (live || status() === "completed") {
     assert.partialDeepStrictEqual(result, { analysis: { status: "completed", result: { result: { samples: 21 },
@@ -881,13 +942,13 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   assert.throws(() => db.prepare("DELETE FROM study_analyses WHERE run_ref=?").run(final.run_ref), /cannot delete analysis/);
   assert.throws(() => db.prepare("UPDATE study_analyses SET question='changed' WHERE run_ref=?").run(final.run_ref),
     /immutable analysis identity or outcome/);
-  assert.equal(requests.length, 6);
+  assert.equal(requests.length, cursor);
   assert.equal(db.prepare("SELECT count(*) n FROM study_analyses WHERE event_ref IS NOT NULL").get()?.n, 3);
   assert.partialDeepStrictEqual(await (await app.api(`${path}?revision=1`)).json(), { analysis: null });
   if (live) {
     const slow = { ...start, run_ref: randomUUID() };
     assert.equal((await post(slow)).status, 200);
-    answer(await next(6), "```python\nimport time\ntime.sleep(5)\nprint('{}')\n```");
+    answer(await next(cursor++), "```python\nimport time\ntime.sleep(5)\nprint('{}')\n```");
     await wait_for_for_tests(() => status() === "running");
     await delay(500);
     assert.partialDeepStrictEqual(await (await post({ ...cancel, run_ref: slow.run_ref })).json(),
@@ -895,7 +956,7 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   }
   const replacement = { ...start, run_ref: randomUUID() };
   assert.partialDeepStrictEqual(await (await post(replacement)).json(), { analysis: { code: null, result: null, status: "queued" } });
-  const replaced = await next(live ? 7 : 6);
+  const replaced = await next(cursor++);
   const updated = { ...replacement, run_ref: randomUUID(), expected_run_ref: replacement.run_ref,
     question: "只统计完整样本，每三根 K 线为一组，不重叠" };
   assert.equal((await post(updated)).status, 200);
@@ -913,7 +974,7 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   const revoke_ref = live ? randomUUID() : updated.run_ref;
   if (live) {
     const revised = 'import sys,json\nprint(json.dumps({"complete_samples":len(json.load(sys.stdin)["series"][0]["bars"])//3}))\n';
-    answer(await next(8), "```python\n" + revised + "```");
+    answer(await next(cursor++), "```python\n" + revised + "```");
     await wait_for_for_tests(() => status() === "completed", 15000);
     const latest = await (await read()).json();
     assert.partialDeepStrictEqual(latest, { analysis: { run_ref: updated.run_ref,
@@ -932,7 +993,7 @@ test("Study analysis binds Session replies, survives Core interruption and fence
     assert.deepEqual(await (await history(final.run_ref)).json(), result);
     assert.equal((await post({ ...updated, run_ref: revoke_ref, expected_run_ref: updated.run_ref })).status, 200);
   }
-  const revoked = await next(live ? 9 : 7);
+  const revoked = await next(cursor++);
   assert.partialDeepStrictEqual(await (await read()).json(), { analysis: { run_ref: revoke_ref, result: null } });
   db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), session_ref);
   answer(revoked, "```python\n" + code + "```");

@@ -145,12 +145,13 @@ test("independent processes converge on one initialized file and enforce connect
 
 const pre_config_schema = build_pre_exchange_schema_for_tests(build_pre_telegram_config_schema_for_tests(pre_provider_schema));
 const standalone_provider_schema = build_pre_exchange_schema_for_tests(build_pre_telegram_config_schema_for_tests(pre_provider_test_schema));
-for (const catalog of ["pre-skills", "pre-analysis", "pre-study-page", "pre-study", "pre-provider-test", "C2", "C4", "C5", "pre-exchange and Telegram config", "pre-model config", "pre-preferences", "pre-market sampling"]) {
+for (const catalog of ["pre-runtime", "pre-skills", "pre-analysis", "pre-study-page", "pre-study", "pre-provider-test", "C2", "C4", "C5", "pre-exchange and Telegram config", "pre-model config", "pre-preferences", "pre-market sampling"]) {
   test(`upgrades the ${catalog} catalog and preserves Sessions`, async () => {
     const path = join(create_directory_for_tests(), "previous.sqlite");
     {
       using db = new DatabaseSync(path);
-      if (catalog === "pre-skills") db.exec(schema + "\nDROP TABLE research_skill_versions;");
+      if (catalog === "pre-runtime") db.exec(schema.replace(/-- Research runtime migration[\s\S]+?(?=PRAGMA user_version = 1;)/, ""));
+      else if (catalog === "pre-skills") db.exec(schema + "\nDROP TABLE research_skill_versions;");
       else if (catalog === "pre-analysis") db.exec(schema + "\nDROP TABLE research_skill_versions; DROP TABLE study_analyses;");
       else if (catalog === "pre-study") db.exec(schema.replace(/CREATE TABLE market_studies[\s\S]+?(?=PRAGMA user_version = 1;)/, ""));
       else if (catalog === "pre-study-page") db.exec(schema + "\nDROP TABLE research_skill_versions; DROP TABLE study_analyses; DROP INDEX market_studies_page;");
@@ -273,7 +274,7 @@ test("upgrades 9a707ce and preserves exchange and Telegram receipts", async () =
   using sql = new DatabaseSync(path);
   const objects = sql.prepare(catalog_query).all();
   assert.equal(fingerprint(objects.filter(({ tbl_name }) => !["model_providers", "model_provider_requests", "provider_test_requests", "market_studies", "study_analyses", "research_skill_versions"].includes(String(tbl_name)))),
-    base_fingerprint);
+    "e685039f8069803cc8906094fa803c62fb5e11a32dca3fd141fbdfb03642e354"); // Run and driver uniqueness now includes research.
   assert.equal(sql.prepare("SELECT request_id FROM exchange_connection_changes WHERE apply_state='applied'").get()?.request_id, "exchange-receipt");
   assert.equal(sql.prepare("SELECT request_id FROM telegram_config_changes WHERE apply_state='applied'").get()?.request_id, "telegram-receipt");
   assert.equal(sql.prepare("SELECT count(*) AS count FROM model_providers").get()?.count, 0);

@@ -37,17 +37,18 @@ export class StudyRunner {
     }
   }
 
-  private async perform({ study, selection }: StudyTask, shutdown: AbortSignal) {
+  private async perform({ study, selection, saved }: StudyTask, shutdown: AbortSignal) {
     const { task_ref, revision, instruments, interval, start_ms, end_ms, lookback_days, include_volume } = study;
     const cancel = new AbortController();
     const signal = AbortSignal.any([shutdown, cancel.signal]);
     this.active = { task_ref, revision, cancel };
-    const progress = instruments.map(() => ({ done: 0, total: 0 }));
+    const progress = instruments.map(instrument => ({ done: saved[instrument]?.length ?? 0, total: 0 }));
     const update = (status: "running" | "completed" | "failed", summary: string, artifact_json?: string) => {
       const completed_pages = progress.reduce((n, p) => n + p.done, 0);
-      const total_pages = progress.reduce((n, p) => n + p.total, 0);
+      const total_pages = Math.max(study.total_pages, progress.reduce((n, p) => n + Math.max(p.done, p.total), 0));
+      const pages_json = JSON.stringify(saved);
       return retry_database_while_busy(() => this.db.execute("advance_market_study", {
-        task_ref, revision, status, completed_pages, total_pages, summary, ...(artifact_json && { artifact_json }),
+        task_ref, revision, status, completed_pages, total_pages, pages_json, summary, ...(artifact_json && { artifact_json }),
       }, shutdown), shutdown);
     };
     let pending = Promise.resolve();
@@ -61,14 +62,16 @@ export class StudyRunner {
       // allow old progress to overwrite an extension or a terminal receipt.
       const outputs = await Promise.allSettled(instruments.map(async (instrument, index) => {
         const spec = { instrument, interval, start_ms, end_ms, lookback_days, include_volume, as_of_ms: selection.as_of_ms };
-        return this.compute(spec, signal, (done, total) => {
-          progress[index] = { done, total };
+        return this.compute(spec, signal, (done, total, page) => {
           pending = pending.then(async () => {
             if (signal.aborted) return;
+            if (page) (saved[instrument] ??= []).push(page);
+            progress[index] = { done, total };
             const message = progress.every(p => p.total > 0 && p.done >= p.total - 1) ? "正在复算历史窗口" : "正在读取历史行情";
             if (!await update("running", message)) cancel.abort();
           }).catch(error => { storage_error = error; cancel.abort(); });
-        });
+          return pending;
+        }, saved[instrument]);
       }));
       await pending;
       if (storage_error) throw storage_error;

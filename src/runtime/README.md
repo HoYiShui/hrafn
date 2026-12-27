@@ -4,7 +4,7 @@
 
 `record_inbound_event(db, grant, event)` 接受可信调用方传入的 `IngressAuthorization`。调用方先认证来源并解析 principal 和 ConversationScope，再单独传入原始 `payload_json`、事件类型和 `source_event_id`。用户消息和回调需要用户 principal，其余输入需要服务 principal。HTTP 和 Telegram 入口在计划 05 接入。
 
-数据库 Worker 在一个 `BEGIN IMMEDIATE` 内按 `(source, source_event_id)` 去重，为新事件分配 scope 内的 `seq`，保存 pending Inbox，并为 scope 创建或复用一个活跃的 `session_driver`。Inbox 初始 Run 关联为空。旧 Job 结束后，新事件以自身的 `event_ref` 生成新 Job 的去重键。Worker 提交后才返回 `accepted`、`event_ref` 和 `seq`。
+数据库 Worker 在一个 `BEGIN IMMEDIATE` 内按 `(source, source_event_id)` 去重，为新事件分配 scope 内的 `seq`，保存 pending Inbox，并按 `(scope_id, research)` 创建或复用活跃的 `session_driver`。普通输入与内部研究代码生成各自最多一个活跃 Run。两者仍共用原会话、访问控制和模型选择。只有 `study_analyses` 绑定的事件进入研究队列，用户消息正文不能选择队列。Inbox 初始 Run 关联为空。旧 Job 结束后，新事件以自身的 `event_ref` 生成新 Job 的去重键。Worker 提交后才返回 `accepted`、`event_ref` 和 `seq`。
 
 同一来源事件的重投需要匹配原 scope、principal、事件类型和 JSON 内容。JSON 对象键顺序和空白无关，数组保留顺序，数字按原始 token 比较。畸形文本和任意层重复键返回 `invalid_payload`，含解码后相同的转义键。有效但异参的重投返回 `conflict`。
 

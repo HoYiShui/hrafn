@@ -163,7 +163,7 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
     }
   }
   type ScopeRef = RunClaim["scope"]["scope_ref"];
-  const active = new Map<ScopeRef, Promise<void>>();
+  const active = new Map<string, Promise<void>>();
   let last_claimed: ScopeRef | undefined;
   try {
     while (!signal.aborted) {
@@ -171,17 +171,21 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
         await Promise.race([...active.values(), setTimeout(250, undefined, { signal })]);
         continue;
       }
-      const ready = await db.execute("scan_ready_scopes", undefined, signal);
-      const next = ready.findIndex(scope_ref => last_claimed !== undefined && scope_ref > last_claimed);
-      const ordered = next > 0 ? [...ready.slice(next), ...ready.slice(0, next)] : ready;
-      for (const scope_ref of ordered) {
-        if (active.has(scope_ref)) continue;
-        const work = await db.execute("claim_model_scope_work", { scope_ref, lease_owner, lease_ms: access_lease_ms }, signal);
-        if (!work) continue;
-        last_claimed = scope_ref;
-        const task = consume(work.claim, work.binding).finally(() => active.delete(scope_ref));
-        active.set(scope_ref, task);
+      for (const lane of [undefined, "research"] as const) {
         if (active.size >= 4) break;
+        const ready = await db.execute("scan_ready_scopes", lane, signal);
+        const next = ready.findIndex(scope_ref => last_claimed !== undefined && scope_ref > last_claimed);
+        const ordered = next > 0 ? [...ready.slice(next), ...ready.slice(0, next)] : ready;
+        for (const scope_ref of ordered) {
+          const key = `${Number(!!lane)}:${scope_ref}`;
+          if (active.has(key)) continue;
+          const work = await db.execute("claim_model_scope_work", { scope_ref, research: !!lane, lease_owner, lease_ms: access_lease_ms }, signal);
+          if (!work) continue;
+          last_claimed = scope_ref;
+          const task = consume(work.claim, work.binding).finally(() => active.delete(key));
+          active.set(key, task);
+          if (active.size >= 4) break;
+        }
       }
       await setTimeout(50, undefined, { signal });
     }

@@ -205,6 +205,68 @@ test("Session market study binds the active rectangle, replays acceptance after 
   for (const table of ["orders", "order_attempts"]) assert.equal(app.db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n, 0);
 });
 
+test("Study runner reopens committed candle pages and retries a cancelled revision without duplicate reads", async t => {
+  const { StudyRunner } = await import("../../src/research/runner.js");
+  const directory = mkdtempSync(join(import.meta.dirname, ".study-pages-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = join(directory, "core.sqlite");
+  const app = setup_for_tests(t, file, true, "http");
+  const live = process.env.STUDY_MARKET_LIVE === "1";
+  const step = 3_600_000;
+  const end = live ? Math.floor(Date.now() / step) * step - step : study_end;
+  const attachment = { ...study_attachment, as_of_ms: end + step, annotations: [study_attachment.annotations[0]!,
+    { ...study_rectangle, start_ms: end - 2 * step - 1, end_ms: end + 1 }] };
+  const task_ref = app.send(api_principal.id, study_message_for_tests(attachment), "http");
+  const claim = app.claim();
+  const input = { ...study_args, instruments: ["BTC"], lookback_days: 21 };
+  app.complete_single_tool(claim, app.reply(claim, [{ ...study_call, input }]));
+  const target = { session_ref: app.session_ref, task_ref };
+  const ends: number[] = [];
+  const public_fetch = globalThis.fetch;
+  let stop_after = 1;
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    const { req } = JSON.parse(String(init.body));
+    if (ends.length === stop_after) {
+      await once(init.signal!, "abort");
+      throw init.signal!.reason;
+    }
+    ends.push(req.endTime + 1);
+    if (live) return public_fetch(url, init);
+    const rows = [];
+    for (let time = req.startTime; time < req.endTime; time += step) {
+      rows.push({ s: req.coin, i: req.interval, t: time, T: time + step - 1, o: "100", h: "101", l: "99", c: "100", v: "0" });
+    }
+    return Response.json(rows);
+  });
+  for (stop_after of [1, 3, Infinity]) {
+    const db = await open_database(file);
+    const shutdown = new AbortController();
+    const runner = new StudyRunner(db, true);
+    const running = runner.run(shutdown.signal);
+    try {
+      await wait_for_for_tests(() => {
+        const row = app.db.prepare("SELECT * FROM market_studies ORDER BY revision DESC LIMIT 1").get()!;
+        assert.notEqual(row.status, "failed", String(row.summary));
+        return row.completed_pages === stop_after || row.status === "completed";
+      }, 30000);
+      if (stop_after === 3) {
+        await db.execute("change_market_study", { ...target, change: { action: "cancel", expected_revision: 1 } });
+        await db.execute("change_market_study", { ...target, change: { action: "retry", expected_revision: 1 } });
+      }
+    } finally {
+      shutdown.abort();
+      await running;
+      await db.close();
+    }
+  }
+  assert.deepEqual(ends, Array.from({ length: 6 }, (_, i) => end + step - 100 * step * i));
+  if (live) t.diagnostic(`Hyperliquid BTC hourly page cutoffs ${ends.join(", ")}`);
+  const final = app.db.prepare("SELECT * FROM market_studies WHERE revision=2").get()!;
+  assert.equal(final.status, "completed");
+  assert.equal(final.completed_pages, 7);
+  assert.equal(JSON.parse(String(final.artifact_json)).results[0].data.pages.length, 6);
+});
+
 test("Study runner recovers the original selection and fences cancellation, extension and permission loss", async t => {
   const { StudyRunner } = await import("../../src/research/runner.js");
   const directory = mkdtempSync(join(import.meta.dirname, ".study-runner-"));

@@ -35,7 +35,9 @@ function get_window(spec: StudySpec) {
   return { step, day, length, count, cutoff_ms, candidates };
 }
 
-export async function fetch_study_data(input: StudySpec, signal: AbortSignal, on_progress: (done: number, total: number) => void) {
+type Progress = (done: number, total: number, page?: Dataset["pages"][number]) => unknown;
+
+export async function fetch_study_data(input: StudySpec, signal: AbortSignal, on_progress: Progress, saved: unknown = []) {
   signal.throwIfAborted();
   const parsed = study_spec.safeParse(input);
   if (!parsed.success || parsed.data.as_of_ms > Date.now()) throw new StudyError("invalid_spec", "研究参数无效或截止时间在未来");
@@ -43,10 +45,15 @@ export async function fetch_study_data(input: StudySpec, signal: AbortSignal, on
   const { step, count, cutoff_ms } = get_window(spec);
   const { instrument, interval } = spec;
   const reader = create_hyperliquid_market(true);
-  const pages: Dataset["pages"] = [];
+  const pages = z.array(candles_result).max(50).parse(saved);
   const total = Math.ceil(count / 100) + 1;
-  on_progress(0, total);
-  for (let offset = 0; offset < count; offset += 100) {
+  if (pages.length >= total || pages.some((page, i) => page.instrument !== instrument || page.interval !== interval
+    || page.status !== "current" || page.missing_count || page.forming_excluded || page.observed_at_ms < spec.as_of_ms
+    || page.as_of_ms !== cutoff_ms - i * 100 * step || page.requested_count !== Math.min(100, count - i * 100))) {
+    throw new StudyError("invalid_data", "已保存的行情页与研究截面不符");
+  }
+  await on_progress(pages.length, total);
+  for (let offset = pages.length * 100; offset < count; offset += 100) {
     const args = { instrument, interval, limit: Math.min(100, count - offset), as_of_ms: cutoff_ms - offset * step };
     for (let attempt = 0; ; attempt++) {
       signal.throwIfAborted();
@@ -54,7 +61,7 @@ export async function fetch_study_data(input: StudySpec, signal: AbortSignal, on
       signal.throwIfAborted();
       if (result.kind === "candles" && result.status === "current" && !result.missing_count) {
         pages.push(result);
-        on_progress(pages.length, total);
+        await on_progress(pages.length, total, result);
         signal.throwIfAborted();
         break;
       }
@@ -204,9 +211,9 @@ function build_summary(report: ReturnType<typeof replay_study>) {
   ].join("\n");
 }
 
-export async function run_study(spec: StudySpec, signal: AbortSignal, on_progress: (done: number, total: number) => void):
+export async function run_study(spec: StudySpec, signal: AbortSignal, on_progress: Progress, saved?: unknown):
 Promise<{ summary: string; report: unknown; data: unknown }> {
-  const data = await fetch_study_data(spec, signal, on_progress);
+  const data = await fetch_study_data(spec, signal, on_progress, saved);
   const study = calculate_study(data, 20);
   let result = study.next();
   while (!result.done) {
@@ -216,7 +223,7 @@ Promise<{ summary: string; report: unknown; data: unknown }> {
   }
   const report = result.value;
   const total = data.pages.length + 1;
-  on_progress(total, total);
+  await on_progress(total, total);
   signal.throwIfAborted();
   return { summary: build_summary(report), report, data };
 }

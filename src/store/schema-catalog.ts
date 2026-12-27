@@ -62,7 +62,19 @@ export function read_schema_sql(): string {
   return readFileSync(new URL("./schema.sql", import.meta.url), "utf8");
 }
 
-export function identify_schema(db: DatabaseSync, schema_sql?: string) {
+export function identify_schema(db: DatabaseSync, schema_sql = read_schema_sql()) {
+  // Older fingerprint-based upgrades must also install the new Run and driver indexes.
+  // Select the reference first, then require an exact catalog match as before.
+  const migration = schema_sql.match(/-- Research runtime migration[\s\S]+?(?=PRAGMA user_version = 1;)/)?.[0];
+  if (!migration || db.prepare("SELECT 1 FROM pragma_table_info('agent_runs') WHERE name='research'").get()) {
+    return identify_catalog(db, schema_sql);
+  }
+  const previous = identify_catalog(db, schema_sql.replace(migration, ""));
+  if (previous.kind !== "current" && previous.kind !== "upgradeable") return previous;
+  return { kind: "upgradeable", sql: (previous.kind === "current" ? "" : previous.sql + ";\n") + migration } as const;
+}
+
+function identify_catalog(db: DatabaseSync, schema_sql: string) {
   const version = db.prepare("PRAGMA main.user_version").get()?.user_version;
   if (db.prepare("PRAGMA main.application_id").get()?.application_id !== 0 || (version !== 0 && version !== schema_version)) {
     return { kind: "unsupported", version } as const;
@@ -78,7 +90,7 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
     )));
   const catalog = JSON.stringify(objects);
   using reference = new DatabaseSync(":memory:");
-  reference.exec(schema_sql ?? read_schema_sql());
+  reference.exec(schema_sql);
   const expected = reference.prepare(catalog_query).all();
   const current_catalog = JSON.stringify(expected);
   if (catalog === current_catalog) return { kind: "current" } as const;

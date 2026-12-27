@@ -1610,5 +1610,15 @@ BEGIN SELECT RAISE(ABORT,'immutable research skill version'); END;
 CREATE TRIGGER research_skill_versions_no_delete BEFORE DELETE ON research_skill_versions
 BEGIN SELECT RAISE(ABORT,'immutable research skill version'); END;
 
+-- Research runtime migration
+ALTER TABLE agent_runs ADD COLUMN research INTEGER NOT NULL DEFAULT 0 CHECK (research IN (0,1));
+ALTER TABLE jobs ADD COLUMN research INTEGER NOT NULL DEFAULT 0 CHECK (research=0 OR (research=1 AND kind='session_driver'));
+DROP INDEX one_live_run_per_scope;
+DROP INDEX one_live_scope_driver;
+CREATE UNIQUE INDEX one_live_run_per_scope ON agent_runs(scope_id,research) WHERE status IN ('queued','running');
+CREATE UNIQUE INDEX one_live_scope_driver ON jobs(scope_id,research)
+  WHERE kind='session_driver' AND status IN ('queued','running');
+ALTER TABLE market_studies ADD COLUMN pages_json TEXT CHECK (pages_json IS NULL OR json_type(pages_json)='object');
+
 PRAGMA user_version = 1;
 COMMIT;
