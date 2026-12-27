@@ -105,7 +105,7 @@ test("Personal resumes only the bound sender's delivered General turn and never 
   assert.deepEqual(owners.all(JSON.stringify({ kind: "user", id: "42" }), scope.session_ref), []);
   const history = get_personal_turns(db, active, personal);
   assert.deepEqual(history, [{ event_ref: initial.messages[0]!.event_ref, seq: initial.messages[0]!.seq,
-    question: "mine-49217", reply: "response-3" }]);
+    origin: "telegram", audience: "forum", question: "mine-49217", reply: "response-3" }]);
   const context = JSON.stringify({ messages: [{ role: "user", content: JSON.stringify({ personal_history: history, active: true, input_ref: active }) }] });
   assert.ok(personal_context_current(db, active, context, personal));
   assert.ok(!personal_context_current(db, active, context, undefined));

@@ -1557,5 +1557,58 @@ WHEN OLD.status NOT IN ('queued','running') OR OLD.task_ref IS NOT NEW.task_ref 
   OR OLD.created_at IS NOT NEW.created_at OR OLD.updated_at > NEW.updated_at
 BEGIN SELECT RAISE(ABORT,'immutable study identity or outcome'); END;
 
+CREATE TABLE study_analyses (
+    run_ref TEXT PRIMARY KEY,
+    task_ref TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    question TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued','generating','running','completed','cancelled','failed')),
+    request_id TEXT NOT NULL UNIQUE,
+    event_ref TEXT UNIQUE REFERENCES inbox_events(id),
+    evidence_sha256 TEXT,
+    reply_sha256 TEXT,
+    started_at INTEGER,
+    code TEXT,
+    result_json TEXT CHECK (result_json IS NULL OR json_type(result_json)='object'),
+    error TEXT,
+    FOREIGN KEY(task_ref,revision) REFERENCES market_studies(task_ref,revision),
+    CHECK ((status='completed')=(result_json IS NOT NULL)),
+    CHECK ((status='failed')=(error IS NOT NULL)),
+    CHECK (status NOT IN ('generating','running','completed') OR
+           (event_ref IS NOT NULL AND evidence_sha256 IS NOT NULL AND started_at IS NOT NULL)),
+    CHECK ((code IS NULL)=(reply_sha256 IS NULL)),
+    CHECK (status NOT IN ('running','completed') OR code IS NOT NULL)
+) STRICT;
+CREATE TRIGGER study_analyses_no_delete BEFORE DELETE ON study_analyses
+BEGIN SELECT RAISE(ABORT,'cannot delete analysis'); END;
+CREATE TRIGGER study_analyses_guard BEFORE UPDATE ON study_analyses
+WHEN OLD.status IN ('completed','failed','cancelled') OR OLD.run_ref IS NOT NEW.run_ref
+  OR OLD.task_ref IS NOT NEW.task_ref OR OLD.revision IS NOT NEW.revision
+  OR OLD.request_id IS NOT NEW.request_id OR OLD.question IS NOT NEW.question
+  OR (OLD.event_ref IS NOT NULL AND (OLD.event_ref IS NOT NEW.event_ref OR OLD.started_at IS NOT NEW.started_at
+    OR OLD.evidence_sha256 IS NOT NEW.evidence_sha256))
+  OR (OLD.code IS NOT NULL AND (OLD.code IS NOT NEW.code OR OLD.reply_sha256 IS NOT NEW.reply_sha256))
+  OR (NEW.status NOT IN ('cancelled','failed') AND NOT ((OLD.status='queued' AND NEW.status='generating')
+    OR (OLD.status='generating' AND NEW.status='running') OR (OLD.status='running' AND NEW.status='completed')))
+BEGIN SELECT RAISE(ABORT,'immutable analysis identity or outcome'); END;
+CREATE INDEX study_analyses_history ON study_analyses(task_ref,revision);
+CREATE UNIQUE INDEX study_analyses_live ON study_analyses(task_ref,revision) WHERE status IN ('queued','generating','running');
+
+CREATE TABLE research_skill_versions (
+    skill TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version > 0),
+    summary TEXT,
+    instructions TEXT,
+    request_id TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (skill, version),
+    CHECK ((summary IS NULL AND instructions IS NULL) OR
+      (summary IS NOT NULL AND instructions IS NOT NULL AND length(summary)>0 AND length(instructions)>0))
+) STRICT;
+CREATE TRIGGER research_skill_versions_no_update BEFORE UPDATE ON research_skill_versions
+BEGIN SELECT RAISE(ABORT,'immutable research skill version'); END;
+CREATE TRIGGER research_skill_versions_no_delete BEFORE DELETE ON research_skill_versions
+BEGIN SELECT RAISE(ABORT,'immutable research skill version'); END;
+
 PRAGMA user_version = 1;
 COMMIT;

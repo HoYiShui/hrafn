@@ -1,3 +1,6 @@
+import { skill, skill_edit } from "../../contracts/research.js";
+import { entry_window } from "../../contracts/entry-review.js";
+import { memory_edit, memory_query } from "../../contracts/personal-memory.js";
 import { resolve_personal_binding } from "../../context/personal.js";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
@@ -76,6 +79,27 @@ export async function route_api_request(
 ): Promise<ApiResponse> {
   const { method, pathname, has_query, search_params, signal } = request;
   const personal = resolve_personal_binding(binding, telegram);
+  if (pathname === "/v1/research-skills") {
+    if (method === "GET" && !has_query) {
+      return { status: 200, body: { skills: await db.execute("list_research_skills", undefined, signal) } };
+    }
+    if (method === "GET") {
+      const id = skill.safeParse(search_params.get("skill"));
+      if (!id.success || search_params.size !== 1) reject_http(400, "INVALID_QUERY");
+      const body = await db.execute("get_research_skill", { skill: id.data }, signal);
+      if (!body) reject_http(404, "NOT_FOUND");
+      return { status: 200, body };
+    }
+    if (method === "POST" && !has_query) {
+      const id = get_request_id(request);
+      const edit = skill_edit.safeParse(await request.read_json());
+      if (!edit.success) reject_http(400, "INVALID_RESEARCH_SKILL");
+      const body = await db.execute("update_research_skill", { request_id: id, edit: edit.data }, signal);
+      if (body.kind === "idempotency_conflict") reject_http(409, "IDEMPOTENCY_CONFLICT");
+      if (body.kind === "revision_conflict") reject_http(409, "REVISION_CONFLICT");
+      return { status: 200, body };
+    }
+  }
   const account_read = /^\/v1\/accounts\/([^/]+)\/read-authorization$/.exec(pathname);
   if (account_read && !has_query) {
     const ref = z.uuid().safeParse(account_read[1]);
@@ -94,6 +118,30 @@ export async function route_api_request(
       if (result.kind === "identity_conflict") reject_http(409, "ACCOUNT_IDENTITY_CONFLICT");
       return { status: 200, body: result };
     }
+  }
+  if (pathname === "/v1/personal/entry-review" && method === "GET") {
+    const params = Object.fromEntries(search_params);
+    const query = entry_window.safeParse(Object.fromEntries(Object.entries(params).map(([key, value]) =>
+      [key, /^\d+$/.test(value) ? Number(value) : value])));
+    if (!query.success || Object.keys(params).length !== search_params.size || (query.data.from_ms ?? 0) > (query.data.through_ms ?? Date.now())) {
+      reject_http(400, "INVALID_QUERY");
+    }
+    return { status: 200, body: await db.execute("review_entries", query.data, signal) };
+  }
+  if (pathname === "/v1/personal/memory" && method === "GET") {
+    const params = Object.fromEntries(search_params);
+    const query = memory_query.safeParse({ ...params, limit: params.limit === undefined ? undefined : Number(params.limit) });
+    if (!query.success || search_params.size !== Object.keys(params).length) reject_http(400, "INVALID_QUERY");
+    return { status: 200, body: await db.execute("list_personal_memory", { ...query.data, personal }, signal) };
+  }
+  if (pathname === "/v1/personal/memory" && method === "POST") {
+    if (has_query) reject_http(400, "INVALID_QUERY");
+    const edit = memory_edit.safeParse(await request.read_json());
+    if (!edit.success) reject_http(400, "INVALID_MEMORY");
+    const result = await db.execute("record_personal_memory", { edit: edit.data, personal }, signal);
+    if (result === "conflict") reject_http(409, "REVISION_CONFLICT");
+    if (result === "unavailable") reject_http(404, "NOT_FOUND");
+    return { status: 200, body: result };
   }
   if (pathname === "/v1/personal/overview" && method === "GET") {
     if (has_query) reject_http(400, "INVALID_QUERY");
@@ -125,6 +173,26 @@ export async function route_api_request(
     if (!state) reject_http(404, "NOT_FOUND");
     if (state === "stopped") generations.abort(args.event_ref);
     return { status: 200, body: { kind: "stop_generation", ...args, state } };
+  }
+  const plans = /^\/v1\/sessions\/([^/]+)\/plans$/.exec(pathname);
+  if (plans && method === "GET" && !has_query) {
+    const ref = z.uuid().safeParse(plans[1]);
+    if (!ref.success) reject_http(404, "NOT_FOUND");
+    const body = await db.execute("list_session_plans", ref.data, signal);
+    if (!body) reject_http(404, "NOT_FOUND");
+    return { status: 200, body };
+  }
+  const review = /^\/v1\/sessions\/([^/]+)\/review$/.exec(pathname);
+  if (review && method === "GET") {
+    const ref = z.uuid().safeParse(review[1]);
+    if (!ref.success) reject_http(404, "NOT_FOUND");
+    const query = z.strictObject({ episode_ref: z.uuid().optional(),
+      as_of_ms: z.string().regex(/^\d+$/).transform(Number).pipe(z.int().nonnegative()).optional(),
+    }).safeParse(Object.fromEntries(search_params));
+    if (!query.success || Object.keys(query.data).length !== search_params.size) reject_http(400, "INVALID_QUERY");
+    const body = await db.execute("get_decision_review", { session_ref: ref.data, ...query.data }, signal);
+    if (!body) reject_http(404, "NOT_FOUND");
+    return { status: 200, body };
   }
   const chart_fills = /^\/v1\/sessions\/([^/]+)\/chart-fills$/.exec(pathname);
   if (chart_fills && method === "GET") {
@@ -243,10 +311,14 @@ export async function route_api_request(
   if (is_send) {
     const payload = post_user_message.safeParse(await request.read_json());
     if (!payload.success) reject_http(400, "INVALID_MESSAGE");
-    if ((is_discussion_input(payload.data.text) || payload.data.chart_context) && (scope.kind !== "session"
+    if ((is_discussion_input(payload.data.text) || ("chart_context" in payload.data && payload.data.chart_context)) && (scope.kind !== "session"
       || !z.uuid().safeParse(selector.data.slice("session:".length)).success)) reject_http(400, "INVALID_SCOPE");
+    const shared = "audience" in payload.data;
+    const forum_audience = shared && personal && await db.execute("get_forum_audience", { scope_ref: scope.id, personal }, signal);
+    if (shared && !forum_audience) reject_http(403, "FORUM_UNAVAILABLE");
+    const message = forum_audience ? { text: payload.data.text, forum_audience } : payload.data;
     const outcome = await record_inbound_event(db, grant, {
-      source_event_id: id, kind: "user_message", payload_json: JSON.stringify(payload.data),
+      source_event_id: id, kind: "user_message", payload_json: JSON.stringify(message),
     }, { signal });
     if (outcome.kind === "conflict") reject_http(409, "IDEMPOTENCY_CONFLICT");
     if (outcome.kind !== "accepted") reject_http(400, "INVALID_MESSAGE");
@@ -262,7 +334,7 @@ export async function route_api_request(
     if (progress === "1") {
       const active = previews?.get(outcome.event_ref);
       const snapshot = await db.execute("get_session_progress", { ...args, preview_binding: active?.binding,
-        ...(scope.kind === "general" && { general: true, personal }),
+        personal, ...(scope.kind === "general" && { general: true }),
         telegram: active && telegram ? { source: telegram.source, users: [...telegram.users], chats: [...telegram.chats] } : null,
       }, signal);
       if (active && !snapshot?.preview_allowed) previews?.remove(outcome.event_ref, active);

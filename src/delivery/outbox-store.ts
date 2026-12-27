@@ -1,3 +1,4 @@
+import { get_active_envelope, get_saved_paired_history, personal_binding } from "../contracts/personal.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -252,6 +253,7 @@ export function has_sent_topic_reminder(db: DatabaseSync, args: {
 }
 
 const claim_authorization = z.object({ id, owner: id, claim_generation: revision, source: id, users: z.array(id),
+  personal: personal_binding.optional(),
   testnet_access: testnet_read_access.optional(), content_json: z.string().optional(),
   simulate: z.boolean().optional(), testnet: testnet_grants.optional() });
 const recap_prefix = "recap:";
@@ -478,6 +480,21 @@ export const outbox_operations = {
     if (key.startsWith(testnet_notice_prefix)) return is_testnet_notice_current(db, claim);
     if (claim.testnet_access) return false;
     if (key.startsWith(position_review_prefix) || key.startsWith(recap_prefix)) return is_topic_notice_current(db, claim, key);
+    if (key.startsWith(telegram_reply)) {
+      // A retry can outlive the Desktop pairing even while Telegram itself remains enabled.
+      const call = db.prepare(`SELECT e.principal_json->>'id' sender,m.request_json FROM inbox_events e
+        JOIN tool_calls t ON t.id=e.processing_json->>'tool_call_ref' AND t.input_id=e.id
+        JOIN model_calls m ON m.id=t.model_call_id WHERE e.id=?`).get(key.slice(telegram_reply.length));
+      if (typeof call?.request_json === "string" && (!claim.personal || claim.personal.source !== claim.source
+        || claim.personal.chat_id !== message.chat_id || claim.personal.user_id !== call.sender)) {
+        if (message.scope_kind === "session") {
+          if (get_saved_paired_history(call.request_json) !== undefined) return false;
+        } else {
+          const input = get_active_envelope(call.request_json);
+          if (input && typeof input === "object" && "personal_history" in input) return false;
+        }
+      }
+    }
     if (message.scope_kind !== "session") {
       if (key.startsWith(telegram_failed)) return is_general_model_pause_current(db, claim, key.slice(telegram_failed.length));
       if (!key.startsWith(telegram_reply)) return true;

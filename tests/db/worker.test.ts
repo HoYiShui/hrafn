@@ -104,6 +104,7 @@ test("unknown versions and unknown catalogs are rejected without changing the ex
     ["partial-telegram-config", `${schema}\nDROP TRIGGER telegram_config_changes_no_delete;`],
     ["partial-exchange-config", `${schema}\nDROP TRIGGER exchange_connection_changes_no_delete;`],
     ["partial-provider-config", `${schema}\nDROP TRIGGER model_provider_requests_update_test;`],
+    ["partial-skills", `${schema}\nDROP TRIGGER research_skill_versions_no_update;`],
     ["partial-study", `${schema}\nDROP TRIGGER market_studies_guard;`],
     ["partial-provider-test", `${schema}\nDROP TRIGGER provider_test_requests_finish_once;`],
   ] as const) {
@@ -139,18 +140,20 @@ test("independent processes converge on one initialized file and enforce connect
     assert.deepEqual(await proc.exit, [0, null]);
   }
   using db = new DatabaseSync(path);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 46);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 48);
 });
 
 const pre_config_schema = build_pre_exchange_schema_for_tests(build_pre_telegram_config_schema_for_tests(pre_provider_schema));
 const standalone_provider_schema = build_pre_exchange_schema_for_tests(build_pre_telegram_config_schema_for_tests(pre_provider_test_schema));
-for (const catalog of ["pre-study-page", "pre-study", "pre-provider-test", "C2", "C4", "C5", "pre-exchange and Telegram config", "pre-model config", "pre-preferences", "pre-market sampling"]) {
+for (const catalog of ["pre-skills", "pre-analysis", "pre-study-page", "pre-study", "pre-provider-test", "C2", "C4", "C5", "pre-exchange and Telegram config", "pre-model config", "pre-preferences", "pre-market sampling"]) {
   test(`upgrades the ${catalog} catalog and preserves Sessions`, async () => {
     const path = join(create_directory_for_tests(), "previous.sqlite");
     {
       using db = new DatabaseSync(path);
-      if (catalog === "pre-study") db.exec(schema.replace(/CREATE TABLE market_studies[\s\S]+?(?=PRAGMA user_version = 1;)/, ""));
-      else if (catalog === "pre-study-page") db.exec(schema + "\nDROP INDEX market_studies_page;");
+      if (catalog === "pre-skills") db.exec(schema + "\nDROP TABLE research_skill_versions;");
+      else if (catalog === "pre-analysis") db.exec(schema + "\nDROP TABLE research_skill_versions; DROP TABLE study_analyses;");
+      else if (catalog === "pre-study") db.exec(schema.replace(/CREATE TABLE market_studies[\s\S]+?(?=PRAGMA user_version = 1;)/, ""));
+      else if (catalog === "pre-study-page") db.exec(schema + "\nDROP TABLE research_skill_versions; DROP TABLE study_analyses; DROP INDEX market_studies_page;");
       else if (catalog === "pre-provider-test") db.exec(pre_provider_test_schema);
       else if (catalog === "C2") db.exec(build_pre_telegram_config_schema_for_tests(pre_provider_schema));
       else if (catalog === "C4") {
@@ -176,7 +179,7 @@ for (const catalog of ["pre-study-page", "pre-study", "pre-provider-test", "C2",
     using read = new DatabaseSync(path, { readOnly: true });
     for (const table of ["preferences", "preference_requests", "preference_changes", "market_watch_state", "model_config_changes",
       "model_config_updates", "run_model_bindings", "exchange_connections", "exchange_connection_accounts", "exchange_connection_changes",
-      "telegram_config_changes", "model_providers", "model_provider_requests", "provider_test_requests", "market_studies"]) {
+      "telegram_config_changes", "model_providers", "model_provider_requests", "provider_test_requests", "market_studies", "study_analyses", "research_skill_versions"]) {
       assert.equal(read.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n, 0);
     }
     assert.equal(read.prepare("SELECT status FROM trading_sessions WHERE id = 'session'").get()?.status, "active");
@@ -269,7 +272,7 @@ test("upgrades 9a707ce and preserves exchange and Telegram receipts", async () =
   }
   using sql = new DatabaseSync(path);
   const objects = sql.prepare(catalog_query).all();
-  assert.equal(fingerprint(objects.filter(({ tbl_name }) => !["model_providers", "model_provider_requests", "provider_test_requests", "market_studies"].includes(String(tbl_name)))),
+  assert.equal(fingerprint(objects.filter(({ tbl_name }) => !["model_providers", "model_provider_requests", "provider_test_requests", "market_studies", "study_analyses", "research_skill_versions"].includes(String(tbl_name)))),
     base_fingerprint);
   assert.equal(sql.prepare("SELECT request_id FROM exchange_connection_changes WHERE apply_state='applied'").get()?.request_id, "exchange-receipt");
   assert.equal(sql.prepare("SELECT request_id FROM telegram_config_changes WHERE apply_state='applied'").get()?.request_id, "telegram-receipt");

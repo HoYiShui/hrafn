@@ -1,4 +1,6 @@
+import { personal_turns } from "./personal.js";
 import { z } from "zod";
+import { research_catalog, is_research_tool, skill_result, web_result } from "./research.js";
 import { tool_search_args, tool_search_result } from "./tool-search.js";
 import { chart_catalog, chart_context_result, chart_drawing_result, is_chart_tool } from "./chart.js";
 import { evidence } from "./evidence.js";
@@ -7,7 +9,7 @@ import { candle_interval, is_market_tool, market_catalog, public_market_result }
 import { market_study_args, market_study_receipt, market_studies_result } from "./study.js";
 export { market_study_args, market_study_receipt, market_studies_result } from "./study.js";
 import { session_draft } from "./session.js";
-import { instant, market_watch_trigger, note, observation } from "./watch.js";
+import { chart_retest_trigger, instant, market_watch_trigger, note, observation } from "./watch.js";
 import { model_order_intent, order_confirmation, order_intent, order_publication, order_receipt, order_replacement } from "./order-proposals.js";
 import { parse_revision, parse_timestamp_ms } from "./parsers.js";
 import { get_episode_args, is_session_read_tool, list_episodes_args, list_watches_args, search_context_args } from "./session-search.js";
@@ -79,7 +81,7 @@ const watch_draft = z.strictObject({ kind: z.literal("observation"), condition: 
   basis: z.array(reference).min(1).max(16).optional() });
 const register_watch = z.strictObject({ kind: z.literal("create"), draft: z.union([
   watch_draft.extend({ trigger: z.strictObject({ kind: z.literal("review"), due_at_ms: instant }) }),
-  watch_draft.extend({ trigger: market_watch_trigger, condition: note.optional() }),
+  watch_draft.extend({ trigger: z.discriminatedUnion("kind", [...market_watch_trigger.options, chart_retest_trigger]), condition: note.optional() }),
 ]) });
 const cancel = z.strictObject({ kind: z.literal("observation"), watch_ref: z.uuid(), expected_revision: z.int().positive(), reason: note });
 function attribution_ref<T extends string>() {
@@ -110,7 +112,7 @@ const fact_attribution_receipt = z.strictObject({ fact, input_ref: attribution_r
 const telegram_observation = watch_draft.extend({
   trigger: z.discriminatedUnion("kind", [observation.shape.trigger.options[0], observation.shape.trigger.options[1],
     observation.shape.trigger.options[2].extend({ price: market_watch_trigger.options[1].shape.price }),
-    ...market_watch_trigger.options, observation.shape.trigger.options[5]]), condition: note.optional(),
+    ...market_watch_trigger.options, observation.shape.trigger.options[5], chart_retest_trigger]), condition: note.optional(),
 }).refine(({ trigger, condition }) => trigger.kind === "review" ? !!condition
   : (trigger.kind !== "mark_replay" && trigger.kind !== "btc_bid_below") || condition === undefined);
 export const telegram_form = z.discriminatedUnion("kind", [
@@ -128,6 +130,7 @@ export function requires_http_input(name: string) {
   return name === "read_market_studies" || name === "start_market_study" || name === "record_order_confirmation" || name === "register_watch" || name === "cancel_watch" || name === "record_fact_attribution";
 }
 const catalog = {
+  ...research_catalog,
   read_market_studies: [z.strictObject({ task_ref: z.uuid().optional() }), "Read recent historical studies in this Session or one by task reference."],
   get_session_options: [z.strictObject({}), "Read Core health, receipt of the active message, health-pin status, current binding, available account aliases, recent confirmation drafts for edits, deferred proposals and eligible facts in this topic."],
   get_account_facts: [z.strictObject({}), "Read the current binding's authorized stored account observations. Check freshness and source times."],
@@ -164,6 +167,9 @@ const catalog = {
     + `Use candle_close for Hyperliquid Mainnet UTC closed candles (${candle_interval.options.join(", ")}). `
     + "Put the question to evaluate in condition. "
     + "Use price_cross for sampled Hyperliquid Mainnet perpetual best bid crossing a decimal price up or down, with per-Watch cooldown_ms. "
+    + "Use chart_retest for sampled bid touch, next strict directional candle close and later bid retest. "
+    + "For a user horizontal line include line {event_ref, annotation_index} from that message. Require min_close_volume only when requested. "
+    + "An unmet close condition or adverse bid at invalidation_price invalidates. Use expires_at_ms for an explicit deadline. "
     + "Use review for an explicit one-time fixed reminder. Leave basis out when no evidence record is needed. Each basis entry must "
     + "be the exact {record_ref, revision} of a current, unsuperseded evidence or correction record in this Session. "
     + "Input, SystemVersion, Watch and Proposal IDs cannot be used as record_ref. A pending receipt confirms the request was saved. Registration grants no trading authority."],
@@ -213,6 +219,8 @@ function command<N extends keyof typeof catalog>(name: N) {
 export const session_request = z.discriminatedUnion("tool_name", [
   envelope.extend({ tool_name: z.literal("tool_search"), args: tool_search_args }),
   command("get_session_options"), command("get_account_facts"), command("read_recap"), command("present_session_proposal"),
+  command("compare_perpetuals"), command("get_order_book"), command("get_bitcoin_blocks"),
+  command("web_search"), command("web_fetch"), command("load_skill"),
   command("get_candles"), command("get_market_snapshot"),
   command("start_market_study"), command("read_market_studies"),
   command("get_chart_context"), command("draw_chart"), command("update_drawing"), command("remove_drawing"),
@@ -228,7 +236,7 @@ export const watch_registration_receipt = z.strictObject({ watch_ref: z.uuid(), 
 export const record_evidence_receipt = reference.extend({ affected_sessions: z.array(z.strictObject({ session_ref: z.uuid(), input_ref: z.uuid(),
   notification: z.strictObject({ kind: z.literal("queued"), message_ref: z.uuid() }) })).max(1) });
 const result = z.union([
-  tool_search_result,
+  tool_search_result, web_result, skill_result,
   z.strictObject({ session_data: z.record(z.string(), z.json()) }),
   proposal_message.extend({ state: z.literal("presented"), view_ref: z.uuid() }),
   public_market_result, chart_context_result, chart_drawing_result, market_study_receipt, market_studies_result,
@@ -253,6 +261,7 @@ export const session_receipt = z.strictObject({ schema_version: z.literal(1), ki
   .refine(({ tool_name, tool_call_ref, outcome, input_ref }) => {
     if (outcome.kind === "rejected") return true;
     const { value } = outcome.kind === "duplicate" ? outcome.result : outcome;
+    if ("research_tool" in value || is_research_tool(tool_name)) return "research_tool" in value && value.research_tool === tool_name;
     if ("matches" in value || tool_name === "tool_search") return "matches" in value && tool_name === "tool_search";
     if ("studies" in value || tool_name === "read_market_studies") return "studies" in value && tool_name === "read_market_studies";
     if ("task_ref" in value) return tool_name === "start_market_study" && value.task_ref === input_ref;
@@ -285,7 +294,7 @@ export const session_batch_limit = 8;
 const batch_refs = z.array(z.uuid()).max(session_batch_limit);
 export const session_access = session_work.extend({ schema_version: z.literal(1), kind: z.literal("session_access"),
   input_ref: z.uuid().nullable(), allowed: z.boolean(), candidate_input_refs: batch_refs, visible_input_refs: batch_refs,
-  receipts: z.array(session_receipt).max(32) });
+  paired: z.literal(true).optional(), paired_history: personal_turns.optional(), receipts: z.array(session_receipt).max(32) });
 export const session_access_response = session_access.extend({ core_instance: z.uuidv4() });
 
 const use = z.strictObject({ type: z.literal("tool_use"), id: response.shape.id, name: z.string(),

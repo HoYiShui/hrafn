@@ -1,3 +1,4 @@
+import type { PersonalBinding } from "../contracts/personal.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
@@ -143,13 +144,13 @@ function read_delivery_receipt(claim: OutboxClaim, remote: TelegramResult, chat_
 
 export async function run_outbox(db: Pick<DatabaseClient<typeof outbox_operations>, "execute">,
   client: TelegramClient, access: TelegramAccess, signal: AbortSignal,
-  options?: { proposal_sends?: TelegramProposalSends; testnet_access?: TestnetReadAccess;
+  options?: { proposal_sends?: TelegramProposalSends; testnet_access?: TestnetReadAccess; personal?: PersonalBinding | undefined;
     simulate?: boolean; testnet?: TestnetGrants | undefined; settle_signal?: AbortSignal },
 ): Promise<void> {
   const owner = randomUUID();
   const { testnet_access, simulate, testnet } = options ?? {};
   const order_mode = { simulate, testnet };
-  const authorization = { source: access.source, users: [...access.users], testnet_access, ...order_mode };
+  const authorization = { source: access.source, users: [...access.users], personal: options?.personal, testnet_access, ...order_mode };
   const account_ref = testnet_access?.account_ref;
   while (!signal.aborted) {
     const claim = await ignore_shutdown_cancellation(async () => {

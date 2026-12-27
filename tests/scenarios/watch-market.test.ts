@@ -259,11 +259,12 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
 }
 
 async function create_http_watch_fixture_for_tests(t: TestContext, options: { account_ref?: string;
+  start_before_ms?: number;
   missing_at?: (close: number) => boolean;
   best_bid_at?: (now: number) => { time: number; price: string } } = {}) {
   const { account_ref, best_bid_at } = options;
   const close = Math.floor(Date.now() / day) * day - day;
-  t.mock.timers.enable({ apis: ["Date"], now: close - 20_000 });
+  t.mock.timers.enable({ apis: ["Date"], now: close - (options.start_before_ms ?? 20_000) });
   const f = await create_core_fixture_for_tests(t);
   const llm = await start_model_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
@@ -495,6 +496,110 @@ test("HTTP market Watch publishes one chart after repeating the same draw in con
   assert.deepEqual(await get_follow_up_for_tests(), []);
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+});
+
+test("HTTP chart retest with simulated market data links each stage to the submitted line and exact receipt", { timeout: 30_000 }, async t => {
+  const minute = 60_000;
+  const fixture = await create_http_watch_fixture_for_tests(t, { start_before_ms: 2 * minute + 20_000,
+    best_bid_at: now => ({ time: now - 7000, price: "100" }) });
+  const { close, db, f, post_for_tests, llm, start_agent_for_tests } = fixture;
+  const { path, session_ref, register_watch_for_tests, get_delivery_for_tests } = await create_chart_watch_session_for_tests(fixture);
+  const mark = { kind: "horizontal_line", start_ms: close - hour, price: "100" };
+  const discussion = { instrument: "BTC", instrument_type: "perpetual", venue: "hyperliquid", network: "MAINNET",
+    interval: "1h", as_of_ms: Date.now(), annotations: [{ ...mark, price: "99" }, mark] };
+  const sent = await f.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(),
+    body: { text: "模拟行情，核对第二条线", discussion } });
+  assert.equal(sent.status, 201);
+  const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await sent.json());
+  const trigger = { kind: "chart_retest", instrument: "BTC", interval: "15m", direction: "up", price: "100",
+    line: { event_ref, annotation_index: 1 } };
+  const watch = await register_watch_for_tests("模拟回踩", trigger);
+  const sibling = await register_watch_for_tests("独立观察", trigger);
+  const paused = await register_watch_for_tests("暂停恢复", trigger);
+  const gap = await register_watch_for_tests("缺口", { ...trigger, price: "102", line: undefined });
+  async function history() {
+    const response = await f.api(`${path}?limit=100&desktop=1`);
+    assert.equal(response.status, 200);
+    return z.object({ watches: z.array(z.looseObject({ watch_ref: z.uuid(), revision: z.int() })),
+      follow_up: z.array(http_follow_up) }).parse(await response.json());
+  }
+  async function row(ref = watch) {
+    const value = (await history()).watches.find(w => w.watch_ref === ref);
+    assert.ok(value);
+    return value;
+  }
+  async function today() {
+    const response = await f.api("/v1/personal/today");
+    assert.equal(response.status, 200);
+    const items = z.object({ items: z.array(z.looseObject({ kind: z.string(), title: z.string(), detail: z.string() })) })
+      .parse(await response.json()).items.filter(item => item.kind === "watch");
+    const desktop = await history();
+    for (const item of items) {
+      const source = desktop.watches.find(w => w.watch_ref === item.watch_ref);
+      assert.ok(source);
+      for (const key of ["stage", "record_ref", "touch_ref", "close_ref", "interruption_ref"]) assert.equal(item[key], source[key]);
+    }
+    return items.map(item => item.title).join(" ");
+  }
+  async function advance(index: number, ref = watch) {
+    const slot = close + index * minute;
+    t.mock.timers.setTime(slot + 11_000);
+    await wait_for_for_tests(() => db.prepare("SELECT checked_slot_ms FROM market_watch_state WHERE watch_id=?").get(ref)?.checked_slot_ms === slot);
+  }
+  assert.partialDeepStrictEqual(await row(), { stage: "unsampled", checked_slot_ms: null, origin: { event_ref },
+    chart_line: { annotation_index: 1, interval: "1h", price: "100", start_ms: mark.start_ms, as_of_ms: discussion.as_of_ms } });
+  assert.doesNotMatch(await today(), /触发|已触碰|已确认/);
+  await advance(-2);
+  const touched = await row();
+  assert.equal(touched.stage, "touched");
+  assert.equal(touched.touch_ref, z.uuid().parse(touched.record_ref));
+  assert.match(await today(), /已触碰，待收盘/);
+  for (const kind of ["pause_watch", "resume_watch", "pause_watch"]) {
+    const expected_revision = (await row(paused)).revision;
+    await post_for_tests(path, { kind, args: { kind: "observation", watch_ref: paused, expected_revision, reason: "模拟暂停恢复" } });
+    assert.partialDeepStrictEqual(await row(paused), { stage: kind === "pause_watch" ? "paused" : "unsampled", checked_slot_ms: null });
+    assert.equal((await row(paused)).last_check, undefined);
+  }
+  await advance(-1);
+  const expiring = await register_watch_for_tests("到期", { ...trigger, expires_at_ms: close });
+  await advance(0);
+  const confirmed = await row();
+  assert.partialDeepStrictEqual(confirmed, { stage: "confirmed", touch_ref: touched.record_ref, close_ref: confirmed.record_ref,
+    last_check: { kind: "close", price: "101", disposition: "baseline" } });
+  assert.match(await today(), /收盘已确认，待回踩/);
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM watches WHERE id=?").get(expiring)?.status === "completed");
+  assert.equal((await row(expiring)).stage, "expired");
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE source=?").get(market_watch_source)?.n, 0);
+  await advance(1);
+  const hit = await row();
+  assert.partialDeepStrictEqual(hit, { stage: "retested", trigger_generation: 1, touch_ref: touched.record_ref, close_ref: confirmed.record_ref });
+  assert.notEqual(hit.record_ref, (await row(sibling)).record_ref);
+  assert.equal((await today()).match(/已回踩触发/g)?.length, 2);
+  start_agent_for_tests();
+  const first = await llm.next(0);
+  first.send([{ type: "text", text: "模拟行情原图" }], "end_turn");
+  const review = await llm.next(1);
+  const { input_ref } = get_watch_input_for_tests(review);
+  review.send([tool("retest", "draw_chart", { context_ref: hit.record_ref,
+    drawings: [build_watch_drawing_for_tests(close, "100", "模拟行情回踩")] })]);
+  const reply = await llm.next(2);
+  get_accepted_drawings_for_tests(reply, "retest");
+  reply.send([{ type: "text", text: "模拟行情回踩" }], "end_turn");
+  await wait_for_for_tests(() => get_delivery_for_tests(input_ref)?.status === "sent");
+  const published = (await history()).follow_up;
+  assert.equal(published.length, 1);
+  const checks = z.array(z.looseObject({ disposition: z.string() })).parse(published[0]?.event.checks);
+  assert.deepEqual(new Set(checks.filter(c => c.disposition === "triggered").map(c => c.record_ref)),
+    new Set([hit.record_ref, (await row(sibling)).record_ref]));
+  await advance(3, gap);
+  assert.partialDeepStrictEqual(await row(gap), { stage: "interrupted", last_check: { kind: "unknown", reason: "missed_slot" } });
+  assert.match(await today(), /采样中断，条件未知/);
+  const revoked = await post_for_tests(path, { kind: "cancel_watch", args: { kind: "observation", watch_ref: gap,
+    expected_revision: (await row(gap)).revision, reason: "撤回同批观察" } });
+  assert.equal(revoked.state, "cancelled");
+  assert.deepEqual((await history()).follow_up, []);
+  assert.doesNotMatch(await today(), /采样中断/);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 });
 
 test("HTTP price-cross Watch draws the sampled best bid in its source-time 15m bar", { timeout: 20_000 }, async t => {

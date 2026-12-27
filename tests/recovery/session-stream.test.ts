@@ -133,7 +133,7 @@ const stop = (reason = "end_turn") => event("message_delta", { delta: { stop_rea
   usage: { output_tokens: 12 } }) + event("message_stop");
 const start_text = () => message_start() + block_start(0, { type: "text", text: "" });
 
-async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.ts") {
+async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.ts", study_env: NodeJS.ProcessEnv = {}, timeout_ms = 6500) {
   const app = await create_core_fixture_for_tests(t);
   const key = randomUUID();
   const requests: { response: ServerResponse; request: string; stream: unknown; received_at: number }[] = [];
@@ -160,13 +160,18 @@ async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.
     assert.deepEqual(errors, []);
   });
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const core_env = { ...tools, HRAFN_SESSION_MESSAGES_STREAM: String(stream) };
+  const core_env = { ...tools, ...study_env, HRAFN_SESSION_MESSAGES_STREAM: String(stream) };
   let core = await app.start(core_env, entry);
   const db = new DatabaseSync(app.db, { timeout: 1000 });
   t.after(() => db.close());
-  const agent = run_entry_for_tests(entry, ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
-    TEST_MODEL_KEY: key, TEST_MODEL: model, TEST_MODEL_URL: `http://127.0.0.1:${address.port}`, TEST_MODEL_TIMEOUT: "6500" });
-  t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+  const agent_env = { ...tools, HRAFN_DB_PATH: app.db, TEST_MODEL_KEY: key, TEST_MODEL: model,
+    TEST_MODEL_URL: `http://127.0.0.1:${address.port}`, TEST_MODEL_TIMEOUT: String(timeout_ms) };
+  function start_agent() {
+    const agent = run_entry_for_tests(entry, ["--roles=agent"], agent_env);
+    t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+    return agent;
+  }
+  const agent = start_agent();
   async function next(index: number) {
     try { await wait_for_for_tests(() => requests.length > index, 10000); }
     catch (error) {
@@ -203,7 +208,7 @@ async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.
     await core.finished;
     core = await app.start(core_env, entry);
   }
-  return { app, db, key, create, next, requests, restart };
+  return { app, db, key, create, next, requests, restart, agent, start_agent };
 }
 
 async function wait_for_snapshot(read: () => Promise<Snapshot>, accept: (snapshot: Snapshot) => boolean, interval = 20) {
@@ -586,6 +591,53 @@ test("ordinary Session text grows before the Messages stop and reconnects to one
   assert.equal(json.progress.preview, undefined);
 });
 
+test("Agent SIGTERM releases a long Personal lease without replaying the interrupted stream or tool", { timeout: 35000 }, async t => {
+  const { app, db, next, requests, agent, start_agent } = await setup(t, true, undefined, {}, 120000);
+  async function send(text: string) {
+    const id = randomUUID();
+    const response = await app.api("/v1/messages?scope=general", { method: "POST", id, body: { text } });
+    assert.equal(response.status, 201);
+    return async () => reply.parse(await (await app.api(`/v1/results/${id}?scope=general&progress=1`)).json());
+  }
+  const first = await send("检查服务状态");
+  const tool = await next(0);
+  begin(tool);
+  tool.end(message_start() + block_start(0, { type: "tool_use", id: "health", name: "get_health_status", input: {} })
+    + block_delta(0, { type: "input_json_delta", partial_json: "{}" }) + block_stop(0) + stop("tool_use"));
+  const stalled = await next(1);
+  begin(stalled);
+  stalled.write(start_text() + text_delta(0, "未完成"));
+  await wait_for_snapshot(first, s => !!s.progress.preview);
+  const run = db.prepare("SELECT id,claim_generation,lease_expires_at FROM agent_runs WHERE status='running'");
+  const old = z.object({ id: z.uuid(), claim_generation: z.int(), lease_expires_at: z.int() }).parse(run.get());
+  assert.ok(agent.child.kill("SIGTERM"));
+  assert.equal((await agent.finished).status, 0);
+  const remaining = old.lease_expires_at - Date.now();
+  assert.ok(remaining > 60000);
+  t.diagnostic(`original lease remaining ${remaining} ms`);
+  assert.partialDeepStrictEqual(db.prepare("SELECT * FROM agent_runs WHERE id=?").get(old.id),
+    { status: "queued", lease_owner: null, lease_expires_at: null, claim_generation: old.claim_generation });
+  const started = performance.now();
+  start_agent();
+  const second = await send("新的问题");
+  await wait_for_for_tests(() => db.prepare("SELECT claim_generation FROM agent_runs WHERE id=?").get(old.id)?.claim_generation === old.claim_generation + 1);
+  t.diagnostic(`reclaimed after ${Math.round(performance.now() - started)} ms`);
+  const response = await next(2);
+  assert.match(requests[2]!.request, /新的问题/);
+  begin(response);
+  response.end(start_text() + text_delta(0, "新的回答") + block_stop(0) + stop());
+  const result = await wait_for_snapshot(second, s => s.state === "reply");
+  t.diagnostic(`new reply after ${Math.round(performance.now() - started)} ms`);
+  assert.equal(result.text, "新的回答");
+  const lost = await first();
+  assert.equal(lost.state, "failed");
+  assert.equal(lost.progress.preview, undefined);
+  assert.equal(requests.length, 3);
+  assert.equal(db.prepare("SELECT count(*) n FROM tool_calls WHERE tool_name='get_health_status'").get()?.n, 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM outbox_messages").get()?.n, 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
 for (const interrupt of [false, true]) {
   test(`Personal HTTP progress binds live text to its receipt and clears previews (interrupt=${interrupt})`, { timeout: 35_000 }, async t => {
     const { app, next, restart, requests, db } = await setup(t);
@@ -617,7 +669,8 @@ for (const interrupt of [false, true]) {
     for (const { request } of requests) {
       const { messages, system } = z.object({ messages: z.array(z.object({ content: z.unknown() })), system: z.unknown() }).parse(JSON.parse(request));
       assert.deepEqual(JSON.parse(z.string().parse(messages[0]?.content)), { active: true, input_ref: accepted.event_ref,
-        text: body.text, study_summary: { studies: [], more: [] }, watch_summary: { observations: [], more: false } });
+        origin: "desktop", audience: "private", text: body.text,
+        study_summary: { studies: [], more: [] }, watch_summary: { observations: [], more: false } });
       assert.match(JSON.stringify(system), /including zero, as within that scope/);
     }
     assert.equal((await app.api(base + "&progress=1", { authorized: false })).status, 401);
@@ -653,6 +706,203 @@ for (const interrupt of [false, true]) {
     assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   });
 }
+
+// Opt in after building the GPUI window with replay-gpu,progress-replay on macOS.
+async function start_personal_analysis_for_tests(app: { port: number; token: string }, session: string, event: string, question: string) {
+  const { spawn } = await import("node:child_process");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { resolve } = await import("node:path");
+  const { createInterface } = await import("node:readline");
+  const root = await mkdtemp(resolve("desktop/target/personal-analysis-"));
+  const child = spawn(resolve("desktop/target/debug/examples/window"), ["--watch", "--gpu", resolve(root, "frames"), "--stdin"], {
+    env: { ...process.env, API_PORT: String(app.port), API_AUTH_TOKEN: app.token, HRAFN_DESKTOP_SESSIONS: session,
+      HRAFN_DESKTOP_BACKGROUND: "1", HRAFN_DESKTOP_STATE_DIR: root }, timeout: 25000, stdio: ["pipe", "pipe", "inherit"],
+  });
+  const exit = once(child, "exit");
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const frame = z.object({ ready: z.boolean(), personal: z.number().nullable(), study_controls: z.array(z.string()),
+    active_scope: z.string().nullable(), study_link_notice: z.string().nullable() });
+  async function until(test: (state: z.infer<typeof frame>) => boolean, ...steps: string[]) {
+    const deadline = Date.now() + 8000;
+    for (;;) {
+      child.stdin.write([...steps, "inspect-chart", ""].join("\n"));
+      steps = ["wait,120"];
+      let line;
+      do { line = await lines.next(); assert(!line.done); } while (!line.value.startsWith("CHART "));
+      const state = frame.parse(JSON.parse(line.value.slice(6)));
+      if (test(state)) return state;
+      assert(Date.now() < deadline, `${test} ${JSON.stringify(state)}`);
+    }
+  }
+  try {
+    const delegate = `study-delegate-${event}-0`;
+    await until(s => s.ready && s.personal !== null, "resize,1350,860");
+    await until(s => s.study_controls.includes(delegate), "button,personal-session");
+    const today = await until(s => s.study_controls.some(id => id.startsWith("study-today-")), "button,personal-today");
+    const source = today.study_controls.find(id => id.startsWith("study-today-"));
+    await until(s => s.active_scope === "general" && s.study_controls.includes("study-analysis-start"), `button,${source}`);
+    await until(s => s.study_controls.includes(delegate), "button,study-analysis-back", "button,today-close");
+    await until(s => s.active_scope === "general" && s.study_controls.includes("study-analysis-start"), `button,${delegate}`);
+    await until(s => s.active_scope === "general" && s.study_controls.includes("study-analysis-cancel"),
+      `commit,${question}`, "button,study-analysis-start");
+    child.stdin.end();
+    assert.deepEqual(await exit, [0, null]);
+  } finally {
+    child.kill();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test("Study analysis binds Session replies, survives Core interruption and fences revoked or replaced runs", { timeout: 45000 }, async t => {
+  const { execFileSync } = await import("node:child_process");
+  const fixture = JSON.parse(execFileSync("/usr/bin/python3", ["-SB", "-c",
+    "import json, test_study_evidence as ev; print(json.dumps(ev.fixture()))"],
+  { cwd: new URL("../../ops/", import.meta.url), env: {}, encoding: "utf8" }));
+  const live = process.env.STUDY_PYTHON_LIVE === "1";
+  const { app, create, next, requests, db, restart } = await setup(t, true, "src/bootstrap/role-process.ts", {
+    HRAFN_STUDY_PYTHON: live ? "omarchy" : "local-linux",
+  });
+  const { annotation_index, instrument, interval, as_of_ms, ...rectangle } = fixture.selection;
+  const session = await create("Analysis", randomUUID(), { text: "研究这段走势", discussion: {
+    venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", instrument, interval, as_of_ms, annotations: [rectangle] } });
+  const { session_ref, event_ref: task_ref } = session;
+  const tool = await next(0);
+  begin(tool);
+  tool.end(message_start() + block_start(0, { type: "tool_use", id: "study", name: "start_market_study", input: {} })
+    + block_delta(0, { type: "input_json_delta", partial_json: JSON.stringify({ annotation_index, instruments: [instrument],
+      lookback_days: 21, include_volume: false }) }) + block_stop(0) + stop("tool_use"));
+  function answer(response: ServerResponse, text: string) {
+    begin(response);
+    response.end(start_text() + text_delta(0, text) + block_stop(0) + stop());
+  }
+  answer(await next(1), "已发起研究");
+  await wait_for_snapshot(session.read, s => s.state === "reply");
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM market_studies").get()?.status === "failed");
+  const path = `/v1/sessions/${session_ref}/studies/${task_ref}/analysis`;
+  const post = (body: object) => app.api(path, { method: "POST", body });
+  const read = () => app.api(`${path}?revision=2`);
+  const start = { revision: 2, run_ref: randomUUID(), action: "start", question: "统计样本数" };
+  assert.equal((await post({ ...start, revision: 1 })).status, 409);
+  study_operations.change_market_study.run(db, { session_ref, task_ref, change: { action: "retry", expected_revision: 1 } });
+  assert.equal(study_operations.next_market_study.run(db, undefined)?.study.revision, 2);
+  assert.ok(study_operations.advance_market_study.run(db, { task_ref, revision: 2, status: "completed", completed_pages: 2,
+    total_pages: 2, summary: fixture.study.summary, artifact_json: JSON.stringify({ ...fixture.artifact, task_ref }) }));
+  assert.equal((await app.api(path)).status, 400);
+  assert.equal((await app.api(`${path}?revision=2&revision=2`)).status, 400);
+  assert.equal((await app.api(`${path}?revision=2`, { authorized: false })).status, 401);
+  assert.equal((await app.api(path.replace(session_ref, randomUUID()) + "?revision=2")).status, 404);
+  assert.partialDeepStrictEqual(await (await read()).json(), { analysis: null });
+  assert.equal((await post({ ...start, question: " " })).status, 400);
+  const id = randomUUID();
+  const personal_input = await app.api("/v1/messages?scope=general", { method: "POST", id, body: { text: "查看研究来源" } });
+  const { event_ref: source_ref } = z.object({ event_ref: z.uuid() }).parse(await personal_input.json());
+  answer(await next(2), `研究来源 ${task_ref}`);
+  await wait_for_snapshot(async () => reply.parse(await (await app.api(`/v1/results/${id}?scope=general&progress=1`)).json()), s => s.state === "reply");
+  const { session_ref: personal_ref } = z.object({ session_ref: z.uuid() }).parse(await (await app.api("/v1/personal/messages?limit=1")).json());
+  const personal = { personal_ref, source_ref, expected_run_ref: null };
+  const delegated = (source = source_ref) => app.api(`${path}?revision=2&personal_ref=${personal_ref}&source_ref=${source}`);
+  for (const source of [source_ref, "today"]) {
+    assert.partialDeepStrictEqual(await (await delegated(source)).json(), { study: { task_ref, revision: 2 }, analysis: null });
+  }
+  assert.equal((await delegated(randomUUID())).status, 404);
+  assert.equal((await post({ ...start, personal, revision: 1 })).status, 404);
+  assert.equal((await post({ ...start, personal: { ...personal, personal_ref: randomUUID() } })).status, 404);
+  assert.equal((await post({ ...start, personal: { ...personal, source_ref: randomUUID() } })).status, 404);
+  assert.equal(db.prepare("SELECT count(*) n FROM study_analyses").get()?.n, 0);
+  if (process.env.HRAFN_REPLAY_PERSONAL_ANALYSIS === "1") {
+    await start_personal_analysis_for_tests(app, session_ref, source_ref, start.question);
+    start.run_ref = z.uuid().parse(db.prepare("SELECT run_ref FROM study_analyses").get()?.run_ref) as typeof start.run_ref;
+  } else {
+    assert.equal((await post({ ...start, personal })).status, 200);
+  }
+  assert.equal((await post({ ...start, personal })).status, 200);
+  assert.equal((await post({ ...start, personal, run_ref: randomUUID() })).status, 409);
+  assert.partialDeepStrictEqual(await (await delegated()).json(), { analysis: { run_ref: start.run_ref, question: start.question } });
+  const held = await next(3);
+  assert.ok(requests[3]!.request.includes(task_ref));
+  assert.ok(requests[3]!.request.includes(start.question));
+  assert.equal((await post({ ...start, question: "different" })).status, 409);
+  const cancel = { action: "cancel", revision: 2, run_ref: start.run_ref };
+  for (let i = 0; i < 2; i++) assert.partialDeepStrictEqual(await (await post(cancel)).json(), { analysis: { status: "cancelled" } });
+  await wait_for_for_tests(() => held.destroyed);
+  const retry = { ...start, run_ref: randomUUID(), question: "再按币种统计" };
+  assert.equal((await post({ ...retry, personal: { ...personal, source_ref: "today", expected_run_ref: start.run_ref } })).status, 200);
+  const invalid = await next(4);
+  answer(invalid, "```python\npass\n```\n```python\npass\n```");
+  const status = () => db.prepare("SELECT status FROM study_analyses ORDER BY rowid DESC LIMIT 1").get()?.status;
+  await wait_for_for_tests(() => status() === "failed");
+  assert.partialDeepStrictEqual(await (await read()).json(), { analysis: { code: null, result: null } });
+  const final = { ...start, run_ref: randomUUID(), question: "改成只计总数" };
+  assert.equal((await post(final)).status, 200);
+  const response = await next(5);
+  assert.partialDeepStrictEqual(await (await post(start)).json(), { analysis: { run_ref: start.run_ref, status: "cancelled" } });
+  assert.partialDeepStrictEqual(await (await post(final)).json(), { analysis: { run_ref: final.run_ref, status: "generating" } });
+  const code = 'import sys,json\nprint(json.dumps({"samples":len(json.load(sys.stdin)["series"][0]["bars"])}))\n';
+  answer(response, "```python\n" + code + "```");
+  // Crash after the Session has durably replied, while the analysis is still awaiting that receipt.
+  const receipt = db.prepare("SELECT request_id,event_ref FROM study_analyses WHERE run_ref=?").get(final.run_ref)!;
+  const progress = `/v1/results/${receipt.request_id}?scope=${session.scope}&progress=1`;
+  const committed = await wait_for_snapshot(async () => reply.parse(await (await app.api(progress)).json()), s => s.state === "reply");
+  assert.equal(committed.event_ref, receipt.event_ref);
+  for (const route of [`/v1/sessions/${session_ref}/messages?limit=50`, `/v1/sessions/${session_ref}/review`, "/v1/personal/memory?q=python"]) {
+    const page = await app.api(route);
+    assert.equal(page.status, 200, route);
+    assert.ok(!(await page.text()).includes(String(receipt.event_ref)), route);
+  }
+  assert.equal(committed.text, "```python\n" + code + "```");
+  assert.equal(status(), "generating");
+  await restart();
+  await wait_for_for_tests(() => ["completed", "failed"].includes(String(status())), 15000);
+  const result = await (await read()).json();
+  assert.partialDeepStrictEqual(result, { analysis: { run_ref: final.run_ref, revision: 2, question: final.question, code } });
+  if (process.platform !== "linux" && !live) assert.equal(status(), "failed");
+  if (live || status() === "completed") {
+    assert.partialDeepStrictEqual(result, { analysis: { status: "completed", result: { result: { samples: 21 },
+      source: { task_ref, revision: 2 }, backend: live ? "omarchy/bwrap+seccomp" : "local/bwrap+seccomp" } } });
+    const digest = z.hash("sha256");
+    const { analysis: { result: report } } = z.object({ analysis: z.object({ result: z.object({
+      script_sha256: digest, input_sha256: digest, worker_sha256: digest, sha256: digest,
+    }) }) }).parse(result);
+    t.diagnostic(`Verified 21 bars in Bubblewrap with seccomp. ${JSON.stringify(report)}`);
+    await restart("SIGTERM");
+    assert.deepEqual(await (await read()).json(), result);
+  } else {
+    assert.partialDeepStrictEqual(result, { analysis: { status: "failed", result: null } });
+  }
+  assert.throws(() => db.prepare("DELETE FROM study_analyses WHERE run_ref=?").run(final.run_ref), /cannot delete analysis/);
+  assert.throws(() => db.prepare("UPDATE study_analyses SET question='changed' WHERE run_ref=?").run(final.run_ref),
+    /immutable analysis identity or outcome/);
+  assert.equal(requests.length, 6);
+  assert.equal(db.prepare("SELECT count(*) n FROM study_analyses WHERE event_ref IS NOT NULL").get()?.n, 3);
+  assert.partialDeepStrictEqual(await (await app.api(`${path}?revision=1`)).json(), { analysis: null });
+  if (live) {
+    const slow = { ...start, run_ref: randomUUID() };
+    assert.equal((await post(slow)).status, 200);
+    answer(await next(6), "```python\nimport time\ntime.sleep(5)\nprint('{}')\n```");
+    await wait_for_for_tests(() => status() === "running");
+    await delay(500);
+    assert.partialDeepStrictEqual(await (await post({ ...cancel, run_ref: slow.run_ref })).json(),
+      { analysis: { status: "cancelled", result: null } });
+  }
+  const replacement = { ...start, run_ref: randomUUID() };
+  assert.partialDeepStrictEqual(await (await post(replacement)).json(), { analysis: { code: null, result: null, status: "queued" } });
+  const replaced = await next(live ? 7 : 6);
+  const updated = { ...replacement, run_ref: randomUUID(), question: "只统计完整样本" };
+  assert.equal((await post(updated)).status, 200);
+  await wait_for_for_tests(() => replaced.destroyed);
+  assert.partialDeepStrictEqual(await (await post(replacement)).json(), { analysis: { status: "cancelled" } });
+  assert.deepEqual(await (await post(final)).json(), result);
+  const revoked = await next(live ? 8 : 7);
+  assert.partialDeepStrictEqual(await (await read()).json(), { analysis: { run_ref: updated.run_ref, result: null } });
+  db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), session_ref);
+  answer(revoked, "```python\n" + code + "```");
+  assert.equal((await read()).status, 404);
+  assert.equal((await post(final)).status, 404);
+  assert.equal((await delegated()).status, 404);
+  assert.equal((await post({ ...start, personal, run_ref: randomUUID() })).status, 404);
+  await wait_for_for_tests(() => status() === "cancelled");
+  assert.equal(db.prepare("SELECT code FROM study_analyses WHERE run_ref=?").get(updated.run_ref)?.code, null);
+});
 
 test("Personal HTTP studies follow progress and stop disclosing results after Session archival", { timeout: 35000 }, async t => {
   const { app, create, next, requests, db } = await setup(t);

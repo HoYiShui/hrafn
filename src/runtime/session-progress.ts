@@ -14,6 +14,12 @@ import { client_scope_operations } from "./client-scopes.js";
 import { session_preview_binding } from "./session-preview.js";
 
 const visible_tools = {
+  compare_perpetuals: "比较公开永续合约行情",
+  get_order_book: "查询公开盘口深度",
+  get_bitcoin_blocks: "查询比特币区块统计",
+  web_search: "检索公开公告与市场事件",
+  web_fetch: "核对公开来源原文",
+  load_skill: "加载交易研究方法",
   tool_search: "查找研究方法与参数",
   get_health_status: "检查服务状态",
   get_candles: "查询 K 线",
@@ -83,7 +89,7 @@ function is_session_preview_authorized(db: DatabaseSync, args: z.infer<typeof pr
     if (scope.kind === "general") return call.input.visible_input_refs.length === 1
       && call.input.visible_input_refs[0] === args.event_ref
       && personal_context_current(db, args.event_ref, call.request_json, args.personal);
-    return is_session_model_input_authorized(db, { api_enabled: true, telegram: args.telegram ?? null },
+    return is_session_model_input_authorized(db, { api_enabled: true, telegram: args.telegram ?? null, personal: args.personal },
       { ...claim, scope }, Date.now(), { input_ref: args.event_ref, visible_input_refs: call.input.visible_input_refs,
         request_json: call.request_json, model_call_ref, include_watch_cancellations: false });
   } catch {

@@ -108,7 +108,8 @@ function get_simulated_account_facts(db: DatabaseSync, account: AccountScope) {
   return facts.data;
 }
 
-function get_account_facts(db: DatabaseSync, account: AccountScope, request: FactRequest["account"]) {
+function get_account_facts(db: DatabaseSync, account: AccountScope, request: FactRequest["account"],
+  overview?: { reported: Observation["reported"] }) {
   if (request.kind === "simulated") return account.demo ? get_simulated_account_facts(db, account) : unavailable("no_read_authorization");
   if (account.demo && request.kind === "unavailable") return unavailable(request.reason);
   const grant_revision = get_read_grant_revision(account);
@@ -157,6 +158,7 @@ function get_account_facts(db: DatabaseSync, account: AccountScope, request: Fac
   const status = conflict ? "unknown" : get_freshness(source_time_us, observed_at_ms, now);
   const reason = conflict ? "source_conflict" : !source_time_us ? "missing_source_time" : status === "unknown" ? "invalid_time" : status;
   const current = status === "current";
+  if (overview && current) overview.reported = data.reported;
   return account_facts.parse({ account_ref, binding_ref, generation, exchange, network, observed_at_ms, source_time_us,
     source, status, reason, balances: current ? data.balances : missing(reason), positions: current ? data.positions : missing(reason),
     margin: current ? data.margin : missing(reason), open_orders: current && !data.additional ? data.open_orders
@@ -165,8 +167,15 @@ function get_account_facts(db: DatabaseSync, account: AccountScope, request: Fac
 
 export function get_stored_exchange_account_facts(db: DatabaseSync, session_ref: string) {
   const account = get_scope(db, session_ref)?.account;
-  if (!account || account.demo) return unavailable("no_read_authorization");
-  return get_account_facts(db, account, { kind: "stored" });
+  if (!account || account.demo) return;
+  const overview: { reported: Observation["reported"] } = { reported: undefined };
+  const facts = get_account_facts(db, account, { kind: "stored" }, overview);
+  if (!("source" in facts) && facts.reason !== "not_observed") return;
+  // Scope this identity to the read. Never serialize it or add reported fields to model facts.
+  const { exchange, network, external_account_id } = account;
+  const identity = account.read_source?.kind === "connection" ? account.read_source.address
+    : exchange === "hyperliquid" ? external_account_id.toLowerCase() : external_account_id;
+  return { key: JSON.stringify([exchange, network, identity]), facts, ...overview };
 }
 
 export function get_stored_session_account_facts(db: DatabaseSync, session_ref: string) {

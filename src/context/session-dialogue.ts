@@ -1,11 +1,12 @@
+import { get_dialogue_metadata, get_forum_audience } from "./paired-dialogue.js";
 import { personal_binding } from "../contracts/personal.js";
-import { personal_overview, type personal_account_risk } from "../contracts/personal-overview.js";
+import { build_personal_overview } from "./personal-overview.js";
 import { get_stored_exchange_account_facts } from "./facts.js";
 import { binding_epoch, get_personal_messages, personal_navigation } from "./personal.js";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { restore_user_message } from "../adapters/http/protocol.js";
-import { client_dialogue_input, client_principal as principal, create_dialogue_memory_reader } from "./dialogue-evidence.js";
+import { client_principal as principal, create_dialogue_memory_reader } from "./dialogue-evidence.js";
 import { session_listing, session_messages_request, session_navigation_listing, session_navigation_request,
   type SessionListing, type SessionMessage, type SessionMessagesPage } from "../contracts/session-dialogue.js";
 import { list_current_order_choices } from "../trading/order-proposals.js";
@@ -16,69 +17,25 @@ import { define_operation } from "../store/db-operation.js";
 import { create_session_reply_reader } from "./conversation.js";
 import { telegram_message_id } from "../adapters/telegram/protocol.js";
 import { is_telegram_session_reply_current } from "../delivery/outbox-store.js";
-import { can_accept_telegram } from "../store/telegram-config.js";
+import { get_dialogue_access, http_session, operator_sessions, session_tables } from "./dialogue-access.js";
 
 const personal = personal_binding.optional();
-const session_tables = `FROM conversation_scopes c JOIN trading_sessions s ON s.id=c.session_id
-  JOIN trading_systems t ON t.id=s.system_id`;
-function build_session_filter(input: string) {
-  return `(s.route_json->>'$.channel'='http' OR EXISTS (
-    SELECT 1 FROM inbox_events e WHERE e.scope_id=c.id AND ${input}))`;
-}
-const http_session = build_session_filter(client_dialogue_input);
-const operator_sessions = `${session_tables} WHERE c.kind='session' AND ${http_session}`;
-const topic_input = `e.kind='user_message' AND e.source=:source AND e.principal_json=:sender
-  AND json_type(e.payload_json,'$.text')='text' AND e.payload_json->'$.target'=s.route_json
-  AND s.status='active' AND t.status<>'archived' AND s.route_json->>'$.channel'='telegram'
-  AND s.route_json->>'$.chat_id'=:chat_id AND s.route_json->>'$.topic.kind'='topic'
-  AND s.route_json->>'$.topic.topic_id' GLOB '[1-9]*' AND s.route_json->>'$.topic.topic_id' NOT GLOB '*[^0-9]*'
-  AND json_type(s.route_json,'$.topic.topic_id')='text' AND s.route_json->>'$.topic.topic_id'<>'1'`;
-
-// Keep chart fills, evidence and other session reads on the original HTTP grant.
-function get_dialogue_access(db: DatabaseSync, binding: z.infer<typeof personal>) {
-  if (!binding || binding.chat_id === binding.user_id
-    || !can_accept_telegram(db, binding.source, binding.chat_id, binding.user_id)) {
-    return { sessions: operator_sessions, input: client_dialogue_input, params: { principal } };
-  }
-  const { source, chat_id, user_id } = binding;
-  const input = `((${client_dialogue_input}) OR (${topic_input}))`;
-  return { sessions: `${session_tables} WHERE c.kind='session' AND ${build_session_filter(input)}`, input,
-    params: { principal, source, chat_id, sender: JSON.stringify({ kind: "user", id: user_id }) } };
-}
-
-export function can_read_client_session(db: DatabaseSync, session_ref: string): boolean {
-  return !!db.prepare(`SELECT 1 ${operator_sessions} AND s.id=:session_ref`).get({ principal, session_ref });
-}
+export { can_read_client_session } from "./dialogue-access.js";
 const message_row = z.object({
   event_ref: z.uuid(), request_id: z.string(), seq: z.int().positive(), received_at_ms: z.int(), input_text: z.string(),
 });
 
 export const session_dialogue_operations = {
-  get_personal_messages,
+  get_personal_messages, get_forum_audience,
   get_personal_overview: define_operation("read", z.strictObject({}), db => {
     // Topic dialogue access does not grant account access. Use only the local operator's sessions.
     const rows = db.prepare(`SELECT s.id session_ref ${operator_sessions}
       AND s.status='active' AND t.status<>'archived' ORDER BY s.created_at DESC, s.id`).all({ principal });
-    const account_risk: z.infer<typeof personal_account_risk>[] = [];
-    for (const row of rows) {
+    return build_personal_overview(rows.flatMap(row => {
       const session_ref = z.uuid().parse(row.session_ref);
-      const facts = get_stored_exchange_account_facts(db, session_ref);
-      if (!("source" in facts)) {
-        if (facts.reason === "not_observed") account_risk.push({ session_ref, status: "unknown" });
-        continue;
-      }
-      const { status, exchange, network, observed_at_ms, source_time_us, positions } = facts;
-      if (!source_time_us || status === "unknown") {
-        account_risk.push({ session_ref, status: "unknown" });
-        continue;
-      }
-      const observation = { session_ref, exchange, network, observed_at_ms, source_time_us };
-      if (status === "stale") account_risk.push({ ...observation, status });
-      else if (positions.kind === "unknown") account_risk.push({ session_ref, status: "unknown" });
-      else account_risk.push({ ...observation, status, positions: { kind: positions.kind,
-        value: positions.value.map(({ market, side }) => ({ market, side })) } });
-    }
-    return personal_overview.parse({ account_risk });
+      const source = get_stored_exchange_account_facts(db, session_ref);
+      return source ? [{ ...source, session_ref }] : [];
+    }));
   }),
   list_client_sessions: define_operation("read", personal, (db, binding): { sessions: SessionListing[] } => {
     const access = get_dialogue_access(db, binding);
@@ -132,9 +89,11 @@ export const session_dialogue_operations = {
     const last_seq = before === undefined ? Number.MAX_SAFE_INTEGER : before - 1;
     const rows = db.prepare(`SELECT e.id event_ref, e.seq, e.source_event_id request_id, e.received_at received_at_ms,
       e.payload_json->>'$.text' input_text, (${client_result_input}) result_eligible, e.run_id,
+      e.payload_json->'dialogue_parent' parent, e.payload_json->'forum_audience' IS NOT NULL shared,
       e.source, o.target_snapshot_json->>'$.channel' reply_channel, o.result_remote_message_id, ${client_result_columns}
       ${session_tables} JOIN inbox_events e ON c.id=e.scope_id ${client_result_joins}
       WHERE e.scope_id=:scope_ref AND e.seq<=:last_seq AND ${access.input}
+        AND NOT EXISTS (SELECT 1 FROM study_analyses sa WHERE sa.event_ref=e.id)
       ORDER BY e.seq DESC LIMIT :count`)
       .all({ ...access.params, scope_ref: z.string().parse(session.scope_ref), last_seq, count: limit + 1 });
     const page: SessionMessagesPage = { ...session_listing.parse({ session_ref, name: session.name }),
@@ -158,7 +117,7 @@ export const session_dialogue_operations = {
         ? { state: "reply" as const, text: projected.text, delivery: projected.delivery } : null;
       const body = telegram ? { origin: "telegram" as const, request_id: `tg-${input.event_ref}`, text: input_text, discussion: null }
         : restore_user_message(input_text);
-      const message: SessionMessage = { session_ref, ...input, ...body,
+      const message: SessionMessage = { session_ref, ...input, ...body, ...get_dialogue_metadata(row),
         result: result ?? { state: row.run_id === null && row.semantic_status === "pending" ? "received" : "unavailable" } };
       const memories = telegram ? [] : list_memories(input.event_ref);
       const reply_ref = result?.state === "reply" && row.reply_channel === "http" && row.status === "sent" && row.delivery === "api_available"

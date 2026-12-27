@@ -101,7 +101,8 @@ export async function start_http(
     }
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, shutdown]);
-    const model_call = pathname === "/v1/model/invoke";
+    const model_call = pathname === "/v1/model/invoke" || (req.method === "POST" &&
+      /^\/v1\/sessions\/[^/]+\/studies\/[^/]+\/forecast$/.test(pathname ?? ""));
     if (model_call) res.setTimeout(305000);
     const deadline = setTimeout(() => {
       controller.abort();

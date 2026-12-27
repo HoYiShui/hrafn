@@ -26,7 +26,8 @@ const orders = field(z.array(z.strictObject({ exchange_order_id: identifier, mar
 const margin = field(z.strictObject({ asset: identifier, equity: decimal, used: decimal, available: decimal, maintenance: decimal }));
 const fields = { balances, positions, open_orders: orders, margin };
 export const account_observation = z.strictObject({ ...fields, source_time_us: source_time, observed_at_ms: timestamp,
-  reported: z.strictObject({ account_value: decimal.optional(), total_margin_used: decimal.optional(),
+  reported: z.strictObject({ liquidation: z.array(z.strictObject({ market: identifier,
+      position_value: decimal, liquidation_price: decimal })).optional(), account_value: decimal.optional(), total_margin_used: decimal.optional(),
     cross_maintenance_margin_used: decimal.optional(), withdrawable: decimal.optional() }).optional(),
   additional: z.strictObject({ observed_at_ms: timestamp, source_time_us: z.null(),
     kind: z.enum(["openOrders", "positionQuery"]) }).optional(),

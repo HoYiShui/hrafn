@@ -1,0 +1,137 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { z } from "zod";
+import { is_paired_history_current } from "../../src/context/paired-dialogue.js";
+import { personal_context_current } from "../../src/context/personal.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
+
+for (const general of [true, false]) test(`paired ${general ? "General" : "Topic"} keeps the original speaker, audience and reply through reconnect`,
+  { timeout: 45_000 }, async t => {
+    const app = await create_core_fixture_for_tests(t);
+    const tg = await create_telegram_fixture_for_tests(t);
+    const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+    const env = { ...tools, ...tg.env_for_database(app.db) };
+    const paired = { ...env, HRAFN_PERSONAL_TELEGRAM: `781:${chat_id}:${user_id}` };
+    const core = await app.start(paired);
+    using db = new DatabaseSync(app.db, { readOnly: true, timeout: 2000 });
+    const model = "synthetic-dialogue";
+    const requests: string[] = [];
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      requests.push(Buffer.concat(chunks).toString());
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(), stop_reason: "end_turn",
+        usage: { input_tokens: 30, output_tokens: 10 }, content: [{ type: "text", text: `answer-${requests.length}` }] }));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
+      TEST_MODEL: model, TEST_MODEL_KEY: randomUUID(), TEST_MODEL_URL: `http://127.0.0.1:${address.port}` });
+    t.after(async () => { agent.child.kill("SIGTERM"); server.close(); server.closeAllConnections(); await agent.finished; });
+    await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
+    const route = general ? {} : { thread: topic_id };
+    const first = telegram_message_for_tests(501, "forum-marker", route);
+    async function get_turn_for_tests(n: number) {
+      await wait_for_for_tests(() => db.prepare(`SELECT count(*) n FROM outbox_messages WHERE status='sent'
+        AND dedupe_key LIKE '%:reply:%'`).get()?.n === n, 8000);
+      const raw = requests[n - 1]!;
+      const stored = db.prepare("SELECT request_json FROM model_calls ORDER BY rowid DESC LIMIT 1").get();
+      assert.deepEqual(JSON.parse(raw), JSON.parse(String(stored?.request_json)));
+      const messages = JSON.parse(raw).messages;
+      return JSON.parse((general ? messages.at(-1) : messages[0]).content);
+    }
+    tg.updates.push(first, first);
+    await get_turn_for_tests(1);
+    const origin = z.object({ id: z.uuid(), session: z.uuid().nullable(), remote: z.string() }).parse(db.prepare(`SELECT e.id,
+      c.session_id session,o.result_remote_message_id remote FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id
+      JOIN outbox_messages o ON o.id=e.processing_json->>'message_ref' WHERE e.source_event_id='501'`).get());
+    const scope = general ? "general" : `session:${origin.session}`;
+    const page = general ? "/v1/personal/messages?limit=10" : `/v1/sessions/${origin.session}/messages?limit=10`;
+    const path = `/v1/messages?scope=${scope}`;
+    const send = (id: string, text: string, share = false) => app.api(path, { method: "POST", id,
+      body: { text, ...(share && { audience: "telegram" }) } });
+    tg.updates.push(telegram_message_for_tests(502, "other-speaker", { ...route, user: 43 }));
+    await get_turn_for_tests(2);
+    const local = await send("local", "private-account-marker");
+    assert.equal(local.status, 201);
+    const local_ref = z.object({ event_ref: z.uuid() }).parse(await local.json()).event_ref;
+    const desktop = await get_turn_for_tests(3);
+    assert.equal(tg.calls.filter(call => call.method === "sendMessage").length, 2);
+    const history = general ? desktop.personal_history : desktop.context.paired_history;
+    assert.deepEqual(history, [{ event_ref: origin.id, seq: 1, question: "forum-marker", reply: "answer-1",
+      origin: "telegram", audience: "forum" }]);
+    assert.doesNotMatch(requests[2]!, /other-speaker|answer-2/);
+    const current = general ? personal_context_current : is_paired_history_current;
+    const binding = { source: "telegram:781", chat_id: String(chat_id), user_id: String(user_id) };
+    assert.ok(current(db, local_ref, requests[2]!, binding));
+    assert.ok(!current(db, local_ref, requests[2]!));
+    assert.ok(!current(db, local_ref, requests[2]!, { ...binding, user_id: "43" }));
+    assert.equal((await send("shared", "shared-marker", true)).status, 201);
+    await get_turn_for_tests(4);
+    assert.equal(tg.calls.filter(call => call.method === "sendMessage").length, 2);
+    const back = telegram_message_for_tests(503, "resume", route);
+    const reply = { ...back, message: { ...back.message, reply_to_message: { ...first.message,
+      from: { id: 781, is_bot: true }, message_id: Number(origin.remote), text: "forged-parent" } } };
+    tg.updates.push(reply);
+    const forum = await get_turn_for_tests(5);
+    const parent = { event_ref: origin.id, part: "reply" };
+    assert.deepEqual((general ? forum : forum.inputs[0]).reply_to, parent);
+    assert.equal(general ? forum.history_refs[0] : forum.context.history[0].input_ref, origin.id);
+    assert.match(requests[4]!, /answer-1/);
+    const shared = general ? forum.personal_history : forum.context.paired_history;
+    assert.deepEqual(shared.map((turn: object) => ({ ...turn, event_ref: null })), [{ event_ref: null, seq: 4,
+      question: "shared-marker", reply: null, origin: "desktop", audience: "forum" }]);
+    assert.doesNotMatch(requests[4]!, /private-account-marker|answer-[234]|other-speaker|forged-parent|watch_summary|study_summary|personal_memory/);
+    const messages = z.object({ messages: z.array(z.object({ event_ref: z.uuid(), text: z.string(), reply_to: z.unknown().optional(),
+      audience: z.string().optional(), result: z.object({ text: z.string() }) })) });
+    const before = messages.parse(await (await app.api(page)).json());
+    assert.deepEqual(before.messages.map(m => m.result.text), ["answer-1", "answer-3", "answer-4", "answer-5"]);
+    assert.deepEqual(before.messages.at(-1)?.reply_to, parent);
+    assert.equal(before.messages[2]?.audience, "forum");
+    assert.ok(!current(db, before.messages.at(-1)!.event_ref, requests[4]!));
+    core.child.kill("SIGTERM");
+    await core.finished;
+    const restarted = await app.start(paired);
+    tg.updates.push(reply, telegram_message_for_tests(504, "wrong-person", { ...route, user: 43 }));
+    await get_turn_for_tests(6);
+    assert.doesNotMatch(requests[5]!, /shared-marker|private-account-marker|forum-marker|answer-[1345]/);
+    assert.equal((await send("shared", "shared-marker", true)).status, 201);
+    assert.deepEqual(messages.parse(await (await app.api(page)).json()), before);
+    assert.equal(requests.length, 6);
+    assert.equal(tg.calls.filter(call => call.method === "sendMessage").length, 4);
+    tg.hooks.set("sendMessage", (_, response) => {
+      response.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 60 } }));
+      return true;
+    });
+    const retry = telegram_message_for_tests(505, "retry-after-revoke", route);
+    const self_reply = { ...retry, message: { ...retry.message, reply_to_message: first.message } };
+    tg.updates.push(self_reply);
+    const queued = db.prepare(`SELECT o.status FROM inbox_events e JOIN outbox_messages o ON o.id=e.processing_json->>'message_ref'
+      WHERE e.source_event_id='505' AND o.attempts=1`);
+    await wait_for_for_tests(() => queued.get()?.status === "queued", 8000);
+    const pending = JSON.stringify(await (await app.api(page)).json());
+    assert.match(pending, /retry-after-revoke/);
+    assert.doesNotMatch(pending, /answer-7/);
+    assert.deepEqual(JSON.parse(pending).messages.at(-1).reply_to, { event_ref: origin.id, part: "question" });
+    assert.match(requests[6]!, /shared-marker/);
+    restarted.child.kill("SIGTERM");
+    await restarted.finished;
+    tg.hooks.delete("sendMessage");
+    using isolated = new DatabaseSync(app.db, { timeout: 2000 });
+    isolated.exec("UPDATE outbox_messages SET next_attempt_at=created_at WHERE status='queued' AND dedupe_key LIKE 'telegram:reply:%'");
+    await app.start(env);
+    await wait_for_for_tests(() => !!db.prepare(`SELECT 1 FROM inbox_events e JOIN outbox_messages o ON o.id=e.processing_json->>'message_ref'
+      WHERE e.source_event_id='505' AND o.status='cancelled'`).get(), 8000);
+    assert.equal(tg.calls.filter(call => call.method === "sendMessage").length, 5);
+    assert.equal((await send("revoked", "no-share", true)).status, 403);
+    assert.deepEqual(messages.parse(await (await app.api(page)).json()).messages.map(m => m.text), ["private-account-marker", "shared-marker"]);
+    assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  });

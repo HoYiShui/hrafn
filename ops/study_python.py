@@ -18,6 +18,10 @@ def read_series(directory, expected):
     bundle = ev.parse_json(ev.read_member(directory, 'evidence.json'))
     # Bind the exact in-memory input to the verified snapshot even if files changed.
     ev.require(bundle.pop('sha256') == checksum == ev.digest(bundle), 'evidence changed')
+    return build_series(bundle, checksum)
+
+
+def build_series(bundle, checksum):
     study = bundle['study']
     source = dict(evidence_sha256=checksum, task_ref=study['task_ref'], revision=study['revision'],
                   interval=study['interval'], instruments=study['instruments'], **ev.MARKET)
@@ -50,13 +54,18 @@ def run_isolated(script, payload, timeout, *, local_linux=False):
                 backend=('local' if local_linux else 'omarchy') + '/bwrap+seccomp', timeout_seconds=timeout, result=result)
 
 
-def run_study(directory, script_path, output, timeout, expected=None, *, local_linux=False):
-    source, payload = read_series(directory, expected)
-    script = script_path.read_bytes()
+def run_verified_series(source, payload, script, timeout, *, local_linux=False):
     report = run_isolated(script, payload, timeout, local_linux=local_linux)
     report.update(source=source, input_sha256=hashlib.sha256(payload.encode()).hexdigest(),
                   script_sha256=hashlib.sha256(script).hexdigest())
     report['sha256'] = ev.digest(report)
+    return report
+
+
+def run_study(directory, script_path, output, timeout, expected=None, *, local_linux=False):
+    source, payload = read_series(directory, expected)
+    script = script_path.read_bytes()
+    report = run_verified_series(source, payload, script, timeout, local_linux=local_linux)
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix='run-', dir=output))
     (run / 'analysis.py').write_bytes(script)

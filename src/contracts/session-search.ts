@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { is_research_tool } from "./research.js";
 import { is_market_tool } from "./market.js";
 
 const limit = z.int().min(1).max(12).optional();
@@ -29,7 +30,7 @@ export function is_session_history_tool(name: string): name is SessionHistoryQue
 }
 
 export function is_session_read_tool(name: string) {
-  return name === "tool_search" || name === "read_market_studies" || name === "build_session_context" || name === "get_proposal_view" || name === "get_chart_context"
+  return is_research_tool(name) || name === "tool_search" || name === "read_market_studies" || name === "build_session_context" || name === "get_proposal_view" || name === "get_chart_context"
     || name === "get_session_options" || name === "get_account_facts" || name === "read_recap"
     || is_session_history_tool(name) || is_market_tool(name);
 }

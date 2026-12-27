@@ -296,14 +296,16 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
   const preferences = plan.provider === "anthropic" && prior ? get_model_preferences_from_run(db, run) : first_preferences?.preferences;
   const session_request = !("request_json" in plan) && claim.scope.kind === "session"
     ? build_session_request(db, claim, plan.model, identifier.parse(input.active_input_ref), input.visible_input_refs,
-      plan.max_tokens, preferences)
+      plan.max_tokens, preferences, plan.access.kind === "session_access" ? plan.access.paired_history : undefined,
+      plan.access.kind === "session_access" && plan.access.paired === true)
     : undefined;
   const model = "request_json" in plan ? plan : { provider: plan.provider, model: plan.model,
     request_json: session_request?.request_json ?? build_general_request(db, claim, plan.model, input.active_input_ref,
       prior && get_tool_batch(db, claim, prior), plan.max_tokens, preferences,
       plan.access.kind === "general_access" ? plan.access.personal_history : undefined,
       plan.access.kind === "general_access" ? plan.access.watch_summary : undefined,
-      plan.access.kind === "general_access" ? plan.access.study_summary : undefined) };
+      plan.access.kind === "general_access" ? plan.access.study_summary : undefined,
+      plan.access.kind === "general_access" ? plan.access.personal_memory : undefined) };
   const step = start_step(db, run, "model", now);
   const call = model_call_ref.parse(randomUUID());
   if (first_preferences) {

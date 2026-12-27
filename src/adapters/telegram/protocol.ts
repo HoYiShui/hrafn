@@ -90,6 +90,18 @@ function parse_topic_reply(message: z.infer<typeof native_text>, thread: string)
   return { kind: "self_message", message_id: String(message_id) };
 }
 
+// General can have a non-topic thread id. A missing or unrelated parent leaves the new text independent.
+export function parse_general_reply(raw: unknown): z.infer<typeof topic_reply> | undefined {
+  const message = native_text.safeParse(raw).data;
+  if (!message || message.external_reply !== undefined) return;
+  const parent = native_reply_parent.safeParse(message.reply_to_message).data;
+  if (!parent?.from || parent.chat.id !== message.chat.id || parent.sender_chat !== undefined
+    || (parent.is_topic_message && parent.message_thread_id !== 1)) return;
+  const message_id = String(parent.message_id);
+  if (parent.from.is_bot) return { kind: "bot_message", bot_source: `telegram:${parent.from.id}`, message_id };
+  if (parent.from.id === message.from.id) return { kind: "self_message", message_id };
+}
+
 export function parse_telegram_input(update: TelegramUpdate, source?: string) {
   if (has_self_reported_authority(update) || (Object.hasOwn(update, "message") && Object.hasOwn(update, "callback_query"))) return;
   const message = native_text.safeParse(update.message);

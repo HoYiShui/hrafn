@@ -154,6 +154,77 @@ async function create_market_session_for_tests(t: TestContext, options: { entry?
   return { app, db, core, simulator, session_ref, version_ref, send, command, confirm, episodes, recaps, order, trade, halve_shorts };
 }
 
+test("decision review isolates sessions and reveals only evidence known at the cutoff", async t => {
+  const f = await create_market_session_for_tests(t);
+  const path = `/v1/sessions/${f.session_ref}/review`;
+  const page = z.object({ session_ref: z.uuid(), as_of_ms: z.int().nullable(), unknown: z.array(z.string()), episodes: z.array(z.object({
+    episode_ref: z.uuid(), pinned_version_ref: z.uuid(), system_version: z.object({ content: z.object({ trading_logic: z.string() }) }),
+    finished_at_ms: z.int().nullable(),
+  })), timeline: z.array(z.looseObject({ kind: z.string(), episode_ref: z.uuid().nullable(), text: z.string(),
+    refs: z.record(z.string(), z.string()), at_ms: z.int(), known_at_ms: z.int() })) });
+  async function review(query = "") {
+    const response = await f.app.api(path + query);
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    return page.parse(body);
+  }
+  const initial = await review();
+  assert.deepEqual(initial.episodes, []);
+  assert.ok(initial.unknown.includes("fill") && initial.unknown.includes("basis"));
+  assert.ok(initial.timeline.every(entry => entry.kind !== "fill"));
+  assert.equal((await f.app.api(`${path}?as_of_ms=10&as_of_ms=20`)).status, 400);
+  assert.equal((await f.app.api(`${path}?as_of_ms=-1`)).status, 400);
+  const { episode_ref } = await f.trade("BTC", "0.02", "increase");
+  const other = await f.app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "Other review" } });
+  const other_ref = z.object({ session_ref: z.uuid() }).parse(await other.json()).session_ref;
+  assert.equal((await f.app.api(`/v1/sessions/${other_ref}/review?episode_ref=${episode_ref}`)).status, 404);
+  const filter = `?episode_ref=${episode_ref}`;
+  const active = await review(filter);
+  assert.equal(active.episodes[0]?.pinned_version_ref, f.version_ref);
+  assert.equal(active.episodes[0]?.system_version.content.trading_logic, system.content.trading_logic);
+  const fill = active.timeline.find(entry => entry.kind === "fill");
+  assert.ok(fill);
+  assert.equal(fill.mode, "simulated");
+  assert.equal(fill.deviation, "unknown");
+  assert.equal(fill.quantity, "0.02");
+  assert.ok(fill.refs.fill_ref && fill.refs.order_ref && fill.refs.item_ref && fill.refs.decision_ref);
+  assert.ok(active.timeline.some(entry => entry.kind === "proposal" && entry.refs.item_ref === fill.refs.item_ref && entry.text.includes("原判断")));
+  assert.ok(active.timeline.some(entry => entry.kind === "decision" && entry.refs.decision_ref === fill.refs.decision_ref
+    && entry.action === "approve" && entry.outcome === "accepted"));
+  const before = await review(`?as_of_ms=${fill.at_ms - 1}`);
+  assert.deepEqual(before.episodes, []);
+  assert.ok(!JSON.stringify(before).includes(fill.refs.fill_ref));
+  const time = { kind: "known", at_ms: fill.at_ms };
+  const saved = await f.command({ kind: "record_evidence", args: { kind: "evidence", content: {
+    claim: "late statement", sources: [{ kind: "current_input" }], event_time: time, published_time: time, acquired_time: time,
+    market: { kind: "not_applicable", reason: "statement" }, verification: { kind: "unverified", limitations: "user only" },
+    assessments: [{ relation: "supports", target: { kind: "episode", episode_ref } }], dependents: [],
+  } } });
+  assert.equal(saved.state, "recorded");
+  await f.command({ kind: "discuss", text: "session discussion without episode attribution" });
+  await f.trade("BTC", "0.02", "reduce");
+  await wait_for_for_tests(() => f.episodes()[0]?.status === "ended");
+  const revealed = await review(filter);
+  assert.ok(revealed.episodes[0]?.finished_at_ms);
+  const basis = revealed.timeline.find(entry => entry.refs.record_ref === saved.record_ref);
+  assert.ok(basis && basis.known_at_ms > basis.at_ms && basis.text === "late statement");
+  assert.equal(basis.verification, "unverified");
+  const hidden = await review(`${filter}&as_of_ms=${basis.known_at_ms - 1}`);
+  assert.equal(hidden.episodes[0]?.finished_at_ms, null);
+  assert.ok(!JSON.stringify(hidden).includes("late statement"));
+  assert.deepEqual(hidden.timeline.filter(entry => entry.kind === "fill"), [fill]);
+  assert.ok((await review(`${filter}&as_of_ms=${basis.known_at_ms}`)).timeline.some(entry => entry.text === basis.text));
+  assert.ok(!revealed.timeline.some(entry => entry.kind === "discussion"));
+  assert.ok((await review()).timeline.some(entry => entry.kind === "discussion" && entry.episode_ref === null));
+  const next = await f.trade("ETH", "0.2", "increase", f.version_ref, ["0.1", "0.1"]);
+  assert.notEqual(next.episode_ref, episode_ref);
+  assert.deepEqual((await review(filter)).timeline, revealed.timeline);
+  const second = await review(`?episode_ref=${next.episode_ref}`);
+  assert.deepEqual(second.timeline.filter(entry => entry.kind === "fill").map(entry => [entry.market, entry.visible_quantity,
+    entry.quantity_delta]), [["ETH", "0.1", "-0.1"], ["ETH", "0.2", "0"]]);
+  assert.ok(second.unknown.includes("basis"));
+});
+
 test("three short markets close together and only a separately approved upgrade changes a later episode", { timeout: 90_000 }, async t => {
   const f = await create_market_session_for_tests(t);
   const { session_ref, version_ref, db, episodes, recaps } = f;

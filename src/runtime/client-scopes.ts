@@ -97,7 +97,32 @@ function list_topic_routes(db: DatabaseSync, target: z.infer<typeof telegram_tar
     AND s.route_json->>'$.topic.topic_id'=? LIMIT 2`).all(target.chat_id, target.topic.topic_id);
 }
 
+function get_dialogue_parent(db: DatabaseSync, { authorization, target, reply, message_id }: z.infer<typeof topic_text>) {
+  if (!reply) return;
+  const { scope_ref, source, principal } = authorization;
+  const answer = reply.kind === "bot_message";
+  if (answer ? reply.bot_source !== source : !message_id || message_id === reply.message_id) return;
+  const rows = db.prepare(`SELECT e.id FROM inbox_events e ${answer ? `JOIN outbox_messages m ON m.scope_id=e.scope_id
+      AND m.dedupe_key='telegram:reply:'||e.id AND e.processing_json->>'message_ref'=m.id
+      AND m.target_snapshot_json=e.payload_json->'target' AND m.operation='send' AND m.status='sent'
+      AND m.delivery_result_json->>'kind'='sent' AND m.view_id IS NULL AND m.health_revision IS NULL
+      AND e.processing_json->>'kind' IN ('session','general')` : ""}
+    WHERE e.scope_id=? AND e.source=? AND e.principal_json=? AND e.kind='user_message'
+      AND e.payload_json->'target'=? AND ${answer ? "m.result_remote_message_id" : "e.payload_json->>'message_id'"}=? LIMIT 2`)
+    .all(scope_ref, source, JSON.stringify(principal), JSON.stringify(target), reply.message_id);
+  if (rows.length !== 1) return;
+  return { event_ref: z.uuid().parse(rows[0]!.id), part: answer ? "reply" as const : "question" as const };
+}
+
 export const client_scope_operations = {
+  record_general_text: define_operation("write", topic_text, (db, args) => {
+    const { authorization, received_at, source_event_id, text, target, message_id } = args;
+    if (target.topic.kind !== "general") return null;
+    const dialogue_parent = get_dialogue_parent(db, args);
+    return ingress_operations.record_inbound_event.run(db, { authorization, received_at, event: {
+      source_event_id, kind: "user_message", payload_json: JSON.stringify({ text, target, message_id, dialogue_parent }),
+    } });
+  }),
   ensure_general_scope: define_operation("write", z.int().nonnegative(), (db, now) => {
     db.prepare(`INSERT INTO conversation_scopes (id, kind, created_at) VALUES (?, 'general', ?)
       ON CONFLICT(kind) WHERE kind='general' DO NOTHING`).run(randomUUID(), now);
@@ -137,30 +162,23 @@ export const client_scope_operations = {
       JOIN trading_systems t ON t.id=s.system_id AND t.status<>'archived' WHERE c.id=? AND c.kind='session'`)
       .get(target_json, scope_ref)) return null;
     let reply_to: string | undefined;
+    let dialogue_parent: { event_ref: string; part: "question" | "reply" } | undefined;
     if (reply?.kind === "bot_message") {
       if (reply.bot_source !== source) return null;
       const remote_id = reply.message_id;
       if (has_sent_topic_reminder(db, { scope_id: scope_ref, source, target_json, remote_id })
         || get_delivered_topic_proposal(db, { scope_ref, source, target_json, remote_id })) {
         reply_to = remote_id;
-      } else {
-        // Plain answers establish no proposal or reminder context. Keep only the new user text.
-        const sent = db.prepare(`SELECT 1 FROM outbox_messages m JOIN inbox_events e ON e.scope_id=m.scope_id
-          AND m.dedupe_key='telegram:reply:'||e.id AND e.processing_json->>'$.message_ref'=m.id
-          WHERE m.scope_id=? AND e.source=? AND m.target_snapshot_json=? AND m.result_remote_message_id=?
-            AND m.operation='send' AND m.status='sent' AND m.delivery_result_json->>'$.kind'='sent'
-            AND m.view_id IS NULL AND e.processing_json->>'$.kind'='session'`).get(scope_ref, source, target_json, remote_id);
-        if (!sent) return null;
       }
     }
-    if (reply?.kind === "self_message" && (!message_id || message_id === reply.message_id || !db.prepare(`SELECT 1
-      FROM inbox_events WHERE scope_id=? AND source=? AND principal_json=? AND kind='user_message'
-      AND json_extract(payload_json,'$.target')=? AND json_extract(payload_json,'$.message_id')=?`)
-      .get(scope_ref, source, JSON.stringify(principal), target_json, reply.message_id))) return null;
+    if (reply && !reply_to) {
+      dialogue_parent = get_dialogue_parent(db, args);
+      if (!dialogue_parent) return null;
+    }
     const redelivered_without_native_id = message_id && db.prepare(`SELECT 1 FROM inbox_events WHERE source=? AND source_event_id=?
       AND json_type(payload_json,'$.message_id') IS NULL`).get(source, source_event_id);
     const result = ingress_operations.record_inbound_event.run(db, { authorization, received_at, event: {
-      source_event_id, kind: "user_message", payload_json: JSON.stringify({ text, target, reply_to, message_id: redelivered_without_native_id ? undefined : message_id }),
+      source_event_id, kind: "user_message", payload_json: JSON.stringify({ text, target, reply_to, dialogue_parent, message_id: redelivered_without_native_id ? undefined : message_id }),
     } });
     if (result.kind !== "accepted") return result;
     const pending = db.prepare(`SELECT 1 FROM inbox_events WHERE id=? AND semantic_status='pending' AND run_id IS NULL`)

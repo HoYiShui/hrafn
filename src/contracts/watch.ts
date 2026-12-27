@@ -28,6 +28,12 @@ export const price_cross_trigger = z.strictObject({ kind: z.literal("price_cross
   price: z.string().regex(/^\d{1,64}(?:\.\d{1,64})?$/).pipe(positive_price),
   direction: z.enum(["up", "down"]), cooldown_ms: z.int().nonnegative().max(604_800_000) });
 export const market_watch_trigger = z.discriminatedUnion("kind", [candle_close_trigger, price_cross_trigger]);
+export const chart_retest_trigger = z.strictObject({ kind: z.literal("chart_retest"), instrument: watch_instrument,
+  interval: candle_interval, price: price_cross_trigger.shape.price, direction: price_cross_trigger.shape.direction,
+  line: z.strictObject({ event_ref: z.uuid(), annotation_index: z.int().nonnegative() }).optional(),
+  expires_at_ms: instant.optional(), invalidation_price: price_cross_trigger.shape.price.optional(),
+  min_close_volume: z.string().regex(/^\d{1,64}(?:\.\d{1,64})?$/).pipe(decimal).optional() });
+export type ChartRetest = z.infer<typeof chart_retest_trigger>;
 export const observation = z.strictObject({ kind: z.literal("observation"), system_version_ref: z.uuid(),
   scope: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("session"), session_ref: z.uuid() }),
     z.strictObject({ kind: z.literal("episodes"), episode_refs: z.tuple([z.uuid()]) })]),
@@ -39,6 +45,7 @@ export const observation = z.strictObject({ kind: z.literal("observation"), syst
       exchange: z.enum(["hyperliquid", "backpack"]), network: z.enum(["MAINNET", "TESTNET", "replay"]) }),
     ...market_watch_trigger.options,
     z.strictObject({ kind: z.literal("unsupported"), source: note }),
+    chart_retest_trigger,
   ]),
 }).refine(({ trigger, condition }) => {
   if (trigger.kind === "review") return condition !== undefined;
@@ -52,6 +59,8 @@ export const watch_command = z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("create"), draft: observation }),
     z.strictObject({ kind: z.literal("existing"), watch_ref: z.uuid() }),
   ]) }),
+  z.strictObject({ kind: z.literal("pause_watch"), args: cancellation }),
+  z.strictObject({ kind: z.literal("resume_watch"), args: cancellation }),
   z.strictObject({ kind: z.literal("cancel_watch"), args: cancellation }),
   z.strictObject({ kind: z.literal("replace_watch"), args: cancellation.extend({ draft: observation }) }),
   z.strictObject({ kind: z.literal("cancel_discussion_timer"), args: cancellation.extend({ kind: z.literal("discussion_timer") }) }),
@@ -61,6 +70,7 @@ export type WatchCommand = z.infer<typeof watch_command>;
 export type ObservationDraft = z.infer<typeof observation>;
 export type TimerIntent = z.infer<typeof timer_intent>;
 export type WatchResult =
+  | { state: "paused" | "resumed"; watch_ref: string; revision: number; text: string }
   | { state: "scheduled"; decision_ref: string; watch_ref: string; revision: number; text: string }
   | { state: "cancelled"; watch_ref: string; revision: number; text: string }
   | { state: "registered"; watch_ref: string; revision: number; registration: "registered"; text: string }

@@ -1,0 +1,128 @@
+import { createHash } from "node:crypto";
+import type { TodayItem } from "../context/today.js";
+import { z } from "zod";
+
+const time = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/);
+const seq = z.int().nonnegative();
+const feedback = z.enum(["useful", "irrelevant"]);
+const keys = z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(100);
+export const settings = z.strictObject({ enabled: z.boolean(), morning: time, evening: time,
+  updates: z.boolean().optional(), system: z.boolean().optional(),
+  weekly_day: z.int().min(1).max(7), quiet_start: time, quiet_end: time, utc_offset: z.int().min(-720).max(840) });
+export const briefing_change = z.discriminatedUnion("action", [
+  z.strictObject({ action: z.literal("feedback"), id: seq, feedback }),
+  z.strictObject({ action: z.literal("read"), through: seq }),
+  z.strictObject({ action: z.literal("configure"), revision: seq, settings }),
+]);
+const kind = z.enum(["morning", "evening", "weekly", "update", "catchup"]);
+const titles = { morning: "早间简报", evening: "晚间回顾", weekly: "周复盘", update: "进展记录", catchup: "恢复检查 · 合并补报" };
+export const briefing_state = z.strictObject({ revision: seq, settings, checked_at_ms: seq.nullable(), through: seq,
+  latest: seq, known: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(512), deferred: z.array(kind).max(5),
+  pending: keys.optional(),
+  notices: z.array(z.strictObject({ id: seq, kind, created_at_ms: seq, sources: keys.optional(),
+    partial: z.boolean().optional(), feedback: feedback.optional() })).max(64) });
+type State = z.infer<typeof briefing_state>;
+export function create_briefing_state(): State {
+  return { revision: 0, settings: { enabled: false, morning: "08:30", evening: "20:30", weekly_day: 7,
+    quiet_start: "23:00", quiet_end: "07:00", utc_offset: 480 }, checked_at_ms: null, through: 0,
+  latest: 0, known: [], deferred: [], notices: [] };
+}
+
+const minute = 60000;
+const day = 1440 * minute;
+const minutes = (text: string) => Number(text.slice(0, 2)) * 60 + Number(text.slice(3));
+
+// Only schedule metadata and opaque deduplication keys survive a restart.
+// Source text is always reconstructed under current permissions on a private GET.
+type View = { items: TodayItem[]; more: boolean };
+function get_source_key(item: TodayItem, event: string | null | undefined) {
+  return createHash("sha256").update(JSON.stringify([event, item.kind, item.session_ref, item.task_ref,
+    item.revision, item.title, item.detail])).digest("hex");
+}
+
+export function record_briefing_check(state: State, now: number, events: (string | null)[], view?: View) {
+  const updates = events.filter(key => key !== null);
+  const config = state.settings;
+  if (!config.enabled || (state.checked_at_ms !== null && now < state.checked_at_ms)) return;
+  const last = state.checked_at_ms ?? now;
+  const offset = config.utc_offset * minute;
+  const local = now + offset;
+  const start = Math.floor(local / day) * day;
+  const clock = Math.floor((local - start) / minute);
+  const from = minutes(config.quiet_start), to = minutes(config.quiet_end);
+  const quiet = from < to ? clock >= from && clock < to : from > to && (clock >= from || clock < to);
+  const due = new Set(state.deferred);
+  if (now - last > day) due.add("catchup");
+  else for (const midnight of [start - day, start]) {
+    for (const slot of ["morning", "evening"] as const) {
+      const instant = midnight + minutes(config[slot]) * minute - offset;
+      if (instant <= last || instant > now) continue;
+      due.add(slot);
+      if (slot === "evening" && (new Date(midnight).getUTCDay() || 7) === config.weekly_day) due.add("weekly");
+    }
+  }
+  const pending = updates.filter(key => config.updates !== false && (state.pending?.includes(key) ||
+    (state.checked_at_ms !== null && !state.known.includes(key))));
+  if (pending.length) due.add("update");
+  else due.delete("update");
+  state.pending = quiet ? pending : [];
+  state.known = [...new Set([...updates, ...state.known])].slice(0, 512);
+  state.checked_at_ms = now;
+  state.deferred = quiet ? [...due] : [];
+  if (quiet) return;
+  for (const entry of due) {
+    const sources = view?.items.flatMap((item, i) => {
+      const event = events[i];
+      if (entry === "update" && (!event || !pending.includes(event))) return [];
+      return [get_source_key(item, event)];
+    });
+    state.notices.push({ id: ++state.latest, kind: entry, created_at_ms: now, sources, partial: view?.more });
+  }
+  state.notices = state.notices.slice(-64);
+}
+
+const priorities = {
+  morning: ["approval", "account", "watch", "study", "review"],
+  evening: ["review", "study", "watch", "approval", "account"],
+  weekly: ["review", "study", "watch", "approval", "account"],
+  update: ["approval", "watch", "study", "review"],
+  catchup: ["approval", "watch", "study", "account", "review"],
+};
+const questions = new Map([
+  ["approval", "要回原会话核对提案范围吗？"], ["account", "要核对账户观察时间和覆盖范围吗？"],
+  ["watch", "要回看采样与触发条件吗？"], ["study", "要检查研究进度和样本覆盖吗？"],
+  ["review", "这轮执行与原计划有哪些偏差？"],
+]);
+
+export function get_briefing_inbox(state: State, view?: View, events: (string | null)[] = []) {
+  const { revision, settings, checked_at_ms, through, notices } = state;
+  const rows = view?.items.map((item, index) => ({ item, index, key: get_source_key(item, events[index]) })) ?? [];
+  return { revision, settings, checked_at_ms, through,
+    notices: notices.map(({ sources, partial, ...notice }) => {
+      const order = priorities[notice.kind];
+      const matched = rows.filter(row => sources?.includes(row.key));
+      const focus = order.flatMap(kind => matched.filter(row => row.item.kind === kind))[0];
+      const base = { ...notice, title: titles[notice.kind] };
+      if (!focus) return { ...base, summary: sources?.length === 0
+        ? "检查时没有可核对的来源，无法判断是否有变化。要查看当前来源吗？"
+        : "历史通知 · 原始来源无法复核，请查看下方当前来源。" };
+      const count = (kind: string) => matched.filter(row => row.item.kind === kind).length;
+      const lead = {
+        morning: `待确认 ${count("approval")} · 观察 ${count("watch")} · 账户记录 ${count("account")}`,
+        evening: `研究及分析 ${count("study")} · 待确认 ${count("approval")} · 观察 ${count("watch")}`,
+        weekly: `近七天可复核结束轮次 ${count("review")} · 未统计盈亏`,
+        update: `本次新增 ${matched.length} 条可复核进展`,
+        catchup: `恢复时可复核 ${matched.length} 条 · 离线期间变化可能遗漏`,
+      }[notice.kind];
+      const gaps = [];
+      if (partial || view?.more || matched.length !== sources?.length) gaps.push("仅部分来源可复核");
+      if (notice.kind !== "update" && (!count("account") || matched.some(({ item }) => item.kind === "account"
+        && item.incomplete))) gaps.push("账户观察缺失或不完整");
+      if (notice.kind === "update") gaps.push("仅含本次检查新发现的来源，未核对其他变化");
+      const { item, index } = focus;
+      const evidence = `${item.title} · ${item.detail}`;
+      const excerpt = evidence.length > 130 ? `${evidence.slice(0, 130).toWellFormed()}…` : evidence;
+      return { ...base, source_index: index, summary: [lead, `来源 ${index + 1} · ${excerpt}`, ...gaps,
+        questions.get(item.kind)].join("\n") };
+    }).reverse() };
+}

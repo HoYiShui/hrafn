@@ -37,6 +37,7 @@ function get_history_access_digest(db: DatabaseSync, scope: QueryScope, grants: 
 }
 
 const same_discussion = `e.seq<a.seq AND e.kind='user_message' AND e.source=a.source AND e.principal_json=a.principal_json
+  AND NOT EXISTS (SELECT 1 FROM study_analyses sa WHERE sa.event_ref=e.id)
   AND (e.source='http' OR e.payload_json->>'$.target' IS a.payload_json->>'$.target')
   AND e.semantic_status IN ('processed','resolved','needs_clarification')`;
 const searchable_text = `CASE r.kind
@@ -133,16 +134,20 @@ const visible_prior_user = `e.scope_id=a.scope_id AND ${same_discussion} AND e.r
 function list_history_turns(db: DatabaseSync, scope: QueryScope, cutoff: number, limit: number, selected: string | null,
   recent: boolean) {
   return db.prepare(`SELECT e.id input_ref,e.seq,e.received_at received_at_ms,e.payload_json->>'$.text' text,
-    e.processing_json->>'$.message_ref' message_ref,o.content_json->>'$.text' reply,o.finished_at delivered_at_ms
+    e.processing_json->>'$.message_ref' message_ref,coalesce(o.delivery_result_json->>'replacement_text',o.content_json->>'$.text') reply,
+    o.finished_at delivered_at_ms
     FROM inbox_events a JOIN inbox_events e ON ${visible_prior_user}
     LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.id=e.processing_json->>'$.message_ref'
       AND o.operation='send' AND o.status='sent' AND o.finished_at<=:cutoff
       AND o.target_snapshot_json=CASE WHEN e.source='http' THEN '{"channel":"http"}' ELSE e.payload_json->>'$.target' END
-      AND (:recent=1 OR o.dedupe_key=(CASE WHEN e.source='http' THEN 'http' ELSE 'telegram' END)||':reply:'||e.id)
+      AND ((:recent=1 AND e.source='http') OR o.dedupe_key=(CASE WHEN e.source='http' THEN 'http' ELSE 'telegram' END)||':reply:'||e.id)
+      AND (e.source='http' OR (o.delivery_result_json->>'kind'='sent' AND o.result_remote_message_id GLOB '[1-9]*'
+        AND o.result_remote_message_id NOT GLOB '*[^0-9]*'))
     WHERE a.id=:active AND (a.semantic_status IN ('pending','processed','resolved','needs_clarification'))
       AND e.processing_json->>'$.kind'='session' AND (:recent=0 OR e.semantic_status IN ('processed','resolved'))
       AND (:selected IS NULL OR e.id IN (SELECT value FROM json_each(:selected)))
-    ORDER BY e.seq DESC LIMIT :limit`).iterate({ active: scope.input_ref, cutoff, limit, selected, recent: Number(recent) });
+    ORDER BY ${recent && scope.source !== "http" ? "e.id IS (a.payload_json->>'$.dialogue_parent.event_ref') DESC," : ""}
+      e.seq DESC LIMIT :limit`).iterate({ active: scope.input_ref, cutoff, limit, selected, recent: Number(recent) });
 }
 
 function get_history_turn(scope: QueryScope, row: unknown, is_reply_current: HistoryReader["is_reply_current"]) {
@@ -159,7 +164,8 @@ export function get_recent_history(db: DatabaseSync, session: string, active: st
   if (!scope) return { turns: [], truncated: false };
   const rows = [...list_history_turns(db, scope, scope.received_at_ms, selected?.length ?? 7,
     selected ? JSON.stringify(selected) : null, true)];
-  return { turns: rows.slice(0, selected?.length ?? 6).reverse().map(row => get_history_turn(scope, row, is_reply_current)),
+  return { turns: rows.slice(0, selected?.length ?? 6).map(row => get_history_turn(scope, row, is_reply_current))
+    .sort((left, right) => left.seq - right.seq),
     truncated: !selected && rows.length > 6 };
 }
 

@@ -6,6 +6,7 @@ import { instant, mark_scope, mark_signal, market_watch_reply, market_watch_sour
 import { finish_idle_session_driver } from "../runtime/ingress.js";
 import { enqueue_market_watch_recheck, market_watch_recheck_key } from "../runtime/market-watch.js";
 import { define_operation } from "../store/db-operation.js";
+import { is_retest_line_valid } from "./chart-retest.js";
 import { timer_target_is_deferred } from "./timer.js";
 
 const current_version = `EXISTS (SELECT 1 FROM trading_sessions s
@@ -50,8 +51,16 @@ const applicable_market_watch_check = `EXISTS (
   SELECT 1 FROM watches w JOIN conversation_scopes c ON c.session_id=w.session_id AND c.kind='session'
   WHERE c.id=e.scope_id AND w.id=json_extract(check_entry.value,'$.watch_ref')
     AND w.pinned_version_id=json_extract(check_entry.value,'$.system_version_ref')
-    AND w.kind='observation' AND w.status='active' AND ${applicable})`;
-const triggered_market_watch_check = `json_extract(check_entry.value,'$.disposition')='triggered'`;
+    AND w.kind='observation' AND (w.status='active' OR (w.status='completed'
+      AND w.intent_json->>'$.trigger.kind'='chart_retest'
+      AND w.registration_json->>'$.terminal_record_ref'=check_entry.value->>'$.record_ref'))
+    AND (w.registration_json->>'$.resumed_at_ms' IS NULL OR e.payload_json->>'$.slot_ms'>w.registration_json->>'$.resumed_at_ms')
+    AND (check_entry.value->>'$.interruption' IS NOT 1 OR EXISTS (
+      SELECT 1 FROM market_watch_state m WHERE m.watch_id=w.id
+        AND m.baseline_json->>'$.interruption_ref'=check_entry.value->>'$.record_ref'))
+    AND ${applicable})`;
+const triggered_market_watch_check = `(json_extract(check_entry.value,'$.disposition') IN ('triggered','invalidated')
+  OR coalesce(check_entry.value->>'$.interruption',0)=1)`;
 const has_applicable_market_trigger = `EXISTS (SELECT 1 FROM ${market_watch_checks}
   WHERE ${triggered_market_watch_check} AND ${applicable_market_watch_check})`;
 
@@ -64,6 +73,8 @@ export const current_watch_input = `((e.source='core:follow' AND (${current_foll
 const invalid = () => refuse_session_command("invalid_watch", "请核对本会话、观察用途、有效范围、版本和当前修订号。可以先问我当前有哪些观察。");
 
 function is_valid_draft(db: DatabaseSync, input: SessionInput, draft: ObservationDraft) {
+  if (draft.trigger.kind === "chart_retest" && (!is_retest_line_valid(db, input.session_ref, draft.trigger)
+    || (draft.trigger.expires_at_ms !== undefined && draft.trigger.expires_at_ms <= input.now))) return false;
   if (draft.basis?.some(source => !db.prepare(`SELECT 1 FROM context_records r WHERE r.session_id=? AND r.id=?
     AND r.revision=? AND r.kind IN ('evidence','correction') AND NOT EXISTS (SELECT 1 FROM context_records WHERE supersedes_id=r.id)`)
     .get(input.session_ref, source.record_ref, source.revision))) return false;
@@ -115,8 +126,9 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
   if (command.kind === "register_watch" && command.args.kind === "existing") {
     const { watch_ref } = command.args;
     const watch = db.prepare(`SELECT status,revision,kind,json_extract(registration_json,'$.detail') detail
-      FROM watches w WHERE id=? AND session_id=?
-      AND finished_at IS NULL AND ${applicable}`).get(watch_ref, input.session_ref);
+      FROM watches w WHERE id=? AND session_id=? AND registration_json->>'$.paused' IS NOT 1
+      AND (intent_json->>'$.trigger.expires_at_ms' IS NULL OR intent_json->>'$.trigger.expires_at_ms'>?)
+      AND finished_at IS NULL AND ${applicable}`).get(watch_ref, input.session_ref, input.now);
     if (!watch) return invalid();
     const revision = z.int().parse(watch.revision);
     if (watch.status === "active") return { state: "registered", watch_ref, revision, registration: "registered",
@@ -128,6 +140,23 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
     if (retry.changes !== 1) throw new Error("Registration revision changed");
     return { state: "registered", watch_ref, revision: revision + 1, registration: "pending", requested_at_ms: input.now,
       text: `已提交 ${watch_ref} 的重新注册申请。可以直接问我注册进度。` };
+  }
+  if (command.kind === "pause_watch" || command.kind === "resume_watch") {
+    const { watch_ref, expected_revision, reason } = command.args;
+    const pause = command.kind === "pause_watch";
+    const text = pause ? "已暂停观察" : "已恢复观察，重新等待触碰";
+    const changed = db.prepare(`UPDATE watches AS w SET revision=revision+1,status=?,capability_status='degraded',
+      registration_json=json_set(registration_json,'$.paused',?,'$.detail',?,'$.reason',?,'$.control_input_ref',?,
+        '$.market_registered_at_ms',?,'$.resumed_at_ms',?)
+      WHERE id=? AND session_id=? AND revision=? AND status=? AND intent_json->>'$.trigger.kind'='chart_retest'
+        AND coalesce(registration_json->>'$.paused',0)=?
+        AND (intent_json->>'$.trigger.expires_at_ms' IS NULL OR intent_json->>'$.trigger.expires_at_ms'>?) AND ${applicable}`)
+      .run(pause ? "interrupted" : "active", Number(pause), text, reason, input.input_ref, input.now, pause ? null : input.now,
+        watch_ref, input.session_ref, expected_revision, pause ? "active" : "interrupted", Number(!pause), input.now);
+    if (changed.changes !== 1) return invalid();
+    db.prepare("UPDATE market_watch_state SET baseline_json=NULL WHERE watch_id=?").run(watch_ref);
+    dismiss_stale_events(db, watch_ref, input.now);
+    return { state: pause ? "paused" : "resumed", watch_ref, revision: expected_revision + 1, text };
   }
   const args = command.args;
   if ("draft" in args && !is_valid_draft(db, input, args.draft)) return invalid();
@@ -218,7 +247,7 @@ export const registration_operations = {
     const { trigger } = parsed.data;
     const review = trigger.kind === "review";
     const book = trigger.kind === "btc_bid_below";
-    if (trigger.kind === "candle_close" || trigger.kind === "price_cross") {
+    if (trigger.kind === "candle_close" || trigger.kind === "price_cross" || trigger.kind === "chart_retest") {
       const supported = args.market_watch === true;
       return db.prepare(`UPDATE watches AS w SET revision=revision+1,status=?,capability_status=?,
         registration_json=json_set(registration_json,'$.registration',?,'$.detail',?,'$.market_registered_at_ms',?)

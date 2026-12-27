@@ -44,7 +44,7 @@ function get_feedback_watch_view(cancellations?: readonly string[]): WatchView {
   if (!cancellations?.length) return { sql: "", params: {} };
   const sql = `WITH watches AS (
     SELECT w.rowid AS rowid,w.id,w.session_id,w.system_id,w.pinned_version_id,w.episode_id,w.kind,w.approval_item_id,
-      w.intent_json,w.scope_json,w.trigger_generation,w.revision-(t.id IS NOT NULL) revision,
+      w.intent_json,w.scope_json,w.registration_json,w.trigger_generation,w.revision-(t.id IS NOT NULL) revision,
       CASE WHEN t.id IS NULL THEN w.status ELSE w.registration_json->>'$.cancellation.previous_status' END status,
       CASE WHEN t.id IS NULL THEN w.next_due_at ELSE w.registration_json->>'$.cancellation.previous_due_at_ms' END next_due_at
     FROM main.watches w LEFT JOIN tool_calls t ON t.id=w.registration_json->>'$.cancellation.tool_call_ref'

@@ -2,11 +2,12 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { Decimal } from "decimal.js";
 import { restore_user_message } from "../adapters/http/protocol.js";
-import { price_cross_trigger } from "../contracts/watch.js";
+import { chart_retest_trigger, price_cross_trigger } from "../contracts/watch.js";
 import { source_version } from "../contracts/facts.js";
 import { market_watch_sample } from "../contracts/market-watch.js";
 import { history_episode } from "../contracts/session-history.js";
 import { applicable } from "../watch/lifecycle.js";
+import { get_retest_check } from "./retest-check.js";
 import { read_episode_recap } from "./active-recap.js";
 import { get_readable_record } from "./conversation.js";
 import { client_principal, get_client_dialogue_source } from "./dialogue-evidence.js";
@@ -19,11 +20,12 @@ type Row = Record<string, SQLOutputValue>;
 // with the same price or a nearby message cannot establish which level the user meant.
 function get_watch_chart_line(input_text: string, trigger_json: SQLOutputValue | undefined) {
   if (typeof trigger_json !== "string") return;
-  const trigger = price_cross_trigger.safeParse(JSON.parse(trigger_json)).data;
+  const trigger = z.union([price_cross_trigger, chart_retest_trigger]).safeParse(JSON.parse(trigger_json)).data;
   if (!trigger) return;
   const discussion = restore_user_message(input_text).discussion;
   if (!discussion || discussion.instrument !== trigger.instrument) return;
   const matches = discussion.annotations.flatMap((mark, annotation_index) => {
+    if (trigger.kind === "chart_retest" && trigger.line && trigger.line.annotation_index !== annotation_index) return [];
     if (!("kind" in mark) || mark.kind !== "horizontal_line" || !new Decimal(trigger.price).eq(mark.price)) return [];
     return [{ annotation_index, instrument: discussion.instrument, interval: discussion.interval,
       as_of_ms: discussion.as_of_ms, start_ms: mark.start_ms, price: mark.price, direction: trigger.direction }];
@@ -33,7 +35,8 @@ function get_watch_chart_line(input_text: string, trigger_json: SQLOutputValue |
 
 function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: string) {
   const watch = db.prepare(`SELECT w.registration_json->>'$.input_ref' origin_ref,w.intent_json->'basis' basis,
-      w.intent_json->'$.trigger' trigger_json,
+      w.intent_json->'$.trigger' trigger_json,w.status,w.registration_json->>'paused' paused,
+      w.registration_json->>'reason' reason,w.registration_json->>'terminal_record_ref' terminal,
       w.episode_id episode_ref,${applicable} applicable,s.checked_slot_ms checked_slot_ms
     FROM watches w LEFT JOIN market_watch_state s ON s.watch_id=w.id WHERE w.id=? AND w.session_id=?`).get(watch_ref, session_ref);
   if (typeof watch?.origin_ref !== "string") return;
@@ -48,10 +51,21 @@ function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: stri
     const sources = z.array(source_version).safeParse(JSON.parse(watch.basis));
     if (!sources.success || !sources.data.every(ref => get_readable_record(db, session_ref, ref, input_ref))) return;
   }
-  const chart_line = origin && get_watch_chart_line(origin.input_text, watch.trigger_json);
-  return { ...(origin && { origin: { event_ref: origin.event_ref, seq: origin.seq } }), ...(chart_line && { chart_line }),
-    episode_ref: watch.episode_ref,
-    checked_slot_ms: watch.checked_slot_ms, applicable: watch.applicable === 1 };
+  const trigger = typeof watch.trigger_json === "string" && chart_retest_trigger.safeParse(JSON.parse(watch.trigger_json)).data;
+  const line_origin = trigger && trigger.line ? get_client_dialogue_source(db, session_ref, trigger.line.event_ref) : origin;
+  const chart_line = line_origin && (!trigger || trigger.line) ? get_watch_chart_line(line_origin.input_text, watch.trigger_json) : undefined;
+  if (trigger && trigger.line && !chart_line) return;
+  const expired = trigger && !watch.terminal && (watch.status === "completed" && watch.reason === "expired"
+    || (watch.status === "active" || watch.status === "pending" || watch.status === "interrupted")
+      && trigger.expires_at_ms !== undefined && trigger.expires_at_ms <= Date.now());
+  const check = trigger && watch.applicable === 1 && !expired ? get_retest_check(db, watch_ref) : undefined;
+  const stage = !trigger || watch.applicable !== 1 ? undefined : expired ? "expired" : watch.status === "interrupted" && watch.paused === 1
+    ? "paused" : check?.stage ?? (watch.status === "active" || watch.status === "pending" ? "unsampled" : undefined);
+  return { ...(line_origin && { origin: { event_ref: line_origin.event_ref, seq: line_origin.seq } }), ...(chart_line && { chart_line }),
+    episode_ref: watch.episode_ref, ...check, ...(stage && { stage }),
+    ...(stage === "expired" && { status: "completed", detail: "观察已到期" }),
+    ...(stage === "unsampled" && watch.status === "active" && { detail: "等待首次有效采样" }),
+    checked_slot_ms: trigger && !check ? null : watch.checked_slot_ms, applicable: watch.applicable === 1 };
 }
 
 export function project_desktop_watch(db: DatabaseSync, session_ref: string, row: Row) {
@@ -67,7 +81,8 @@ export function project_desktop_watch(db: DatabaseSync, session_ref: string, row
 const follow_up_event = z.object({ kind: z.string(), watch_ref: z.uuid().optional(),
   dependents: z.array(z.uuid()).optional(), slot_ms: z.int().optional(), due_at_ms: z.int().optional(),
   observed_at_ms: z.int().optional(), acquired_at_ms: z.int().optional(),
-  checks: z.array(z.object({ watch_ref: z.uuid(), disposition: z.enum(["triggered", "baseline", "no_crossing", "cooldown", "unknown"]).optional(),
+  checks: z.array(z.object({ watch_ref: z.uuid(), record_ref: z.uuid().optional(), disposition: z.enum(["triggered", "baseline", "no_crossing", "cooldown", "unknown", "invalidated"]).optional(),
+    stage: z.enum(["waiting", "touched", "confirmed", "interrupted", "invalidated", "retested"]).optional(),
     sample: z.unknown() })).optional() });
 
 export function project_topic_price_alert(db: DatabaseSync, session_ref: string, payload_json: string) {
@@ -105,12 +120,13 @@ export function project_desktop_follow_up(db: DatabaseSync, session_ref: string,
     ...(checks ?? []).map(check => check.watch_ref)]);
   if (!refs.size) return;
   const sources = [...refs].map(ref => get_watch_source(db, session_ref, ref));
-  if (sources.some(source => !source)) return;
-  const checks_public = checks?.map(({ watch_ref, disposition, sample }) => {
+  if (sources.some(source => !source || source.stage === "expired")) return;
+  const checks_public = checks?.map(({ sample, record_ref, ...fields }) => {
+    const check = fields.stage ? { ...fields, record_ref } : fields;
     const value = market_watch_sample.safeParse(sample).data;
-    if (!value || value.status === "unknown") return { watch_ref, disposition, sample: { status: "unknown", reason: value?.reason ?? "invalid_sample" } };
+    if (!value || value.status === "unknown") return { ...check, sample: { status: "unknown", reason: value?.reason ?? "invalid_sample" } };
     const { status, kind, instrument, observed_at_ms, source_time_ms } = value;
-    return { watch_ref, disposition, sample: { status, kind, instrument, observed_at_ms, source_time_ms,
+    return { ...check, sample: { status, kind, instrument, observed_at_ms, source_time_ms,
       ...(kind === "candles" ? { interval: value.interval, close: value.candles[0].close } : { price: value.price }) } };
   });
   return { ...identity, checks: checks_public, sources: sources.flatMap(source => source?.origin ?? []) };

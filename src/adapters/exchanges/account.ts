@@ -35,7 +35,12 @@ function build_position(market: string, size: DecimalString, price?: DecimalStri
 }
 const nonzero = decimal.refine(v => !new Finance(v).isZero());
 const hl_position = z.object({ position: z.object({ coin: symbol, szi: nonzero, entryPx: positive.nullish(),
-  unrealizedPnl: decimal.nullish() }) }).transform(({ position: p }) => build_position(p.coin, p.szi, p.entryPx, p.unrealizedPnl));
+  unrealizedPnl: decimal.nullish(), positionValue: positive.optional().catch(undefined),
+  liquidationPx: positive.optional().catch(undefined) }) }).transform(({ position: p }) => ({
+    ...build_position(p.coin, p.szi, p.entryPx, p.unrealizedPnl),
+    liquidation: p.positionValue && p.liquidationPx ? { market: p.coin, position_value: p.positionValue,
+      liquidation_price: p.liquidationPx } : undefined,
+  }));
 const hl_order = z.object({ oid: z.string().regex(/^\d+$/), coin: symbol, side: z.enum(["B", "A"]), sz: positive,
   limitPx: positive.nullish() }).transform(row => ({ exchange_order_id: row.oid, market: row.coin,
   side: row.side === "B" ? "buy" : "sell", remaining_quantity: row.sz, price: optional_amount(row.limitPx) }));
@@ -45,10 +50,12 @@ const clearinghouse = z.object({ time: milliseconds.nullish(), assetPositions: z
 
 export function parse_clearinghouse(text: string, observed_at_ms = Date.now()): Observation {
   const data = clearinghouse.parse(parse_exchange_json(text));
+  const rows = parse_rows(data.assetPositions, hl_position, p => p.market);
+  const liquidation = rows.kind === "unknown" ? [] : rows.value.flatMap(row => row.liquidation ?? []);
   return account_observation.parse({ observed_at_ms, source_time_us: data.time ?? null,
-    positions: parse_rows(data.assetPositions, hl_position, p => p.market),
+    positions: rows.kind === "unknown" ? rows : { ...rows, value: rows.value.map(({ liquidation, ...position }) => position) },
     open_orders: missing("not_observed"), balances: missing("not_reported"), margin: missing("incomplete_margin"),
-    reported: { account_value: data.marginSummary?.accountValue, total_margin_used: data.marginSummary?.totalMarginUsed,
+    reported: { ...(liquidation.length && { liquidation }), account_value: data.marginSummary?.accountValue, total_margin_used: data.marginSummary?.totalMarginUsed,
       cross_maintenance_margin_used: data.crossMaintenanceMarginUsed, withdrawable: data.withdrawable } });
 }
 

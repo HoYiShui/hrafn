@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import { last_watch_check, personal_watch_limit, personal_watch_summary, type PersonalWatchSummary } from "../contracts/personal-watch.js";
-import { market_watch_reply, market_watch_source, market_watch_trigger } from "../contracts/watch.js";
+import { last_watch_check, observation_trigger, personal_watch_limit, personal_watch_summary, retest_fields, type PersonalWatchSummary } from "../contracts/personal-watch.js";
+import { market_watch_reply, market_watch_source } from "../contracts/watch.js";
 import { readable_http_market_reply } from "./watch-charts.js";
 import { is_session_reply_current } from "./conversation.js";
 import { market_watch_query, market_watch_sample, market_watch_slot_ms, parse_watch_candle } from "../contracts/market-watch.js";
@@ -71,6 +71,12 @@ export function get_personal_watch_summary(db: DatabaseSync, active: string, pin
     WHERE e.id=? AND c.kind='general' AND e.source='http' AND e.kind='user_message' AND e.principal_json=?
     AND json_type(e.payload_json,'$.text')='text' AND json_type(e.payload_json,'$.target') IS NULL`).get(active, client_principal);
   if (!input) return;
+  return list_operator_observations(db, pinned);
+}
+
+// The authenticated private Today view has no active message. Both callers still
+// need the original HTTP registration and a currently readable Desktop source.
+export function list_operator_observations(db: DatabaseSync, pinned?: PersonalWatchSummary): PersonalWatchSummary {
   // Revalidate the dispatched observations even if newer registrations pushed them off the first page.
   const refs = pinned?.observations.map(row => row.watch_ref);
   const observations: PersonalWatchSummary["observations"] = [];
@@ -79,8 +85,9 @@ export function get_personal_watch_summary(db: DatabaseSync, active: string, pin
     FROM watches w JOIN trading_sessions s ON s.id=w.session_id JOIN trading_systems t ON t.id=s.system_id
     JOIN conversation_scopes c ON c.kind='session' AND c.session_id=s.id
     JOIN inbox_events e ON e.scope_id=c.id AND e.id=w.registration_json->>'input_ref'
-    WHERE w.kind='observation' AND w.status IN ('active','pending','interrupted')
-      AND w.intent_json->>'$.trigger.kind' IN ('price_cross','candle_close')
+    WHERE w.kind='observation' AND (w.status IN ('active','pending','interrupted')
+      OR (w.status='completed' AND w.intent_json->>'$.trigger.kind'='chart_retest'))
+      AND w.intent_json->>'$.trigger.kind' IN ('price_cross','candle_close','chart_retest')
       AND s.status='active' AND t.status<>'archived' AND e.source='http' AND e.principal_json=?
       ${refs ? "AND w.id IN (SELECT value FROM json_each(?))" : ""}
     ORDER BY w.created_at DESC,w.id`).iterate(client_principal, ...(refs ? [JSON.stringify(refs)] : []));
@@ -88,15 +95,22 @@ export function get_personal_watch_summary(db: DatabaseSync, active: string, pin
     if (typeof row.session_id !== "string" || typeof row.trigger_json !== "string") continue;
     const source = project_desktop_watch(db, row.session_id, row);
     if (!source) continue;
-    const trigger = market_watch_trigger.safeParse(JSON.parse(row.trigger_json));
-    if (!trigger.success) continue;
+    const trigger = observation_trigger.safeParse(JSON.parse(row.trigger_json));
+    if (!trigger.success || (row.status === "completed" && !source.stage)) continue;
     if (observations.length === personal_watch_limit) return { observations, more: true };
     const entry = personal_watch_summary.shape.observations.element.parse({ session: row.session,
       revision: row.revision, watch_ref: row.watch_ref, trigger: trigger.data,
-      status: "status" in source ? source.status : row.status, capability: row.capability });
+      status: source.status ?? row.status, capability: row.capability, ...z.object(retest_fields).parse(source) });
     const prior = pinned?.observations.find(o => o.watch_ref === entry.watch_ref)?.last_check;
     const at = pinned ? prior?.as_of_ms : source.checked_slot_ms;
     const include_delivery = !pinned || !!(prior && "http_available_at_ms" in prior);
+    if (entry.trigger.kind === "chart_retest") {
+      const check = source.last_check;
+      const delivery = include_delivery && check && check.kind !== "unknown" && check.disposition === "triggered" && source.record_ref
+        ? publication(db, source.record_ref) : undefined;
+      observations.push(check ? { ...entry, last_check: last_watch_check.parse({ ...check, ...delivery }) } : entry);
+      continue;
+    }
     const last_check = entry.status === "active" && typeof at === "number"
       ? read_check(db, entry.watch_ref, at, include_delivery) : undefined;
     observations.push(last_check ? { ...entry, last_check } : entry);

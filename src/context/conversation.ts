@@ -13,6 +13,7 @@ import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { list_attribution_facts } from "../trading/fact-attribution.js";
 import { get_stored_session_account_facts } from "./facts.js";
 import { read_episode_recap } from "./active-recap.js";
+import { dialogue_parent } from "../contracts/personal.js";
 import { chart_context, is_same_chart_market } from "../contracts/session-dialogue.js";
 import { chart_context_result, chart_drawing, type ChartDrawing } from "../contracts/chart.js";
 import { get_owned_chart_drawing, has_original_chart_reply, list_input_chart_drawings } from "./chart-drawings.js";
@@ -1091,7 +1092,8 @@ export function get_session_input(db: DatabaseSync, scope: string, input_ref: st
     const { target: _route, ...event } = JSON.parse(row.payload_json);
     return { ...origin, kind, event };
   }
-  const { text, reply_to, target, chart_context: viewport } = z.object({ text: z.string(), reply_to: z.string().optional(),
+  const { text, reply_to, target, chart_context: viewport, dialogue_parent: parent } = z.object({
+    text: z.string(), reply_to: z.string().optional(), dialogue_parent: dialogue_parent.optional(),
     chart_context: z.unknown().optional(), target: z.object({ channel: z.literal("telegram"), chat_id: z.string(), topic: z.object({
       kind: z.literal("topic"), topic_id: z.string(),
     }) }).optional() }).parse(JSON.parse(row.payload_json));
@@ -1108,5 +1110,6 @@ export function get_session_input(db: DatabaseSync, scope: string, input_ref: st
   const hint = row.channel === "http" ? chart_context.safeParse(viewport).data : undefined;
   const discussion = hint && restore_user_message(text).discussion;
   return { ...origin, kind, actor: row.actor, channel: row.channel, text, reminder, proposal_reply,
+    ...(parent && { reply_to: parent }),
     ...(hint && (!discussion || is_same_chart_market(hint, discussion)) && { chart_context: hint }) };
 }

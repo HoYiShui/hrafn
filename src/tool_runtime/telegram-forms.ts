@@ -43,6 +43,10 @@ function describe_observation({ trigger, purpose, condition, basis }: Extract<Te
     : trigger.kind === "mark_replay" ? mark_scope
     : trigger.kind === "unsupported" ? `暂不支持 ${trigger.source}`
     : trigger.kind === "btc_bid_below" ? `${trigger.exchange} ${trigger.network} BTC 买一价低于 ${trigger.price}`
+    : trigger.kind === "chart_retest" ? `Hyperliquid 主网 ${trigger.instrument} 买一价${trigger.direction === "up" ? "向上" : "向下"}触碰 ${trigger.price}，${trigger.interval} 收盘确认后回踩`
+      + (trigger.min_close_volume ? `，收盘成交量至少 ${trigger.min_close_volume}` : "")
+      + (trigger.invalidation_price ? `，失效价 ${trigger.invalidation_price}` : "")
+      + (trigger.expires_at_ms !== undefined ? `，到期 ${new Date(trigger.expires_at_ms).toISOString()}` : "")
     : trigger.kind === "candle_close" ? `Hyperliquid 主网 ${trigger.instrument} ${trigger.interval} K 线收盘`
     : `Hyperliquid 主网 ${trigger.instrument} 采样买一价${trigger.direction === "up" ? "上穿" : "下穿"} ${trigger.price}，冷却 ${trigger.cooldown_ms / 1000} 秒`;
   return [`触发　${when}`, condition && `条件　${condition}`, `用途　${purpose}`,

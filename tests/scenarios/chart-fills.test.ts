@@ -230,6 +230,39 @@ test("Core chart fills read only attributed, currently authorized observations w
   assert.deepEqual(f.public_requests, []);
 });
 
+test("decision review checks observation identity, receipt time and the current read grant", async t => {
+  const f = await start_replay_core_for_tests(t);
+  const path = `/v1/sessions/${f.session}/review`;
+  const at = cutoff - hour;
+  const fill = f.record_fill(f.owned, at);
+  f.record_fill(f.owned, at, { invalid_basis: true });
+  f.record_fill(f.owned, at, { observation_session: f.other });
+  f.record_fill(f.owned, at, { unassigned: true });
+  f.record_fill(f.secondary, at);
+  assert.equal((await f.request(`/v1/sessions/${f.inaccessible}/review`)).status, 404);
+  assert.equal((await f.request(path, "GET", undefined, f.config_token)).status, 401);
+  async function fills(query = "") {
+    const response = await f.request(path + query);
+    assert.equal(response.status, 200);
+    const { timeline } = z.object({ timeline: z.array(z.looseObject({ kind: z.string(),
+      refs: z.record(z.string(), z.string()), episode_ref: z.uuid().nullable() })) }).parse(await response.json());
+    return timeline.filter(entry => entry.kind === "fill");
+  }
+  assert.deepEqual(await fills(`?as_of_ms=${at}`), []);
+  const visible = await fills();
+  assert.deepEqual(visible.map(row => row.refs.fill_ref), [fill.fill_ref]);
+  assert.equal(visible[0]?.episode_ref, null);
+  assert.equal(visible[0]?.price, fill.price);
+  assert.equal(visible[0]?.fee, fill.fee);
+  assert.equal(visible[0]?.refs.record_ref, fill.source.record_ref);
+  assert.equal(visible[0]?.refs.item_ref, undefined);
+  await f.revoke();
+  assert.deepEqual(await fills(), []);
+  f.restore_read_grant();
+  assert.deepEqual(await fills(), []);
+  assert.deepEqual(f.public_requests, []);
+});
+
 async function hold_chart_fill_response_for_tests(t: TestContext, session: string) {
   const end = ServerResponse.prototype.end;
   let held: { page: z.infer<typeof chart_fill_page>; release: () => Promise<boolean> } | undefined;
@@ -302,7 +335,7 @@ test("native Metal window reviews and replays the real Core fill projection", { 
     await wait_for_value(inspect, state => state.chart?.fills.length === 3);
     const draft = "保留这条复盘草稿";
     const live = await inspect("shot,00-live", "click,350,705", `commit,${draft}`, "button,水平线 · 单击标出支撑或阻力",
-      "click,930,475", "wheel,1135,400,-1", "click,1005,81", "wait,350", "click,975,190", "click,1005,81",
+      "click,930,475", "wheel,1135,400,-1", "button,indicator-trigger", "wait,350", "button,study-sma", "button,indicator-trigger",
       "wait,350", "button,fill-next", "shot,01-live-fill");
     assert.equal(live.draft, draft);
     assert.equal(live.chart?.annotations.length, 1);

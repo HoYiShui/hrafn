@@ -103,6 +103,8 @@ function invalidate_watch_if_inapplicable(db: DatabaseSync, command: WatchInvali
   return { kind: "accepted", value: { watch_ref, revision: expected_revision, disposition: "still_applicable" } };
 }
 
+const expired_retest = `w.finished_at IS NULL AND w.intent_json->>'$.trigger.kind'='chart_retest'
+  AND w.intent_json->>'$.trigger.expires_at_ms'<=?`;
 const invalid = `w.finished_at IS NULL AND NOT ${applicable}`;
 const ticket = watch_row.pick({ id: true, revision: true });
 export const watch_operations = {
@@ -156,10 +158,13 @@ export const watch_operations = {
     return null;
   }),
   has_watch_work: define_operation("read", instant, (db, now) => !!db.prepare(`SELECT 1 FROM watches w
-    WHERE (status='active' AND next_due_at<=?) OR (${invalid})
-    UNION ALL SELECT 1 FROM inbox_events e WHERE ${stale_follow_up} LIMIT 1`).get(now, now)),
+    WHERE (status='active' AND next_due_at<=?) OR (${invalid}) OR (${expired_retest})
+    UNION ALL SELECT 1 FROM inbox_events e WHERE ${stale_follow_up} LIMIT 1`).get(now, now, now)),
   advance_watches: define_operation("write", z.undefined(), db => {
     const now = Date.now();
+    db.prepare(`UPDATE watches AS w SET status='completed',finished_at=?,revision=revision+1,
+      registration_json=json_set(registration_json,'$.reason','expired','$.detail','观察已到期')
+      WHERE ${expired_retest} AND ${applicable}`).run(now, now);
     const expired = db.prepare(`SELECT session_id session_ref,id watch_ref,revision expected_revision,
       ${invalidation_reason} reason FROM watches w WHERE ${invalid} LIMIT 32`).all();
     for (const row of expired) {

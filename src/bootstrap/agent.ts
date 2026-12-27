@@ -9,7 +9,7 @@ import { general_access_response, general_request, tool_receipt } from "../contr
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import type { RunModelBinding } from "../contracts/model-config.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
-import { open_database, retry_database_while_busy, type Database } from "../store/db.js";
+import { ignore_shutdown_cancellation, open_database, retry_database_while_busy, type Database } from "../store/db.js";
 import type { RoleConfig } from "./config.js";
 import { is_core_instance_live, resolve_core_database } from "./core-lock.js";
 
@@ -119,9 +119,8 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
   };
 }
 
-async function run_conversations(db: Database, config: AgentConfig, path: string, signal: AbortSignal) {
+async function run_conversations(db: Database, config: AgentConfig, path: string, signal: AbortSignal, lease_owner: string) {
   const access_lease_ms = tool_timeout_ms + busy_timeout_ms;
-  const lease_owner = randomUUID();
   async function consume(claim: RunClaim, binding: RunModelBinding) {
     const selection = binding.kind === "managed" || binding.kind === "reference" ? binding.selection : undefined;
     const model = { model: selection?.model ?? "unavailable", max_tokens: selection?.max_tokens ?? undefined,
@@ -195,9 +194,12 @@ export async function start_agent(config: AgentConfig): Promise<void> {
   if (!config.HRAFN_DB_PATH || !config.TOOL_RUNTIME_PORT || !config.TOOL_RUNTIME_TOKEN) throw new Error("Missing agent configuration");
   const shutdown = new AbortController();
   const stop = () => shutdown.abort();
+  // A killed launcher also closes IPC. Keep crash recovery on the original expiry path.
+  const disconnected = new Error("Agent launcher disconnected");
+  const disconnect = () => shutdown.abort(disconnected);
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
-  process.on("disconnect", stop);
+  process.on("disconnect", disconnect);
   try {
     if (process.send && !process.connected) return;
     process.umask(0o077);
@@ -205,15 +207,19 @@ export async function start_agent(config: AgentConfig): Promise<void> {
     const db = await open_database(path, { busy_timeout_ms });
     try {
       process.stdout.write(`${JSON.stringify({ kind: "agent_ready" })}\n`);
-      await retry_database_while_busy(() => run_conversations(db, config, path, shutdown.signal), shutdown.signal);
+      // One owner across busy retries, including claims whose consumers have already stopped.
+      const lease_owner = randomUUID();
+      const { signal } = shutdown;
+      await ignore_shutdown_cancellation(() => retry_database_while_busy(
+        () => run_conversations(db, config, path, signal, lease_owner), signal), signal);
+      // All consumers have drained. Release in a separate transaction unaffected by cancellation.
+      if (signal.aborted && signal.reason !== disconnected) await db.execute("release_agent_run_claims", { lease_owner });
     } finally {
       await db.close();
     }
-  } catch (error) {
-    if (!shutdown.signal.aborted) throw error;
   } finally {
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
-    process.off("disconnect", stop);
+    process.off("disconnect", disconnect);
   }
 }

@@ -3,6 +3,7 @@ import { route_model_invocation } from "./model-invoker.js";
 import { route_credentials } from "../adapters/http/credentials.js";
 import { credential_path } from "../contracts/credentials.js";
 import { once } from "node:events";
+import { create_today } from "../adapters/http/today.js";
 import { HyperliquidLiveMarket } from "../adapters/exchanges/hyperliquid/public-live.js";
 import { create_hyperliquid_market } from "../adapters/exchanges/hyperliquid/public-market.js";
 import type { TestnetSignerPermissionsReader } from "../adapters/exchanges/hyperliquid/testnet-info.js";
@@ -18,6 +19,8 @@ import { is_provider_management_path } from "../contracts/model-provider.js";
 import { is_model_management_path } from "../contracts/model-config.js";
 import { route_preference_request } from "../adapters/http/preferences.js";
 import { StudyRunner } from "../research/runner.js";
+import { AnalysisRunner } from "../research/analysis.js";
+import { route_study_forecast } from "../adapters/http/study-forecast.js";
 import { route_studies } from "../adapters/http/studies.js";
 import { route_tool_request } from "../adapters/http/tools.js";
 import { loopback } from "../adapters/http/protocol.js";
@@ -79,6 +82,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       await db.execute("recover_outbox", Date.now(), shutdown.signal);
       for (const { account_ref } of testnet_accesses) await db.execute("recover_outbox", { now: Date.now(), account_ref }, shutdown.signal);
       const api = config.api;
+      const today = create_today(path, db, sessions.order_mode);
       const api_auth = api.kind === "enabled" ? api.auth_token : undefined;
       await db.execute("recover_exchange_changes", Date.now(), shutdown.signal);
       const legacy = legacy_exchange_account.safeParse({ account_ref: config.HRAFN_HL_READ_REF, network: config.HYPERLIQUID_NETWORK,
@@ -88,6 +92,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       const route_model_provider = create_model_provider_route(db, config.HRAFN_CONFIG_DIR, route_model_config);
       const studies = new StudyRunner(db, market.enabled);
       const generations = new SessionGenerations();
+      const analyses = new AnalysisRunner(db, generations, config.HRAFN_STUDY_PYTHON);
       const previews = config.HRAFN_SESSION_MESSAGES_STREAM ? new SessionPreviews() : undefined;
       const route_market_candles = create_market_candles_route(market, shutdown.signal);
       const stop_http = api.kind === "enabled" ? await start_http(api, async request => {
@@ -98,7 +103,9 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
         if (is_telegram_management_path(request.pathname)) return route_telegram_config(db, telegram, request);
         if (is_preference_management_path(request.pathname)) return route_preference_request(sessions, request);
         if (!api_auth) reject_http(401, "UNAUTHORIZED");
-        if (request.pathname.startsWith("/v1/sessions/") && request.pathname.includes("/studies")) return route_studies(db, request, studies);
+        if (request.pathname === "/v1/personal/today") return today.route(request);
+        if (request.pathname.startsWith("/v1/sessions/") && request.pathname.endsWith("/forecast")) return route_study_forecast(db, config.HRAFN_CONFIG_DIR, request);
+        if (request.pathname.startsWith("/v1/sessions/") && request.pathname.includes("/studies")) return route_studies(db, request, studies, analyses);
         if (request.pathname === market_live_path) return route_market_live(live_market, request);
         if (request.pathname === market_candles_path) return route_market_candles(request);
         return route_api_request(db, request, telegram.poll_status, sessions, api_auth, telegram.access, previews, generations,
@@ -124,7 +131,8 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
             sessions.run_recaps(shutdown.signal, build_recap));
           if (simulation) tasks.push(sessions.run_submissions(shutdown.signal));
           if (testnet) tasks.push(sessions.run_testnet(shutdown.signal));
-          if (api_auth) tasks.push(studies.run(shutdown.signal));
+          if (api_auth) tasks.push(studies.run(shutdown.signal), analyses.run(shutdown.signal));
+          if (api_auth) tasks.push(today.heartbeat(shutdown.signal));
           tasks.push(telegram.run_telegram_runtime());
           const stopped = Promise.race([once(shutdown.signal, "abort"), ...tasks]);
           await Promise.race([telegram.ready, stopped]);

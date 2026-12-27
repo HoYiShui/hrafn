@@ -14,6 +14,12 @@ const search_tool: ModelTool = {
 };
 
 const when_to_use = {
+  compare_perpetuals: "Compare public perpetuals in one response. Check intervals before comparing rates. Nulls and missing symbols are gaps. Later retrieval is hindsight.",
+  get_order_book: "Inspect visible depth at generation time. A later snapshot cannot reconstruct an earlier book.",
+  get_bitcoin_blocks: "Check recent Bitcoin activity. Block header time does not establish availability at a decision cutoff.",
+  web_search: "Find public announcements or outages by source and English keywords. Pass the decision cutoff for retrospective work.",
+  web_fetch: "Verify the exact source URL from a search hit and retain the same cutoff. Check truncation and update times.",
+  load_skill: "Choose a relevant method from skills and pass its skill and version. Search again if unavailable.",
   get_candles: "Check historical closes or volume at a UTC cutoff. Page backward using the earliest returned open as the next cutoff." + ema20_instructions,
   get_market_snapshot: "Check current pricing or funding. A snapshot cannot reconstruct an earlier order book.",
   get_chart_context: "Verify a chart selection against closed bars at its cutoff. Compare wick touches with closes.",
@@ -27,10 +33,10 @@ const when_to_use = {
 
 // Keep the original hit set across recovery, but expose only schemas still offered on this turn.
 export function build_tool_search_display(saved: unknown, tools: readonly ModelTool[]) {
-  const { matches } = tool_search_result.parse(saved);
+  const { matches, skills } = tool_search_result.parse(saved);
   return { matches: matches.flatMap(name => {
     const tool = tools.find(candidate => candidate.name === name);
-    return tool ? [{ ...tool, when_to_use: when_to_use[name] }] : [];
+    return tool ? [{ ...tool, when_to_use: when_to_use[name], ...(name === "load_skill" && skills && { skills }) }] : [];
   }) };
 }
 

@@ -87,14 +87,18 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
   const telegram_objects = expected.filter(row => row.tbl_name === "telegram_config_changes");
   const provider_objects = expected.filter(row => row.tbl_name === "model_providers" || row.tbl_name === "model_provider_requests");
   const exchange_and_telegram_objects = [...exchange_objects, ...telegram_objects];
-  const study_objects = expected.filter(row => row.tbl_name === "market_studies");
+  const skills = expected.filter(row => row.tbl_name === "research_skill_versions");
+  const analyses = expected.filter(row => row.tbl_name === "study_analyses");
+  const study_objects = expected.filter(row => row.tbl_name === "market_studies" || analyses.includes(row));
   const provider_test_objects = expected.filter(row => row.tbl_name === "provider_test_requests" || study_objects.includes(row));
-  const config_objects = [...exchange_and_telegram_objects, ...provider_objects, ...provider_test_objects];
+  const config_objects = [...exchange_and_telegram_objects, ...provider_objects, ...provider_test_objects, ...skills];
   // The integrated base and the separate exchange, Telegram, and provider catalogs differ by these groups.
-  for (const added of [study_objects.filter(row => row.name === "market_studies_page"),
+  const study_page = study_objects.filter(row => row.name === "market_studies_page");
+  for (const group of [[], analyses, study_page, [...study_page, ...analyses],
     study_objects, provider_test_objects, [...provider_objects, ...provider_test_objects],
     [...telegram_objects, ...provider_objects, ...provider_test_objects], [...exchange_objects, ...provider_objects, ...provider_test_objects],
     [...exchange_and_telegram_objects, ...provider_test_objects], config_objects]) {
+    const added = group === config_objects ? group : [...group, ...skills];
     if (added.length && catalog === JSON.stringify(expected.filter(row => !added.includes(row)))) {
       return { kind: "upgradeable", sql: build_additive_schema_sql(added).join(";\n") } as const;
     }

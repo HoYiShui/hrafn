@@ -66,6 +66,22 @@ python3 -B ops/study_agent.py --session "$SESSION_REF" --task "$TASK_REF" \
 
 在仓库根目录执行 `STUDY_PYTHON_LIVE=1 python3 -B -m unittest discover -s ops -p 'test_study*.py'` 可同时运行真实 SSH 隔离测试。省略该变量时跳过需要远端环境的测试。
 
+## 桌面研究工作区
+
+在已有的隔离开发实例中，让 Core 和 Agent 使用同一开发库，配置好 HTTP API、工具运行时和原交易会话的模型。只给 Core 设置 `HRAFN_STUDY_PYTHON=omarchy` 并重启。Core 使用 `/usr/bin/python3`，SSH 需要能在无交互、无转发、无 SSH agent 的环境连接 `omarchy`。Linux 本机具备相同的 Bubblewrap、prlimit、seccomp 和 Python 环境时可设为 `local-linux`。未设置时新分析返回 503。新建行情研究还需 Core 启用 `HRAFN_MARKET=hyperliquid`。
+
+打开已完成的研究，输入问题。每次新提问或修改会在原会话追加一条 `discussion_only` 消息并消耗模型额度。Core 最多等待最终回复 300 秒，沙箱执行限时 10 秒。API 路径为 `/v1/sessions/{session}/studies/{task}/analysis`，使用现有 API 授权。
+
+- `POST` 提交 `{"revision":2,"run_ref":"<新 UUID>","action":"start","question":"按品种统计样本数"}`。网络重试沿用原 UUID 和问题，修改或重新运行使用新 UUID。
+- `GET` 带 `?revision=2` 读取该版本最近一次分析。`analysis.code` 为实际脚本，`analysis.result` 保留与 `result.json` 一致的执行报告，其中 `result` 为脚本打印的对象。原研究摘要和逐币报告仍由研究详情接口提供。
+- `POST` 提交 `{"revision":2,"run_ref":"<原 UUID>","action":"cancel"}` 取消。重启后 Core 复用已有 Session 回执，必要时重新隔离执行中断的脚本。已取消或被替换的任务不能覆盖后续结果。
+
+在仓库根目录执行下列定向测试。它使用临时库、合成行情和本地模型响应，在真实 `omarchy` 沙箱中计算并验证 21 根 K 线，同时检查中断、重新读取、取消和撤权。
+
+```sh
+STUDY_PYTHON_LIVE=1 mise exec -- node --import tsx --test --test-name-pattern='Study analysis binds' tests/recovery/session-stream.test.ts
+```
+
 ## 仅运行本工具测试
 
 ```sh

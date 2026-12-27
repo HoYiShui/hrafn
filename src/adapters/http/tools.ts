@@ -18,7 +18,7 @@ export async function route_tool_request(db: Database, sessions: SessionRuntime,
     if (http.pathname === "/v1/session/access") {
       const work = session_access_request.safeParse(await http.read_json());
       if (!work.success) reject_http(400, "INVALID_WORK");
-      const body = await sessions.get_session_access({ work: work.data, ...channels, core_instance }, http.signal);
+      const body = await sessions.get_session_access({ work: work.data, ...channels, personal, core_instance }, http.signal);
       return { status: 200, body: { ...body, core_instance } };
     }
     if (http.pathname === "/v1/general/access") {
@@ -32,7 +32,7 @@ export async function route_tool_request(db: Database, sessions: SessionRuntime,
     const session = session_request.safeParse(raw);
     if (session.success) {
       try {
-        const body = await sessions.invoke_tool({ request: session.data, ...channels, core_instance }, http.signal);
+        const body = await sessions.invoke_tool({ request: session.data, ...channels, personal, core_instance }, http.signal);
         return { status: 200, body };
       } finally {
         if (session.data.tool_name === "start_market_study") wake_studies?.();

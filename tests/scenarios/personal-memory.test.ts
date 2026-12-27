@@ -1,0 +1,142 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { z } from "zod";
+import { api_principal } from "../../src/adapters/http/protocol.js";
+import { personal_context_current } from "../../src/context/personal.js";
+import { personal_memory } from "../../src/contracts/personal-memory.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_telegram_fixture_for_tests, telegram_message_for_tests } from "./telegram-fixture.js";
+
+const path = "/v1/personal/memory";
+const receipt = z.object({ record_ref: z.uuid(), revision: z.int() });
+const page = personal_memory.extend({ schema_version: z.literal(1) });
+
+test("Private trader memory follows the current revision, supporting and contrary messages, and live grants", { timeout: 45000 }, async t => {
+  const app = await create_core_fixture_for_tests(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const env = { ...tools, ...tg.env_for_database(app.db) };
+  const bound = await app.start({ ...env, HRAFN_PERSONAL_TELEGRAM: "781:-111:42" });
+  using db = new DatabaseSync(app.db, { timeout: 2000 });
+  const model = "synthetic-memory";
+  const requests: string[] = [];
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push(Buffer.concat(chunks).toString());
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(), stop_reason: "end_turn",
+      usage: { input_tokens: 30, output_tokens: 10 }, content: [{ type: "text", text: `private-answer-${requests.length}` }] }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
+    TEST_MODEL: model, TEST_MODEL_KEY: randomUUID(), TEST_MODEL_URL: `http://127.0.0.1:${address.port}` });
+  t.after(async () => { agent.child.kill("SIGTERM"); server.close(); server.closeAllConnections(); await agent.finished; });
+  await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
+  async function ask_for_tests(text: string) {
+    const reply = await app.api("/v1/messages?scope=general", { method: "POST", id: randomUUID(), body: { text } });
+    const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await reply.json());
+    await wait_for_for_tests(() => !!db.prepare(`SELECT 1 FROM inbox_events e JOIN outbox_messages o
+      ON o.id=e.processing_json->>'message_ref' WHERE e.id=? AND o.status='sent'`).get(event_ref), 8000);
+    return { event_ref, request: requests.at(-1)! };
+  }
+  async function edit_for_tests(body: object, status = 200) {
+    const response = await app.api(path, { method: "POST", body });
+    assert.equal(response.status, status);
+    return response.json();
+  }
+  async function search_for_tests(q = "") {
+    return page.parse(await (await app.api(path + q)).json());
+  }
+  const insert = db.prepare(`INSERT INTO inbox_events(id,scope_id,source,source_event_id,kind,seq,payload_json,principal_json,
+    schema_version,received_at,semantic_status,processing_json,processed_at)
+    VALUES (?,?, 'http',?,'user_message',?,?,?,1,1000,'processed','{"kind":"session"}',1000)`);
+  for (const text of ["BTC breakout plan", "BTC failed breakout"]) {
+    const response = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: text } });
+    const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await response.json());
+    const scope = String(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+    const seq = Number(db.prepare("SELECT coalesce(max(seq),0) n FROM inbox_events WHERE scope_id=?").get(scope)?.n);
+    insert.run(randomUUID(), scope, randomUUID(), seq + 1, JSON.stringify({ text }), JSON.stringify(api_principal));
+    insert.run(randomUUID(), scope, randomUUID(), seq + 2, '{"text":"BTC foreign"}', '{"kind":"user","id":"foreign"}');
+  }
+  assert.equal((await app.api(path, { authorized: false })).status, 401);
+  assert.equal((await app.api(`${path}?q=BTC&q=other`)).status, 400);
+  assert.equal((await app.api(`${path}?user_id=42`)).status, 400);
+  const { records } = await search_for_tests("?q=btc");
+  assert.equal(records.length, 2);
+  assert.equal(new Set(records.map(item => item.session_ref)).size, 2);
+  assert.ok((await search_for_tests("?limit=1")).more);
+  const source = records.find(item => item.text.includes("plan"))!;
+  const contrary = records.find(item => item.text.includes("failed"))!;
+  const create = { action: "create", kind: "inference", text: "always-breakout", source_refs: [source.event_ref],
+    counterexample_refs: [contrary.event_ref] };
+  await edit_for_tests({ ...create, counterexample_refs: [randomUUID()] }, 404);
+  const first = receipt.parse(await edit_for_tests(create));
+  const before = await ask_for_tests("BTC 成交了吗？");
+  assert.match(before.request, /always-breakout/);
+  assert.match(before.request, /BTC failed breakout/);
+  assert.match(before.request, /execution as unknown/);
+  assert.doesNotMatch(before.request, /BTC foreign/);
+  const replace = { action: "replace", record_ref: first.record_ref, expected_revision: 1, kind: "judgment", text: "wait-for-close" };
+  const next = receipt.parse(await edit_for_tests(replace));
+  assert.equal(next.revision, 2);
+  await edit_for_tests(replace, 409);
+  assert.ok(!personal_context_current(db, before.event_ref, before.request));
+  const item = (await search_for_tests("?q=wait-for-close")).memories[0]!;
+  assert.deepEqual(item.sources, [source]);
+  assert.deepEqual(item.counterexamples, [contrary]);
+  const corrected = await ask_for_tests("BTC 复查");
+  assert.match(corrected.request, /wait-for-close/);
+  assert.doesNotMatch(corrected.request, /always-breakout|private-answer-1/);
+  await edit_for_tests({ action: "delete", record_ref: next.record_ref, expected_revision: 2 });
+  assert.deepEqual((await search_for_tests()).memories, []);
+  assert.doesNotMatch((await ask_for_tests("BTC 复查")).request, /wait-for-close|always-breakout|private-answer-2/);
+  tg.updates.push(telegram_message_for_tests(301, "forum-only-signal"));
+  await wait_for_for_tests(() => tg.calls.some(call => call.method === "sendMessage"), 8000);
+  assert.doesNotMatch(requests.at(-1)!, /personal_memory|BTC failed|private-answer-3/);
+  const forum = (await search_for_tests("?q=forum-only")).records[0]!;
+  assert.equal(forum.origin, "telegram");
+  const linked = { action: "create", kind: "preference", text: "paired-preference", source_refs: [forum.event_ref] };
+  await edit_for_tests(linked);
+  tg.updates.push(telegram_message_for_tests(302, "偏好"));
+  await wait_for_for_tests(() => tg.calls.filter(call => call.method === "sendMessage").length === 2, 8000);
+  assert.doesNotMatch(requests.at(-1)!, /personal_memory|paired-preference|private-answer-3/);
+  const paired = await ask_for_tests("偏好");
+  assert.match(paired.request, /paired-preference/);
+  assert.ok(!personal_context_current(db, paired.event_ref, paired.request));
+  bound.child.kill("SIGTERM");
+  await bound.finished;
+  await app.start(env);
+  assert.deepEqual((await search_for_tests()).memories, []);
+  assert.deepEqual((await search_for_tests("?q=forum-only")).records, []);
+  await edit_for_tests(linked, 404);
+  assert.doesNotMatch((await ask_for_tests("偏好")).request, /paired-preference|forum-only-signal|private-answer-6/);
+  await edit_for_tests({ action: "create", kind: "judgment", text: "SOL wait-for-confirmation" });
+  for (let i = 0; i < 6; i++) await edit_for_tests({ action: "create", kind: "preference", text: `note-${i}` });
+  const recalled = await ask_for_tests("SOL 成交了吗？");
+  assert.match(recalled.request, /SOL wait-for-confirmation/);
+  assert.match(recalled.request, /execution as unknown/);
+  assert.deepEqual((await search_for_tests("?q=SOL")).records.map(item => item.text), ["SOL 成交了吗？"]);
+  assert.doesNotMatch(recalled.request, /entry_review/);
+  assert.ok(source.session_ref);
+  const session_url = `/v1/sessions/${source.session_ref}`;
+  const proposal = await app.api(session_url, { method: "POST", id: randomUUID(), body: { kind: "arrangement",
+    arrangement: { judgment: "我等15m收盘确认再入场", capital: "fixed", risk: "limited" } } });
+  const { approve } = z.object({ approve: z.looseObject({}) }).parse(await proposal.json());
+  assert.equal((await app.api(session_url, { method: "POST", id: randomUUID(), body: approve })).status, 200);
+  const stats = await ask_for_tests("最近三个月说等收盘确认的交易有多少实际提前进场");
+  assert.match(stats.request, /entry_review/);
+  assert.match(stats.request, /evaluated\\?":0/);
+  assert.match(stats.request, /unlinked_commitment/);
+  assert.match(stats.request, /我等15m收盘确认再入场/);
+  assert.doesNotMatch((await ask_for_tests("今日天气")).request, /entry_review/);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+});

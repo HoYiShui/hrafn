@@ -1,3 +1,4 @@
+import { forum_audience } from "../../contracts/personal.js";
 import { z } from "zod";
 import { chart_context, discussion_attachment, is_same_chart_market, watch_layer, type DiscussionAttachment } from "../../contracts/session-dialogue.js";
 
@@ -12,6 +13,7 @@ export const scope_selector = z.string().refine((scope) => scope === "general"
 const message_text = z.string().min(1).max(4096)
   .refine(value => value.isWellFormed() && !value.includes("\0"));
 export const user_message = z.strictObject({ text: message_text });
+export const stored_user_message = user_message.extend({ forum_audience: forum_audience.optional() });
 export const max_body_bytes = 32 * 1024;
 export const api_principal = { kind: "user", id: "api-operator" } as const;
 
@@ -51,8 +53,9 @@ const discussion_input = z.strictObject({ text: z.string().refine(text => is_dis
   && Buffer.byteLength(text) <= max_body_bytes) });
 const chart_metadata = { chart_context: chart_context.optional(), watch_layer: watch_layer.optional() };
 const stored_discussion_input = discussion_input.extend(chart_metadata);
-export const session_user_message = z.union([user_message.extend(chart_metadata), stored_discussion_input]);
+export const session_user_message = z.union([stored_user_message.extend(chart_metadata), stored_discussion_input]);
 export const post_user_message = z.union([
+  user_message.extend({ audience: z.literal("telegram") }).refine(({ text }) => !is_discussion_input(text)),
   user_message.extend(chart_metadata).refine(({ text }) => !is_discussion_input(text)),
   z.union([discussion_message.extend(chart_metadata), discussion_only_message.extend(chart_metadata)])
     .refine(({ chart_context, discussion }) => !chart_context || !discussion || is_same_chart_market(chart_context, discussion),
@@ -60,4 +63,4 @@ export const post_user_message = z.union([
     .transform(({ chart_context, watch_layer, ...message }): z.input<typeof stored_discussion_input> => ({
       text: discussion_input_prefix + JSON.stringify(message), ...(chart_context && { chart_context }), ...(watch_layer && { watch_layer }),
     })).pipe(stored_discussion_input),
-]).refine(value => !value.watch_layer || !!value.chart_context, "Watch layer requires a chart viewport");
+]).refine(value => "audience" in value || !value.watch_layer || !!value.chart_context, "Watch layer requires a chart viewport");

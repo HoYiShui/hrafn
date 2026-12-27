@@ -1,13 +1,15 @@
 import { z } from "zod";
+import { analysis_change, personal_source } from "../../research/analysis-store.js";
+import type { AnalysisRunner } from "../../research/analysis.js";
 import { study_change } from "../../research/tasks.js";
 import type { StudyRunner } from "../../research/runner.js";
 import type { Database } from "../../store/db.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
 
-const path = /^\/v1\/sessions\/([^/]+)\/studies(?:\/([^/]+))?$/;
+const path = /^\/v1\/sessions\/([^/]+)\/studies(?:\/([^/]+)(\/analysis)?)?$/;
 const integer = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.int().positive());
 
-export async function route_studies(db: Database, request: ApiRequest, runner: StudyRunner): Promise<ApiResponse> {
+export async function route_studies(db: Database, request: ApiRequest, runner: StudyRunner, analyses: AnalysisRunner): Promise<ApiResponse> {
   const { method, search_params, signal } = request;
   const match = path.exec(request.pathname);
   const session_ref = z.uuid().safeParse(match?.[1]).data;
@@ -19,6 +21,26 @@ export async function route_studies(db: Database, request: ApiRequest, runner: S
   }
   const task_ref = z.uuid().safeParse(match?.[2]).data;
   if (!task_ref) reject_http(404, "NOT_FOUND");
+  if (match?.[3]) {
+    if (method === "GET") {
+      const revision = integer.safeParse(search_params.get("revision")).data;
+      const personal = personal_source.safeParse({ personal_ref: search_params.get("personal_ref"), source_ref: search_params.get("source_ref") }).data;
+      if (!revision || search_params.size !== (personal ? 3 : 1)) reject_http(400, "INVALID_QUERY");
+      const body = await db.execute("read_study_analysis", { session_ref, task_ref, revision, personal }, signal);
+      if (!body) reject_http(404, "NOT_FOUND");
+      return { status: 200, body };
+    }
+    if (method !== "POST" || request.has_query) reject_http(404, "NOT_FOUND");
+    const change = analysis_change.safeParse(await request.read_json()).data;
+    if (!change) reject_http(400, "INVALID_ANALYSIS_CHANGE");
+    // After accepting the body, deliver the wake even if the client disconnects during commit.
+    const result = await db.execute("change_study_analysis", { session_ref, task_ref, change, enabled: !!analyses.backend });
+    if (!result) reject_http(404, "NOT_FOUND");
+    if (result === "conflict") reject_http(409, "STUDY_CHANGED");
+    if (result === "disabled") reject_http(503, "STUDY_PYTHON_DISABLED");
+    analyses.wake(result.cancelled);
+    return { status: 200, body: { analysis: result.analysis } };
+  }
   if (method === "GET") {
     const revision = integer.safeParse(search_params.get("revision")).data;
     if (search_params.size !== Number(revision !== undefined)) reject_http(400, "INVALID_QUERY");

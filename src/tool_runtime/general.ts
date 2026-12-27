@@ -1,10 +1,11 @@
+import { get_personal_memory } from "../context/personal-memory.js";
 import { get_personal_watch_summary } from "../context/personal-watch.js";
-import { personal_binding } from "../contracts/personal.js";
+import { dialogue_parent, personal_binding } from "../contracts/personal.js";
 import { get_personal_study_summary, get_personal_turns, personal_context_current } from "../context/personal.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { api_principal, user_message } from "../adapters/http/protocol.js";
+import { api_principal, stored_user_message } from "../adapters/http/protocol.js";
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch } from "../agent/loop.js";
 import { completion_result, general_access, general_access_request, general_request, general_work, health_result,
@@ -23,7 +24,8 @@ const access_request = channels.extend({ work: general_access_request });
 type Invocation = z.infer<typeof invocation>;
 type Target = TelegramTarget | { channel: "http"; input_ref: string };
 const principal = z.strictObject({ kind: z.literal("user"), id: z.string() });
-const message = z.strictObject({ text: z.string().min(1), target: telegram_target });
+const message = z.strictObject({ text: z.string().min(1), target: telegram_target,
+  message_id: z.string().optional(), dialogue_parent: dialogue_parent.optional() });
 const callback = z.strictObject({ data: z.string().min(1), target: telegram_target });
 
 function get_authorized_target(db: DatabaseSync, { api_enabled, telegram }: z.infer<typeof channels>,
@@ -35,7 +37,7 @@ function get_authorized_target(db: DatabaseSync, { api_enabled, telegram }: z.in
   const user = principal.parse(JSON.parse(z.string().parse(row?.principal_json)));
   const payload: unknown = JSON.parse(z.string().parse(row?.payload_json));
   if (row?.source === "http" && api_enabled && user.id === api_principal.id && row.kind === "user_message") {
-    user_message.parse(payload);
+    stored_user_message.parse(payload);
     return { channel: "http", input_ref };
   }
   if (telegram && row?.source === telegram.source && telegram.users.includes(user.id)) {
@@ -69,8 +71,10 @@ function get_general_access(db: DatabaseSync, args: z.infer<typeof access_reques
     && (typeof current?.request_json !== "string" || personal_context_current(db, input_ref, current.request_json, args.personal));
   const study_summary = authorized && input_ref
     ? get_personal_study_summary(db, input_ref, current?.request_json ?? current?.previous_request) : undefined;
-  const allowed = authorized && study_summary !== null;
-  const history = allowed && input_ref ? get_personal_turns(db, input_ref, args.personal, study_summary) : undefined;
+  const memory = authorized && input_ref && study_summary !== null
+    ? get_personal_memory(db, input_ref, args.personal, current?.request_json ?? current?.previous_request) : undefined;
+  const allowed = authorized && study_summary !== null && memory !== null;
+  const history = allowed && input_ref ? get_personal_turns(db, input_ref, args.personal, study_summary, memory ?? undefined) : undefined;
   const watch_summary = allowed && input_ref ? get_personal_watch_summary(db, input_ref) : undefined;
   const receipts = [];
   if (allowed && current?.status === "succeeded") {
@@ -86,7 +90,7 @@ function get_general_access(db: DatabaseSync, args: z.infer<typeof access_reques
     }
   }
   return general_access.parse({ ...work, schema_version: 1, kind: "general_access", input_ref, allowed, receipts,
-    ...(study_summary && { study_summary }), ...(history && { personal_history: history }), ...(watch_summary && { watch_summary }) });
+    ...(memory && { personal_memory: memory }), ...(study_summary && { study_summary }), ...(history && { personal_history: history }), ...(watch_summary && { watch_summary }) });
 }
 
 function verify_invocation(db: DatabaseSync, args: Invocation) {

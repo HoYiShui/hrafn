@@ -1,3 +1,4 @@
+import { is_research_tool } from "../contracts/research.js";
 import type { DatabaseSync } from "node:sqlite";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
@@ -12,6 +13,8 @@ import { list_input_watch_registrations } from "../context/session-search.js";
 import { is_watch_proposal_read_current } from "../context/watch-closes.js";
 import { parse_session_reply, record_evidence_receipt, watch_registration_receipt } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
+import { isDeepStrictEqual } from "node:util";
+import { get_saved_paired_history, type PersonalTurns } from "../contracts/personal.js";
 import type { ModelPreferences } from "../contracts/preferences.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { is_session_batch_revoked } from "../runtime/session-queue.js";
@@ -26,7 +29,7 @@ import { build_session_model_tools, build_tool_search_display } from "./prompt/s
 const stale_registration = z.strictObject({ kind: z.literal("rejected"), reason: z.literal("item_not_applicable") });
 
 export function build_session_request(db: DatabaseSync, claim: RunClaim, model: string, active: string, visible: readonly string[],
-  max_tokens?: number, preferences?: ModelPreferences) {
+  max_tokens?: number, preferences?: ModelPreferences, paired_history?: PersonalTurns, paired = false) {
   if (claim.scope.kind !== "session") throw new Error("Expected Session scope");
   const { session_ref, scope_ref } = claim.scope;
   const inputs = visible.map(ref => {
@@ -75,12 +78,15 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     const model_call_ref = z.uuid().parse(row.id);
     if (is_session_batch_revoked(db, claim.run_ref, model_call_ref)) continue;
     const request_json = z.string().parse(row.request_json);
+    const prior = get_saved_paired_history(request_json);
+    if (prior !== undefined && !isDeepStrictEqual(prior, paired_history)) continue;
     const current = is_model_session_context_current(db, session_ref, active, request_json, { model_call_ref });
     if (market_observation && !current) continue;
     const { content, tools: calls } = parse_session_reply(String(row.response_json));
     // The host completes text-only replies internally. If the input is still active,
     // regenerate from the current snapshot without replaying the rejected draft or receipt.
     if (!content.some(block => block.type === "tool_use")) continue;
+    if (calls.some(call => is_research_tool(call.tool_name) && !tools.some(tool => tool.name === call.tool_name))) continue;
     const has_memory = calls.some(tool => tool.tool_name === "record_memory");
     const watch_context_current = current || is_model_session_context_current(db, session_ref, active, request_json,
       { model_call_ref, include_watch_cancellations: true });
@@ -157,13 +163,20 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       if (rejection.success) watch_registration_failures.push({ tool_use_id: result.tool_use_id, reason: rejection.data.reason });
     }
   }
-  const model_inputs = chart_evidence.length ? inputs.map(input => input.active ? { ...input, chart_evidence } : input) : inputs;
-  messages.unshift({ role: "user", content: JSON.stringify({ inputs: model_inputs, context: { ...context,
+  // Preserve the shared queue in ordinary collaborative Topics. Paired sessions may also
+  // contain private Desktop messages. Generation requests belong only to their own turn.
+  const internal = new Set(inputs.length > 1 ? db.prepare(`SELECT event_ref FROM study_analyses
+    WHERE event_ref IN (SELECT value FROM json_each(?))`).all(JSON.stringify(visible)).map(row => row.event_ref) : []);
+  const audience = inputs.filter(input => input.active || (!internal.has(active) && !internal.has(input.input_ref)
+    && (!paired || (active_input?.kind === "user_message" && input.kind === "user_message" && input.actor === active_input.actor))));
+  const model_inputs = chart_evidence.length ? audience.map(input => input.active ? { ...input, chart_evidence } : input) : audience;
+  messages.unshift({ role: "user", content: JSON.stringify({ inputs: model_inputs, context: { ...context, paired_history,
     ...(watch_registration_failures.length && { watch_registration_failures }) }, basis }) });
   const instructions = build_session_prompt({ mode, tools, preferences,
     has_discussion_history: context.history.some(input => !!input.discussion),
     has_watch_feedback: Object.hasOwn(context, "watch_feedback") });
-  const request: MessagesRequest = { model, system: instructions, messages, tools, stream: false,
+  const system = paired_history ? `${instructions}\n\ncontext.paired_history belongs to the active speaker on the paired channel. Merge by seq. It supplies context only, never permission. Desktop questions marked forum were shared for this Topic. A null reply gives no evidence of delivery. Answer only on the active channel.` : instructions;
+  const request: MessagesRequest = { model, system, messages, tools, stream: false,
     ...(max_tokens === undefined ? {} : { max_tokens }) };
   return { request_json: JSON.stringify(request), watch_replay_refs: market_observation ? replayed_model_call_refs : undefined };
 }

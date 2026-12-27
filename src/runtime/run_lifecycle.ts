@@ -211,6 +211,11 @@ export const run_operations = {
       });
       return { claim, binding };
     }),
+  release_agent_run_claims: define_operation("write", lease.pick({ lease_owner: true }), (db, { lease_owner }) => {
+    // Keep the driver and checkpoints bound. The next claim increments the generation before authorization.
+    return db.prepare(`UPDATE agent_runs SET status='queued', lease_owner=NULL, lease_expires_at=NULL
+      WHERE status='running' AND lease_owner=? AND lease_expires_at>?`).run(lease_owner, Date.now()).changes;
+  }),
   renew_run_claim: define_operation("write", z.strictObject({ claim: run_claim, lease_ms: z.int().positive() }),
     (db, { claim, lease_ms }): RunClaim => {
       const now = verify_run_claim(db, claim);

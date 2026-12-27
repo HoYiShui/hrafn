@@ -1,0 +1,22 @@
+import { entry_review } from "./entry-review.js";
+import { z } from "zod";
+
+const text = z.string().trim().min(1).max(1000).refine(value => value.isWellFormed() && !value.includes("\0"));
+const kind = z.enum(["preference", "judgment", "inference"]);
+const refs = z.array(z.uuid()).max(4);
+const fields = { kind, text, source_refs: refs.optional(), counterexample_refs: refs.optional() };
+const target = { record_ref: z.uuid(), expected_revision: z.int().positive() };
+export const memory_edit = z.discriminatedUnion("action", [
+  z.strictObject({ action: z.literal("create"), ...fields }),
+  z.strictObject({ action: z.literal("replace"), ...target, ...fields }),
+  z.strictObject({ action: z.literal("delete"), ...target }),
+]);
+export const memory_query = z.strictObject({ q: text.optional(), limit: z.int().min(1).max(50).default(20) });
+export const memory_record = z.strictObject({ event_ref: z.uuid(), session_ref: z.uuid().nullable(),
+  origin: z.enum(["http", "telegram"]), text: z.string(), received_at_ms: z.int(), partial: z.boolean() });
+export const personal_memory = z.strictObject({
+  memories: z.array(z.strictObject({ record_ref: z.uuid(), revision: z.int().positive(), kind, text,
+    sources: z.array(memory_record), counterexamples: z.array(memory_record), created_at_ms: z.int() })),
+  records: z.array(memory_record), more: z.boolean(), entry_review: entry_review.optional(),
+});
+export type PersonalMemory = z.infer<typeof personal_memory>;

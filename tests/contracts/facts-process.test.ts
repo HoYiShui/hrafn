@@ -65,8 +65,11 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
   let first = quantity;
   const book = () => `{"coin":"BTC","time":${time},"levels":[[{"px":"1.0000","sz":"3"}],[{"px":"2.0","sz":"1"}]]}`;
   let positions: object[] | undefined;
-  const state = (size: string) => `{"time":${time},"assetPositions":${positions ? JSON.stringify(positions)
-    : `[{"position":{"coin":"SOL","szi":-${size}}}]`}}`;
+  const state = (size: string) => `{"time":${time},"withdrawable":"991.72",
+    ${size === "9000.00" ? '"marginSummary":{"totalMarginUsed":"0.000000000000000001"},' : ""}
+    "assetPositions":${positions ? JSON.stringify(positions)
+    : `[{"position":{"coin":"SOL","szi":-${size}${size === "9000.00"
+      ? ',"positionValue":"90000","liquidationPx":"11.25","unrealizedPnl":"-0.21"' : ""}}}]`}}`;
   server.on("request", async (req, res) => {
     assert.equal(req.url, "/info");
     let body = "";
@@ -94,6 +97,20 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
   };
   const core = await start();
   using db = new DatabaseSync(f.db, { timeout: 1000 });
+  const read_portfolio = async () => {
+    const reply = await f.api("/v1/personal/overview");
+    assert.equal(reply.status, 200);
+    const text = await reply.text();
+    assert.doesNotMatch(text, /synthetic-|withdrawable|991\.72|account_ref|binding_ref|liquidation_price/);
+    const { portfolio } = personal_overview.extend({ schema_version: z.literal(1) }).parse(JSON.parse(text));
+    assert.ok(portfolio);
+    return portfolio;
+  };
+  assert.deepEqual(personal_overview.parse({ account_risk: [] }), { account_risk: [] });
+  assert.equal((await read_portfolio()).accounts, 0);
+  const today = await f.api("/v1/personal/today");
+  assert.equal(today.status, 200);
+  assert.deepEqual(z.object({ items: z.array(z.unknown()) }).parse(await today.json()).items, []);
   const path = (account = ref) => `/v1/accounts/${account}/read-authorization`;
   const change_grant = async (action: "grant" | "revoke", expected_revision: number, account = ref) => {
     const reply = await f.api(path(account), { method: "POST", body: { action, expected_revision, confirmed: true } });
@@ -192,9 +209,25 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
   assert.equal(stale.status, "stale");
   assert.deepEqual(await risk(b), { session_ref: b, status: "stale", exchange: "hyperliquid", network: "replay",
     observed_at_ms: stale.observed_at_ms, source_time_us: `${time}000` });
+  const expired = await read_portfolio();
+  assert.equal(expired.stale, 1);
+  assert.equal(expired.groups[0]?.margin_used, null);
+  assert.equal(expired.groups[0]?.unrealized_pnl, null);
+  assert.deepEqual(expired.groups[0]?.distances, []);
   time = fresh_time;
   const second = (await query(b, true)).account;
   assert.equal(second.status, "current");
+  assert.doesNotMatch(await (await f.api(`/v1/sessions/${b}/facts`)).text(), /"reported"|liquidation|position_value/);
+  const combined = await read_portfolio();
+  assert.equal(combined.current, 2);
+  assert.deepEqual(combined.gaps, { positions: 0, margin: 1, pnl: 1, liquidation: 1 });
+  assert.deepEqual(combined.groups, [{ exchange: "hyperliquid", network: "replay", asset: "USDC",
+    net: [{ market: "SOL", quantity: "-9001.000000000000000000000000000000000000000000009" }],
+    margin_used: "0.000000000000000001", unrealized_pnl: "-0.21",
+    distances: [{ session_ref: b, market: "SOL", percent: "12.5" }] }]);
+  const populated = await f.api("/v1/personal/today");
+  assert.equal(populated.status, 200);
+  assert.doesNotMatch(await populated.text(), /portfolio|margin_used|distances|9001\.000000000000000000/);
   assert.equal(second.positions.kind, "known");
   assert.equal(second.positions.value[0]?.quantity, "9000.00");
   assert.equal(JSON.stringify(await query(a)).includes("9000.00"), false);
@@ -228,6 +261,7 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
     const denied = await query(a, true);
     assert.equal(denied.account.reason, "no_read_authorization");
     assert.deepEqual((await overview()).map(row => row.session_ref), [b]);
+    assert.equal((await read_portfolio()).groups[0]?.net[0]?.quantity, "-9000");
     assert.equal(denied.market.status, "current");
     assert.equal(reads, before);
     revision = await change_grant("grant", withdrawn.revision);

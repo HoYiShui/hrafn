@@ -113,6 +113,8 @@ export type DialogueEvidence = {
 
 export type SessionMessage = {
   origin?: "telegram";
+  audience?: "forum";
+  reply_to?: { event_ref: string; part: "question" | "reply" };
   study_links?: Array<{
     session_ref: string; task_ref: string; revision: number; instruments: string[];
     interval: string; start_ms: number; end_ms: number;

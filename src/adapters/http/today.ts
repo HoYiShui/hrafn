@@ -1,0 +1,90 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { setTimeout } from "node:timers/promises";
+import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
+import { briefing_change, briefing_state, create_briefing_state, get_briefing_inbox, record_briefing_check } from "../../runtime/briefings.js";
+import type { Database } from "../../store/db.js";
+import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
+
+function load(path: string) {
+  try { return briefing_state.parse(JSON.parse(readFileSync(path, "utf8"))); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return create_briefing_state();
+    return null;
+  }
+}
+
+// Core owns the schedule beside its database. The active Core lock serializes
+// writers, and each replacement commits the cursor and notices together.
+export function create_today(path: string, db: Database, mode: SessionRuntime["order_mode"]) {
+  const file = `${path}.briefings.json`;
+  let state = load(file);
+  function commit(next: NonNullable<typeof state>) {
+    const temp = `${file}.${randomUUID()}`;
+    try {
+      writeFileSync(temp, JSON.stringify(next), { mode: 0o600, flag: "wx", flush: true });
+      renameSync(temp, file);
+      state = next;
+    } finally { rmSync(temp, { force: true }); }
+  }
+  async function heartbeat(signal: AbortSignal) {
+    while (!signal.aborted) {
+      if (state?.settings.enabled) {
+        const current = state;
+        try {
+          const { updates, ...view } = await db.execute("get_today", mode, signal);
+          if (!signal.aborted && state === current) {
+            const next = structuredClone(current);
+            record_briefing_check(next, Date.now(), updates, view);
+            commit(next);
+          }
+        } catch {
+          // Leave the last successful cursor intact. A failed schedule must not
+          // take down execution or masquerade as a completed market check.
+          if (!signal.aborted) process.stderr.write("today: briefing check failed\n");
+        }
+      }
+      await setTimeout(30000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
+    }
+  }
+  async function route(request: ApiRequest): Promise<ApiResponse> {
+    if (request.has_query) reject_http(400, "INVALID_QUERY");
+    if (request.method !== "GET" && request.method !== "POST") reject_http(404, "NOT_FOUND");
+    const change = request.method === "POST" ? briefing_change.safeParse(await request.read_json()) : undefined;
+    if (change && !change.success) reject_http(400, "INVALID_BRIEFING_CHANGE");
+    const { updates, ...view } = await db.execute("get_today", mode, request.signal);
+    request.signal.throwIfAborted();
+    if (!state) reject_http(503, "BRIEFING_UNAVAILABLE");
+    if (change) {
+      const next = structuredClone(state);
+      const input = change.data;
+      if (input.action === "configure") {
+        if (state.revision !== input.revision) reject_http(409, "BRIEFING_CHANGED");
+        if (state.settings.enabled && input.settings.enabled) {
+          next.settings.updates = input.settings.updates;
+          record_briefing_check(next, Date.now(), updates, view);
+        }
+        next.revision++;
+        next.settings = input.settings;
+        if (!input.settings.enabled) {
+          next.checked_at_ms = null;
+          next.known = [];
+          next.deferred = [];
+          next.pending = [];
+        } else record_briefing_check(next, Date.now(), updates, view);
+      } else if (input.action === "feedback") {
+        const notice = next.notices.find(n => n.id === input.id);
+        if (!notice) reject_http(409, "BRIEFING_CHANGED");
+        notice.feedback = input.feedback;
+      } else {
+        if (input.through > next.latest) reject_http(409, "BRIEFING_CHANGED");
+        next.through = Math.max(input.through, next.through);
+      }
+      commit(next);
+    }
+    const inbox = get_briefing_inbox(state, view, updates);
+    return { status: 200, body: { ...inbox, ...view, now_ms: Date.now(),
+      more: view.more || (state.notices[0]?.id ?? 0) > state.through + 1 } };
+  }
+  return { heartbeat, route };
+}

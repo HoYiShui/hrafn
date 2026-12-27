@@ -1,8 +1,12 @@
+import { is_research_tool, web_result } from "../contracts/research.js";
+import { get_research_skill, list_research_skills } from "./research-skills.js";
 import { testnet_grants } from "../contracts/hl-testnet.js";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { dialogue_parent, personal_binding } from "../contracts/personal.js";
+import { get_paired_session_turns, is_paired_history_current } from "../context/paired-dialogue.js";
 import { api_principal, is_discussion_input, is_discussion_only_input, session_user_message } from "../adapters/http/protocol.js";
 import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
@@ -26,17 +30,19 @@ import { apply_session_tool, type SessionOrigin } from "./session-effects.js";
 import { apply_order_tool } from "./order-proposals.js";
 
 export const session_telegram_access = z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable();
-const channels = z.strictObject({ api_enabled: z.boolean(), core_instance: z.uuid(), telegram: session_telegram_access });
-type SessionChannels = Pick<z.infer<typeof channels>, "api_enabled" | "telegram">;
+const channels = z.strictObject({ api_enabled: z.boolean(), core_instance: z.uuid(), telegram: session_telegram_access,
+  personal: personal_binding.optional() });
+type SessionChannels = Omit<z.infer<typeof channels>, "core_instance">;
 const access_request = channels.extend({ work: session_access_request });
 const invocation = channels.extend({ request: session_request });
 const commit_request = invocation.extend({ simulate: z.boolean().optional(), market_result: public_market_result.optional(),
+  research_result: web_result.optional(),
   testnet: testnet_grants.optional() });
 type Work = z.infer<typeof session_work>;
 type Receipt = z.infer<typeof session_receipt>;
 type Invocation = z.infer<typeof invocation>;
 const topic_message = z.strictObject({ target: telegram_target, text: z.string().min(1).max(8192),
-  reply_to: z.string().optional(), message_id: telegram_message_id.optional() });
+  reply_to: z.string().optional(), dialogue_parent: dialogue_parent.optional(), message_id: telegram_message_id.optional() });
 const principal = z.strictObject({ kind: z.literal("user"), id: z.string() });
 const session_row = z.object({ system_ref: z.uuid(), version_ref: z.uuid().nullable(), route_json: z.string(),
   source: z.string(), kind: z.string(), seq: z.int(), principal_json: z.string().nullable(), payload_json: z.string(),
@@ -91,6 +97,7 @@ function get_origin(db: DatabaseSync, { api_enabled, telegram }: SessionChannels
 export function is_session_model_input_authorized(db: DatabaseSync, access: SessionChannels, work: Work, now: number,
   model: { input_ref: string; visible_input_refs: readonly string[]; request_json: string; model_call_ref: string; include_watch_cancellations: boolean }) {
   return model.visible_input_refs.every(ref => get_origin(db, access, work, ref, work.run_ref, now))
+    && is_paired_history_current(db, model.input_ref, model.request_json, access.personal)
     && is_model_session_context_current(db, work.scope.session_ref, model.input_ref, model.request_json, model);
 }
 
@@ -245,6 +252,8 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
   const readable = new Set(candidates.filter(row => get_origin(db, args, work, row.id, row.run_id, now)).map(row => row.id));
   const active = get_session_active(candidates, previous, readable);
   return session_access.parse({ ...access, input_ref: active?.id ?? null, allowed: !!active && readable.has(active.id),
+    ...(args.personal && { paired: true }),
+    ...(active && readable.has(active.id) && args.personal && { paired_history: get_paired_session_turns(db, active.id, args.personal) }),
     candidate_input_refs: candidates.map(row => row.id), visible_input_refs: [...readable], receipts: [] });
 }
 
@@ -262,6 +271,15 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
   const completion_blocked = tool_name === "record_input_processing" && (preceding.some(t => t.status === "failed")
     || batch.tools.slice(index + 1).some(t => t.tool_name !== "record_input_processing"));
   const origin = get_origin(db, args, host, host.input_ref, host.run_ref, now);
+  if (origin?.kind === "user") {
+    const call = db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(host.model_call_ref);
+    if (!is_paired_history_current(db, host.input_ref, z.string().parse(call?.request_json), args.personal)) {
+      throw new Error("Paired dialogue access changed");
+    }
+  }
+  if (is_research_tool(tool_name) && (origin?.kind !== "user" || !db.prepare(`SELECT 1 FROM model_calls m,
+    json_each(m.request_json,'$.tools') tool WHERE m.id=? AND json_extract(tool.value,'$.name')=?`)
+    .get(host.model_call_ref, tool_name))) throw new Error("Research tool unavailable for this input");
   const watch_draw_chart = origin?.kind === "market_watch" && origin.input.channel === "http" && tool_name === "draw_chart";
   if (!origin || (origin.kind === "market_watch" && !is_market_watch_tool(tool_name, watch_draw_chart))
     || (origin.kind !== "user" && ((is_chart_tool(tool_name) && !watch_draw_chart)
@@ -285,7 +303,7 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
   }
   if (db.prepare("SELECT 1 FROM tool_calls WHERE id=?").get(host.tool_call_ref)) {
     const saved = lookup_call(db, request, step);
-    return is_market_tool(tool_name) ? saved : saved ? null : prepare_chart_read();
+    return is_market_tool(tool_name) || is_research_tool(tool_name) ? saved : saved ? null : prepare_chart_read();
   }
   const { key, json, digest } = get_identity(request);
   const find_effect = db.prepare(`SELECT id,input_id,args_json,args_digest,status FROM tool_calls
@@ -352,7 +370,10 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
         || tool_name === "record_order_confirmation"
         ? apply_order_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true, testnet: args.testnet } }, request,
           { claim, model_call_ref, snapshot, finish: finish_order_input })
-        : request.tool_name === "tool_search" ? search_research_tools(z.string().parse(row.request_json), request.args)
+        : request.tool_name === "load_skill" ? get_research_skill(db, request.args)
+        : is_research_tool(request.tool_name) ? args.research_result
+        : request.tool_name === "tool_search" ? search_research_tools(z.string().parse(row.request_json), request.args,
+          () => list_research_skills(db))
         : is_market_tool(tool_name) ? parse_market_result(market_tool.parse(request), args.market_result)
           : apply_session_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true } }, request, args.market_result)
       : null;

@@ -11,6 +11,20 @@
 
 `scope` 缺省为 `general`。使用 `session:<session_id>` 指定已有 TradingSession。用 UTF-8 URL 编码传入完整 ID，包括中文和其他 Unicode 字符。服务按原值精确匹配。请求 ID 必须由客户端生成。断开或超时后使用原 ID 和 scope 查回。重投需要保持原参数，异参返回 `409`。健康设置版本不符返回 `409 REVISION_CONFLICT`。`404` 同时用于找不到记录和 Telegram chat、user 或 scope 与记录不符。
 
+## 本机研究方法
+
+`GET /v1/research-skills` 列出可用的 `skill`、`version` 和 `summary`。`GET /v1/research-skills?skill=fomc_breakout` 读取当前正文。内置 `event_analysis` 和 `price_volume` 只读，可用新名称保存自己的版本。
+
+向 `POST /v1/research-skills` 发送 JSON，每次编辑使用新的 `Idempotency-Key`。例如创建一个结合事件研究和技术分析的方法：
+
+```json
+{"action":"save","skill":"fomc_breakout","expected_version":0,"summary":"议息公告后的放量突破验证","instructions":"核实 Fed 公告原文与发布时间。按用户指定交易所，对比公告前后的已收盘 K 线与成交量，标出失效条件和可能的其他原因。"}
+```
+
+修订时用上次回执的 `version` 作为 `expected_version`，提交完整摘要和正文。版本冲突返回 `409`。例如停用第二版可发送 `{"action":"disable","skill":"fomc_breakout","expected_version":2}`。停用也递增版本，之后可按该版本再次保存。
+
+方法在本实例具备 `load_skill` 的交易会话中共享，内容会发给模型，请勿填写凭据。`tool_search` 按名称和摘要发现方法，`load_skill` 携带 `skill` 和可选的 `version` 加载当前正文。版本过期或已停用时拒绝加载。原工具回执保留当时的版本和正文。方法只提供研究步骤，不能授予工具或交易权限。
+
 ## 行情跟进与图表
 
 `GET /v1/sessions/<session_ref>?limit=100` 的 `follow_up` 数组包含已发布且仍可读的行情回复。若 `event.kind` 为 `market_observation`，可选的 `chart_drawings` 与对话结果的标注结构相同。用 `message_ref` 识别来源，用 `drawing_ref` 和 `revision` 识别标注。历史按 `next_cursor` 翻页。同一工具调用在同一输入下重复执行，沿用首次成功的绘图回执。
@@ -25,13 +39,21 @@
 {"schema_version":1,"account_risk":[{"session_ref":"11111111-1111-4111-8111-111111111111","status":"current","exchange":"hyperliquid","network":"replay","observed_at_ms":1800000000100,"source_time_us":"1800000000000000","positions":{"kind":"known","value":[{"market":"SOL","side":"short"}]}}]}
 ```
 
+新 Core 还会返回 `portfolio`。旧响应缺少该字段时，桌面仍按上例展示来源。空账户时 `accounts` 为 0，`groups` 为空。授权来源按交易所、网络及账户身份去重，保留最新有效来源时间的观察，原会话链接保留。`current`、`stale`、`unknown` 按户统计，`duplicates` 统计合并的重复来源数。
+
+`groups` 按交易所、网络和币种分列，只计当前可见值。`net` 为同一市场多头数量减空头数量。`margin_used` 取已知 `margin.used` 或 Hyperliquid 默认永续账户的 `totalMarginUsed`，后者按 USDC 计，排除可提取额及维持保证金。`unrealized_pnl` 只累计已知未实现盈亏。无贡献值时金额为 `null`。`distances` 逐仓位给出距强平百分比，用同次观察的仓位价值除以绝对数量得到标记价，多头取标记价减强平价，空头反向，再除以标记价乘 100，保留至多八位小数。`gaps` 中 `positions`、`margin` 按当前缺失或不完整的账户数计，`pnl`、`liquidation` 按当前可见仓位中的缺失笔数计。金额、数量和百分比使用十进制字符串。任一计入汇总的观察过期时，桌面隐藏旧汇总，等待重新读取。
+
 `account_risk: []` 表示没有符合条件的来源。只有 `current` 且 `positions.kind` 为 `known` 时，空的 `value` 才表示观察到空仓。`partial` 仅列出可解析的行。沿用账户事实的 30 秒来源时效，`stale` 只保留会话、交易所、网络和时间。未观察、时间异常或数据冲突时仅返回 `session_ref` 和 `status: "unknown"`。可凭 `session_ref` 回到 `GET /v1/sessions/<session_ref>/facts`，概况本身不会请求刷新。
 
 `GET /v1/sessions?navigation=1` 的可选 `personal` 字段使用已有 General 的 scope UUID、显示名和活动状态。它独立于 `sessions`。桌面只用这个 UUID 关联本地状态，不能拿它请求交易 Session。旧版 Core 没有该字段时隐藏入口。
 
 `GET /v1/personal/messages?limit=50` 使用相同的 `before`、`next_before` 和 `binding_epoch` 分页规则。未绑定时只返回本地 General 文字。绑定后可返回该用户在指定论坛 General 的输入和匹配投递回执的回复。普通 Topic 留在对应交易会话。提交使用 `POST /v1/messages?scope=general` 和纯文字字段 `text`。收据、结果查询沿用 `scope=general`。丢失发送回包时，先按原请求键读取收据。
 
-发给桌面个人助手的请求可携带最近六轮已完成的本机和已绑定论坛 General 对话。发往论坛的请求继续按群、发送人和目标隔离。跨端历史不授予交易权限。派发前和工具执行时复核引用的来源。更换绑定时重启 Core，无需复制、修改或删除旧库记录。
+发给桌面个人助手的请求可携带最近六轮已完成的本机和已绑定论坛 General 对话。普通 Session 的桌面请求可在 `context.paired_history` 中接续本人在当前 Topic 的已投递问答。跨端历史只提供对话背景，不授予账户、检索或交易权限。
+
+桌面输入默认私有。要允许绑定用户在原论坛接着讨论某条文字，可向上述 General 或对应 Session 的消息入口提交 `{"text":"沿用这个条件","audience":"telegram"}`。Core 固定当时的机器人、论坛、发言人和话题。未绑定或无对应 Topic 时返回 403。两种提交都只在桌面返回回答，不主动向 TG 发送消息。只有指定受众的用户文字可在该发言人下次发言时供模型引用，最多六条。桌面回复、附件和个人摘要保持私有。历史页用 `audience: "forum"` 标记这些文字，用 `reply_to.event_ref` 和 `reply_to.part` 定位已核验的原问题或回答。
+
+派发前、工具执行和排队重试时复核跨端授权。更换绑定时重启 Core，无需复制、修改或删除旧库记录。
 
 ## Session 列表与对话
 

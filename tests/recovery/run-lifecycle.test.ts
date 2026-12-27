@@ -390,6 +390,28 @@ test("duplicate scans race for one claim and a missing wake is repaired", async 
   assert.equal(sql.prepare("SELECT count(*) AS n FROM jobs WHERE status='running' AND claim_generation=0").get()?.n, 1);
 });
 
+test("Agent shutdown fences the renewed claim and cannot release a competing owner", async t => {
+  const { db, peer, sql } = await open_run_for_tests(t);
+  const claim = await db.execute("claim_scope_work", worker);
+  assert.ok(claim);
+  const renewed = await db.execute("renew_run_claim", { claim, lease_ms: 120_000 });
+  const next = { ...worker, lease_owner: "next" };
+  assert.equal(await peer.execute("claim_scope_work", next), null);
+  const release = () => db.execute("release_agent_run_claims", { lease_owner: worker.lease_owner });
+  assert.equal(await release(), 1);
+  await assert.rejects(db.execute("renew_run_claim", { claim: renewed, lease_ms: 120_000 }), /claim/);
+  const claims = await Promise.all([db, peer].map(client => client.execute("claim_scope_work", next)));
+  assert.equal(claims.filter(Boolean).length, 1);
+  const current = claims.find(value => value !== null);
+  assert.ok(current);
+  assert.equal(current.run_ref, claim.run_ref);
+  assert.equal(current.claim_generation, claim.claim_generation + 1);
+  assert.equal(await release(), 0);
+  await assert.rejects(db.execute("prepare_run_step", { claim: renewed, model }), /claim/);
+  assert.equal(await peer.execute("finalize_run_if_idle", current), "continue");
+  assert.equal(sql.prepare("SELECT count(*) n FROM run_events WHERE kind='run_started'").get()?.n, 1);
+});
+
 test("expiry is checked after acquiring the write lock, even with the same owner", async (t) => {
   const { db, peer, sql } = await open_run_for_tests(t);
   sql.exec(`INSERT INTO agent_runs (id,scope_id,status,created_at) VALUES ('queued','general','queued',0)`);

@@ -6,7 +6,7 @@ import { book_stale_after_ms, candle_interval_ms } from "../contracts/market.js"
 import { market_watch_query, market_watch_sample, market_watch_slot_ms, parse_watch_candle } from "../contracts/market-watch.js";
 import { is_annotation_price_valid } from "../contracts/session-dialogue.js";
 import type { SessionInput } from "../contracts/session.js";
-import { instant, market_watch_source, market_watch_trigger } from "../contracts/watch.js";
+import { chart_retest_trigger, instant, market_watch_source, market_watch_trigger } from "../contracts/watch.js";
 import { applicable } from "./lifecycle.js";
 import { get_market_watch_slot } from "./market.js";
 
@@ -14,7 +14,7 @@ const draw_chart_args = chart_catalog.draw_chart[0];
 type DrawChartArgs = z.infer<typeof draw_chart_args>;
 type WatchChartInput = Pick<SessionInput, "scope_ref" | "session_ref" | "input_ref">;
 const triggered_check = z.looseObject({ record_ref: z.uuid(), watch_ref: z.uuid(), system_version_ref: z.uuid(),
-  disposition: z.literal("triggered"), query: market_watch_query, trigger: market_watch_trigger, sample: market_watch_sample });
+  disposition: z.literal("triggered"), query: market_watch_query, trigger: z.union([market_watch_trigger, chart_retest_trigger]), sample: market_watch_sample });
 const evidence_row = z.object({ check_json: z.string(), receipt_json: z.string(), trigger_json: z.string(), slot_ms: instant,
   observed_at: instant, checked_at_ms: instant, received_at: instant });
 
@@ -26,7 +26,8 @@ function get_watch_chart_evidence(row: z.infer<typeof evidence_row>) {
   const { trigger, query, sample } = parsed.data;
   const { slot_ms, checked_at_ms } = row;
   if (!isDeepStrictEqual(JSON.parse(row.receipt_json), { ...original_check, slot_ms, checked_at_ms })
-    || !isDeepStrictEqual(trigger, JSON.parse(row.trigger_json)) || trigger.kind !== query.kind || trigger.instrument !== query.instrument
+    || !isDeepStrictEqual(trigger, JSON.parse(row.trigger_json)) || trigger.instrument !== query.instrument
+    || (trigger.kind === "chart_retest" ? query.kind !== "price_cross" || parsed.data.stage !== "retested" : trigger.kind !== query.kind)
     || sample.status !== "current" || sample.instrument !== query.instrument || sample.observed_at_ms !== row.observed_at
     || sample.observed_at_ms > checked_at_ms || sample.source_time_ms > sample.observed_at_ms || checked_at_ms > row.received_at
     || query.as_of_ms !== slot_ms || slot_ms !== get_market_watch_slot(checked_at_ms)) return;
@@ -54,7 +55,9 @@ export function list_watch_chart_evidence(db: DatabaseSync, input: WatchChartInp
     JOIN context_records r ON r.id=entry.value->>'$.record_ref' AND r.session_id=s.id AND r.kind='receipt'
       AND r.source=e.source AND r.account_id IS NULL AND r.revision=1
       AND r.source_revision=CAST(entry.value->>'$.query.as_of_ms' AS TEXT)
-    JOIN watches w ON w.id=entry.value->>'$.watch_ref' AND w.session_id=s.id AND w.kind='observation' AND w.status='active'
+    JOIN watches w ON w.id=entry.value->>'$.watch_ref' AND w.session_id=s.id AND w.kind='observation'
+      AND (w.status='active' OR (w.status='completed' AND w.intent_json->>'$.trigger.kind'='chart_retest'
+        AND w.registration_json->>'terminal_record_ref'=r.id AND w.registration_json->>'outcome'='retested'))
       AND w.id=r.scope_json->>'$.watch_ref' AND w.pinned_version_id=r.scope_json->>'$.system_version_ref'
       AND w.pinned_version_id=entry.value->>'$.system_version_ref'
       AND w.intent_json->'$.scope'=w.scope_json AND w.intent_json->>'$.system_version_ref'=w.pinned_version_id

@@ -66,7 +66,7 @@ export async function route_model_invocation(db: DatabaseSync, directory: string
       const work = { scope, run_ref, claim_generation };
       const personal = resolve_personal_binding(paired, telegram);
       const access = scope.kind === "session"
-        ? conversation_operations.get_session_access.run(db, { work, ...channels, core_instance })
+        ? conversation_operations.get_session_access.run(db, { work, ...channels, personal, core_instance })
         : general_operations.get_general_access.run(db, { work, ...channels, personal });
       if (!access.allowed || !access.input_ref || access.input_ref !== call.input.active_input_ref ||
         !isDeepStrictEqual(call.input.visible_input_refs, access.kind === "session_access" ? access.visible_input_refs : [access.input_ref])) {

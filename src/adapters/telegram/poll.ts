@@ -6,7 +6,7 @@ import { record_inbound_event } from "../../runtime/ingress.js";
 import { retry_database_while_busy, type Database } from "../../store/db.js";
 import type { TelegramClient } from "./client.js";
 import type { TelegramProposalSends } from "./proposal-send.js";
-import { can_access_telegram, parse_telegram_input, parse_telegram_message_id, parse_telegram_topic_name, type TelegramAccess } from "./protocol.js";
+import { can_access_telegram, parse_general_reply, parse_telegram_input, parse_telegram_message_id, parse_telegram_topic_name, type TelegramAccess } from "./protocol.js";
 
 export type TelegramPollStatus = { last_poll_at: number | null; connected: boolean };
 export type TelegramPollCursor = { offset?: number; updated_at: number };
@@ -64,9 +64,14 @@ export async function poll_telegram(
               return;
             }
             if (!scope || (input.kind === "user_callback" && input.target.topic.kind === "topic")) return;
-            const payload = input.kind === "user_message" ? { text: input.text } : { data: input.data };
             const authorization = { scope_ref: scope.id, source: access.source, principal: { kind: "user", id: input.user_id } } as const;
-            const event = { source_event_id: String(update.update_id), kind: input.kind, payload_json: JSON.stringify({ ...payload, target: input.target }) };
+            if (input.kind === "user_message") {
+              await db.execute("record_general_text", { authorization, source_event_id: String(update.update_id),
+                received_at: Date.now(), text: input.text, target: input.target, message_id: parse_telegram_message_id(update.message),
+                reply: parse_general_reply(update.message) }, signal);
+              return;
+            }
+            const event = { source_event_id: String(update.update_id), kind: input.kind, payload_json: JSON.stringify({ data: input.data, target: input.target }) };
             await record_inbound_event(db, authorization, event, { signal });
           }, signal);
         }
