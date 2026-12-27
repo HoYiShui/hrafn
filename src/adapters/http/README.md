@@ -41,7 +41,9 @@
 {"action":"undo_feedback","id":12,"feedback_revision":1}
 ```
 
-撤销清除该通知的选择，也解除它仍生效的降频。同一会话和主题由更新通知设定的降频继续有效。撤销「有用」只清除选择。旧反馈若缺少 `feedback_revision`，可在来源可复核时用原反馈入口修改。通知已滚出收件箱、反馈已撤销或反馈版本已变化时，撤销返回 `409 BRIEFING_CHANGED`，客户端可重新读取收件箱。新版 Core 可读取旧简报状态文件。写入反馈版本后，旧版 Core 的严格状态解析会返回 `503 BRIEFING_UNAVAILABLE`。
+撤销清除该通知的选择，也解除它仍生效的降频。同一会话和主题由更新通知设定的降频继续有效。撤销「有用」只清除选择。旧反馈若缺少 `feedback_revision`，可在来源可复核时用原反馈入口修改。通知已滚出收件箱、反馈已撤销或反馈版本已变化时，撤销返回 `409 BRIEFING_CHANGED`，桌面会重新读取收件箱。
+
+新版 Core 可读取旧简报状态文件。写入反馈版本后，`8dba8ae` 的严格状态解析会使 Today 返回 `503 BRIEFING_UNAVAILABLE`。恢复步骤及隔离实测见 [旧 Core 降级后的恢复](../../../docs/PERSONAL_TODAY_VERIFICATION.md#旧-core-降级后的恢复)。
 
 `GET /v1/personal/overview` 使用本机 API 令牌，不接受查询参数。Core 只读已有交易所观察，按原 HTTP 会话权限、活跃绑定和当前账户读授权筛选。仅有 Topic 对话权限、撤权、解绑或归档的来源不列出。结果只返回请求方，不写入 General、群聊或模型上下文。
 

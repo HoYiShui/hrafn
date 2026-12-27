@@ -116,9 +116,9 @@ export function start_watch_today_native_for_tests(t: TestContext, core: Core, f
     window.child.stdin.end();
     assert.deepEqual(await window.closed, [0, null]);
   }
-  async function restart() {
+  async function restart(folder = "after-restart") {
     await stop();
-    window = launch("after-restart");
+    window = launch(folder);
   }
   return { inspect, until, open_today, show_controls, restart, stop, get pid() { return window.child.pid; } };
 }

@@ -2,6 +2,42 @@
 
 目标是让用户打开「今日」就能核对晨报、晚报、周复盘和新增进展，知道哪些来源仍有权限、哪些数据不足，并能反馈、回查和管理提醒。
 
+## 原生 Today 撤销反馈
+
+Today 在已保存的反馈旁显示「撤销反馈」，并提交该通知当前可见的 `feedback_revision`。来源失效的通知仍可撤销自己的反馈。若另一客户端已修改它，Today 显示「反馈已变化，请核对当前状态」，自动读取服务器上的反馈及来源，等待用户再次决定。旧 Core 响应缺少反馈版本时，原来的反馈和来源入口继续工作。
+
+- GPUI/Ely 原生窗口访问隔离 Core。旧卡的撤销收到 `409`，无需手动刷新便看到另一客户端的「有用」。再次点击撤销后，Core 和窗口重启都保留撤销结果。重新点击来源回到原交易会话命中卡，仍显示 `First close` 和 `101 · 2026-12-26 00:00:00 UTC`。Watch 撤回后，另一个已保存反馈仍可撤销，原来源保持隐藏。行情收盘使用模拟 `Date`，窗口、Core 启停及等待使用自然时间。
+- 旧版响应回放提交了原格式 `feedback`，保留原来源入口，画面中无「撤销反馈」。夹具记录 1 次反馈、0 次撤销和 0 次桌面聊天提交。另用真实旧 Core 读写无版本反馈，见下节。
+- 本机先检查 Alma，再对本次 Hrafn 构建运行 Computer Use。两次均处于锁屏，AX 元素为 0，ScreenCaptureKit 返回 `No SCWindow with id 0`。交互由 Hrafn 窗口的 GPUI 客户区事件驱动并使用 Metal 截帧。此路径覆盖绘制和按钮行为，解锁桌面、实体输入及系统通知送达仍待真机交互验证。
+- 2368 × 1568 原生帧 `05a-undo-conflict.png` 显示冲突提示、刷新后的「有用」和撤销按钮，SHA-256 为 `e4b9f1e3a9c90ff378520c0ae9c76db4c1d0e6f0049919a10a2bb94b1fd44c31`。`09-withdrawn-source-undo.png` 显示历史通知的撤销入口和不可复核的来源，SHA-256 为 `74fcae7de524f0daeaae4efaecb06b43aec2278e69cba568009f264c8f564300`。另外 17 项定向 Core 回归、5 项 Rust Today 单测、Rust 格式与定向严格 TypeScript 检查通过。
+
+```sh
+(cd desktop && mise exec -- cargo build -j2 --locked --offline --features replay-gpu,progress-replay --example window)
+HRAFN_NATIVE_TODAY_FRAMES="$(mktemp -d)" NODE_NO_WARNINGS=1 mise exec -- node --import tsx --test \
+  --test-name-pattern='Native Today opens' tests/scenarios/watch-market.test.ts
+(cd desktop && HRAFN_REPLAY_TODAY=1 mise exec -- node scripts/replay-personal.mjs "$(mktemp -d)/frames")
+(cd desktop && mise exec -- cargo test -j2 --locked --offline --features replay-gpu,progress-replay --bin hrafn-desktop today::tests)
+```
+
+### 旧 Core 降级后的恢复
+
+`8dba8ae` 对 `feedback_revision` 和降频记录的 `notice_id` 采用严格解析。遇到新版文件时，Today 的读取和已有写入动作都返回 `503 BRIEFING_UNAVAILABLE`。Core 在启动时加载 `${HRAFN_DB_PATH}.briefings.json`。
+
+1. 停止旧 Core，等待进程退出并释放实例锁。
+2. 使用支持 `undo_feedback` 的 `3f43274` 或后继 Core 启动同一实例。使用当前数据库路径及其现有 `.briefings.json`，保留停机前接受的新会话输入。恢复只切换 Core 版本。用降级前的 SQLite 和简报快照替换现有文件会丢掉之后接受的输入或反馈。
+3. 以该实例现有凭据请求 `GET /v1/personal/today`，确认返回 `200`，核对已读位置、反馈值及版本。若降级期间仍接收会话输入，通过原会话历史核对该段输入。需要撤销时从恢复后的 Today 使用当前版本操作。
+
+隔离实测使用 `8dba8ae` 和新版 Core 子进程，按自然时间顺序退出和启动，复用同一个临时 SQLite 与简报文件。测试包含旧版写入无版本反馈、新版写入有版本反馈、降级后的读写 `503`、退出旧版后逐字节比对简报文件，以及重新升级后读取全部原反馈和降级期间新增的会话原话。恢复后的撤销返回 `200`。
+
+```sh
+legacy_today_dir=$(mktemp -d "$PWD/../night21-legacy.XXXXXX")
+git worktree add --detach "$legacy_today_dir" 8dba8ae
+HRAFN_LEGACY_CORE_ENTRY="$legacy_today_dir/src/bootstrap/role-process.ts" \
+  NODE_NO_WARNINGS=1 mise exec -- node --import tsx --test \
+  --test-name-pattern='Core Today recovers after downgrade' tests/recovery/today.test.ts
+git worktree remove "$legacy_today_dir"
+```
+
 ## Night 21 反馈撤销与跨会话恢复
 
 基线 `8dba8ae` 已完成积压恢复及逐次延长降频。用户选「有用」可提前恢复，但要求原样本仍能复核。同主题 Watch 后续采样替换原证据后，原通知继续显示「不相关」，用户无法撤销。旧定时简报配置只设 `updates=false` 时，Core 也会漏掉独立重要变化。
@@ -15,7 +51,7 @@
 
 Today 的收盘和静默边界使用进程内模拟 `Date`，调用生产 `start_core`、回环 HTTP 和同一临时 SQLite 旁的简报状态文件。等待、数据库线程和 Memory 子进程重启使用自然时间。Memory 的模型响应由回环夹具脚本提供，证据覆盖模型实际收到的上下文、成功工具行和来源 HTTP 响应。真实模型选择工具的质量、系统通知送达和自然等待多日的调频仍待验证。
 
-桌面接入显式撤销时，读取通知的反馈版本并调用新的撤销接口。已有「有用」入口适用于仍可复核的来源。[Today HTTP API](../src/adapters/http/README.md#个人助手与-general)
+原生 Today 读取通知的反馈版本并调用撤销接口。已有「有用」入口适用于仍可复核的来源。[Today HTTP API](../src/adapters/http/README.md#个人助手与-general)
 
 卡片反馈已实测影响下一次普通提醒，私有自然语言纠正也已实测影响后续 Memory 读取。W09-a 的聊天路径仍待接续，包括理解提醒反馈的自然语言范围、保存其 Memory 来源并据此调频。[W09-a](UseCaseAnalysis.md#path-w09)
 

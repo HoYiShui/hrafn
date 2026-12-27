@@ -553,8 +553,42 @@ async function run_grouped_watch_today_for_tests(t: TestContext, native_frames?:
     await native.restart();
     const restarted = await native.open_today();
     assert.equal(restarted.today.notices?.find(([id]) => id === group!.id)?.[1], "irrelevant");
-    await native.show_controls(`today-irrelevant-${group!.id}`);
+    const id = group!.id;
+    const undo = `today-undo-feedback-${id}`;
+    const irrelevant = `today-irrelevant-${id}`;
+    const saved_sources = restarted.today.notices?.find(([notice]) => notice === id)?.[2];
+    await native.show_controls(undo);
     await native.inspect("shot,05-feedback-after-restart");
+
+    await post_for_tests(today, { ...feedback, feedback: "useful" });
+    await native.inspect(`button,${undo}`);
+    const refreshed = await native.until(s => s.today.message?.includes("反馈已变化") === true &&
+      s.today.notices?.some(([notice, value]) => notice === id && value === "useful") === true, "Stale undo refreshed to newer feedback");
+    assert.deepEqual(refreshed.today.notices?.find(([notice]) => notice === id)?.[2], saved_sources);
+    await native.show_controls(undo);
+    await native.inspect("shot,05a-undo-conflict", `button,${undo}`);
+    const undone = await native.until(s => s.today.message === "已撤销反馈" &&
+      s.today.notices?.some(([notice, value]) => notice === id && value === null) === true, "Native undo saved");
+    assert.deepEqual(undone.today.notices?.find(([notice]) => notice === id)?.[2], saved_sources);
+    await native.show_controls(irrelevant);
+    await native.inspect(`no-button,${undo}`, "shot,05b-undone");
+
+    await restart_core_for_tests(close + 180000);
+    await native.restart("after-undo-restart");
+    const after_undo = await native.open_today();
+    assert.deepEqual(after_undo.today.notices?.find(([notice]) => notice === id), [id, null, saved_sources]);
+    await native.show_controls(irrelevant);
+    await native.inspect(`no-button,${undo}`, "shot,05c-undo-after-restart", `button,today-check-${id}`);
+    const original_source = await native.until(s => s.active_scope === `session:${session_ref}` && s.watch_open, "Original source after undo and restart");
+    assert.equal(original_source.watch_today_source?.watch_ref, released.items[saved_sources![0]!]!.watch_ref);
+    assert.deepEqual(original_source.watch_today_source?.sample, { as_of_ms: close, price: "101" });
+    await native.inspect("shot,05d-original-source-after-undo");
+    await native.open_today();
+    await native.show_controls(irrelevant);
+    await native.inspect(`button,${irrelevant}`);
+    await native.until(s => s.today.notices?.some(([notice, value]) => notice === id && value === "irrelevant") === true, "Feedback saved for reduction check");
+    t.diagnostic(JSON.stringify({ stale_undo: 409, automatic_refresh: "useful", undo: 200, restart_feedback: null,
+      original_watch: original_source.watch_today_source?.watch_ref, sample: original_source.watch_today_source?.sample }));
   }
   await advance(15);
   const reduced = await check();
@@ -581,6 +615,7 @@ async function run_grouped_watch_today_for_tests(t: TestContext, native_frames?:
   const primary = restored.items[latest.source_indices![0]!]!.watch_ref!;
   const stale = `today-check-${latest.id}`;
   if (native) {
+    await post_for_tests(today, { ...feedback, id: latest.id });
     await native.open_today();
     await native.show_controls(stale);
     await native.inspect("shot,06-before-withdrawal");
@@ -607,6 +642,17 @@ async function run_grouped_watch_today_for_tests(t: TestContext, native_frames?:
   const revoked = await check();
   assert.doesNotMatch(JSON.stringify(revoked), /已触发|First close|Second close/);
   assert.equal(revoked.notices.find(n => n.id === group!.id)?.source_indices, undefined);
+  if (native) {
+    const undo = `today-undo-feedback-${latest.id}`;
+    await native.open_today();
+    await native.show_controls(undo);
+    await native.inspect(`no-button,${stale}`, `no-button,today-irrelevant-${latest.id}`, "shot,09-withdrawn-source-undo", `button,${undo}`);
+    const undone = await native.until(s => s.today.message === "已撤销反馈" &&
+      s.today.notices?.some(([id, value, sources]) => id === latest.id && value === null && sources.length === 0) === true,
+    "Undo after withdrawal keeps the original source hidden");
+    assert.equal(undone.active_scope, "general");
+    await native.inspect(`no-button,${undo}`, `no-button,${stale}`, "shot,10-withdrawn-source-after-undo");
+  }
   await restart_core_for_tests(close + 3 * day + hour);
   const recovered = await check();
   assert.deepEqual(recovered.notices.map(n => n.kind), ["catchup", ...revoked.notices.map(n => n.kind)]);

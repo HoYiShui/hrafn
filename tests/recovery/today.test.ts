@@ -264,6 +264,74 @@ test("Core Today enforces local authentication, CAS, offline catch-up and explic
   assert.equal((await get()).checked_at_ms, null);
 });
 
+const legacy_core_entry = process.env.HRAFN_LEGACY_CORE_ENTRY;
+if (legacy_core_entry) {
+  test("Core Today recovers after downgrade without replacing feedback or newer user input", { timeout: 45000 }, async t => {
+    const f = await create_core_fixture_for_tests(t);
+    const today = "/v1/personal/today";
+    const file = `${f.db}.briefings.json`;
+    const state = create_briefing_state();
+    state.latest = 2;
+    state.notices = [
+      { id: 1, kind: "morning", created_at_ms: Date.now() - 1000, sources: [] },
+      { id: 2, kind: "evening", created_at_ms: Date.now(), sources: [] },
+    ];
+    writeFileSync(file, JSON.stringify(state), { flag: "wx", mode: 0o600 });
+    const start = (entry = "src/bootstrap/role-process.ts") => f.start({}, entry);
+    async function stop(proc: Awaited<ReturnType<typeof start>>) {
+      proc.child.kill("SIGTERM");
+      const { status, signal } = await proc.finished;
+      assert.deepEqual({ status, signal }, { status: 0, signal: null });
+    }
+    const post_today = (body: object) => f.api(today, { method: "POST", body });
+    const get_today = async () => {
+      const response = await f.api(today);
+      assert.equal(response.status, 200);
+      return await response.json() as ReturnType<typeof get_briefing_inbox>;
+    };
+    const original = await start(legacy_core_entry);
+    assert.equal((await post_today({ action: "feedback", id: 1, feedback: "useful" })).status, 200);
+    assert.partialDeepStrictEqual((await get_today()).notices[1], { id: 1, feedback: "useful" });
+    assert.equal((await get_today()).notices[1]?.feedback_revision, undefined);
+    await stop(original);
+
+    const upgraded = await start();
+    assert.equal((await post_today({ action: "feedback", id: 2, feedback: "irrelevant" })).status, 200);
+    assert.equal((await post_today({ action: "read", through: 2 })).status, 200);
+    const before = await get_today();
+    assert.partialDeepStrictEqual(before.notices[0], { id: 2, feedback: "irrelevant", feedback_revision: 1 });
+    await stop(upgraded);
+    const saved = readFileSync(file);
+
+    const downgraded = await start(legacy_core_entry);
+    for (const response of [await f.api(today), await post_today({ action: "read", through: 2 })]) {
+      assert.equal(response.status, 503);
+      assert.match(JSON.stringify(await response.json()), /BRIEFING_UNAVAILABLE/);
+    }
+    const created = await f.api("/v1/sessions", { method: "POST", id: "downgrade-session", body: { name: "Recovery drill" } });
+    assert.equal(created.status, 200);
+    const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
+    const text = "Keep the user input accepted during downgrade";
+    const input = await f.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: "downgrade-input", body: { text } });
+    assert.equal(input.status, 201);
+    const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await input.json());
+    await stop(downgraded);
+    assert.deepEqual(readFileSync(file), saved);
+
+    const recovered = await start();
+    assert.equal((await get_today()).through, before.through);
+    assert.deepEqual((await get_today()).notices, before.notices);
+    const history = await f.api(`/v1/sessions/${session_ref}/messages?limit=10`);
+    assert.equal(history.status, 200);
+    assert.partialDeepStrictEqual(await history.json(), { session_ref, messages: [{ event_ref, text }] });
+    assert.equal((await post_today({ action: "undo_feedback", id: 2, feedback_revision: 1 })).status, 200);
+    assert.equal((await get_today()).notices[0]?.feedback, undefined);
+    await stop(recovered);
+    t.diagnostic(JSON.stringify({ legacy_before_upgrade: 200, downgraded_read: 503, downgraded_write: 503,
+      briefing_bytes_preserved: true, new_input_preserved: true, recovered_read: 200, recovered_undo: 200 }));
+  });
+}
+
 test("Core Today merges missed slots after a short overnight stop and a longer outage", { timeout: 45000 }, async t => {
   const f = await create_core_fixture_for_tests(t);
   const today = "/v1/personal/today";
