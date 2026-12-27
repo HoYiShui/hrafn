@@ -24,6 +24,7 @@ mod execution;
 #[path = "watch_inbox.rs"]
 mod inbox;
 mod recap;
+mod result;
 const BELL: &[u8] = include_bytes!("../../assets/watch-bell.svg");
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -416,7 +417,11 @@ impl Desktop {
             return;
         };
         let access_generation = session.result_poll.access_generation;
-        if session.watch.open {
+        let open = session.watch.open;
+        if manual && foreground {
+            self.refresh_follow_up_rows(index, cx);
+        }
+        if open {
             cx.notify();
         }
         let task =
@@ -443,12 +448,16 @@ impl Desktop {
                     session.history_error = Some("当前无权读取会话".into());
                 }
                 let changed = match &result {
-                    Ok(next) => session
-                        .watch
-                        .last
-                        .as_ref()
-                        .is_none_or(|(_, prev)| prev.follow_ups != next.follow_ups),
-                    Err(error) => !matches!(error, WatchReadError::Failed(_)),
+                    Ok(next) => {
+                        !matches!(session.watch.read, ReadState::Idle)
+                            || session.watch.last.as_ref().is_none_or(|(_, prev)| {
+                                prev.follow_ups != next.follow_ups || prev.watches != next.watches
+                            })
+                    }
+                    Err(WatchReadError::Failed(_)) => {
+                        !matches!(session.watch.read, ReadState::Failed(_))
+                    }
+                    Err(_) => true,
                 };
                 if !foreground && let Ok(snapshot) = result {
                     session.watch.record_background_snapshot(snapshot);

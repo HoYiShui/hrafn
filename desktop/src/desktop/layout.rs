@@ -691,6 +691,7 @@ impl Desktop {
             .when_some(m.identity.as_ref(), |item, id| {
                 let result = self
                     .render_result(index, n, m, desktop, p)
+                    .children(self.watch_result_links(index, n, desktop, p))
                     .children(self.chart_drawing_links(index, id.event_ref, desktop, p))
                     .children(self.study_links(index, m, desktop, p));
                 item.child(result)

@@ -69,7 +69,29 @@ if (six) {
   linkedAlert.event.checks = [4,0,1,2,3,5].map(i => ({watch_ref:watches[i].watch_ref,
     disposition:i===4?'triggered':'no_crossing',sample}));
 }
-let phase = 'empty';
+const results = process.argv.includes('--results');
+const alerts = [linkedAlert];
+if (results) {
+  linkedInput.result.text = '当前无法查看这条回复。请重新查询。';
+  linkedInput.text = '分别观察 BTC 上沿和下沿，收盘越界时提醒我。';
+  delete linkedInput.discussion;
+  delete linked.chart_line;
+  Object.assign(linked,{status:'completed',trigger:'channel_close',purpose:'BTC 上沿'});
+  linkedAlert.text = 'BTC 15m · 首次收盘高于上沿 · 收 49771';
+  linkedAlert.event.checks[0].sample = {kind:'candles',status:'current',instrument:'BTC',interval:'15m',close:'49771',source_time_ms:cutoff,observed_at_ms:cutoff};
+  for (const [seq, purpose, text] of [[10,'BTC 下沿','BTC 15m · 首次收盘低于下沿 · 收 47010'],
+    [11,'其他观察','另一条消息的跟进']]) {
+    const source = seq===10 ? origin : {event_ref:randomUUID(),seq:5};
+    const watch = {...linked,origin:source,purpose,watch_ref:randomUUID()};
+    watches.push(watch);
+    const sample = {...linkedAlert.event.checks[0].sample,close:'47010'};
+    const check = {watch_ref:watch.watch_ref,disposition:'triggered',sample};
+    const checks = seq===10 ? [check] : [{...linkedAlert.event.checks[0],disposition:'no_crossing'},check];
+    alerts.push({...linkedAlert,seq,text,message_ref:randomUUID(),input_ref:randomUUID(),queued_at_ms:cutoff+seq*1000,
+      event:{...linkedAlert.event,checks,sources:seq===10?[origin]:[origin,source]}});
+  }
+}
+let phase = results ? 'linked' : 'empty';
 let reads = 0;
 let writes = 0;
 let unauthorized = 0;
@@ -81,6 +103,10 @@ const server = createServer((req, res) => {
   };
   if (req.headers.authorization !== `Bearer ${token}`) { unauthorized++; return send({},401); }
   if (req.method !== 'GET') { writes++; return send({},405); }
+  if (results && phase==='linked' && url.pathname===`/v1/results/${linkedInput.request_id}` &&
+      url.searchParams.get('scope')===`session:${session}`) {
+    return send({schema_version:1,kind:'result',event_ref:origin.event_ref,...linkedInput.result});
+  }
   if (url.pathname === '/v1/market/candles') {
     const limit = Number(url.searchParams.get('limit'));
     const end = Number(url.searchParams.get('as_of_ms') ?? cutoff);
@@ -102,7 +128,7 @@ const server = createServer((req, res) => {
       if (sid === session) {
         reads++;
         if (phase === 'linked') return send({kind:'session_history_page',schema_version:1,session_ref:sid,
-          next_cursor:null,watches,follow_up:[linkedAlert]});
+          next_cursor:null,watches,follow_up:alerts});
         if (phase === 'outage') return send({},503);
         if (phase === 'revoked') return send({},403);
       }
@@ -182,7 +208,27 @@ async function checkPublishedDrawings(before) {
   await until(displayed,'readable again');
   await inspect('click,330,702','assert,draft,0,committed,保留我的草稿。');
 }
-try {
+async function checkResults() {
+  const ids = alerts.map(a => `watch-result-${origin.event_ref}-${a.message_ref}`);
+  console.log(ids);
+  await until(s => s.ready && s.messages===1 && s.watch_unread[0]===3,'three published results');
+  await inspect('wait,350','shot,loaded','no-button,'+ids[2]);
+  for (const i of [0,1]) {
+    const state = await inspect('button,'+ids[i],'wait,350','shot,result-'+i);
+    assert(state.watch_open);
+    assert.equal(state.watch_unread[0],2-i);
+    await inspect('button,toggle-watch','wait,250');
+  }
+  // Keep the messages and follow-ups unchanged while removing just the Watch origins.
+  for (const watch of watches) delete watch.origin;
+  const before = reads;
+  await until(() => reads>before,'updated Watch sources');
+  await inspect('wait,450','no-button,'+ids[0],'no-button,'+ids[1],'shot,unlinked');
+  phase = 'revoked';
+  await until(s => !s.messages && !s.watch_open && !s.watch_unread[0],'permission revoked');
+  await inspect('no-button,'+ids[0],'no-button,'+ids[1],'shot,revoked');
+}
+async function checkCharts() {
   const before = await until(s => s.ready && reads && empty(s),'initial read');
   await inspect('click,330,702','commit,保留我的草稿','shot,empty');
   if (six) await inspect('commit,。');
@@ -225,6 +271,10 @@ try {
     !s.history && !s.messages && !s.dialogue_target, 'permission revoked');
   await inspect('no-button,' + lineButton + linked.watch_ref,'no-button,' + sourceButton + '0',
     'assert,draft,0,committed,保留我的草稿。','shot,revoked');
+}
+try {
+  if (results) await checkResults();
+  else await checkCharts();
   assert.deepEqual([writes,unauthorized],[0,0]);
   child.stdin.end();
   assert.deepEqual(await exit,[0,null]);
