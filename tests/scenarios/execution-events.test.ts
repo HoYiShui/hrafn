@@ -50,7 +50,7 @@ async function submit_for_tests(t: TestContext, fault: "normal" | "partial_fill"
   const stopped = await core.finished;
   assert.equal(stopped.status, 0, stopped.stderr);
   const ref = { account_id: "sim-demo-empty", client_order_id: z.string().parse(attempt.get()?.client_order_id) };
-  return { app, session_ref, path: app.db, db, attempt, ref, simulator, reader: create_reader_for_tests(read_access),
+  return { app, session_ref, path: app.db, db, attempt, ref, simulator, read_access, reader: create_reader_for_tests(read_access),
     fills: db.prepare("SELECT exchange_fill_id,quantity FROM fills ORDER BY exchange_fill_id"),
     order: db.prepare("SELECT status,filled_quantity,revision FROM orders"),
     job: db.prepare("SELECT status,claim_generation,error_json FROM jobs WHERE kind='reconcile_order'") };
@@ -224,6 +224,8 @@ test("merge a fill before its snapshot across restart and add a late fill after 
 
 test("order item review confirms zero only after a reconciled zero-fill cancellation", { timeout: 20_000 }, async t => {
   const f = await submit_for_tests(t, "normal", "Verify the cancelled order's actual quantity");
+  // Start both roles before cancellation so the settlement deadline measures the order update.
+  start_reconciler_for_tests(t, f.path, f.read_access);
   await f.app.start();
   const path = `/v1/sessions/${f.session_ref}/review`;
   async function read_item() {
@@ -234,11 +236,6 @@ test("order item review confirms zero only after a reconciled zero-fill cancella
   assert.partialDeepStrictEqual(await read_item(), { submission: { state: "accepted" }, execution_state: "unknown",
     visible_base_quantity: null, actual_base_quantity: null, actual_quantity_delta: null });
   await f.simulator.cancel_remaining(f.ref);
-  const access = await start_reader_endpoint_for_tests(t, f.ref, async (path, res) => {
-    if (path === "/events") reply(res, await f.reader.list_events(f.ref));
-    else reply(res, await f.reader.get_history(f.ref));
-  });
-  start_reconciler_for_tests(t, f.path, access);
   await wait_for_for_tests(() => f.job.get()?.status === "succeeded");
   assert.partialDeepStrictEqual(await read_item(), { execution_state: "confirmed", executions: [], visible_base_quantity: null,
     actual_base_quantity: "0", actual_quantity_delta: "-0.01", terminal_order: { status: "cancelled", fills_match_report: true } });
