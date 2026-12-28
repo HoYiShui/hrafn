@@ -80,6 +80,26 @@ mise exec -- node --import tsx --test tests/contracts/public-research.test.ts
 mise exec -- node --import tsx --test --test-name-pattern='keeps the goal|retains paged Coinbase|five-page ECB' tests/scenarios/public-research.test.ts
 ```
 
+### 2026-12-28 UTC 复验与独立馆藏核对
+
+在 `659af25` 上运行 `ops/verify-bls-research.py`。Core 收到 CPI 索引响应的时间为 `01:14:22.658Z`，就业形势为 `01:14:54.741Z`。两次均为 HTTP 403。会话来源回执均保留 `source_unavailable`、`http_status=403` 和原截止值。两轮各检索一次，均未调用 `web_fetch`，正文覆盖为 0，`body_complete=false`。脚本正常退出只说明隔离验证执行完毕。
+
+另从圣路易斯联储 FRASER 的 BLS 馆藏条目取 `citation_pdf_url`，沿站内 HTTPS 跳转读取 PDF。用 `pdfinfo` 核对总页数，`pdftotext` 按换页符分隔，每页都有文本。抽核了发布头、修订段和末页附注，未逐格校验表格或图形。
+
+| 馆藏与取回时间 UTC | 正文核对 | PDF SHA-256 |
+| --- | --- | --- |
+| [CPI USDL-26-1685](https://fraser.stlouisfed.org/title/consumer-price-index-6838/october-2026-742285) `01:16:51Z` | 第 1–38 页。第 1 页标注 11 月 10 日 8:30 a.m. ET，CPI-U 季调月增 0.4%。第 6–7 页说明过去五年的季调数据修订。第 38 页附注说明 2025 年 10 月数据缺失 | `672b52eacbae894c83c7400b5a6c7af734d47766631ae16745e6049e56c80601` |
+| [就业形势 USDL-26-1632](https://fraser.stlouisfed.org/title/employment-situation-144/october-2026-742275) `01:16:52Z` | 第 1–39 页。第 1 页标注 11 月 6 日 8:30 a.m. ET，新增非农 165,000。第 3 页确认 8、9 月合计上修 84,000。第 39 页附注说明基准和季调因子更新 | `a19b8c3cc6ab7586521bff6ed74d6fd4384be8268790cb5b764487da5ab2b132` |
+
+刊号、报告期、预定解禁时间和上述数据与前次 BLS HTML 片段相符。馆藏只补充该期出版物的正文证据，未计入 Core 覆盖，无法据此确定 BLS 网页修改日、两种载体内容逐项相同或截止时实际可见的版本。
+
+### BEA 分页和同会话追问实测
+
+同日复用隔离启动流程，独立运行 BEA 样例，使用真实本机 Astra。首次启动时 CLI 配置临时提供方返回 `API_UNAVAILABLE`，尚未检索，原因未定位。另起临时环境后，Core 两次读取 BEA RSS、一次读取上表所列第三季度 GDP 第三次估计网页，均为 HTTP 200。
+
+- 首轮 `web_search`、`web_fetch` 使用 `known_at_ms=1795705200000`。`web_fetch` 与 `read_web_fetch` 的 `retrieved_at_ms` 同为 `1798420662072`，同一快照覆盖 `[0,8000)`、`[8000,9082)`，第二页 `end_of_body=true`。会话回执合并为 `[0,9082)`，`complete=true`。Agent 引用的末句与第二页留存的 BEA Data Archive 提示一致。
+- 追问要求仅按上轮答复复述。Agent 保留原链接、抓取毫秒值、两段范围及 `publication_after_cutoff`，没有再次联网或产生新的来源回执。原回执仍在首轮。BLS 与成功的 BEA 隔离运行中，订单尝试、订单、成交、外发队列和 Telegram 输入计数均为 0。
+
 ## 公开原文续读
 
 `web_fetch` 每页最多返回 8000 个 UTF-16 码元，在 Unicode 码点边界分页。`coverage` 给出同一次抓取的 `snapshot_ref`、零起点半开区间 `[start, end)`、正文总长度 `total` 和 `end_of_body`。把 `coverage.next_page_ref` 原样作为 `read_web_fetch` 的 `page_ref`。续读沿用原 URL、抓取时间和 `known_at_ms`，从同一条 ToolCall 留存的正文读取。引用只对当前 Run 的同一输入有效，并且上一页必须在当前模型请求的授权历史里。
