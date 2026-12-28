@@ -571,12 +571,14 @@ impl Desktop {
         let author = match &m.identity {
             Some(id) => window_button_probe!(author, format!("question-{}", id.event_ref))
                 .id(id.event_ref)
-                .child(if m.is_telegram() {
-                    "你 · Telegram"
+                .child(if let Some(file) = &m.attachment {
+                    format!("你 · 全文 {} · {} 行 · 仅讨论", file.name, file.line_count)
+                } else if m.is_telegram() {
+                    "你 · Telegram".to_owned()
                 } else if m.discussion_only {
-                    "你 · 仅讨论重答"
+                    "你 · 仅讨论重答".to_owned()
                 } else {
-                    "你"
+                    "你".to_owned()
                 })
                 .tooltip(Tooltip::text(format!("请求 {}", id.request_id)))
                 .into_any_element(),
@@ -870,7 +872,7 @@ impl Desktop {
                     None => format!("请求 {request}"),
                 };
                 let status = match (
-                    submitted.discussion_only,
+                    submitted.discussion_only && submitted.attachment.is_none(),
                     sending,
                     pending.rejection.is_some(),
                 ) {
@@ -887,9 +889,12 @@ impl Desktop {
                         .text_color(rgb(p.muted))
                         .child(div().whitespace_nowrap().child(status))
                         .child(div().flex_1().min_w_0().truncate().child(
-                            match send_error.filter(|_| submitted.discussion_only) {
-                                Some(error) => error.clone(),
-                                None => submitted.text,
+                            match (submitted.attachment, send_error) {
+                                (Some(file), _) => {
+                                    format!("全文 · {} · {} 行", file.name, file.line_count)
+                                }
+                                (_, Some(error)) if submitted.discussion_only => error.clone(),
+                                _ => submitted.text,
                             },
                         ))
                         .when(!sending && s.ready, |r| {
@@ -937,6 +942,7 @@ impl Desktop {
             && s.continuity.can_edit()
             && state.is_none_or(|state| !state.data.has_pending_draft())
             && !field.edits().1
+            && (!s.attachment.is_full() || discussion.is_none())
             && s.attachment.can_send(field.committed())
             && (discussion.is_some()
                 || !field.committed().trim().is_empty()

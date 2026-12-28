@@ -42,6 +42,8 @@ pub(super) struct PendingSend {
 
 #[derive(Deserialize)]
 pub(super) struct SubmittedMessage {
+    #[serde(default, deserialize_with = "super::attachment::deserialize_info")]
+    pub attachment: Option<crate::api::AttachmentInfo>,
     pub text: String,
     pub discussion: Option<Discussion>,
     #[serde(default)]
@@ -50,7 +52,11 @@ pub(super) struct SubmittedMessage {
 
 impl PendingSend {
     pub fn message(&self) -> SubmittedMessage {
-        serde_json::from_str(&self.body).expect("validated Session message")
+        let mut message: SubmittedMessage =
+            serde_json::from_str(&self.body).expect("validated Session message");
+        // Core stores full text inputs as discussion-only even though the POST omits this flag.
+        message.discussion_only |= message.attachment.is_some();
+        message
     }
 }
 

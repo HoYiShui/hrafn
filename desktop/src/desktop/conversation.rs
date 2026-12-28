@@ -30,6 +30,7 @@ pub(super) struct Message {
     pub reply_to: Option<DialogueReference>,
     pub audience: Option<DialogueAudience>,
     pub discussion: Option<Discussion>,
+    pub attachment: Option<crate::api::AttachmentInfo>,
     pub discussion_only: bool,
     pub attachment_unavailable: bool,
     pub study_links: Vec<crate::api::studies::StudyLink>,
@@ -120,6 +121,7 @@ impl Message {
             reply_to: None,
             audience: None,
             discussion,
+            attachment: None,
             discussion_only: false,
             attachment_unavailable: false,
             study_links: Vec::new(),
@@ -203,6 +205,7 @@ impl Message {
             audience: message.audience,
             attachment_unavailable,
             discussion,
+            attachment: message.attachment,
             discussion_only: message.discussion_only,
             study_links: message.study_links,
             evidence: message.evidence,
@@ -363,6 +366,7 @@ impl Conversation {
         !row.attachment_unavailable
             && row.text.as_ref() == Some(&sent.text)
             && row.discussion == sent.discussion
+            && row.attachment == sent.attachment
             && row.discussion_only == sent.discussion_only
     }
 
@@ -489,6 +493,7 @@ impl Conversation {
                 || message.reply_to != incoming.reply_to
                 || message.audience != incoming.audience
                 || message.discussion != incoming.discussion
+                || message.attachment != incoming.attachment
                 || message.discussion_only != incoming.discussion_only
                 || message.attachment_unavailable != incoming.attachment_unavailable
                 || message.study_links != incoming.study_links
@@ -498,6 +503,7 @@ impl Conversation {
                 message.reply_to = incoming.reply_to;
                 message.audience = incoming.audience;
                 message.discussion = incoming.discussion;
+                message.attachment = incoming.attachment;
                 message.discussion_only = incoming.discussion_only;
                 message.attachment_unavailable = incoming.attachment_unavailable;
                 message.study_links = incoming.study_links;
@@ -867,6 +873,35 @@ mod tests {
         assert!(state.draft.text.is_empty());
         assert!(state.reconcile_receipt(pending.request_id, false).is_none());
         assert_eq!(c.messages.len(), 2);
+    }
+
+    #[test]
+    fn attachment_history_confirms_only_matching_metadata_and_request() {
+        let mut state = crate::desktop::state::SessionState::default();
+        let pending = state
+            .queue_submission(
+                json!({
+                    "text":"问题", "attachment":{"name":"表.csv", "body":"a\r\n\rb\n"}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let mut row = message_for_tests(1, json!({"state":"received"}), 1);
+        row.text = Some("问题".into());
+        row.identity.as_mut().unwrap().request_id = pending.request_id.to_string();
+        row.discussion_only = true;
+        let mut c = Conversation::default();
+        c.merge(row);
+        assert!(!c.contains_submission(&pending));
+        c.messages[0].attachment = Some(crate::api::AttachmentInfo {
+            name: "表.csv".into(),
+            line_count: 2,
+        });
+        assert!(!c.contains_submission(&pending));
+        c.messages[0].attachment.as_mut().unwrap().line_count = 3;
+        assert!(c.contains_submission(&pending));
+        c.messages[0].attachment.as_mut().unwrap().name = "另一份.csv".into();
+        assert!(!c.contains_submission(&pending));
     }
 
     fn result_for_tests(event: u128, state: serde_json::Value) -> ResultRead {

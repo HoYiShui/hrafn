@@ -28,8 +28,8 @@ pub(crate) use candles::{
     CandlePage, CandleWarmup, ChartKey, LiveCandle, LiveCandleStatus, WarmupPages, WarmupRead,
 };
 pub(crate) use dialogue::{
-    ChartContext, ChartDrawing, DialogueAudience, DialogueEvidence, DialoguePart,
-    DialogueReference, DialogueSource, MessageOrigin,
+    AttachmentInfo, ChartContext, ChartDrawing, DialogueAudience, DialogueEvidence, DialoguePart,
+    DialogueReference, DialogueSource, MAX_MESSAGE_BYTES, MessageOrigin,
 };
 pub use dialogue::{
     DialogueMessage, Discussion, MessageResult, MessageState, Receipt, SendOutcome,

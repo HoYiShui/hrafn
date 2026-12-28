@@ -689,6 +689,19 @@ impl Desktop {
         }
         let discussion = s.draft_discussion(cx);
         let mut text = s.field.read(cx).committed().trim().to_owned();
+        if s.attachment.is_full() {
+            if s.remote.is_none() || s.is_personal() || discussion.is_some() {
+                return;
+            }
+            match s.attachment.full_request(&text) {
+                Ok(body) => self.queue_submission(index, body, cx),
+                Err(error) => {
+                    s.error = Some(error);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         if !s.attachment.append_confirmed(&mut text) {
             return;
         }

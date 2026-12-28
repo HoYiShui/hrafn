@@ -3,7 +3,7 @@ use crate::annotation::Annotation;
 use serde::Serialize;
 
 const PAGE_SIZE: usize = 50;
-const MAX_MESSAGE_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_MESSAGE_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Discussion {
@@ -274,8 +274,15 @@ pub(crate) enum DialogueAudience {
     Forum,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct AttachmentInfo {
+    pub name: String,
+    pub line_count: usize,
+}
+
 #[derive(Deserialize)]
 pub struct DialogueMessage {
+    pub(crate) attachment: Option<AttachmentInfo>,
     #[serde(default)]
     pub(crate) origin: MessageOrigin,
     pub(crate) reply_to: Option<DialogueReference>,

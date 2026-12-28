@@ -723,15 +723,15 @@ impl Desktop {
         }) {
             self.poll_studies(index, true, cx);
         }
-        self.sessions[index]
-            .conversation
-            .merge(Message::from_receipt(
-                request,
-                receipt,
-                message.text,
-                message.discussion,
-                message.discussion_only,
-            ));
+        let mut row = Message::from_receipt(
+            request,
+            receipt,
+            message.text,
+            message.discussion,
+            message.discussion_only,
+        );
+        row.attachment = message.attachment;
+        self.sessions[index].conversation.merge(row);
         self.invalidate_timeline(index, cx);
         self.poll_results(index, cx);
         cx.notify();

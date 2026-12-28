@@ -101,7 +101,21 @@ fn append_lines(output: &mut String, mut input: impl BufRead, source: &str) -> R
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn extract(path: &Path, is_active: impl Fn() -> bool) -> Result<String, String> {
+    read_attachment(path, is_active).map(|preview| preview.lines)
+}
+
+pub(super) struct Preview {
+    pub lines: String,
+    pub full: Option<Result<String, String>>,
+}
+
+pub(super) fn read_attachment(
+    path: &Path,
+    is_active: impl Fn() -> bool,
+) -> Result<Preview, String> {
+    let mut full = None;
     if !is_active() {
         return Err("已移除附件".into());
     }
@@ -117,7 +131,19 @@ pub(super) fn extract(path: &Path, is_active: impl Fn() -> bool) -> Result<Strin
     let open = || File::open(path).map_err(|_| "文件无法打开，请检查权限");
     match extension.as_str() {
         "csv" | "tsv" | "txt" | "md" => {
-            append_lines(&mut output, BufReader::new(open()?), "")?;
+            let mut file = open()?;
+            let mut bytes = Vec::new();
+            file.by_ref()
+                .take(crate::api::MAX_MESSAGE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "读取附件失败")?;
+            // Reuse the exact same bytes for the excerpt. Large files remain excerpt-only.
+            append_lines(
+                &mut output,
+                BufReader::new(bytes.as_slice().chain(file)),
+                "",
+            )?;
+            full = Some(super::validate_text(path, bytes));
         }
         "pdf" => {
             let info = run_tool(Command::new("/opt/homebrew/bin/pdfinfo").arg(path))?;
@@ -159,5 +185,8 @@ pub(super) fn extract(path: &Path, is_active: impl Fn() -> bool) -> Result<Strin
     if output.is_empty() {
         return Err("未提取到可读文字".into());
     }
-    Ok(output)
+    Ok(Preview {
+        lines: output,
+        full,
+    })
 }

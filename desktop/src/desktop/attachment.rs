@@ -5,6 +5,71 @@ use super::{
 use std::{path::PathBuf, sync::Arc};
 
 mod extract;
+use crate::api::{AttachmentInfo, MAX_MESSAGE_BYTES};
+use serde::Deserialize;
+
+fn lines(body: &str) -> impl Iterator<Item = &str> {
+    body.split_terminator('\n')
+        .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
+}
+
+pub(super) fn deserialize_info<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<AttachmentInfo>, D::Error> {
+    #[derive(Deserialize)]
+    struct File {
+        name: String,
+        body: String,
+    }
+    let file = File::deserialize(d)?;
+    Ok(Some(AttachmentInfo {
+        name: file.name,
+        line_count: lines(&file.body).count(),
+    }))
+}
+
+fn validate_text(path: &std::path::Path, bytes: Vec<u8>) -> Result<String, String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("文件名须为 UTF-8")?;
+    if name.trim() != name
+        || name.encode_utf16().count() > 128
+        || name.contains(['/', '\\'])
+        || name.contains(char::is_control)
+    {
+        return Err("请使用不含路径、首尾空格且不超过 128 个 UTF-16 单元的文件名".into());
+    }
+    if bytes.len() > MAX_MESSAGE_BYTES {
+        return Err("文件超过 32 KiB，请缩小后重新选择".into());
+    }
+    let body = String::from_utf8(bytes).map_err(|_| "全文含无效 UTF-8")?;
+    if body.contains('\0')
+        || body
+            .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .is_empty()
+    {
+        return Err("全文为空或含空字符".into());
+    }
+    if let Some(i) = lines(&body).position(|line| line.encode_utf16().count() > 2048) {
+        return Err(format!("第 {} 行超过 2048 个 UTF-16 单元", i + 1));
+    }
+    Ok(body)
+}
+
+fn build_full_request(name: &str, body: &str, draft: &str) -> Result<String, String> {
+    let mut value = build_request(draft.trim(), None, None)?;
+    value["attachment"] = json!({"name": name, "body": body});
+    let encoded = value.to_string();
+    if encoded.len() > MAX_MESSAGE_BYTES {
+        return Err(format!(
+            "请求 {} B 超过 32 KiB，请缩短问题或文件",
+            encoded.len()
+        ));
+    }
+    Ok(encoded)
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +87,8 @@ pub(super) enum Attachment {
         name: String,
         lines: String,
         confirmed: Option<String>,
+        full: Option<Result<String, String>>,
+        show_full: bool,
     },
 }
 
@@ -67,16 +134,48 @@ impl Attachment {
         match self {
             Self::Empty => true,
             Self::Preview {
+                show_full: true,
+                full: Some(Ok(_)),
+                confirmed: Some(value),
+                ..
+            } => !draft.trim().is_empty() && value == draft.trim(),
+            Self::Preview {
                 name,
                 lines,
                 confirmed: Some(value),
+                show_full: false,
+                ..
             } => excerpt(name, lines, draft).as_ref() == Some(value),
             _ => false,
         }
     }
 
+    pub(super) fn is_full(&self) -> bool {
+        matches!(
+            self,
+            Self::Preview {
+                show_full: true,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn full_request(&self, draft: &str) -> Result<String, String> {
+        if self.can_send(draft)
+            && let Self::Preview {
+                name,
+                full: Some(Ok(body)),
+                show_full: true,
+                ..
+            } = self
+        {
+            return build_full_request(name, body, draft);
+        }
+        Err("请先确认全文和问题".into())
+    }
+
     pub(super) fn append_confirmed(&self, draft: &mut String) -> bool {
-        if !self.can_send(draft) {
+        if self.is_full() || !self.can_send(draft) {
             return false;
         }
         if let Self::Preview {
@@ -106,8 +205,10 @@ impl Desktop {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .replace(char::is_control, " ");
-            match extract::extract(&path, || worker.strong_count() > 0) {
-                Ok(lines) => Attachment::Preview {
+            match extract::read_attachment(&path, || worker.strong_count() > 0) {
+                Ok(extract::Preview { lines, full }) => Attachment::Preview {
+                    full,
+                    show_full: false,
                     name,
                     lines,
                     confirmed: None,
@@ -226,60 +327,163 @@ impl Desktop {
                 name,
                 lines,
                 confirmed,
+                full,
+                show_full,
             } => {
                 let draft = s.field.read(cx).committed();
-                if let Some(text) = excerpt(name, lines, draft) {
-                    let confirmed = confirmed.as_ref() == Some(&text);
-                    let status = if text.ends_with(TRUNCATED) {
-                        "已截断"
-                    } else {
-                        "摘录"
-                    };
+                if let Some(full) = full
+                    && s.remote.is_some()
+                    && !s.is_personal()
+                {
+                    let active = *show_full;
                     panel = panel.child(
-                        div()
-                            .id("attachment-preview")
-                            .bg(rgb(p.subtle))
-                            .rounded(px(8.))
-                            .p(px(8.))
-                            .max_h(px(136.))
-                            .overflow_y_scroll()
-                            .child(text.clone()),
-                    );
-                    controls = controls
-                        .child(div().flex_1().min_w_0().truncate().child(format!(
-                            "{status} · {}/{LIMIT}",
-                            prefix_units(draft) + text.encode_utf16().count()
-                        )))
-                        .child(
-                            button(
-                                p,
-                                if confirmed {
-                                    "attachment-undo"
-                                } else {
-                                    "attachment-confirm"
-                                },
-                                true,
+                        row()
+                            .gap(px(6.))
+                            .child(
+                                button(p, "attachment-mode", false)
+                                    .child(if active {
+                                        "改用摘录"
+                                    } else {
+                                        "改用全文"
+                                    })
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        if let Attachment::Preview {
+                                            show_full,
+                                            confirmed,
+                                            ..
+                                        } = &mut app.sessions[index].attachment
+                                        {
+                                            *show_full = !active;
+                                            *confirmed = None;
+                                            cx.notify();
+                                        }
+                                    })),
                             )
-                            .child(if confirmed {
-                                "撤销带入"
+                            .child(div().flex_1().min_w_0().truncate().child(if active {
+                                format!("全文 · {name}")
                             } else {
-                                "确认带入"
-                            })
-                            .on_click(cx.listener(
-                                move |app, _, window, cx| {
-                                    if let Attachment::Preview {
-                                        confirmed: value, ..
-                                    } = &mut app.sessions[index].attachment
-                                    {
-                                        *value = (!confirmed).then(|| text.clone());
-                                        app.focus_composer(window, cx);
-                                        cx.notify();
-                                    }
-                                },
-                            )),
+                                "仅发送下方摘录".into()
+                            })),
+                    );
+                    if active {
+                        panel = panel.child("仅用于当前会话讨论。全文会上传并保存在所连接的 Core，模型服务商可收到问题、文件名和按行读取的原文。不附图表，不发论坛。");
+                        match full {
+                            Err(error) => {
+                                panel = panel
+                                    .child(div().text_color(rgb(p.negative)).child(error.clone()))
+                            }
+                            Ok(body) => {
+                                panel = panel.child(format!(
+                                    "{} 行 · 文件 {} B",
+                                    self::lines(body).count(),
+                                    body.len()
+                                ));
+                                let request = build_full_request(name, body, draft);
+                                if let Ok(value) = &request {
+                                    panel = panel.child(format!(
+                                        "请求 {} / {MAX_MESSAGE_BYTES} B",
+                                        value.len()
+                                    ));
+                                }
+                                if let Err(reason) = request {
+                                    panel = panel
+                                        .child(div().text_color(rgb(p.negative)).child(reason));
+                                } else if s.draft_discussion(cx).is_some() {
+                                    panel = panel.child("请先移除标注，或改用摘录");
+                                } else if draft.trim().is_empty() {
+                                    panel = panel.child("请输入问题后确认全文");
+                                } else {
+                                    let question = draft.trim().to_owned();
+                                    let ready = confirmed.as_ref() == Some(&question);
+                                    controls = controls.child(
+                                        button(
+                                            p,
+                                            if ready {
+                                                "attachment-full-undo"
+                                            } else {
+                                                "attachment-full-confirm"
+                                            },
+                                            true,
+                                        )
+                                        .child(if ready {
+                                            "已确认全文 · 撤销"
+                                        } else {
+                                            "确认发送全文"
+                                        })
+                                        .on_click(
+                                            cx.listener(move |app, _, window, cx| {
+                                                if let Attachment::Preview {
+                                                    confirmed,
+                                                    show_full: true,
+                                                    ..
+                                                } = &mut app.sessions[index].attachment
+                                                {
+                                                    *confirmed = (!ready).then(|| question.clone());
+                                                    app.focus_composer(window, cx);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if !show_full {
+                    if let Some(text) = excerpt(name, lines, draft) {
+                        let confirmed = confirmed.as_ref() == Some(&text);
+                        let status = if text.ends_with(TRUNCATED) {
+                            "已截断"
+                        } else {
+                            "摘录"
+                        };
+                        panel = panel.child(
+                            div()
+                                .id("attachment-preview")
+                                .bg(rgb(p.subtle))
+                                .rounded(px(8.))
+                                .p(px(8.))
+                                .max_h(px(136.))
+                                .overflow_y_scroll()
+                                .child(text.clone()),
                         );
-                } else {
-                    panel = panel.child("剩余字数不足，请缩短消息后确认摘录");
+                        controls = controls
+                            .child(div().flex_1().min_w_0().truncate().child(format!(
+                                "{status} · {}/{LIMIT}",
+                                prefix_units(draft) + text.encode_utf16().count()
+                            )))
+                            .child(
+                                button(
+                                    p,
+                                    if confirmed {
+                                        "attachment-undo"
+                                    } else {
+                                        "attachment-confirm"
+                                    },
+                                    true,
+                                )
+                                .child(if confirmed {
+                                    "撤销带入"
+                                } else {
+                                    "确认带入"
+                                })
+                                .on_click(cx.listener(
+                                    move |app, _, window, cx| {
+                                        if let Attachment::Preview {
+                                            confirmed: value, ..
+                                        } = &mut app.sessions[index].attachment
+                                        {
+                                            *value = (!confirmed).then(|| text.clone());
+                                            app.focus_composer(window, cx);
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            );
+                    } else {
+                        panel = panel.child("剩余字数不足，请缩短消息后确认摘录");
+                    }
                 }
             }
         }
