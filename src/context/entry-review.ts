@@ -18,7 +18,16 @@ function get_month_start(end: number, months: number) {
   return Math.max(0, date.getTime());
 }
 
-const review_history = /最近|过去|近\d|多少|几次|几笔|统计|复盘|以前|历史|有没有|是否曾|遵守|履行|总是|经常|常常|通常|一贯|往往|(?:^|我|是|会)常/;
+const review_history = /最近|过去|近[\d一二两三四五六七八九十]|多少|几次|几笔|统计|复盘|以前|历史|有没有|是否曾|遵守|履行|总是|经常|常常|通常|一贯|往往|(?:^|我|是|会)常/;
+
+function duration_count(raw: string) {
+  if (/^\d+$/.test(raw)) return Number(raw);
+  const digits = "零一二三四五六七八九";
+  if (raw.length === 1 && raw !== "十") return digits.indexOf(raw.replace("两", "二"));
+  const tens = /^([一二三四五六七八九]?)十([一二三四五六七八九]?)$/.exec(raw);
+  if (!tens) return NaN;
+  return 10 * (tens[1] ? digits.indexOf(tens[1]) : 1) + (tens[2] ? digits.indexOf(tens[2]) : 0);
+}
 
 export function is_early_entry_review_query(text: string) {
   return review_history.test(text) && /(?:提前|过早)(?:进场|入场|开仓)|(?:进场|入场|开仓)(?:太早|过早)/.test(text);
@@ -30,9 +39,10 @@ export function get_entry_window(text: string, through_ms: number) {
     || (/减仓|解除套保|解套保|保护线/.test(text) && /复盘|对比|偏差|事前|批准时|原计划/.test(text));
   const close_review = review_history.test(text) && /收盘|收线/.test(text) && /进场|入场|开仓|提前|履行|遵守/.test(text);
   if (!execution && !close_review && !is_early_entry_review_query(text)) return;
-  const duration = /(?:最近|过去|近)\s*([一二两三四五六七八九十]|\d+)\s*个?(月|周|天|日|年)/.exec(text);
+  // Parse the whole count so an unsupported explicit duration cannot silently become three months.
+  const duration = /(?:最近|过去|近)\s*([\d零〇一二两三四五六七八九十百千万.点]+)\s*个?\s*(月|周|天|日|年)/.exec(text);
   if (!duration) return { from_ms: get_month_start(through_ms, 3), through_ms };
-  const n = Number(duration[1]) || "零一二三四五六七八九十".indexOf(duration[1]!.replace("两", "二"));
+  const n = duration_count(duration[1]!);
   if (!Number.isSafeInteger(n) || n <= 0) return;
   const unit = duration[2];
   const from_ms = unit === "月" || unit === "年" ? get_month_start(through_ms, n * (unit === "年" ? 12 : 1))

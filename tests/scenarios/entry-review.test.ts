@@ -31,6 +31,16 @@ test("Personal uses calendar months and explicit durations", () => {
   assert.equal(get_entry_window("过去两周我是否提前进场，没等收盘？", end)?.from_ms, end - 14 * 86400000);
   assert.deepEqual(get_entry_window("我常提前入场吗？", end), { from_ms: Date.UTC(2024, 1, 29, 12), through_ms: end });
   assert.equal(get_entry_window("过去两周我经常开仓太早吗？", end)?.from_ms, end - 14 * 86400000);
+  for (const [words, days] of [["十一", 11], ["二十", 20], ["二十一", 21], ["九十九", 99]] as const) {
+    const expected = { from_ms: end - days * 86400000, through_ms: end };
+    assert.deepEqual(get_entry_window(`最近${words}天我常提前入场吗？`, end), expected);
+    assert.deepEqual(get_entry_window(`最近${days}天我常提前入场吗？`, end), expected);
+  }
+  assert.equal(get_entry_window("过去十二个月我常提前入场吗？", end)?.from_ms, Date.UTC(2023, 4, 31, 12));
+  assert.equal(get_entry_window("近两周有没有提前入场？", end)?.from_ms, end - 14 * 86400000);
+  for (const invalid of ["零", "0", "十十", "二三", "1十"]) {
+    assert.equal(get_entry_window(`过去${invalid}天我常提前入场吗？`, end), undefined);
+  }
   assert.equal(get_entry_window("今天收盘价多少", end), undefined);
   assert.equal(get_entry_window("等收盘确认再进场", end), undefined);
   assert.equal(get_entry_window("这次要不要提前入场？", end), undefined);
