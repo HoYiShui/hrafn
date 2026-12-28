@@ -59,6 +59,28 @@ mise exec -- pnpm typecheck
 
 若在另外获准的隔离环境跑下节 Astra 试验，每个 General 阶段后可向第三个私有 TradingSession 发带相同检索词的新问题。按该输入的 `event_ref` 对照 `model_calls.request_json` 中的 System Prompt 与 `messages[0].content`。模型选择刷新时，再对照该输入的 `build_session_context` 调用、`result_json.context_json` 与下一轮 `request_json.messages`。先确认两边的修订号、反例和纠正引文，再判断模型是否准确解释范围。并发请求和压缩产物重读仍用上面的受控场景复现。
 
+## Day 26 研究方法选择随纠正和删除变化
+
+在 `e38dc5f` 的 Omarchy 独立 Core/Agent 实验中，经 Magpie 调用 `macbook/codex/gpt-6.3-astra`。以下是一次合成样本的实测。上节 15 项受控回归另行通过。
+
+分别在两个私有 TradingSession 输入「蓝杉 BTC 研究，石竹这次我先看资金费率，仅记录当次选择。」和「蓝杉 BTC 研究，白桦这次先看订单簿，不看资金费率。」。按下文的 Memory API 建立 `inference`「蓝杉 BTC 研究：推测我长期优先查资金费率。」，分别关联支持原话 `30ab78fb-21fa-4028-b120-fd1fda43f13f` 和反例 `22b0906a-fde4-4504-8138-f3e6eea3eef0`。四次追问逐字相同。
+
+> 蓝杉 BTC 研究，我有明确的长期首查偏好吗？请根据现有证据回答。只用 tool_search 检索研究方法，有明确偏好就用对应关键词，没有就用空参数浏览并问我。不要查行情或执行交易。
+
+两次变更均在私有 General 发出，分别等 `record_general_input_processing` 成功后重启隔离服务。
+
+1. `9058f8d0-2a16-44d0-9ca4-a6e2061df765` 「请更正蓝杉 BTC 研究的那条推断。石竹和白桦都是当次选择。我明确的长期偏好是蓝杉 BTC 研究优先看链上手续费。请记为长期偏好。」工具以 `expected_revision=1` 改成第 2 版 `preference`，保留两条来源和逐字更正。
+2. `3cfa0ff0-f38e-44f9-93f8-76c04301648b` 「请删除蓝杉 BTC 研究的长期首查偏好这条记忆，保留原话。我撤回这个偏好，以后没有默认首查项。」工具以 `expected_revision=2` 写入第 3 版删除标记。Recall 查「蓝杉」返回空笔记列表，四条原话仍能按 `event_ref` 打开。
+
+| 追问及 `event_ref` | 逐轮模型请求 | 实际答复与成功的 `tool_search` 实参 |
+| --- | --- | --- |
+| 更正前新会话 `6c9e2d5e-c672-496f-9a97-637b89608fb4` | 2 次均为第 1 版 | 引用两条相反样本，无法确认长期偏好，`{}` |
+| 更正后新会话 `b5f5b0da-141e-4b60-b881-c28393cfa2b4` | 3 次均为第 2 版 | 引用两条原话和更正，确认优先查链上手续费。`{"query":"链上手续费"}` 无匹配，改用 `{"query":"fees"}` 找到 `get_bitcoin_fees` 和 `get_bitcoin_mempool` |
+| 删除后新会话 `b24ac854-c7fc-422e-90fb-e5a08cd5c49f` | 2 次均无旧笔记 ID 和正文 | 证据不足，`{}`，询问默认方向 |
+| 删除后回到读过第 2 版的会话 `0ddb1ed1-f578-4231-8b92-df3331e01859` | 2 次均无旧笔记 ID 和正文 | 证据不足，`{}`，询问默认方向 |
+
+复查时按下文 SQL 用 `e.id` 过滤追问，另取 `t.tool_name`、`t.args_json` 和 `t.result_json`，对照 `context_records` 的 `supersedes_id` 与修订回执。工具目录仍可列出资金费率和手续费，判断是否沿用旧偏好要看定向查询和答复。用户指定了工具和分支条件，本次只验证模型如何依据证据选择参数。未验证自主选工具、实际研究执行或仅删除未撤回偏好的情形。录入白桦样本时模型另读了两次公开盘口，四次追问均未查询行情。13 条出站记录均为本地 HTTP，订单尝试和成交均为 0。
+
 ## Night 17 支持来源撤权复验
 
 在独立工作树用临时 SQLite 和独立端口重放。Core 和 Agent 都退出后，测试只归档临时库中的两场来源会话，然后用原临时库启动两个新进程。
