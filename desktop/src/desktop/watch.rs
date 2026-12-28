@@ -1274,9 +1274,9 @@ fn outcome_label(outcome: &str, count: usize) -> String {
     }
 }
 
-fn sample_label(sample: &MarketSample) -> String {
+fn sample_label(sample: &MarketSample, slot_ms: Option<i64>) -> String {
     if sample.kind.as_deref() == Some("cross_interval_close") {
-        let Some((a, b)) = sample.cross_interval_closes() else {
+        let Some((a, b)) = sample.cross_interval_closes(slot_ms) else {
             return "跨周期 · 缺少同一时点的收盘数据".into();
         };
         return format!(
@@ -1384,7 +1384,7 @@ fn render_follow_up(
                     .map(|(key, count)| outcome_label(key, count))
                     .collect::<Vec<_>>()
                     .join("、");
-                let evidence = sample_label(sample);
+                let evidence = sample_label(sample, event.slot_ms);
                 let time = sample
                     .source_time_ms
                     .map(|at| {
@@ -1652,19 +1652,24 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            super::sample_label(&sample),
+            super::sample_label(&sample, None),
             "BTC 同一收盘 · 1h 101.00、15m 101.00"
         );
+        assert!(super::sample_label(&sample, Some(7_200_000)).contains("缺少"));
+        assert_eq!(
+            super::sample_label(&sample, Some(3_600_000)),
+            super::sample_label(&sample, None)
+        );
         sample.legs[1].close_time_ms -= 900000;
-        assert!(super::sample_label(&sample).contains("缺少"));
+        assert!(super::sample_label(&sample, None).contains("缺少"));
         sample.legs[1].close_time_ms += 900000;
         sample.legs[1].interval = Some("1h".into());
-        assert!(super::sample_label(&sample).contains("缺少"));
+        assert!(super::sample_label(&sample, None).contains("缺少"));
         sample.legs[1].interval = Some("15m".into());
         sample.legs[1].instrument = "ETH".into();
-        assert!(super::sample_label(&sample).contains("缺少"));
+        assert!(super::sample_label(&sample, None).contains("缺少"));
         sample.legs.pop();
-        assert!(super::sample_label(&sample).contains("缺少"));
+        assert!(super::sample_label(&sample, None).contains("缺少"));
     }
 
     #[test]
@@ -1675,16 +1680,16 @@ mod tests {
                     {"instrument":"BTC","close":"49770.0","close_time_ms":1798368300000_i64}]
         })).unwrap();
         assert_eq!(
-            super::sample_label(&sample),
+            super::sample_label(&sample, None),
             "15m 同一收盘 · BTC 49770.0、ETH 1592.0"
         );
         sample.legs[0].close_time_ms -= 900000;
-        assert!(super::sample_label(&sample).contains("缺少"));
+        assert!(super::sample_label(&sample, None).contains("缺少"));
         sample.legs[0].close_time_ms += 900000;
         sample.legs[0].instrument = "BTC".into();
-        assert!(super::sample_label(&sample).contains("缺少"));
+        assert!(super::sample_label(&sample, None).contains("缺少"));
         sample.legs.pop();
-        assert!(super::sample_label(&sample).contains("缺少"));
+        assert!(super::sample_label(&sample, None).contains("缺少"));
     }
 
     #[test]

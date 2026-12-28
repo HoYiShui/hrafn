@@ -71,6 +71,19 @@ if (six) {
 }
 const results = process.argv.includes('--results');
 const alerts = [linkedAlert];
+const cross = process.argv.includes('--cross');
+const crossMessage = randomUUID();
+if (cross) {
+  const watch = {watch_ref:randomUUID(),revision:1,kind:'observation',status:'completed',
+    trigger:'cross_interval_close',origin,purpose:'核对同刻收盘'};
+  watches.push(watch);
+  const legs = ['1h','15m'].map(interval => ({instrument:'BTC',interval,close:'49340',close_time_ms:cutoff,
+    venue:'hyperliquid',network:'MAINNET',basis:'perpetual_trade_ohlcv'}));
+  alerts.unshift({...linkedAlert,seq:10,message_ref:crossMessage,input_ref:randomUUID(),queued_at_ms:cutoff+11000,
+    text:'两个周期同时收盘。',event:{...linkedAlert.event,checks:[{watch_ref:watch.watch_ref,
+      disposition:'triggered',record_ref:randomUUID(),sample:{kind:'cross_interval_close',status:'current',
+        instrument:'BTC',source_time_ms:cutoff,legs}}]}});
+}
 if (results) {
   linkedInput.result.text = '当前无法查看这条回复。请重新查询。';
   linkedInput.text = '分别观察 BTC 上沿和下沿，收盘越界时提醒我。';
@@ -103,7 +116,7 @@ const server = createServer((req, res) => {
   };
   if (req.headers.authorization !== `Bearer ${token}`) { unauthorized++; return send({},401); }
   if (req.method !== 'GET') { writes++; return send({},405); }
-  if (results && phase==='linked' && url.pathname===`/v1/results/${linkedInput.request_id}` &&
+  if ((results || cross) && phase==='linked' && url.pathname===`/v1/results/${linkedInput.request_id}` &&
       url.searchParams.get('scope')===`session:${session}`) {
     return send({schema_version:1,kind:'result',event_ref:origin.event_ref,...linkedInput.result});
   }
@@ -174,7 +187,13 @@ async function checkPublishedDrawings(before) {
   assert.deepEqual(arrived.chart.agent_annotations,[line]);
   assert.deepEqual(arrived.chart.visible,before.chart.visible);
   assert.equal(arrived.chart.attachments,0);
-  await inspect('commit,。','assert,draft,0,committed,保留我的草稿。','shot,arrival','button,15m');
+  const badge = `button,agent-badge-${ref}-1`;
+  const selected = await inspect('commit,。','assert,draft,0,committed,保留我的草稿。','shot,arrival',badge,'shot,badge');
+  assert.deepEqual(selected.chart.agent_marks,[[ref,1,true]]);
+  assert.deepEqual(selected.chart.visible,before.chart.visible);
+  assert.equal(selected.chart.attachments,0);
+  assert.deepEqual((await inspect(badge)).chart.agent_marks,[[ref,1,false]]);
+  await inspect('button,15m');
   await until(s => s.chart?.interval_ms===hour/4 && empty(s),'different interval');
   await inspect('shot,other-interval',`button,watch-locate-${follow.message_ref}-BTC-1h-${ref}`);
   await until(s => s.chart?.interval_ms===hour && displayed(s) && s.chart.agent_marks[0][2],'locate from card');
@@ -228,6 +247,43 @@ async function checkResults() {
   await until(s => !s.messages && !s.watch_open && !s.watch_unread[0],'permission revoked');
   await inspect('no-button,'+ids[0],'no-button,'+ids[1],'shot,revoked');
 }
+async function checkCrossHistory() {
+  phase = 'linked';
+  const open = 'watch-close-charts-' + crossMessage;
+  await until(s => s.ready && s.messages===1 && s.watch_controls.includes(open),'published close pair');
+  await inspect('button,toggle-watch','wait,300',`button,reminder-line-${linkedAlert.message_ref}-${linked.watch_ref}`);
+  const previous = await until(s => s.history && s.chart?.history_mark && s.watch_controls.includes(open),'original history');
+  assert.deepEqual(previous.chart.history_mark,submitted);
+  await inspect('shot,history','button,'+open);
+  const paired = await until(s => s.watch_close_charts && s.watch_controls.includes('watch-close-return-chart'),'both closes');
+  for (const [key,duration] of [['active',hour],['companion',hour/4]]) {
+    const chart = paired.watch_close_charts[key];
+    assert.equal(chart.instrument,'BTC');
+    assert.equal(chart.interval_ms,duration);
+    assert.equal(chart.as_of_ms,cutoff);
+    assert.equal(chart.located_ms,cutoff);
+    assert.equal(chart.editable,false);
+  }
+  const restored = await inspect('shot,paired','button,watch-close-return-chart','wait,300','shot,restored');
+  assert(restored.history && !restored.watch_close_charts);
+  assert.deepEqual(restored.chart.history_mark,submitted);
+  assert.equal(restored.chart.as_of_ms,previous.chart.as_of_ms);
+  await inspect('button,'+open);
+  await until(s => s.watch_close_charts,'pair before a conflicting Watch update');
+  const event = alerts.find(alert => alert.message_ref===crossMessage).event;
+  event.slot_ms = cutoff-hour;
+  const withdrawn = await until(s => !s.watch_close_charts && !s.watch_controls.includes(open),'wrong slot withdraws the pair');
+  assert(withdrawn.history);
+  assert.deepEqual(withdrawn.chart.history_mark,submitted);
+  await inspect('shot,wrong-slot');
+  event.slot_ms = cutoff;
+  await until(s => s.watch_controls.includes(open),'verified pair available again');
+  await inspect('button,'+open);
+  await until(s => s.watch_close_charts,'pair over history before revocation');
+  phase = 'revoked';
+  await until(s => !s.ready && !s.history && !s.watch_close_charts && !s.messages && !s.chart,'revoked history');
+  await inspect('no-button,watch-close-return-chart','no-button,watch-close-return-source','no-button,'+open,'shot,revoked');
+}
 async function checkCharts() {
   const before = await until(s => s.ready && reads && empty(s),'initial read');
   await inspect('click,330,702','commit,保留我的草稿','shot,empty');
@@ -273,7 +329,8 @@ async function checkCharts() {
     'assert,draft,0,committed,保留我的草稿。','shot,revoked');
 }
 try {
-  if (results) await checkResults();
+  if (cross) await checkCrossHistory();
+  else if (results) await checkResults();
   else await checkCharts();
   assert.deepEqual([writes,unauthorized],[0,0]);
   child.stdin.end();

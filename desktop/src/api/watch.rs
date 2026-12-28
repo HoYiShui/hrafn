@@ -149,11 +149,17 @@ pub(crate) struct MarketSample {
 }
 
 impl MarketSample {
-    pub(crate) fn cross_interval_closes(&self) -> Option<(&CloseLeg, &CloseLeg)> {
+    pub(crate) fn cross_interval_closes(
+        &self,
+        slot_ms: Option<i64>,
+    ) -> Option<(&CloseLeg, &CloseLeg)> {
         let [first, second] = self.legs.as_slice() else {
             return None;
         };
         let end = self.source_time_ms?;
+        if slot_ms.is_some_and(|slot| slot != end) {
+            return None;
+        }
         let instrument = self.instrument.as_deref()?;
         if self.status != "current" || first.interval == second.interval || instrument.is_empty() {
             return None;

@@ -41,7 +41,7 @@ impl ClosePair {
             return None;
         }
         let sample = &check.sample;
-        let (first, second) = sample.cross_interval_closes()?;
+        let (first, second) = sample.cross_interval_closes(reply.event.slot_ms)?;
         let cutoff = sample.source_time_ms?;
         Timestamp::from_millisecond(cutoff).ok()?;
         let instrument = Instrument::parse(sample.instrument.as_deref()?)?;
@@ -428,12 +428,18 @@ mod tests {
         };
         let fixture = json!({ "input_ref": Uuid::new_v4(), "message_ref": Uuid::new_v4(), "seq": 2,
             "received_at_ms": 7_200_000, "queued_at_ms": 7_200_000, "semantic_status": "processed", "delivery": "sent", "text": "",
-            "event": { "kind": "market_observation", "sources": [{ "event_ref": Uuid::new_v4(), "seq": 1 }],
+            "event": { "kind": "market_observation", "slot_ms": 7_200_000, "sources": [{ "event_ref": Uuid::new_v4(), "seq": 1 }],
                 "checks": [{ "watch_ref": Uuid::new_v4(), "record_ref": Uuid::new_v4(), "disposition": "triggered",
                     "sample": { "kind": "cross_interval_close", "status": "current", "instrument": "BTC",
                         "source_time_ms": 7_200_000, "legs": [leg("1h"), leg("15m")] } }] } });
         let parse = |value| ClosePair::from_reply(&serde_json::from_value(value).unwrap());
         let pair = parse(fixture.clone()).expect("verified trigger");
+        let mut without_slot = fixture.clone();
+        without_slot["event"]
+            .as_object_mut()
+            .unwrap()
+            .remove("slot_ms");
+        assert!(parse(without_slot) == Some(pair));
         assert_eq!(
             pair.legs.map(|(key, _)| key.interval),
             [Interval::H1, Interval::M15]
@@ -441,6 +447,7 @@ mod tests {
         for (path, value) in [
             ("/delivery", json!("pending")),
             ("/event/sources", json!([])),
+            ("/event/slot_ms", json!(3_600_000)),
             ("/event/checks/0/disposition", json!("not_matched")),
             ("/event/checks/0/record_ref", json!(null)),
             ("/event/checks/0/sample/status", json!("unknown")),
