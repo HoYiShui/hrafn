@@ -255,13 +255,7 @@ impl Session {
             self.watch.remove_dialogue_sources(&removed);
             self.find.revoke_access();
             self.agent_layer.clear_source();
-            if self
-                .history_chart
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.telegram)
-            {
-                self.history_chart = None;
-            }
+            self.prune_history();
         }
     }
 

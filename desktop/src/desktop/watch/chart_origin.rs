@@ -40,6 +40,27 @@ pub(super) fn line_button(
     )
 }
 
+impl super::WatchPanel {
+    pub(in crate::desktop) fn original_line(
+        &self,
+        watch: Uuid,
+        source: DialogueSource,
+    ) -> Option<&crate::api::watch::WatchLine> {
+        self.last
+            .as_ref()?
+            .1
+            .watches
+            .iter()
+            .find(|w| {
+                w.watch_ref == watch
+                    && w.origin == Some(source)
+                    && matches!(w.trigger.as_deref(), Some("price_cross" | "chart_retest"))
+            })?
+            .chart_line
+            .as_ref()
+    }
+}
+
 impl Desktop {
     pub(in crate::desktop) fn open_watch_snapshot(
         &mut self,
@@ -56,19 +77,7 @@ impl Desktop {
         if !session.ready || session.watch.open || session.conversation.source_jump.is_some() {
             return;
         }
-        let Some(line) = session
-            .watch
-            .last
-            .as_ref()
-            .and_then(|(_, snapshot)| {
-                snapshot.watches.iter().find(|w| {
-                    w.watch_ref == watch
-                        && w.origin == Some(source)
-                        && matches!(w.trigger.as_deref(), Some("price_cross" | "chart_retest"))
-                })
-            })
-            .and_then(|w| w.chart_line.as_ref())
-        else {
+        let Some(line) = session.watch.original_line(watch, source) else {
             return;
         };
         let Some((row, discussion)) =
@@ -88,9 +97,12 @@ impl Desktop {
         else {
             return;
         };
-        self.open_snapshot(
+        self.open_sourced_snapshot(
             index,
-            row,
+            crate::desktop::SnapshotOrigin::Linked(
+                row,
+                crate::desktop::HistoryLink::Watch(watch, source, line.clone()),
+            ),
             discussion.clone(),
             line.annotation_index,
             window,

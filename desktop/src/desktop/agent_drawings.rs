@@ -74,6 +74,43 @@ impl AgentLayer {
 }
 
 impl Session {
+    fn valid_history(&self, snapshot: &HistoryChart) -> bool {
+        if let Some(event) = snapshot.message_event
+            && !self.conversation.messages.iter().any(|m| m.id() == event)
+        {
+            return false;
+        }
+        match &snapshot.link {
+            Some(HistoryLink::Watch(id, source, line)) => {
+                self.watch.original_line(*id, *source) == Some(line)
+                    && self.conversation.messages.iter().any(|m| {
+                        m.identity
+                            .as_ref()
+                            .is_some_and(|i| i.event_ref == source.event_ref && i.seq == source.seq)
+                            && m.discussion.as_ref().is_some_and(|d| line.matches(d))
+                    })
+            }
+            Some(HistoryLink::Study(task, revision)) => self
+                .studies
+                .items
+                .iter()
+                .any(|s| s.task_ref == *task && s.revision == *revision),
+            None => true,
+        }
+    }
+
+    pub(super) fn prune_history(&mut self) {
+        let Some(mut snapshot) = self.history_chart.take() else {
+            return;
+        };
+        if let Some(view) = &mut snapshot.watch_close {
+            view.previous = view.previous.take().filter(|old| self.valid_history(old));
+        }
+        if self.valid_history(&snapshot) {
+            self.history_chart = Some(snapshot);
+        }
+    }
+
     fn agent_chart(&self) -> Option<&Entity<Chart>> {
         if self.ready && self.history_chart.is_none() {
             self.visible_chart()
@@ -164,6 +201,8 @@ impl Session {
 
 impl Desktop {
     pub(super) fn refresh_agent_layer(&mut self, cx: &mut Context<Self>) {
+        self.check_watch_candles_access(cx);
+        self.sessions[self.current].prune_history();
         let s = &mut self.sessions[self.current];
         if s.agent_layer
             .selected

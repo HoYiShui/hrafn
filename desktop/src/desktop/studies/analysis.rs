@@ -545,6 +545,7 @@ impl Desktop {
         } else {
             (session, state.items.iter().find(|s| w.matches(s))?)
         };
+        let revision = study.revision;
         let (task, start, end) = (study.task_ref, study.start_ms, study.end_ms);
         let time = |ms| {
             jiff::Timestamp::from_millisecond(ms)
@@ -642,9 +643,12 @@ impl Desktop {
                                 let snapshot = app.study_snapshot(index, task, start, end);
                                 app.close_study_analysis(window, cx);
                                 if let Some((row, discussion, mark)) = snapshot {
-                                    app.open_snapshot(
+                                    app.open_sourced_snapshot(
                                         app.current,
-                                        row,
+                                        crate::desktop::SnapshotOrigin::Linked(
+                                            row,
+                                            crate::desktop::HistoryLink::Study(task, revision),
+                                        ),
                                         discussion,
                                         mark,
                                         window,

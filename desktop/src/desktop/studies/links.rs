@@ -350,7 +350,17 @@ impl Desktop {
                 app.refresh_study_rows(target, cx);
                 app.reveal_study(target, cx);
                 if let Some((row, discussion, mark)) = snapshot {
-                    app.open_snapshot(target, row, discussion, mark, window, cx);
+                    app.open_sourced_snapshot(
+                        target,
+                        crate::desktop::SnapshotOrigin::Linked(
+                            row,
+                            crate::desktop::HistoryLink::Study(id, link.revision),
+                        ),
+                        discussion,
+                        mark,
+                        window,
+                        cx,
+                    );
                 }
             });
         })

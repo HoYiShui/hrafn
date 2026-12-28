@@ -199,6 +199,9 @@ macro_rules! window_replay_fixture {
                     "workspace": self.workspace.preferences(),
                     "draft": s.field.read(cx).committed(),
                 });
+                state["dialogue_only"] = s.navigation_activity.dialogue_only.into();
+                state["reminder_controls"] = crate::window_replay::visible_controls("reminder-").into();
+                state["agent_badges"] = crate::window_replay::visible_controls("agent-badge-").into();
                 state["reference"] = reference;
                 state["decision_chart"] = serde_json::json!(decision.map(|(state, _)| state));
                 state["decision_controls"] = serde_json::json!(crate::window_replay::visible_controls("personal-review-link"));

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
-import {mkdtemp} from 'node:fs/promises';
+import {appendFile, mkdtemp} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {resolve} from 'node:path';
 import {createInterface} from 'node:readline';
@@ -71,7 +71,9 @@ if (six) {
 }
 const results = process.argv.includes('--results');
 const alerts = [linkedAlert];
-const cross = process.argv.includes('--cross');
+const access = process.argv.includes('--access');
+const cross = access || process.argv.includes('--cross');
+let dialogueOnly = false, research = true, holdHistory = false, releaseHistory;
 const crossMessage = randomUUID();
 if (cross) {
   const watch = {watch_ref:randomUUID(),revision:1,kind:'observation',status:'completed',
@@ -120,6 +122,11 @@ const server = createServer((req, res) => {
       url.searchParams.get('scope')===`session:${session}`) {
     return send({schema_version:1,kind:'result',event_ref:origin.event_ref,...linkedInput.result});
   }
+  if (access && url.pathname === '/v1/sessions' && url.searchParams.has('navigation')) {
+    return send({schema_version:1, market_studies:research, sessions:[session,other].map(sid => ({
+      session_ref:sid, name:sid===session?'收盘讨论':'独立会话', activity:{latest_activity_ms:cutoff,
+        running:false, awaiting_confirmation:false, dialogue_only:sid===session && dialogueOnly}}))});
+  }
   if (url.pathname === '/v1/market/candles') {
     const limit = Number(url.searchParams.get('limit'));
     const end = Number(url.searchParams.get('as_of_ms') ?? cutoff);
@@ -128,9 +135,15 @@ const server = createServer((req, res) => {
     assert(duration && limit > 0 && limit <= 100);
     const candles = Array.from({length:limit}, (_, i) => ({open_time_ms:end-(limit-i)*duration,
       close_time_ms:end-(limit-i-1)*duration, open:'49321', high:six?'49670':'49441', low:'49233', close:'49340', volume:'32'}));
-    return send({kind:'candles', venue:'hyperliquid', network:'MAINNET', instrument:'BTC', instrument_type:'perpetual',
+    const respond = () => send({kind:'candles', venue:'hyperliquid', network:'MAINNET', instrument:'BTC', instrument_type:'perpetual',
       basis:'perpetual_trade_ohlcv', interval, as_of_ms:end, observed_at_ms:cutoff, requested_count:limit,
       status:'current', source_time_ms:end, forming_excluded:false, missing_count:0, candles});
+    if (holdHistory && end === linkedInput.discussion.as_of_ms) {
+      holdHistory = false;
+      releaseHistory = () => new Promise(resolve => { res.once('finish',resolve); respond(); });
+      return;
+    }
+    return respond();
   }
   for (const sid of [session,other]) {
     const path = `/v1/sessions/${sid}`;
@@ -165,7 +178,11 @@ async function inspect(...commands) {
   for (;;) {
     const {done,value} = await rows.next();
     assert(!done,'Window closed before reporting state');
-    if (value.startsWith('CHART ')) return JSON.parse(value.slice(6));
+    if (value.startsWith('CHART ')) {
+      const state = JSON.parse(value.slice(6));
+      if (commands.length) await appendFile(resolve(root,'states.jsonl'),JSON.stringify({commands,reads,state})+'\n');
+      return state;
+    }
   }
 }
 async function until(accept, label) {
@@ -190,6 +207,7 @@ async function checkPublishedDrawings(before) {
   const badge = `button,agent-badge-${ref}-1`;
   const selected = await inspect('commit,。','assert,draft,0,committed,保留我的草稿。','shot,arrival',badge,'shot,badge');
   assert.deepEqual(selected.chart.agent_marks,[[ref,1,true]]);
+  assert.deepEqual(selected.agent_badges,[badge.slice(7)]);
   assert.deepEqual(selected.chart.visible,before.chart.visible);
   assert.equal(selected.chart.attachments,0);
   assert.deepEqual((await inspect(badge)).chart.agent_marks,[[ref,1,false]]);
@@ -246,6 +264,56 @@ async function checkResults() {
   phase = 'revoked';
   await until(s => !s.messages && !s.watch_open && !s.watch_unread[0],'permission revoked');
   await inspect('no-button,'+ids[0],'no-button,'+ids[1],'shot,revoked');
+}
+async function checkAccess() {
+  phase = 'linked';
+  const button = `reminder-line-${linkedAlert.message_ref}-${linked.watch_ref}`;
+  const pair = `watch-close-charts-${crossMessage}`;
+  const clean = s => s.ready && !s.history && !s.watch_close_charts && empty(s) &&
+    !s.chart.history_mark && !s.agent_badges.length && !s.reminder_controls.includes(button);
+  async function openLine() {
+    await until(s => s.messages===1 && s.watch_controls.includes(pair),'Watch history available');
+    if (!(await inspect()).watch_open) await inspect('button,toggle-watch');
+    await until(s => s.reminder_controls.includes(button),'original line available');
+    await inspect('button,'+button);
+  }
+  await until(s => s.market_studies && s.ready && s.chart,'initial access');
+  await openLine();
+  const history = await until(s => s.history && s.chart?.history_mark,'Watch original');
+  assert.deepEqual(history.chart.history_mark,submitted);
+  assert.equal(history.chart.as_of_ms,linkedInput.discussion.as_of_ms);
+  research = false;
+  await until(s => !s.market_studies,'research unavailable');
+  const independent = await inspect('shot,without-research');
+  assert.deepEqual(independent.chart.history_mark,submitted);
+  await inspect('button,'+pair);
+  await until(s => s.watch_close_charts,'paired history');
+  await inspect('shot,paired');
+  dialogueOnly = true;
+  await until(s => s.dialogue_only,'trading revoked');
+  const revoked = await inspect('wait,300','shot,dialogue-only');
+  assert(clean(revoked) && revoked.messages===1 && !revoked.watch_controls.includes(pair));
+  dialogueOnly = false;
+  await openLine();
+  await until(s => s.history && s.chart?.history_mark,'restored grant');
+  await inspect('button,toggle-watch','wait,300');
+  assert((await inspect()).reminder_controls.includes(button));
+  delete linked.origin;
+  await until(s => !s.reminder_controls.includes(button),'Watch origin removed');
+  assert(clean(await inspect('wait,300','shot,removed')));
+  linked.origin = origin;
+  holdHistory = true;
+  await openLine();
+  await until(s => s.history && releaseHistory,'delayed candles');
+  await inspect('click,93,157');
+  await until(s => s.index===1 && s.ready,'other session');
+  await releaseHistory();
+  const otherState = await inspect('wait,400','shot,other-late');
+  assert(clean(otherState) && !otherState.messages && !otherState.dialogue_target);
+  await inspect('click,93,118');
+  await until(s => !s.index && s.watch_controls.includes(pair),'fresh Watch read');
+  const back = await inspect('wait,350','shot,back-late');
+  assert(!back.history && empty(back) && !back.agent_badges.length);
 }
 async function checkCrossHistory() {
   phase = 'linked';
@@ -329,7 +397,8 @@ async function checkCharts() {
     'assert,draft,0,committed,保留我的草稿。','shot,revoked');
 }
 try {
-  if (cross) await checkCrossHistory();
+  if (access) await checkAccess();
+  else if (cross) await checkCrossHistory();
   else if (results) await checkResults();
   else await checkCharts();
   assert.deepEqual([writes,unauthorized],[0,0]);

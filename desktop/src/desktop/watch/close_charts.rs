@@ -102,7 +102,7 @@ pub(super) struct CloseRead {
 pub(in crate::desktop) struct CloseView {
     pair: ClosePair,
     pub(in crate::desktop) companion: Entity<Chart>,
-    previous: Option<Box<HistoryChart>>,
+    pub(in crate::desktop) previous: Option<Box<HistoryChart>>,
     layout: WorkspaceLayout,
 }
 
@@ -248,7 +248,8 @@ impl Desktop {
             watch_source: None,
             source: None,
             source_chart: None,
-            telegram: false,
+            message_event: None,
+            link: None,
             live_key: None,
             request,
             mark: None,

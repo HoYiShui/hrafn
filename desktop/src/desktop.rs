@@ -63,14 +63,25 @@ use workspace::{Layout, Pane, Workspace};
 
 enum SnapshotOrigin {
     Message(usize),
+    Linked(usize, HistoryLink),
     Watch(agent_drawings::DrawingKey),
 }
 
+enum HistoryLink {
+    Watch(
+        Uuid,
+        crate::api::DialogueSource,
+        crate::api::watch::WatchLine,
+    ),
+    Study(Uuid, u64),
+}
+
 struct HistoryChart {
+    link: Option<HistoryLink>,
     watch_source: Option<agent_drawings::DrawingKey>,
     source: Option<(Uuid, u64)>,
     source_chart: Option<ChartKey>,
-    telegram: bool,
+    message_event: Option<Uuid>,
     live_key: Option<ChartKey>,
     request: Uuid,
     mark: Option<Annotation>,
@@ -411,6 +422,7 @@ impl Desktop {
         if previous.remote.is_some() {
             previous.invalidate_history_sources();
         }
+        previous.prune_history();
         previous.agent_layer.clear_watch_source();
         previous.resume_composer_focus = previous.field.read(cx).focus().is_focused(window)
             || self.navigation.was_focused(previous.field.read(cx).focus());
@@ -502,9 +514,10 @@ impl Desktop {
         self.clear_pair_pointer(cx);
         self.close_watch_candles(cx);
         let session = &mut self.sessions[index];
-        let (row, watch_source) = match origin {
-            SnapshotOrigin::Message(row) => (Some(row), None),
-            SnapshotOrigin::Watch(key) => (None, Some(key)),
+        let (row, watch_source, link) = match origin {
+            SnapshotOrigin::Message(row) => (Some(row), None, None),
+            SnapshotOrigin::Linked(row, link) => (Some(row), None, Some(link)),
+            SnapshotOrigin::Watch(key) => (None, Some(key), None),
         };
         let mark = discussion.annotations[annotation_index];
         let original = session
@@ -537,9 +550,10 @@ impl Desktop {
                 .find(|a| a.annotation_index == annotation_index)
                 .map(|a| (a.drawing_ref, a.revision)),
             source_chart: None,
-            telegram: row
+            link,
+            message_event: row
                 .and_then(|i| session.conversation.messages.get(i))
-                .is_some_and(Message::is_telegram),
+                .map(Message::id),
             live_key,
             request,
             mark: Some(mark),

@@ -1298,6 +1298,7 @@ fn sample_label(sample: &MarketSample, slot_ms: Option<i64>) -> String {
                 leg("BTC"),
                 leg("ETH"),
             )
+            && slot_ms.is_none_or(|slot| slot == end)
             && [btc, eth]
                 .iter()
                 .all(|v| v.close_time_ms == end && !v.close.is_empty())
@@ -1683,6 +1684,7 @@ mod tests {
             super::sample_label(&sample, None),
             "15m 同一收盘 · BTC 49770.0、ETH 1592.0"
         );
+        assert!(super::sample_label(&sample, Some(1798369200000)).contains("缺少"));
         sample.legs[0].close_time_ms -= 900000;
         assert!(super::sample_label(&sample, None).contains("缺少"));
         sample.legs[0].close_time_ms += 900000;
