@@ -183,7 +183,9 @@ else if (appearance) {
     'stroke,cmd-l','stroke,cmd-,','appearance,system,native,true',
     'button,appearance-light','appearance,light,light,true','wait,200','shot,light-dialog',
     'stroke,escape','appearance,light,light,false',
-    'stroke,cmd-l','stroke,tab','stroke,left','assert,layout,0,504',
+    // With an empty composer, Tab visits Attach and then the chart divider.
+    'stroke,cmd-l','nav,focus,composer','stroke,tab','shot,attachment-focus',
+    'stroke,tab','shot,divider-focus','stroke,left','assert,layout,0,504',
     'stroke,right','assert,layout,0,480',
     'button,chart-settings-trigger','wait,220','click,996,126','stroke,escape',
     'button,indicator-trigger','wait,220','button,study-boll','button,study-rsi','button,study-macd',
