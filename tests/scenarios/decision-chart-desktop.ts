@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { candles_result } from "../../src/contracts/market.js";
 import type { create_core_fixture_for_tests } from "./core-fixture.js";
 
 const window_state = z.object({
@@ -30,7 +31,11 @@ export async function replay_decision_chart_for_tests(app: Awaited<ReturnType<ty
   const frames = join(out, "frames");
   const token = randomUUID();
   let phase = "personal";
-  const reads: { phase: string; path: string; status: number; bars?: { count: number; first: number; last: number } }[] = [];
+  type Read = {
+    phase: string; path: string; status: number | "pending";
+    market_status?: string; reason?: string; bars?: { count: number; first: number; last: number };
+  };
+  const reads: Read[] = [];
   const writes: string[] = [];
   const server = createServer(async (req, res) => {
     if (req.headers.authorization !== `Bearer ${token}`) return res.writeHead(401).end();
@@ -39,19 +44,24 @@ export async function replay_decision_chart_for_tests(app: Awaited<ReturnType<ty
       return res.writeHead(405).end();
     }
     const path = req.url!;
-    const start = phase;
+    const candles = path.startsWith("/v1/market/candles");
+    const read: Read = { phase, path, status: "pending" };
+    if (candles || path.includes("/review?")) reads.push(read);
     try {
       const response = await app.api(path, { order_cards: req.headers["hrafn-order-cards"] === "1" });
       const body: unknown = await response.json();
-      const market = z.object({ candles: z.array(z.object({ open_time_ms: z.int(), close_time_ms: z.int() })) }).safeParse(body).data;
-      const first = market?.candles[0]?.open_time_ms;
-      const last = market?.candles.at(-1)?.close_time_ms;
-      if (path.includes("/review?") || path.startsWith("/v1/market/candles")) {
-        reads.push({ phase: start, status: response.status, path,
-          ...(first !== undefined && last !== undefined && { bars: { count: market!.candles.length, first, last } }) });
+      read.status = response.status;
+      if (candles) {
+        const market = candles_result.safeParse(body).data;
+        read.market_status = market?.status ?? "invalid";
+        if (market?.status === "unavailable") read.reason = market.reason;
+        else if (market?.candles.length) {
+          read.bars = { count: market.candles.length, first: market.candles[0]!.open_time_ms, last: market.candles.at(-1)!.close_time_ms };
+        }
       }
       return res.writeHead(response.status, { "content-type": "application/json" }).end(JSON.stringify(body));
     } catch {
+      read.status = 502;
       return res.writeHead(502).end();
     }
   });
