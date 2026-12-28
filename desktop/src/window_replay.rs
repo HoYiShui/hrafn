@@ -240,6 +240,13 @@ pub(super) async fn prepare_frame(handle: AnyWindowHandle, cx: &mut AsyncApp, gp
             })
             .unwrap();
     } else {
+        // Rebuild hit targets for this frame, including controls removed by a reveal.
+        handle
+            .update(cx, |_, window, _| {
+                BUTTONS.with_borrow_mut(|map| map.clear());
+                window.refresh();
+            })
+            .unwrap();
         wait_for_frame(handle, cx).await;
     }
 }
