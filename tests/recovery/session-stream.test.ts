@@ -21,6 +21,7 @@ import { run_claim } from "../../src/runtime/run_lifecycle.js";
 import { SessionPreviews, session_preview_binding } from "../../src/runtime/session-preview.js";
 import { open_database } from "../../src/store/db.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, user_id } from "../scenarios/telegram-fixture.js";
 
 const model = "synthetic-messages-sse";
 const direct_role_entry = "src/bootstrap/role-process.ts";
@@ -142,7 +143,7 @@ const stop = (reason = "end_turn") => event("message_delta", { delta: { stop_rea
   usage: { output_tokens: 12 } }) + event("message_stop");
 const start_text = () => message_start() + block_start(0, { type: "text", text: "" });
 
-async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.ts", study_env: NodeJS.ProcessEnv = {}, timeout_ms = 6500) {
+async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.ts", study_env: NodeJS.ProcessEnv | ((db: string) => NodeJS.ProcessEnv) = {}, timeout_ms = 6500) {
   const app = await create_core_fixture_for_tests(t);
   const key = randomUUID();
   const requests: { response: ServerResponse; request: string; stream: unknown; received_at: number }[] = [];
@@ -169,7 +170,7 @@ async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.
     assert.deepEqual(errors, []);
   });
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const core_env = { ...tools, ...study_env, HRAFN_SESSION_MESSAGES_STREAM: String(stream) };
+  const core_env = { ...tools, ...(typeof study_env === "function" ? study_env(app.db) : study_env), HRAFN_SESSION_MESSAGES_STREAM: String(stream) };
   let core = await app.start(core_env, entry);
   const db = new DatabaseSync(app.db, { timeout: 1000 });
   t.after(() => db.close());
@@ -1429,7 +1430,10 @@ test("Study analysis binds Session replies, survives Core interruption and fence
 });
 
 test("Personal HTTP studies follow progress and stop disclosing results after Session archival", { timeout: 35000 }, async t => {
-  const { app, create, next, requests, db } = await setup(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  const { app, create, next, requests, db, restart } = await setup(t, true, undefined, database => ({
+    ...tg.env_for_database(database), HRAFN_PERSONAL_TELEGRAM: `781:${chat_id}:${user_id}`,
+  }));
   const end_ms = Date.UTC(2025, 1, 1);
   const start_ms = end_ms - 7_200_000;
   const as_of_ms = end_ms + 3_600_000;
@@ -1487,17 +1491,41 @@ test("Personal HTTP studies follow progress and stop disclosing results after Se
   const unrelated = randomUUID();
   answer(done.response, `${summary}，来源 ${task_ref}，重复 ${task_ref}，未知 ${unrelated}`);
   await wait_for_snapshot(done.read, s => s.state === "reply");
+  const get_personal_main_for_tests = async () => {
+    const response = await app.api("/v1/personal/messages?limit=1");
+    return z.object({ session_ref: z.uuid() }).parse(await response.json()).session_ref;
+  };
+  const original = await get_personal_main_for_tests();
   const links = async () => {
-    const response = await app.api("/v1/personal/messages?limit=10");
+    const response = await app.api(`/v1/personal/messages?limit=10&conversation=${original}`);
     assert.equal(response.status, 200);
     const page = z.object({ messages: z.array(z.object({ event_ref: z.string(), study_links: z.array(z.unknown()).optional() })) })
       .parse(await response.json());
     assert.ok(page.messages.some(m => m.event_ref === done.event_ref));
     return page.messages.filter(m => m.study_links);
   };
-  assert.deepEqual(await links(), [{ event_ref: done.event_ref, study_links: [
+  const citations = await links();
+  assert.deepEqual(citations, [{ event_ref: done.event_ref, study_links: [
     { session_ref, task_ref, revision: 2, instruments: options.instruments, interval: "1h", start_ms, end_ms },
   ] }]);
+  const read_link = (ref: string, source = done.event_ref) => app.api(
+    `/v1/sessions/${session_ref}/studies/${task_ref}?revision=2&personal_ref=${ref}&source_ref=${source}`);
+  const initial = await read_link(original);
+  assert.equal(initial.status, 200);
+  tg.updates.push(telegram_message_for_tests(801, "/new"));
+  await wait_for_for_tests(() => tg.messages.size === 1);
+  const active = await get_personal_main_for_tests();
+  assert.notEqual(active, original);
+  assert.equal((await read_link(original)).status, 200);
+  await restart("SIGTERM");
+  assert.equal(await get_personal_main_for_tests(), active);
+  assert.deepEqual(await links(), citations);
+  assert.equal((await read_link(active)).status, 404);
+  assert.equal((await read_link(original, running.event_ref)).status, 404);
+  const archived = await read_link(original);
+  assert.equal(archived.status, 200);
+  assert.deepEqual(await archived.json(), await initial.json());
+  assert.equal((await app.api("/v1/personal/main", { method: "POST", body: { archive: active, restore: original } })).status, 200);
   const held = await ask(5);
   begin(held.response);
   held.response.write(start_text() + text_delta(0, summary));
@@ -1505,6 +1533,7 @@ test("Personal HTTP studies follow progress and stop disclosing results after Se
   db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), session_ref);
   assert.ok(!personal_context_current(db, held.event_ref, held.raw));
   assert.deepEqual(await links(), []);
+  assert.equal((await read_link(original)).status, 404);
   assert.equal((await held.read()).progress.preview, undefined);
   held.response.end(block_stop(0) + stop());
   assert.equal((await wait_for_snapshot(held.read, s => s.state !== "pending")).state, "failed");

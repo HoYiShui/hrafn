@@ -210,7 +210,7 @@ export function can_delegate_study(db: DatabaseSync, key: Omit<StudySource, "rev
   const row = db.prepare(`SELECT e.seq ${http_personal_input_owner} AND e.scope_id=? AND e.id=?`)
     .get(principal, personal_ref, source_ref);
   if (!row) return false;
-  const page = get_personal_messages.run(db, { limit: 1, before: Number(row.seq) + 1 });
+  const page = get_personal_messages.run(db, { session_ref: personal_ref, limit: 1, before: Number(row.seq) + 1 });
   return !!page && page !== "item_too_large" && page.messages.some(message => message.event_ref === source_ref && message.study_links?.some(matches));
 }
 
