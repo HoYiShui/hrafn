@@ -22,9 +22,10 @@ export const get_forum_audience = define_operation("read", z.strictObject({ scop
     return typeof row?.topic_id === "string" ? { ...personal, topic_id: row.topic_id } : null;
   });
 
-export function get_dialogue_metadata(row: { parent?: unknown; shared?: unknown }) {
+export function get_dialogue_metadata(row: { parent?: unknown; shared?: unknown }, can_read?: (ref: string) => boolean) {
+  const parent = typeof row.parent === "string" && dialogue_parent.parse(JSON.parse(row.parent));
   return { ...(row.shared === 1 && { audience: "forum" as const }),
-    ...(typeof row.parent === "string" && { reply_to: dialogue_parent.parse(JSON.parse(row.parent)) }) };
+    ...(parent && (!can_read || can_read(parent.event_ref)) && { reply_to: parent }) };
 }
 
 // Only the explicitly shared user text may leave Desktop. The reply was prepared for a private audience.
@@ -60,8 +61,8 @@ export function get_paired_session_turns(db: DatabaseSync, active: string, bindi
     WHERE a.id=:active AND a.kind='user_message' AND a.source='http' AND a.principal_json=:principal
       AND e.source<>'http' AND ${access.input} AND e.processing_json->>'kind'='session'
       AND o.status='sent' AND o.delivery_result_json->>'kind'='sent' AND o.view_id IS NULL AND o.finished_at<=a.received_at
-    ORDER BY e.seq DESC LIMIT 6`).all({ ...access.params, active });
-  const turns = rows.reverse().flatMap(({ event_ref, seq, question, parent, remote, message_ref, reply }) => {
+    ORDER BY e.id IS (a.payload_json->>'$.dialogue_parent.event_ref') DESC,e.seq DESC LIMIT 6`).all({ ...access.params, active });
+  const turns = rows.sort((a, b) => Number(a.seq) - Number(b.seq)).flatMap(({ event_ref, seq, question, parent, remote, message_ref, reply }) => {
     if (typeof event_ref !== "string" || typeof message_ref !== "string" || !telegram_message_id.safeParse(remote).success
       || !is_telegram_session_reply_current(db, { id: message_ref, source: binding.source, users: [binding.user_id],
         content_json: JSON.stringify({ text: reply }) }, event_ref)) return [];

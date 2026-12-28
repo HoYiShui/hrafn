@@ -50,9 +50,19 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk);
       const raw = Buffer.concat(chunks).toString();
-      requests.push(raw);
       const { messages } = JSON.parse(raw);
       const envelope = JSON.parse((general ? messages.at(-1) : messages[0]).content);
+      if (!general && requests.length === 2 && messages.length < 5) {
+        const read = messages.length > 1;
+        assert.doesNotMatch(raw, /private-cell/);
+        const input = read ? { input_ref: envelope.inputs[0].input_ref, start_line: 1, limit: 2 } : { query: "附件" };
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(), stop_reason: "tool_use",
+          usage: { input_tokens: 30, output_tokens: 10 }, content: [{ type: "tool_use", id: randomUUID(),
+            name: read ? "read_attachment" : "tool_search", input }] }));
+        return;
+      }
+      requests.push(raw);
       const paired = general ? envelope.personal_history : envelope.context.paired_history;
       const quote = requests.length === 3 ? paired?.find((turn: { origin: string }) => turn.origin === "telegram")?.question
         : requests.length === 5 ? paired?.[0]?.question : undefined;
@@ -95,11 +105,29 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
       body: { text, ...(share && { audience: "telegram" }) } });
     tg.updates.push(telegram_message_for_tests(502, "other-speaker", { ...route, user: 43 }));
     await get_turn_for_tests(2);
-    const local = await send("local", "private-account-marker");
+    const parent = { event_ref: origin.id, part: "reply" };
+    const attachment = { name: "private-brief.csv", body: "private-cell\n42" };
+    const follow = { text: "private-account-marker", reply_to: parent, ...(!general && { attachment }) };
+    const post = (id: string, body: object) => app.api(path, { method: "POST", id, body });
+    const local = await post("local", follow);
+    t.diagnostic(JSON.stringify({ simulated: true, scope, follow, status: local.status }));
     assert.equal(local.status, 201);
     const local_ref = z.object({ event_ref: z.uuid() }).parse(await local.json()).event_ref;
     const desktop = await get_turn_for_tests(3);
     assert.equal(tg.calls.filter(call => call.method === "sendMessage").length, 2);
+    assert.deepEqual((general ? desktop : desktop.inputs[0]).reply_to, parent);
+    if (!general) {
+      const result = JSON.parse(JSON.parse(requests[2]!).messages.at(-1).content[0].content);
+      const file = JSON.parse(result.context_json);
+      assert.equal(file.attachment.input_ref, local_ref);
+      assert.deepEqual(file.lines, [{ line: 1, text: "private-cell" }, { line: 2, text: "42" }]);
+      t.diagnostic(JSON.stringify({ file }));
+    }
+    const other = db.prepare("SELECT id FROM inbox_events WHERE source_event_id='502'").get()!.id;
+    assert.equal((await post("other", { ...follow, reply_to: { ...parent, event_ref: other } })).status, 404);
+    assert.equal((await post("local", { ...follow, reply_to: { ...parent, part: "question" } })).status, 409);
+    assert.equal((await post("inject", { ...follow, reply_to: { ...parent, text: "fake" } })).status, 400);
+    assert.equal((await post("share-file", { ...follow, attachment, audience: "telegram" })).status, 400);
     const history = general ? desktop.personal_history : desktop.context.paired_history;
     assert.deepEqual(history, [{ event_ref: origin.id, seq: 1, question: "forum-marker", reply: "answer-1",
       origin: "telegram", audience: "forum" }]);
@@ -127,7 +155,6 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
       from: { id: 781, is_bot: true }, message_id: Number(origin.remote), text: "forged-parent" } } };
     tg.updates.push(reply);
     const forum = await get_turn_for_tests(5);
-    const parent = { event_ref: origin.id, part: "reply" };
     assert.deepEqual((general ? forum : forum.inputs[0]).reply_to, parent);
     assert.equal(general ? forum.history_refs[0] : forum.context.history[0].input_ref, origin.id);
     assert.match(requests[4]!, /answer-1/);
@@ -136,7 +163,12 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
       question: "shared-marker", reply: null, origin: "desktop", audience: "forum" }]);
     const messages = z.object({ messages: z.array(z.object({ event_ref: z.uuid(), text: z.string(), reply_to: z.unknown().optional(),
       audience: z.string().optional(), result: z.object({ text: z.string() }) })) });
-    const before = messages.parse(await (await app.api(page)).json());
+    const snapshot = await (await app.api(page)).json();
+    const before = messages.parse(snapshot);
+    assert.deepEqual(before.messages[1]?.reply_to, parent);
+    if (!general) assert.deepEqual(z.object({ messages: z.array(z.object({ attachment: z.unknown().optional() })) })
+      .parse(snapshot).messages[1]?.attachment, { name: attachment.name, line_count: 2 });
+    t.diagnostic(JSON.stringify({ snapshot, desktop, forum, sent: [...tg.messages.values()] }));
     assert.deepEqual(before.messages.map(m => m.result.text), ["answer-1", "answer-3\n> forum-marker", "answer-4", "answer-5\n> shared-marker"]);
     assert.deepEqual(tg.messages.get(Number(origin.remote)), { chat_id: String(chat_id), text: "answer-1", ...(!general && { message_thread_id: topic_id }) });
     assert.deepEqual([...tg.messages.values()].at(-1), { chat_id: String(chat_id), text: "answer-5\n> shared-marker",
@@ -152,6 +184,17 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     tg.updates.push(reply, telegram_message_for_tests(504, "wrong-person", { ...route, user: 43 }));
     await get_turn_for_tests(6);
     assert.doesNotMatch(requests[5]!, /shared-marker|private-account-marker|forum-marker|answer-[1345]/);
+    // The sending client never polled the result before the restart.
+    const recovered = await app.api(`/v1/results/local?scope=${scope}`);
+    assert.equal(recovered.status, 200);
+    const result = await recovered.json();
+    assert.partialDeepStrictEqual(result, { event_ref: local_ref, state: "reply", text: "answer-3\n> forum-marker" });
+    const repeated = await post("local", follow);
+    assert.equal(repeated.status, 201);
+    assert.partialDeepStrictEqual(await repeated.json(), { event_ref: local_ref });
+    const restored = await (await app.api(page)).json();
+    assert.deepEqual(z.object({ messages: z.unknown() }).parse(restored), z.object({ messages: z.unknown() }).parse(snapshot));
+    t.diagnostic(JSON.stringify({ result, restored }));
     const replay = await send("shared", "shared-marker", true);
     assert.equal(replay.status, 201);
     assert.deepEqual(await replay.json(), shared_receipt);
@@ -174,6 +217,7 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     assert.deepEqual(JSON.parse(pending).messages.at(-1).reply_to, { event_ref: origin.id, part: "question" });
     assert.match(requests[6]!, /shared-marker/);
     const pending_ref = z.uuid().parse(JSON.parse(pending).messages.at(-1).event_ref);
+    assert.equal((await post("unsent", { ...follow, reply_to: { ...parent, event_ref: pending_ref } })).status, 404);
     await replay_reference_for_tests(app, scope, "question", origin.id, pending_ref);
     restarted.child.kill("SIGTERM");
     await restarted.finished;
@@ -186,11 +230,14 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     assert.equal(tg.calls.filter(call => call.method === "sendMessage").length, 5);
     assert.equal((await send("revoked", "no-share", true)).status, 403);
     assert.equal((await send("shared", "shared-marker", true)).status, 403);
+    assert.equal((await post("local", follow)).status, 404);
     const writes = db.prepare("SELECT source_event_id FROM inbox_events WHERE source='http' ORDER BY seq").all();
     assert.deepEqual(writes.map(row => row.source_event_id), ["local", "shared"]);
     const revoked_page = await (await app.api(page)).json();
     assert.deepEqual(messages.parse(revoked_page).messages.map(m => m.text), ["private-account-marker", "shared-marker"]);
-    assert.doesNotMatch(JSON.stringify(revoked_page), /forum-marker|answer-[1345]|binding_epoch/);
+    t.diagnostic(JSON.stringify({ revoked_page }));
+    assert.doesNotMatch(JSON.stringify(revoked_page), /forum-marker|answer-[1345]|binding_epoch|reply_to/);
+    assert.ok(!JSON.stringify(revoked_page).includes(origin.id));
     for (const id of ["local", "shared"]) {
       for (const progress of ["", "&progress=1"]) {
         const result = await app.api(`/v1/results/${id}?scope=${scope}${progress}`);
@@ -221,6 +268,9 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     assert.doesNotMatch(same_route, /desktop-only-after-revoke|private-account-marker|answer-[34]|sibling-session-marker/);
     assert.doesNotMatch(sibling_route, /forum-marker|shared-marker|desktop-only-after-revoke|telegram-only-after-revoke|forged-parent/);
     assert.doesNotMatch(desktop_only, /forum-marker|answer-[1345]|telegram-only-after-revoke|sibling-session-marker/);
+    for (const raw of [requests[4]!, requests[5]!, requests[6]!, same_route, sibling_route, JSON.stringify([...tg.messages.values()])]) {
+      assert.doesNotMatch(raw, /private-account-marker|private-brief|private-cell/);
+    }
     assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
     t.diagnostic(`loopback ${general ? "General/Personal" : "Topic/Desktop"} quotes: "forum-marker" → HTTP answer; "shared-marker" → Telegram sendMessage`);
     assert.doesNotMatch(requests[4]!, /private-account-marker|answer-[234]|other-speaker|forged-parent|watch_summary|study_summary|personal_memory/);

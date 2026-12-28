@@ -96,7 +96,9 @@ export const get_personal_messages = define_operation("read", page_request, (db,
     const result = tg && row.status && row.delivered !== 1
       ? { state: row.status === "queued" || row.status === "sending" ? "pending" as const : "unavailable" as const }
       : project_client_result(db, row, { event_ref: base.event_ref, personal: grant }, () => true);
-    const message: SessionMessage = { ...base, session_ref, discussion: null, ...get_dialogue_metadata(row),
+    const message: SessionMessage = { ...base, session_ref, discussion: null, ...get_dialogue_metadata(row, ref => tg ||
+      !!db.prepare(`SELECT 1 ${from_general} WHERE ${filter} AND c.id=:session_ref AND e.id=:ref AND e.source<>'http'`)
+        .get({ ...params, session_ref, ref })),
       ...(tg && { origin: "telegram" as const, request_id: `tg-${base.event_ref}` }), result: result ?? { state: "unavailable" } };
     if (!tg && result?.state === "reply") {
       const links = get_study_links(db, base.event_ref, result.text);
@@ -127,11 +129,11 @@ export function get_personal_turns(db: DatabaseSync, active: string, binding?: P
     ${client_result_joins} WHERE ${filter} AND e.processing_json->>'kind'='general' AND e.semantic_status='processed'
       AND ((e.source='http' AND o.status='sent' AND o.delivery_result_json->>'kind'='api_available'
         AND o.target_snapshot_json->>'input_ref'=e.id) OR (e.source<> 'http' AND ${forum_reply}))
-    ORDER BY e.seq DESC LIMIT 6`).all({ ...params, active });
+    ORDER BY e.id IS (a.payload_json->>'$.dialogue_parent.event_ref') DESC,e.seq DESC LIMIT 6`).all({ ...params, active });
   if (!rows.some(row => row.source !== "http")) return;
   const forum_refs = new Set(rows.filter(row => row.source !== "http").map(row => String(row.event_ref)));
-  return personal_turns.parse(rows.reverse().filter(row => row.source !== "http" || can_replay_personal_turn(db, String(row.event_ref), studies, memory, forum_refs))
-    .map(({ source, parent, ...turn }) => ({ ...turn, ...get_dialogue_metadata({ parent }),
+  return personal_turns.parse(rows.sort((a, b) => Number(a.seq) - Number(b.seq)).filter(row => row.source !== "http" || can_replay_personal_turn(db, String(row.event_ref), studies, memory, forum_refs))
+    .map(({ source, parent, ...turn }) => ({ ...turn, ...get_dialogue_metadata({ parent }, ref => source !== "http" || forum_refs.has(ref)),
       origin: source === "http" ? "desktop" : "telegram", audience: source === "http" ? "private" : "forum" })));
 }
 

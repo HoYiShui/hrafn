@@ -57,6 +57,10 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const inputs = visible.map(ref => {
     const input = get_session_input(db, scope_ref, ref);
     const active_input = ref === active;
+    if (input.kind === "user_message" && input.channel === "http" && input.reply_to
+      && !paired_history?.some(turn => turn.origin === "telegram" && turn.event_ref === input.reply_to?.event_ref)) {
+      delete input.reply_to;
+    }
     if (input.kind !== "watch") return { ...input, active: active_input };
     return { ...input, active: active_input, event: build_market_watch_display_for_model(input.event) ?? input.event };
   });

@@ -1,4 +1,4 @@
-import { forum_audience } from "../../contracts/personal.js";
+import { dialogue_parent, forum_audience } from "../../contracts/personal.js";
 import { z } from "zod";
 import { chart_context, discussion_attachment, is_same_chart_market, watch_layer, type DiscussionAttachment } from "../../contracts/session-dialogue.js";
 
@@ -14,7 +14,7 @@ export const scope_selector = z.string().refine((scope) => scope === "general"
 const message_text = z.string().min(1).max(4096)
   .refine(value => value.isWellFormed() && !value.includes("\0"));
 export const user_message = z.strictObject({ text: message_text });
-export const stored_user_message = user_message.extend({ forum_audience: forum_audience.optional() });
+export const stored_user_message = user_message.extend({ dialogue_parent: dialogue_parent.optional(), forum_audience: forum_audience.optional() });
 export const max_body_bytes = 32 * 1024;
 export const api_principal = { kind: "user", id: "api-operator" } as const;
 
@@ -60,15 +60,17 @@ export function restore_user_message(text: string): { text: string | null; discu
 const discussion_input = z.strictObject({ text: z.string().refine(text => is_discussion_input(text)
   && Buffer.byteLength(text) <= max_body_bytes) });
 const chart_metadata = { chart_context: chart_context.optional(), watch_layer: watch_layer.optional() };
-const stored_discussion_input = discussion_input.extend({ ...chart_metadata, attachment_body: attachment_body.optional() });
+const stored_discussion_input = discussion_input.extend({ ...chart_metadata, dialogue_parent: dialogue_parent.optional(), attachment_body: attachment_body.optional() });
 export const session_user_message = z.union([stored_user_message.extend(chart_metadata), stored_discussion_input]);
 export const post_user_message = z.union([
-  user_message.extend({ attachment: z.strictObject({ name: attachment_info.shape.name, body: attachment_body }) })
-    .transform(({ text, attachment: { name, body } }): z.input<typeof stored_discussion_input> => ({ attachment_body: body,
+  user_message.extend({ reply_to: dialogue_parent.optional(), attachment: z.strictObject({ name: attachment_info.shape.name, body: attachment_body }) })
+    .transform(({ text, reply_to, attachment: { name, body } }): z.input<typeof stored_discussion_input> => ({ attachment_body: body,
+      ...(reply_to && { dialogue_parent: reply_to }),
       text: discussion_input_prefix + JSON.stringify({ text, discussion_only: true,
         attachment: { name, line_count: get_attachment_lines(body).length } }) })).pipe(stored_discussion_input),
   user_message.extend({ audience: z.literal("telegram") }).refine(({ text }) => !is_discussion_input(text)),
-  user_message.extend(chart_metadata).refine(({ text }) => !is_discussion_input(text)),
+  user_message.extend({ ...chart_metadata, reply_to: dialogue_parent.optional() }).refine(({ text }) => !is_discussion_input(text))
+    .transform(({ reply_to, ...message }) => ({ ...message, ...(reply_to && { dialogue_parent: reply_to }) })),
   z.union([discussion_message.extend(chart_metadata), discussion_only_message.extend(chart_metadata)])
     .refine(({ chart_context, discussion }) => !chart_context || !discussion || is_same_chart_market(chart_context, discussion),
       { path: ["chart_context"], message: "Viewport and discussion must use the same instrument and interval" })

@@ -48,7 +48,9 @@ export function build_general_request(db: DatabaseSync, claim: RunClaim, model: 
   }
   messages.push({ role: "user", content: JSON.stringify({ origin: telegram ? "telegram" : "desktop",
     audience: telegram ? (raw.target.chat_id.startsWith("-") ? "forum" : "private") : "private",
-    ...(raw.dialogue_parent && { reply_to: raw.dialogue_parent, history_refs: history.map(row => row.id) }),
+    ...(raw.dialogue_parent && (telegram || personal_history?.some(turn => turn.origin === "telegram"
+      && turn.event_ref === raw.dialogue_parent.event_ref)) && { reply_to: raw.dialogue_parent,
+      ...(telegram && { history_refs: history.map(row => row.id) }) }),
     personal_history, personal_memory, watch_summary, study_summary, input_ref: active, active: true, ...payload }) });
   if (prior?.input.active_input_ref === active) {
     const replies = db.prepare(`SELECT m.response_json,s.tool_call_refs_json FROM model_calls m JOIN agent_steps s ON s.id=m.step_id

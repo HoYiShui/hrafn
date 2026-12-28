@@ -1,5 +1,5 @@
 import { get_dialogue_metadata, get_forum_audience } from "./paired-dialogue.js";
-import { personal_binding } from "../contracts/personal.js";
+import { dialogue_parent, personal_binding } from "../contracts/personal.js";
 import { build_personal_overview } from "./personal-overview.js";
 import { get_stored_exchange_account_facts } from "./facts.js";
 import { binding_epoch, get_personal_messages, list_archived_personal_conversations, personal_navigation } from "./personal.js";
@@ -90,6 +90,20 @@ export function list_session_navigation(db: DatabaseSync, order_mode: z.infer<ty
 
 export const session_dialogue_operations = {
   get_personal_messages, get_forum_audience,
+  can_quote_forum_turn: define_operation("read", navigation_request.extend({ scope_ref: z.uuid(), parent: dialogue_parent }),
+    (db, { scope_ref, parent, personal, ...mode }): boolean => {
+      if (!personal) return false;
+      const row = db.prepare(`SELECT c.session_id,e.seq FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id
+        WHERE e.id=? AND e.scope_id=? AND e.source=? AND e.kind='user_message'`).get(parent.event_ref, scope_ref, personal.source);
+      if (!row) return false;
+      // Use the same projection as the client, including current access and actual delivery.
+      const query = { personal, before: Number(row.seq) + 1, limit: 1 };
+      const page = row.session_id === null ? get_personal_messages.run(db, { ...query, session_ref: scope_ref })
+        : session_dialogue_operations.get_session_messages.run(db, { ...query, ...mode, session_ref: row.session_id });
+      if (!page || page === "item_too_large") return false;
+      const turn = page.messages[0];
+      return turn?.event_ref === parent.event_ref && turn.origin === "telegram" && turn.result.state === "reply";
+    }),
   get_personal_overview: define_operation("read", z.strictObject({}), db => {
     // Topic dialogue access does not grant account access. Use only the local operator's sessions.
     const rows = db.prepare(`SELECT s.id session_ref ${operator_sessions}
@@ -147,7 +161,10 @@ export const session_dialogue_operations = {
         ? { state: "reply" as const, text: projected.text, delivery: projected.delivery } : null;
       const body = telegram ? { origin: "telegram" as const, request_id: `tg-${input.event_ref}`, text: input_text, discussion: null }
         : input_text === null ? { text: null, discussion: null } : restore_user_message(input_text);
-      const message: SessionMessage = { session_ref, ...input, ...body, ...get_dialogue_metadata(row),
+      const message: SessionMessage = { session_ref, ...input, ...body, ...get_dialogue_metadata(row, ref => telegram ||
+        !!db.prepare(`SELECT 1 ${session_tables} JOIN inbox_events e ON e.scope_id=c.id
+          WHERE c.id=:scope_ref AND e.id=:ref AND e.source<>'http' AND ${access.input}`)
+          .get({ ...access.params, scope_ref: session.scope_ref!, ref })),
         result: result ?? { state: row.run_id === null && row.semantic_status === "pending" ? "received" : "unavailable" } };
       const memories = telegram ? [] : list_memories(input.event_ref);
       const reply_ref = result?.state === "reply" && row.reply_channel === "http" && row.status === "sent" && row.delivery === "api_available"

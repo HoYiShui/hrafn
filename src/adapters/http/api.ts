@@ -349,6 +349,9 @@ export async function route_api_request(
     if (!payload.success) reject_http(400, "INVALID_MESSAGE");
     if ((is_discussion_input(payload.data.text) || ("chart_context" in payload.data && payload.data.chart_context)) && (scope.kind !== "session"
       || !z.uuid().safeParse(selector.data.slice("session:".length)).success)) reject_http(400, "INVALID_SCOPE");
+    if ("dialogue_parent" in payload.data && payload.data.dialogue_parent && (!personal || !await db.execute("can_quote_forum_turn", {
+      ...sessions.order_mode, scope_ref: scope.id, personal, parent: payload.data.dialogue_parent,
+    }, signal))) reject_http(404, "NOT_FOUND");
     const shared = "audience" in payload.data;
     const forum_audience = shared && personal && await db.execute("get_forum_audience", { scope_ref: scope.id, personal }, signal);
     if (shared && !forum_audience) reject_http(403, "FORUM_UNAVAILABLE");
