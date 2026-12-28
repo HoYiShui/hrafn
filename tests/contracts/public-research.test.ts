@@ -28,6 +28,11 @@ test("discovery and recovery use only the currently offered methods, without loa
       assert.deepEqual(build_tool_search_display(saved, build_session_model_tools(mode, true)), { matches: [] });
     }
   }
+  for (const query of ["附件", "附件 原文", "附件原文", "续读附件", "研报 行号", "文件 续读"]) {
+    assert.deepEqual(search_research_tools(request, { query }), { matches: ["read_attachment"] }, query);
+    const restricted = tools.filter(tool => tool.name !== "read_attachment");
+    assert.deepEqual(search_research_tools(JSON.stringify({ tools: restricted }), { query }), { matches: [] }, query);
+  }
   for (const skill of ["event_analysis", "price_volume"] as const) {
     assert.ok(!request.includes(load_research_skill(skill).instructions));
     assert.equal(load_research_skill(skill).skill, skill);

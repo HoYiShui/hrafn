@@ -27,7 +27,7 @@ const keywords = {
   read_market_studies: "historical study results progress 历史研究 研究结果 进度 样本",
   read_study_analysis: "Desktop Python statistics run report provenance receipts samples 统计 跑完 样本数 依据 分析结果 执行收据",
   search_context: "evidence discussion hypothesis 历史讨论 证据 观点",
-  read_attachment: "document file lines 附件 研报 资料 原文 行号 续读",
+  read_attachment: "document file lines 附件 文件 研报 资料 行号 按行",
   list_episodes: "episodes history 交易阶段 复盘",
   get_episode: "episode evidence 交易阶段 复盘 证据",
   read_recap: "recap review 复盘",
@@ -51,7 +51,10 @@ export function search_research_tools(request_json: string, { query }: z.infer<t
   const matches = list_research_tools(tools).filter(name => {
     const tool = tools.find(candidate => candidate.name === name)!;
     const fields = Object.keys(tool.input_schema.properties ?? {});
-    const text = [name, keywords[name], tool.description, ...fields].join(" ").toLowerCase();
+    // Unqualified 原文 and 续读 are web operations. Keep explicit file requests discoverable.
+    const file_terms = name === "read_attachment" && terms.some(term => /附件|文件|研报|资料|行号|按行|attachment|file|document/u.test(term))
+      ? "原文 续读 附件原文 续读附件 文件原文 续读文件 研报原文 续读研报" : "";
+    const text = [name, keywords[name], tool.description, ...fields, file_terms].join(" ").toLowerCase();
     if (name === "load_skill" && list_skills) {
       skills = list_skills().filter(({ skill, summary }) => {
         const method = `${skill} ${summary}`.toLowerCase();
