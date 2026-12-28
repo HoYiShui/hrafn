@@ -336,10 +336,15 @@ test("BTC congestion discovery respects the bound tools and never accepts transp
   const tools = build_session_model_tools("discussion", false);
   const query = "BTC 现在拥堵吗";
   const names = ["get_bitcoin_mempool", "get_bitcoin_fees"] as const;
-  assert.deepEqual(search_research_tools(JSON.stringify({ tools }), { query }), { matches: names });
+  for (const keyword of [query, "链上手续费", "BTC 链上手续费", "比特币链上手续费"]) {
+    assert.deepEqual(search_research_tools(JSON.stringify({ tools }), { query: keyword }), { matches: names }, keyword);
+    for (const name of names) {
+      const restricted = tools.filter(tool => tool.name !== name);
+      assert.deepEqual(search_research_tools(JSON.stringify({ tools: restricted }), { query: keyword }),
+        { matches: names.filter(other => other !== name) });
+    }
+  }
   for (const name of names) {
-    const restricted = tools.filter(tool => tool.name !== name);
-    assert.ok(!search_research_tools(JSON.stringify({ tools: restricted }), { query })?.matches.includes(name));
     for (const mode of ["attribute", "http_watch", "telegram_watch", "fixed_watch"] as const) {
       assert.ok(!build_session_model_tools(mode, true).some(tool => tool.name === name));
     }
