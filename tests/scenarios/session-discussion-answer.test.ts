@@ -56,13 +56,15 @@ async function start_discussion_fixture_for_tests(t: TestContext) {
 }
 
 test("Core and Agent continue a private FRED attachment, cite lines and recheck access", { timeout: 40_000 }, async t => {
-  const { f, core, tools, llm, other, scope, path, post_for_tests } = await start_discussion_fixture_for_tests(t);
+  const { f, core, tools, llm, session, other, scope, path, post_for_tests } = await start_discussion_fixture_for_tests(t);
+  const desktop = process.env.HRAFN_TEST_ATTACHMENT_GPU === "1"
+    ? await (await import("./desktop-attachment.js")).start_attachment_window_for_tests(t, f, session, other) : undefined;
   const body = await readFile(new URL("dgs10.csv", import.meta.url), "utf8");
   const name = "DGS10.csv";
   const message = { text: "核对十年美债收益率表的表头", attachment: { name, body } };
   assert.equal((await post_for_tests("general-file", message, "?scope=general")).status, 400);
   assert.equal((await post_for_tests("shared-file", { ...message, audience: "telegram" })).status, 400);
-  const sent = await post_for_tests("rates", message);
+  const sent = desktop ? await desktop.send_file(message) : await post_for_tests("rates", message);
   assert.equal(sent.status, 201);
   const { event_ref: input_ref } = receipt.parse(await sent.json());
   const first = await llm.next(0);
@@ -86,7 +88,9 @@ test("Core and Agent continue a private FRED attachment, cite lines and recheck 
   using db = new DatabaseSync(f.db, { readOnly: true, timeout: 1000 });
   const processed = (ref: string) => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(ref)?.semantic_status === "processed";
   await wait_for_for_tests(() => processed(input_ref));
-  const follow = receipt.parse(await (await post_for_tests("tail", { text: "再逐行引用最后两天，收益率上升了吗？" })).json());
+  const prompt = "再逐行引用最后两天，收益率上升了吗？";
+  const tail = desktop ? await desktop.follow(prompt) : { id: "tail", response: await post_for_tests("tail", { text: prompt }) };
+  const follow = receipt.parse(await tail.response.json());
   const question = await llm.next(3);
   const history = JSON.parse(String(question.body.messages[0]?.content)).context.history;
   assert.partialDeepStrictEqual(history, [{ input_ref, attachment: { name, line_count: 522 } }]);
@@ -104,11 +108,17 @@ test("Core and Agent continue a private FRED attachment, cite lines and recheck 
   const text = `${after.attachment.name} L${before.lines[0].line}–L${after.lines[0].line}「${before.lines[0].text}」「${after.lines[0].text}」，上升 3 bp。`;
   last.send([{ type: "text", text }], "end_turn");
   await wait_for_for_tests(() => processed(follow.event_ref));
-  const result_path = `/v1/results/tail${scope}`;
+  await desktop?.finish();
+  const result_path = `/v1/results/${tail.id}${scope}`;
   assert.partialDeepStrictEqual(await (await f.api(result_path)).json(), { state: "reply", text });
   const saved = await (await f.api(path)).text();
   assert.ok(saved.includes(text) && !saved.includes("2023-01-03,3.79"));
-  assert.partialDeepStrictEqual(JSON.parse(saved).messages[0], { event_ref: input_ref, attachment: { name, line_count: 522 } });
+  const rows = JSON.parse(saved).messages;
+  assert.equal(rows.length, 2);
+  assert.partialDeepStrictEqual(rows[0], { event_ref: input_ref, text: message.text, discussion_only: true });
+  assert.deepEqual(rows[0].attachment, { name, line_count: 522 });
+  assert.equal(rows[1].event_ref, follow.event_ref);
+  assert.ok(!rows[1].attachment);
   const other_reply = receipt.parse(await (await post_for_tests("foreign", { text: "查另一会话附件" }, `?scope=session:${other}`)).json());
   const foreign = await llm.next(6);
   foreign.send([read(522)]);
