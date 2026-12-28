@@ -74,6 +74,8 @@ impl ToolProgress {
             "get_mark_candles" => "查询 Backpack 永续历史 Mark K 线",
             "get_spot_candles" => "查询 Binance 现货历史成交 K 线",
             "get_bitcoin_blocks" => "查询比特币区块统计",
+            "get_bitcoin_mempool" => "查询比特币待确认交易",
+            "get_bitcoin_fees" => "查询比特币确认费率估计",
             "load_skill" => "加载交易研究方法",
             "tool_search" => "查找研究方法与参数",
             "read_market_studies" => "查询历史研究进度与结果",
@@ -90,6 +92,7 @@ impl ToolProgress {
             "remove_drawing" => "移除图表标注",
             "build_session_context" => "读取会话上下文",
             "search_context" => "搜索会话记录",
+            "read_attachment" => "读取附件原文",
             "list_episodes" => "列出交易阶段",
             "get_episode" => "读取交易阶段",
             "list_watches" => "列出观察",
@@ -189,6 +192,35 @@ impl Client {
                 }
                 Ok(ResultRead::Found(result))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn research_progress_requires_the_matching_public_label() {
+        for (name, label) in [
+            ("read_attachment", "读取附件原文"),
+            ("get_bitcoin_mempool", "查询比特币待确认交易"),
+            ("get_bitcoin_fees", "查询比特币确认费率估计"),
+        ] {
+            let mut tool = ToolProgress {
+                tool_call_ref: Uuid::nil(),
+                tool_name: name.into(),
+                label: label.into(),
+                status: ToolStatus::Succeeded,
+                started_at_ms: 1,
+                finished_at_ms: Some(2),
+            };
+            assert_eq!(tool.label(), Some(label), "{name}");
+            tool.label.push_str(" · 私有内容");
+            assert_eq!(tool.label(), None);
+            tool.tool_name = "unknown".into();
+            tool.label = label.into();
+            assert_eq!(tool.label(), None);
         }
     }
 }
