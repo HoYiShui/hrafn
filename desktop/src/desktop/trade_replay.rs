@@ -510,7 +510,10 @@ impl Desktop {
         let p = Palette::get(cx);
         let chart = entity.read(cx);
         let fills = &chart.fills;
-        if fills.page.fills.is_empty() && !fills.unavailable && !replay {
+        let session = &self.sessions[self.current];
+        if session.navigation_activity.dialogue_only
+            || (fills.page.fills.is_empty() && !fills.unavailable && !replay)
+        {
             return div();
         }
         let mut panel = row()

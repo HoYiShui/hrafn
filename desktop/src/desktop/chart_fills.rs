@@ -23,7 +23,9 @@ impl Desktop {
 
     pub(in crate::desktop) fn sync_fill_target(&mut self, layout: Layout, cx: &mut Context<Self>) {
         let session = &self.sessions[self.current];
-        let target = if let Some(replay) = &self.trade_replay {
+        let target = if session.navigation_activity.dialogue_only {
+            None
+        } else if let Some(replay) = &self.trade_replay {
             Some(&replay.chart)
         } else if !session.is_personal()
             && session.remote.is_some()
@@ -41,11 +43,16 @@ impl Desktop {
             }
             return;
         }
-        let previous = std::mem::replace(&mut self.fill_reads.target, target.cloned());
-        if let Some(previous) = previous {
+        let target = target.cloned();
+        self.clear_fill_target(cx);
+        self.fill_reads.target = target;
+        self.refresh_chart_fills(cx);
+    }
+
+    pub(super) fn clear_fill_target(&mut self, cx: &mut Context<Self>) {
+        if let Some(previous) = self.fill_reads.target.take() {
             self.clear_fill_read(&previous, cx);
         }
-        self.refresh_chart_fills(cx);
     }
 
     fn clear_fill_read(&mut self, entity: &Entity<Chart>, cx: &mut Context<Self>) {
@@ -71,7 +78,8 @@ impl Desktop {
 
     pub(super) fn refresh_chart_fills(&mut self, cx: &mut Context<Self>) {
         // A timer can fire after session selection but before layout drops the old chart.
-        if self.sessions[self.current].is_personal() {
+        let session = &self.sessions[self.current];
+        if session.is_personal() || session.navigation_activity.dialogue_only {
             return;
         }
         let Some(entity) = self.fill_reads.target.clone() else {

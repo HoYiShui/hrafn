@@ -394,6 +394,10 @@ impl Desktop {
                         session.watch.activate();
                     }
                     session.navigation_activity = item.activity;
+                    if index == app.current && session.navigation_activity.dialogue_only {
+                        // Invalidate pending responses before the next layout pass.
+                        app.clear_fill_target(cx);
+                    }
                 }
                 app.update_personal_navigation(
                     &client,
