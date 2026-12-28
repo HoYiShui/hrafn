@@ -64,8 +64,9 @@ function list_review_versions({ db, session, cutoff, timeline }: Review, pinned:
   return versions;
 }
 
-function list_review_dialogue({ db, session, cutoff, timeline }: Review) {
-  const current = create_session_reply_reader(db, session);
+function list_review_dialogue({ db, session, cutoff, timeline }: Review, scope: "full" | "entries") {
+  // Validating a historical reply can itself revalidate an entry review. Only user words supply commitments.
+  const current = scope === "full" ? create_session_reply_reader(db, session) : undefined;
   const rows = db.prepare(`SELECT e.id event_ref,e.received_at,e.seq,e.payload_json->>'$.text' input_text,
     CASE WHEN e.processing_json->>'kind' IS NOT 'withdrawn_text' THEN e.payload_json->'$.chart_context' END chart_json,
     e.processing_json->>'$.kind' IS NOT 'withdrawn_text' chart_allowed,
@@ -94,7 +95,7 @@ function list_review_dialogue({ db, session, cutoff, timeline }: Review) {
         ...(attachment && { discussion: attachment }), ...(chart && { chart_viewport: chart }) });
       if (attachment) chart_sources.add(event_ref);
     }
-    if (row.eligible && row.channel === "http" && row.status === "sent" && row.delivery === "api_available"
+    if (current && row.eligible && row.channel === "http" && row.status === "sent" && row.delivery === "api_available"
       && typeof row.finished_at === "number" && row.finished_at <= cutoff && typeof row.text === "string" && current(event_ref)) {
       timeline.push({ kind: "discussion", role: "assistant", text: row.text, episode_ref: null,
         refs: { event_ref, message_ref: String(row.message_ref) }, seq: row.seq, at_ms: row.finished_at,
@@ -303,7 +304,7 @@ function list_review_proposals({ db, session, grants, cutoff, timeline }: Review
   }
 }
 
-export const get_decision_review = define_operation("read", request, (db, { session_ref, episode_ref, as_of_ms }) => {
+function build_decision_review(db: DatabaseSync, { session_ref, episode_ref, as_of_ms }: z.infer<typeof request>, scope: "full" | "entries") {
   if (!can_read_client_session(db, session_ref)) return null;
   const review: Review = { db, session: session_ref, cutoff: as_of_ms ?? Number.MAX_SAFE_INTEGER,
     grants: get_episode_history_grants(db, session_ref), timeline: [] };
@@ -311,7 +312,7 @@ export const get_decision_review = define_operation("read", request, (db, { sess
   const ids = new Set<string>(rounds.map(round => round.episode_ref));
   if (episode_ref && !ids.has(episode_ref)) return null;
   const versions = list_review_versions(review, new Set(rounds.map(round => round.pinned_version_ref)));
-  list_review_dialogue(review);
+  list_review_dialogue(review, scope);
   list_review_records(review, ids);
   list_review_proposals(review, ids);
   list_review_fills(review, ids);
@@ -362,4 +363,7 @@ export const get_decision_review = define_operation("read", request, (db, { sess
   const unknown = (["system_version", "basis", "discussion", "proposal", "decision", "fill"] as const)
     .filter(kind => !observed.has(kind));
   return { session_ref, as_of_ms: as_of_ms ?? null, episodes, timeline, unknown, order_reviews, order_item_reviews };
-});
+}
+
+export const get_decision_review = define_operation("read", request, (db, args) => build_decision_review(db, args, "full"));
+export const get_decision_review_for_entries = define_operation("read", request, (db, args) => build_decision_review(db, args, "entries"));

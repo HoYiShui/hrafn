@@ -35,6 +35,7 @@ export const personal_memory = z.strictObject({
   memories: z.array(z.strictObject({ record_ref: z.uuid(), revision: z.int().positive(), kind, text, expires_at_ms,
     sources: z.array(memory_record), counterexamples: z.array(memory_record), correction: memory_record.optional(), created_at_ms: z.int() })),
   records: z.array(memory_record), more: z.boolean(), entry_review: entry_review.optional(),
+  entry_timing: entry_review.omit({ comparisons: true, order_reviews: true }).optional(),
 });
 export type PersonalMemory = z.infer<typeof personal_memory>;
 

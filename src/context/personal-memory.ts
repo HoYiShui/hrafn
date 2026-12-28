@@ -148,19 +148,29 @@ function list_memory(db: DatabaseSync, binding: PersonalBinding | undefined, ter
 }
 
 function get_private_session_memory_query(db: DatabaseSync, session_ref: string, active: string) {
-  const row = db.prepare(`SELECT e.payload_json->>'$.text' text ${http_session_input_owner}
+  const row = db.prepare(`SELECT e.received_at,e.payload_json->>'$.text' text ${http_session_input_owner}
     AND s.id=? AND e.id=? AND json_type(e.payload_json,'$.target') IS NULL
     AND json_type(e.payload_json,'$.forum_audience') IS NULL
     AND NOT EXISTS (SELECT 1 FROM study_analyses WHERE event_ref=e.id)`)
     .get(JSON.stringify(api_principal), session_ref, active);
-  if (typeof row?.text === "string" && !is_fact_attribution_input(row.text)) return restore_user_message(row.text).text;
+  if (typeof row?.text !== "string" || is_fact_attribution_input(row.text)) return;
+  const text = restore_user_message(row.text).text;
+  if (!text) return;
+  const window = is_early_entry_review_query(text) ? get_entry_window(text, Number(row.received_at)) : undefined;
+  return { text, window };
+}
+
+function get_entry_timing(db: DatabaseSync, window: NonNullable<ReturnType<typeof get_entry_window>>) {
+  const { from_ms, through_ms, counts, evaluated, cases, more } = get_entry_review(db, window, true);
+  return { from_ms, through_ms, counts, evaluated, cases, more };
 }
 
 const memory_segmenter = new Intl.Segmenter("zh", { granularity: "word" });
 
 export function get_session_personal_memory(db: DatabaseSync, session_ref: string, active: string): PersonalMemory | undefined {
-  const text = get_private_session_memory_query(db, session_ref, active);
-  if (!text) return;
+  const query = get_private_session_memory_query(db, session_ref, active);
+  if (!query?.text) return;
+  const { text, window } = query;
   const terms = [...new Set([...memory_segmenter.segment(text.toLowerCase())]
     .filter(part => part.isWordLike && part.segment.length > 1).map(part => part.segment))].slice(0, 8);
   // ICU can split 入场 into two discarded characters. Match the trading terms directly for habit reviews.
@@ -169,12 +179,15 @@ export function get_session_personal_memory(db: DatabaseSync, session_ref: strin
   // TradingSession replay has no Personal Telegram grant. Use Desktop originals throughout the dependency chain.
   const limit = 6;
   const memories = list_memory_notes(db, create_record_reader(db), terms, limit, false);
-  if (memories.length) return { memories: memories.slice(0, limit), records: [], more: memories.length > limit, retrieval: "literal" };
+  if (memories.length || window) return { memories: memories.slice(0, limit), records: [], more: memories.length > limit,
+    retrieval: "literal", ...(window && { entry_timing: get_entry_timing(db, window) }) };
 }
 
 export function is_session_personal_memory_current(db: DatabaseSync, session_ref: string, active: string, saved: PersonalMemory) {
-  return !!get_private_session_memory_query(db, session_ref, active) && !saved.entry_review && !saved.records.length
-    && can_read_personal_memory(db, saved);
+  const query = get_private_session_memory_query(db, session_ref, active);
+  if (!query?.text || saved.entry_review || saved.records.length) return false;
+  if (saved.entry_timing && (!query.window || !isDeepStrictEqual(saved.entry_timing, get_entry_timing(db, query.window)))) return false;
+  return can_read_personal_memory(db, saved);
 }
 
 function* recall_passages(text: string): Generator<string, void> {

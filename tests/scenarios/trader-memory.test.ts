@@ -272,12 +272,18 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   assert.deepEqual(restored.tool_body.personal_memory?.memories, current.tool_body.personal_memory?.memories);
   assert.doesNotMatch(JSON.stringify(requests_for_tests(after_restart)), stale_texts);
   const new_session = await create_session_for_tests("new trader session after correction");
-  const fresh = await send_for_tests(`session:${new_session}`, entry_question);
+  const fresh_id = randomUUID();
+  const fresh = await send_for_tests(`session:${new_session}`, entry_question, fresh_id);
   await finish_for_tests(fresh);
   const fresh_views = views_for_tests(fresh);
+  const answer = await (await app.api(`/v1/results/${fresh_id}?scope=session:${new_session}`)).text();
+  assert.match(answer, /提前频率未知/);
+  assert.ok(answer.includes(changed) && answer.includes(retained.event_ref) && answer.includes(revised_note));
   for (const view of [fresh_views.initial_body, fresh_views.tool_body]) {
     assert.deepEqual(view.personal_memory?.memories, current.initial_body.personal_memory?.memories.filter(item => item.kind === "judgment"));
     assert.equal(view.personal_memory?.entry_review, undefined);
+    assert.equal(view.personal_memory?.entry_timing?.evaluated, 0);
+    assert.deepEqual(view.personal_memory?.entry_timing, fresh_views.initial_body.personal_memory?.entry_timing);
   }
   assert.doesNotMatch(JSON.stringify(requests_for_tests(fresh)), stale_texts);
   const restored_note = (await recall_for_tests("山杏")).memories.find(item => item.record_ref === revised.record_ref);

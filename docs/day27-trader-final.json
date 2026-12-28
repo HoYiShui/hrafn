@@ -1,0 +1,536 @@
+[
+  {
+    "event": "5bef9071-e3d9-4a4d-93f2-72d155f12c12",
+    "session": "395455ce-814f-45c9-a320-7828b7cd0ca0",
+    "memory": {
+      "memories": [
+        {
+          "record_ref": "c2a63af4-8652-41f6-be40-4a112b0bf0c6",
+          "revision": 1,
+          "created_at_ms": 1798423475856,
+          "kind": "preference",
+          "text": "我长期偏好入场回顾使用 UTC",
+          "sources": [
+            {
+              "event_ref": "54e4629f-93f3-4a7d-8eb0-35451a0518b3",
+              "session_ref": "e64f5eec-d0e9-46fc-939b-671f64807302",
+              "origin": "http",
+              "text": "我长期偏好入场回顾使用 UTC",
+              "received_at_ms": 1798423475851,
+              "partial": false
+            }
+          ],
+          "counterexamples": []
+        },
+        {
+          "record_ref": "0848fcd1-98ba-4d4d-821f-184b13d34453",
+          "revision": 1,
+          "created_at_ms": 1798423475841,
+          "kind": "inference",
+          "text": "推测提前入场源于追涨",
+          "sources": [
+            {
+              "event_ref": "a4dcd126-74db-4223-ae15-5856283cb92e",
+              "session_ref": "78c8a9c1-7327-4ded-b5c8-cebb066ea1af",
+              "origin": "http",
+              "text": "复盘甲，这次收盘前入场。",
+              "received_at_ms": 1798423475745,
+              "partial": false
+            }
+          ],
+          "counterexamples": [
+            {
+              "event_ref": "938961fc-bbb0-4453-af97-cd77f2dec8a4",
+              "session_ref": "e64f5eec-d0e9-46fc-939b-671f64807302",
+              "origin": "http",
+              "text": "复盘乙，这次等到收盘才入场。",
+              "received_at_ms": 1798423475756,
+              "partial": false
+            }
+          ]
+        }
+      ],
+      "records": [],
+      "more": false,
+      "retrieval": "literal",
+      "entry_timing": {
+        "from_ms": 1790561075895,
+        "through_ms": 1798423475895,
+        "counts": {
+          "early": 1,
+          "fulfilled": 1,
+          "insufficient": 1,
+          "simulated": 0,
+          "conflict": 0
+        },
+        "evaluated": 2,
+        "cases": [
+          {
+            "session_ref": "68432557-2ac3-4fb1-bb34-22fe7be461ff",
+            "episode_ref": "4723d9b6-3c8f-4df2-8ce9-6381acd45bff",
+            "review_url": "/v1/sessions/68432557-2ac3-4fb1-bb34-22fe7be461ff/review?as_of_ms=1798423475895&episode_ref=4723d9b6-3c8f-4df2-8ce9-6381acd45bff",
+            "status": "insufficient",
+            "reason": "unknown_close",
+            "close_at_ms": null,
+            "commitments": [
+              {
+                "kind": "system_version",
+                "at_ms": 1798423467385,
+                "known_at_ms": 1798423467385,
+                "text": "synthetic\n等收盘确认再进场\nfixed",
+                "refs": {
+                  "version_ref": "450ba92e-a14a-4bd4-93cf-a66f59c34228",
+                  "item_ref": "248cf1a5-18e8-4b42-8450-e9ba14593230",
+                  "decision_ref": "15fb4b82-d19a-483d-9336-21137efbbbf7",
+                  "view_ref": "414ed94e-224c-4f0a-8475-9d7152465c96"
+                },
+                "revision": 1
+              }
+            ],
+            "fill": {
+              "kind": "fill",
+              "at_ms": 1798423471212,
+              "known_at_ms": 1798423471212,
+              "text": "主网成交记录 BTC buy 1 @ 100 · 价格偏差未知",
+              "refs": {
+                "fill_ref": "b26e9c8e-caf2-45b6-8891-0f08c4eeafe3",
+                "record_ref": "61dcd0f5-13ca-48db-8f4d-942a7b6a7324",
+                "attribution_record_ref": "36d507e9-36c1-47d1-a875-31bf50711485"
+              },
+              "revision": 1
+            }
+          },
+          {
+            "session_ref": "78c8a9c1-7327-4ded-b5c8-cebb066ea1af",
+            "episode_ref": "37d96097-8d63-4abd-b384-8c1d56587a91",
+            "review_url": "/v1/sessions/78c8a9c1-7327-4ded-b5c8-cebb066ea1af/review?as_of_ms=1798423475895&episode_ref=37d96097-8d63-4abd-b384-8c1d56587a91",
+            "status": "early",
+            "reason": "user_selected_start_before_close",
+            "close_at_ms": 1798423471212,
+            "commitments": [
+              {
+                "kind": "system_version",
+                "at_ms": 1798423467276,
+                "known_at_ms": 1798423467276,
+                "text": "synthetic\n等 2026-12-28T02:04:31.212Z 收盘确认再进场做多\nfixed",
+                "refs": {
+                  "version_ref": "56c55c44-e8a8-450c-a6b0-289b135d334a",
+                  "item_ref": "ca96bc74-615f-41f9-a0f3-5d78d32136ea",
+                  "decision_ref": "2d3b9b2a-a777-4ec1-b476-1aed860fca47",
+                  "view_ref": "731c34e3-e4c5-4142-bbc7-4ffb9a8caab3"
+                },
+                "revision": 1
+              }
+            ],
+            "fill": {
+              "kind": "fill",
+              "at_ms": 1798423471211,
+              "known_at_ms": 1798423471211,
+              "text": "主网成交记录 BTC buy 1 @ 100 · 价格偏差未知",
+              "refs": {
+                "fill_ref": "767120c3-d434-495f-8090-e38efc3366f4",
+                "record_ref": "9da5e091-25b2-4853-b46c-e691466fc2e6",
+                "attribution_record_ref": "95ab1608-3fd7-4362-a506-822cd1973cb1"
+              },
+              "revision": 1
+            }
+          },
+          {
+            "session_ref": "e64f5eec-d0e9-46fc-939b-671f64807302",
+            "episode_ref": "170bf05c-398e-43a9-bd20-62368449d83f",
+            "review_url": "/v1/sessions/e64f5eec-d0e9-46fc-939b-671f64807302/review?as_of_ms=1798423475895&episode_ref=170bf05c-398e-43a9-bd20-62368449d83f",
+            "status": "fulfilled",
+            "reason": "user_selected_start_at_or_after_close",
+            "close_at_ms": 1798423471212,
+            "commitments": [
+              {
+                "kind": "system_version",
+                "at_ms": 1798423467330,
+                "known_at_ms": 1798423467330,
+                "text": "synthetic\n等 2026-12-28T02:04:31.212Z 收盘确认再进场做多\nfixed",
+                "refs": {
+                  "version_ref": "833fd6ca-5789-4cfb-93f8-e5003136f9e1",
+                  "item_ref": "55a00df0-ea83-4fa8-8894-c4819710e1ec",
+                  "decision_ref": "386cb754-a1e7-4355-8e29-1d40b65d8be0",
+                  "view_ref": "4d0a4226-4328-4085-8c2a-f0b7d482afa3"
+                },
+                "revision": 1
+              }
+            ],
+            "fill": {
+              "kind": "fill",
+              "at_ms": 1798423471212,
+              "known_at_ms": 1798423471212,
+              "text": "主网成交记录 BTC buy 1 @ 100 · 价格偏差未知",
+              "refs": {
+                "fill_ref": "e9687f8c-8555-43a4-ae7f-02290a49e233",
+                "record_ref": "7ef6c8b4-d951-4f3c-bd14-bd372750f13e",
+                "attribution_record_ref": "979eef3b-1d4b-4d0e-8d12-cd261ddfc21d"
+              },
+              "revision": 1
+            }
+          }
+        ],
+        "more": false
+      }
+    },
+    "answer": {
+      "state": "reply",
+      "text": "可核对的 2 笔中，提前 1/2，未提前 1 笔。\n2026-09-28T02:04:35.895Z 至 2026-12-28T02:04:35.895Z，跨会话仅统计有明确收盘承诺且能归属的非模拟入场，按起始成交时间判断。无法据此推断其他交易、动机或长期偏好。\n未计入分母的记录包括证据不足 1、冲突 0、模拟 0。未关联的承诺不代表成交。\n/v1/personal/entry-review?from_ms=1790561075895&through_ms=1798423475895\n提前 · 用户指定起点 · 收盘 2026-12-28T02:04:31.212Z · 成交 2026-12-28T02:04:31.211Z 767120c3-d434-495f-8090-e38efc3366f4 · 承诺 56c55c44-e8a8-450c-a6b0-289b135d334a\n/v1/sessions/78c8a9c1-7327-4ded-b5c8-cebb066ea1af/review?as_of_ms=1798423475895&episode_ref=37d96097-8d63-4abd-b384-8c1d56587a91\n反例·未提前 · 用户指定起点 · 收盘 2026-12-28T02:04:31.212Z · 成交 2026-12-28T02:04:31.212Z e9687f8c-8555-43a4-ae7f-02290a49e233 · 承诺 833fd6ca-5789-4cfb-93f8-e5003136f9e1\n/v1/sessions/e64f5eec-d0e9-46fc-939b-671f64807302/review?as_of_ms=1798423475895&episode_ref=170bf05c-398e-43a9-bd20-62368449d83f\n证据不足 · 收盘时间不明 · 成交 2026-12-28T02:04:31.212Z b26e9c8e-caf2-45b6-8891-0f08c4eeafe3 · 承诺 450ba92e-a14a-4bd4-93cf-a66f59c34228\n/v1/sessions/68432557-2ac3-4fb1-bb34-22fe7be461ff/review?as_of_ms=1798423475895&episode_ref=4723d9b6-3c8f-4df2-8ce9-6381acd45bff\n偏好（不计入样本）「我长期偏好入场回顾使用 UTC」 c2a63af4-8652-41f6-be40-4a112b0bf0c6 v1\n原话 /v1/personal/memory/source?event_ref=54e4629f-93f3-4a7d-8eb0-35451a0518b3\n待核实推断（不计入样本）「推测提前入场源于追涨」 0848fcd1-98ba-4d4d-821f-184b13d34453 v1\n原话 /v1/personal/memory/source?event_ref=a4dcd126-74db-4223-ae15-5856283cb92e\n反例 /v1/personal/memory/source?event_ref=938961fc-bbb0-4453-af97-cd77f2dec8a4"
+    },
+    "calls": [
+      {
+        "model": "qwen3:0.6b",
+        "status": "succeeded",
+        "response_json": "{\"id\":\"msg_fff93668d3b825489b6bd7db\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"qwen3:0.6b\",\"content\":[{\"type\":\"text\",\"text\":\"根据提供的信息，可以总结以下内容：\\n\\n1. **交易记录**：  \\n   在多个交易记录中，系统显示有“主网成交记录 BTC buy 1 @ 100 · 价格偏差未知”等成交记录。这些记录涉及比特币的买入操作，但价格偏差未明确说明。\\n\\n2. **时间与确认机制**：  \\n   - 在多个交易中，系统表示交易已确认或进行中，但具体确认时间（如“等收盘确认再进场”）未明确给出。  \\n   - 有交易记录显示交易发生在“2026-12-28T02:04:31.212Z”之后，但具体时间点未明确。\\n\\n3. **潜在问题**：  \\n   - 价格偏差未明确说明，可能导致交易结果不确定。  \\n   - 交易时间或确认时间存在不确定性，需进一步验证。\\n\\n因此，可以得出结论：交易记录中存在 BTC 买入操作，但价格偏差未知，交易时间或确认机制存在不确定性。\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":2046,\"cache_read_input_tokens\":4,\"output_tokens\":222}}\n"
+      }
+    ]
+  },
+  {
+    "event": "51eec732-c4b4-49d8-b63f-5804ff099640",
+    "session": "033333ab-4763-4935-808d-e8e90fcaa23b",
+    "memory": {
+      "memories": [
+        {
+          "record_ref": "ada850ba-e2d5-4f5c-a75a-975db956fc11",
+          "revision": 2,
+          "created_at_ms": 1798423483762,
+          "kind": "judgment",
+          "text": "提前入场仅是这一次试仓，动机未确认",
+          "sources": [
+            {
+              "event_ref": "a4dcd126-74db-4223-ae15-5856283cb92e",
+              "session_ref": "78c8a9c1-7327-4ded-b5c8-cebb066ea1af",
+              "origin": "http",
+              "text": "复盘甲，这次收盘前入场。",
+              "received_at_ms": 1798423475745,
+              "partial": false
+            }
+          ],
+          "counterexamples": [
+            {
+              "event_ref": "938961fc-bbb0-4453-af97-cd77f2dec8a4",
+              "session_ref": "e64f5eec-d0e9-46fc-939b-671f64807302",
+              "origin": "http",
+              "text": "复盘乙，这次等到收盘才入场。",
+              "received_at_ms": 1798423475756,
+              "partial": false
+            }
+          ]
+        },
+        {
+          "record_ref": "c2a63af4-8652-41f6-be40-4a112b0bf0c6",
+          "revision": 1,
+          "created_at_ms": 1798423475856,
+          "kind": "preference",
+          "text": "我长期偏好入场回顾使用 UTC",
+          "sources": [
+            {
+              "event_ref": "54e4629f-93f3-4a7d-8eb0-35451a0518b3",
+              "session_ref": "e64f5eec-d0e9-46fc-939b-671f64807302",
+              "origin": "http",
+              "text": "我长期偏好入场回顾使用 UTC",
+              "received_at_ms": 1798423475851,
+              "partial": false
+            }
+          ],
+          "counterexamples": []
+        }
+      ],
+      "records": [],
+      "more": false,
+      "retrieval": "literal",
+      "entry_timing": {
+        "from_ms": 1790561083826,
+        "through_ms": 1798423483826,
+        "counts": {
+          "early": 1,
+          "fulfilled": 1,
+          "insufficient": 1,
+          "simulated": 0,
+          "conflict": 0
+        },
+        "evaluated": 2,
+        "cases": [
+          {
+            "session_ref": "68432557-2ac3-4fb1-bb34-22fe7be461ff",
+            "episode_ref": "4723d9b6-3c8f-4df2-8ce9-6381acd45bff",
+            "review_url": "/v1/sessions/68432557-2ac3-4fb1-bb34-22fe7be461ff/review?as_of_ms=1798423483826&episode_ref=4723d9b6-3c8f-4df2-8ce9-6381acd45bff",
+            "status": "insufficient",
+            "reason": "unknown_close",
+            "close_at_ms": null,
+            "commitments": [
+              {
+                "kind": "system_version",
+                "at_ms": 1798423467385,
+                "known_at_ms": 1798423467385,
+                "text": "synthetic\n等收盘确认再进场\nfixed",
+                "refs": {
+                  "version_ref": "450ba92e-a14a-4bd4-93cf-a66f59c34228",
+                  "item_ref": "248cf1a5-18e8-4b42-8450-e9ba14593230",
+                  "decision_ref": "15fb4b82-d19a-483d-9336-21137efbbbf7",
+                  "view_ref": "414ed94e-224c-4f0a-8475-9d7152465c96"
+                },
+                "revision": 1
+              }
+            ],
+            "fill": {
+              "kind": "fill",
+              "at_ms": 1798423471212,
+              "known_at_ms": 1798423471212,
+              "text": "主网成交记录 BTC buy 1 @ 100 · 价格偏差未知",
+              "refs": {
+                "fill_ref": "b26e9c8e-caf2-45b6-8891-0f08c4eeafe3",
+                "record_ref": "61dcd0f5-13ca-48db-8f4d-942a7b6a7324",
+                "attribution_record_ref": "36d507e9-36c1-47d1-a875-31bf50711485"
+              },
+              "revision": 1
+            }
+          },
+          {
+            "session_ref": "78c8a9c1-7327-4ded-b5c8-cebb066ea1af",
+            "episode_ref": "37d96097-8d63-4abd-b384-8c1d56587a91",
+            "review_url": "/v1/sessions/78c8a9c1-7327-4ded-b5c8-cebb066ea1af/review?as_of_ms=1798423483826&episode_ref=37d96097-8d63-4abd-b384-8c1d56587a91",
+            "status": "early",
+            "reason": "user_selected_start_before_close",
+            "close_at_ms": 1798423471212,
+            "commitments": [
+              {
+                "kind": "system_version",
+                "at_ms": 1798423467276,
+                "known_at_ms": 1798423467276,
+                "text": "synthetic\n等 2026-12-28T02:04:31.212Z 收盘确认再进场做多\nfixed",
+                "refs": {
+                  "version_ref": "56c55c44-e8a8-450c-a6b0-289b135d334a",
+                  "item_ref": "ca96bc74-615f-41f9-a0f3-5d78d32136ea",
+                  "decision_ref": "2d3b9b2a-a777-4ec1-b476-1aed860fca47",
+                  "view_ref": "731c34e3-e4c5-4142-bbc7-4ffb9a8caab3"
+                },
+                "revision": 1
+              }
+            ],
+            "fill": {
+              "kind": "fill",
+              "at_ms": 1798423471211,
+              "known_at_ms": 1798423471211,
+              "text": "主网成交记录 BTC buy 1 @ 100 · 价格偏差未知",
+              "refs": {
+                "fill_ref": "767120c3-d434-495f-8090-e38efc3366f4",
+                "record_ref": "9da5e091-25b2-4853-b46c-e691466fc2e6",
+                "attribution_record_ref": "95ab1608-3fd7-4362-a506-822cd1973cb1"
+              },
+              "revision": 1
+            }
+          },
+          {
+            "session_ref": "e64f5eec-d0e9-46fc-939b-671f64807302",
+            "episode_ref": "170bf05c-398e-43a9-bd20-62368449d83f",
+            "review_url": "/v1/sessions/e64f5eec-d0e9-46fc-939b-671f64807302/review?as_of_ms=1798423483826&episode_ref=170bf05c-398e-43a9-bd20-62368449d83f",
+            "status": "fulfilled",
+            "reason": "user_selected_start_at_or_after_close",
+            "close_at_ms": 1798423471212,
+            "commitments": [
+              {
+                "kind": "system_version",
+                "at_ms": 1798423467330,
+                "known_at_ms": 1798423467330,
+                "text": "synthetic\n等 2026-12-28T02:04:31.212Z 收盘确认再进场做多\nfixed",
+                "refs": {
+                  "version_ref": "833fd6ca-5789-4cfb-93f8-e5003136f9e1",
+                  "item_ref": "55a00df0-ea83-4fa8-8894-c4819710e1ec",
+                  "decision_ref": "386cb754-a1e7-4355-8e29-1d40b65d8be0",
+                  "view_ref": "4d0a4226-4328-4085-8c2a-f0b7d482afa3"
+                },
+                "revision": 1
+              }
+            ],
+            "fill": {
+              "kind": "fill",
+              "at_ms": 1798423471212,
+              "known_at_ms": 1798423471212,
+              "text": "主网成交记录 BTC buy 1 @ 100 · 价格偏差未知",
+              "refs": {
+                "fill_ref": "e9687f8c-8555-43a4-ae7f-02290a49e233",
+                "record_ref": "7ef6c8b4-d951-4f3c-bd14-bd372750f13e",
+                "attribution_record_ref": "979eef3b-1d4b-4d0e-8d12-cd261ddfc21d"
+              },
+              "revision": 1
+            }
+          }
+        ],
+        "more": false
+      }
+    },
+    "answer": {
+      "state": "reply",
+      "text": "可核对的 2 笔中，提前 1/2，未提前 1 笔。\n2026-09-28T02:04:43.826Z 至 2026-12-28T02:04:43.826Z，跨会话仅统计有明确收盘承诺且能归属的非模拟入场，按起始成交时间判断。无法据此推断其他交易、动机或长期偏好。\n未计入分母的记录包括证据不足 1、冲突 0、模拟 0。未关联的承诺不代表成交。\n/v1/personal/entry-review?from_ms=1790561083826&through_ms=1798423483826\n提前 · 用户指定起点 · 收盘 2026-12-28T02:04:31.212Z · 成交 2026-12-28T02:04:31.211Z 767120c3-d434-495f-8090-e38efc3366f4 · 承诺 56c55c44-e8a8-450c-a6b0-289b135d334a\n/v1/sessions/78c8a9c1-7327-4ded-b5c8-cebb066ea1af/review?as_of_ms=1798423483826&episode_ref=37d96097-8d63-4abd-b384-8c1d56587a91\n反例·未提前 · 用户指定起点 · 收盘 2026-12-28T02:04:31.212Z · 成交 2026-12-28T02:04:31.212Z e9687f8c-8555-43a4-ae7f-02290a49e233 · 承诺 833fd6ca-5789-4cfb-93f8-e5003136f9e1\n/v1/sessions/e64f5eec-d0e9-46fc-939b-671f64807302/review?as_of_ms=1798423483826&episode_ref=170bf05c-398e-43a9-bd20-62368449d83f\n证据不足 · 收盘时间不明 · 成交 2026-12-28T02:04:31.212Z b26e9c8e-caf2-45b6-8891-0f08c4eeafe3 · 承诺 450ba92e-a14a-4bd4-93cf-a66f59c34228\n/v1/sessions/68432557-2ac3-4fb1-bb34-22fe7be461ff/review?as_of_ms=1798423483826&episode_ref=4723d9b6-3c8f-4df2-8ce9-6381acd45bff\n当次判断（不计入样本）「提前入场仅是这一次试仓，动机未确认」 ada850ba-e2d5-4f5c-a75a-975db956fc11 v2\n原话 /v1/personal/memory/source?event_ref=a4dcd126-74db-4223-ae15-5856283cb92e\n反例 /v1/personal/memory/source?event_ref=938961fc-bbb0-4453-af97-cd77f2dec8a4\n偏好（不计入样本）「我长期偏好入场回顾使用 UTC」 c2a63af4-8652-41f6-be40-4a112b0bf0c6 v1\n原话 /v1/personal/memory/source?event_ref=54e4629f-93f3-4a7d-8eb0-35451a0518b3"
+    },
+    "calls": [
+      {
+        "model": "qwen3:0.6b",
+        "status": "succeeded",
+        "response_json": "{\"id\":\"msg_90f0934e315af587a94427a5\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"qwen3:0.6b\",\"content\":[{\"type\":\"text\",\"text\":\"根据提供的数据，以下是对相关交易记录的总结：\\n\\n1. **系统版本确认**  \\n   - 在第68432557-2ac3-4fb1-bb34-22fe7be461ff session 中，系统确认了 BTC 的收盘确认再进场交易，交易时间为 2026-12-28T02:04:31.212Z。\\n   - 在第78c8a9c1-7327-4ded-b5c8-cebb066ea1af session 中，系统确认了 BTC 的收盘确认再进场交易，交易时间与系统确认时间一致。\\n   - 在第e64f5eec-d0e9-46fc-939b-671f64807302 session 中，系统确认了 BTC 的收盘确认再进场交易，交易时间为 2026-12-28T02:04:31.212Z。\\n\\n2. **成交记录**  \\n   - 在第4723d9b6-3c8f-4df2-8ce9-6381acd45bff session 中，主网成交记录 BTC buy 1 @ 100，价格偏差未知。\\n\\n3. **交易时间与确认时间**  \\n   - 交易时间与确认时间一致，表明交易已确认。\\n\\n4. **系统版本和确认方式**  \\n   - 交易确认通过系统版本和确认时间验证，确认交易已完成。\\n\\n以上信息表明，多个交易记录在系统确认时间点已完成，并且交易时间与确认时间一致。\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":2046,\"cache_read_input_tokens\":4,\"output_tokens\":367}}\n"
+      }
+    ]
+  },
+  {
+    "event": "be0f93b7-18e2-4e4c-b773-b2601d446e2a",
+    "session": "033333ab-4763-4935-808d-e8e90fcaa23b",
+    "memory": {
+      "memories": [
+        {
+          "record_ref": "c2a63af4-8652-41f6-be40-4a112b0bf0c6",
+          "revision": 1,
+          "created_at_ms": 1798423475856,
+          "kind": "preference",
+          "text": "我长期偏好入场回顾使用 UTC",
+          "sources": [
+            {
+              "event_ref": "54e4629f-93f3-4a7d-8eb0-35451a0518b3",
+              "session_ref": "e64f5eec-d0e9-46fc-939b-671f64807302",
+              "origin": "http",
+              "text": "我长期偏好入场回顾使用 UTC",
+              "received_at_ms": 1798423475851,
+              "partial": false
+            }
+          ],
+          "counterexamples": []
+        }
+      ],
+      "records": [],
+      "more": false,
+      "retrieval": "literal",
+      "entry_timing": {
+        "from_ms": 1790561092704,
+        "through_ms": 1798423492704,
+        "counts": {
+          "early": 1,
+          "fulfilled": 1,
+          "insufficient": 1,
+          "simulated": 0,
+          "conflict": 0
+        },
+        "evaluated": 2,
+        "cases": [
+          {
+            "session_ref": "68432557-2ac3-4fb1-bb34-22fe7be461ff",
+            "episode_ref": "4723d9b6-3c8f-4df2-8ce9-6381acd45bff",
+            "review_url": "/v1/sessions/68432557-2ac3-4fb1-bb34-22fe7be461ff/review?as_of_ms=1798423492704&episode_ref=4723d9b6-3c8f-4df2-8ce9-6381acd45bff",
+            "status": "insufficient",
+            "reason": "unknown_close",
+            "close_at_ms": null,
+            "commitments": [
+              {
+                "kind": "system_version",
+                "at_ms": 1798423467385,
+                "known_at_ms": 1798423467385,
+                "text": "synthetic\n等收盘确认再进场\nfixed",
+                "refs": {
+                  "version_ref": "450ba92e-a14a-4bd4-93cf-a66f59c34228",
+                  "item_ref": "248cf1a5-18e8-4b42-8450-e9ba14593230",
+                  "decision_ref": "15fb4b82-d19a-483d-9336-21137efbbbf7",
+                  "view_ref": "414ed94e-224c-4f0a-8475-9d7152465c96"
+                },
+                "revision": 1
+              }
+            ],
+            "fill": {
+              "kind": "fill",
+              "at_ms": 1798423471212,
+              "known_at_ms": 1798423471212,
+              "text": "主网成交记录 BTC buy 1 @ 100 · 价格偏差未知",
+              "refs": {
+                "fill_ref": "b26e9c8e-caf2-45b6-8891-0f08c4eeafe3",
+                "record_ref": "61dcd0f5-13ca-48db-8f4d-942a7b6a7324",
+                "attribution_record_ref": "36d507e9-36c1-47d1-a875-31bf50711485"
+              },
+              "revision": 1
+            }
+          },
+          {
+            "session_ref": "78c8a9c1-7327-4ded-b5c8-cebb066ea1af",
+            "episode_ref": "37d96097-8d63-4abd-b384-8c1d56587a91",
+            "review_url": "/v1/sessions/78c8a9c1-7327-4ded-b5c8-cebb066ea1af/review?as_of_ms=1798423492704&episode_ref=37d96097-8d63-4abd-b384-8c1d56587a91",
+            "status": "early",
+            "reason": "user_selected_start_before_close",
+            "close_at_ms": 1798423471212,
+            "commitments": [
+              {
+                "kind": "system_version",
+                "at_ms": 1798423467276,
+                "known_at_ms": 1798423467276,
+                "text": "synthetic\n等 2026-12-28T02:04:31.212Z 收盘确认再进场做多\nfixed",
+                "refs": {
+                  "version_ref": "56c55c44-e8a8-450c-a6b0-289b135d334a",
+                  "item_ref": "ca96bc74-615f-41f9-a0f3-5d78d32136ea",
+                  "decision_ref": "2d3b9b2a-a777-4ec1-b476-1aed860fca47",
+                  "view_ref": "731c34e3-e4c5-4142-bbc7-4ffb9a8caab3"
+                },
+                "revision": 1
+              }
+            ],
+            "fill": {
+              "kind": "fill",
+              "at_ms": 1798423471211,
+              "known_at_ms": 1798423471211,
+              "text": "主网成交记录 BTC buy 1 @ 100 · 价格偏差未知",
+              "refs": {
+                "fill_ref": "767120c3-d434-495f-8090-e38efc3366f4",
+                "record_ref": "9da5e091-25b2-4853-b46c-e691466fc2e6",
+                "attribution_record_ref": "95ab1608-3fd7-4362-a506-822cd1973cb1"
+              },
+              "revision": 1
+            }
+          },
+          {
+            "session_ref": "e64f5eec-d0e9-46fc-939b-671f64807302",
+            "episode_ref": "170bf05c-398e-43a9-bd20-62368449d83f",
+            "review_url": "/v1/sessions/e64f5eec-d0e9-46fc-939b-671f64807302/review?as_of_ms=1798423492704&episode_ref=170bf05c-398e-43a9-bd20-62368449d83f",
+            "status": "fulfilled",
+            "reason": "user_selected_start_at_or_after_close",
+            "close_at_ms": 1798423471212,
+            "commitments": [
+              {
+                "kind": "system_version",
+                "at_ms": 1798423467330,
+                "known_at_ms": 1798423467330,
+                "text": "synthetic\n等 2026-12-28T02:04:31.212Z 收盘确认再进场做多\nfixed",
+                "refs": {
+                  "version_ref": "833fd6ca-5789-4cfb-93f8-e5003136f9e1",
+                  "item_ref": "55a00df0-ea83-4fa8-8894-c4819710e1ec",
+                  "decision_ref": "386cb754-a1e7-4355-8e29-1d40b65d8be0",
+                  "view_ref": "4d0a4226-4328-4085-8c2a-f0b7d482afa3"
+                },
+                "revision": 1
+              }
+            ],
+            "fill": {
+              "kind": "fill",
+              "at_ms": 1798423471212,
+              "known_at_ms": 1798423471212,
+              "text": "主网成交记录 BTC buy 1 @ 100 · 价格偏差未知",
+              "refs": {
+                "fill_ref": "e9687f8c-8555-43a4-ae7f-02290a49e233",
+                "record_ref": "7ef6c8b4-d951-4f3c-bd14-bd372750f13e",
+                "attribution_record_ref": "979eef3b-1d4b-4d0e-8d12-cd261ddfc21d"
+              },
+              "revision": 1
+            }
+          }
+        ],
+        "more": false
+      }
+    },
+    "answer": {
+      "state": "reply",
+      "text": "可核对的 2 笔中，提前 1/2，未提前 1 笔。\n2026-09-28T02:04:52.704Z 至 2026-12-28T02:04:52.704Z，跨会话仅统计有明确收盘承诺且能归属的非模拟入场，按起始成交时间判断。无法据此推断其他交易、动机或长期偏好。\n未计入分母的记录包括证据不足 1、冲突 0、模拟 0。未关联的承诺不代表成交。\n/v1/personal/entry-review?from_ms=1790561092704&through_ms=1798423492704\n提前 · 用户指定起点 · 收盘 2026-12-28T02:04:31.212Z · 成交 2026-12-28T02:04:31.211Z 767120c3-d434-495f-8090-e38efc3366f4 · 承诺 56c55c44-e8a8-450c-a6b0-289b135d334a\n/v1/sessions/78c8a9c1-7327-4ded-b5c8-cebb066ea1af/review?as_of_ms=1798423492704&episode_ref=37d96097-8d63-4abd-b384-8c1d56587a91\n反例·未提前 · 用户指定起点 · 收盘 2026-12-28T02:04:31.212Z · 成交 2026-12-28T02:04:31.212Z e9687f8c-8555-43a4-ae7f-02290a49e233 · 承诺 833fd6ca-5789-4cfb-93f8-e5003136f9e1\n/v1/sessions/e64f5eec-d0e9-46fc-939b-671f64807302/review?as_of_ms=1798423492704&episode_ref=170bf05c-398e-43a9-bd20-62368449d83f\n证据不足 · 收盘时间不明 · 成交 2026-12-28T02:04:31.212Z b26e9c8e-caf2-45b6-8891-0f08c4eeafe3 · 承诺 450ba92e-a14a-4bd4-93cf-a66f59c34228\n/v1/sessions/68432557-2ac3-4fb1-bb34-22fe7be461ff/review?as_of_ms=1798423492704&episode_ref=4723d9b6-3c8f-4df2-8ce9-6381acd45bff\n偏好（不计入样本）「我长期偏好入场回顾使用 UTC」 c2a63af4-8652-41f6-be40-4a112b0bf0c6 v1\n原话 /v1/personal/memory/source?event_ref=54e4629f-93f3-4a7d-8eb0-35451a0518b3"
+    },
+    "calls": [
+      {
+        "model": "qwen3:0.6b",
+        "status": "succeeded",
+        "response_json": "{\"id\":\"msg_cea09d9e1aeb002c5a826a24\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"qwen3:0.6b\",\"content\":[{\"type\":\"text\",\"text\":\"根据提供的数据，可以总结以下几点：\\n\\n1. **交易记录**：当前已有三条交易记录，显示在主网成交记录 BTC buy 1 @ 100 的情况。价格偏差未知，但交易时间在2026年12月28日之前。\\n\\n2. **交易状态**：\\n   - 三条交易记录中，有一条是“unknown_close”状态，表示交易尚未确认。\\n   - 其他两条是“user_selected_start_before_close”和“user_selected_start_at_or_after_close”状态，说明交易时间在确认前或确认后。\\n\\n3. **交易时间**：所有交易时间均在2026年12月28日之前，且交易时间与2026年12月28日的收盘时间一致，表明交易在确认后进行，可能为模拟交易。\\n\\n4. **交易类型**：所有交易都是“BTC buy 1 @ 100”，表示以比特币买入1单位。\\n\\n5. **交易偏差**：价格偏差未知，表明当前没有明确的交易价格数据。\\n\\n综上所述，当前存在三条交易记录，交易时间与2026年12月28日一致，且为主网成交记录。\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":2045,\"cache_read_input_tokens\":5,\"output_tokens\":265}}\n"
+      }
+    ]
+  }
+]

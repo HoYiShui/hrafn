@@ -2,11 +2,11 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { entry_window, type EntryReview } from "../contracts/entry-review.js";
 import { define_operation } from "../store/db-operation.js";
-import { get_decision_review } from "./decision-review.js";
+import { get_decision_review_for_entries } from "./decision-review.js";
 import { operator_sessions } from "./dialogue-access.js";
 import { client_principal } from "./dialogue-evidence.js";
 
-type Review = NonNullable<ReturnType<typeof get_decision_review.run>>;
+type Review = NonNullable<ReturnType<typeof get_decision_review_for_entries.run>>;
 type Entry = Review["timeline"][number];
 type Case = EntryReview["cases"][number];
 
@@ -237,7 +237,7 @@ export function get_entry_review(db: DatabaseSync, { through_ms = Date.now(), fr
   const sessions = db.prepare(`SELECT s.id ${operator_sessions} AND s.status='active' AND t.status<>'archived'
     AND s.created_at<=:end ORDER BY s.id`).all({ principal: client_principal, end: through_ms });
   for (const row of sessions) {
-    const review = get_decision_review.run(db, { session_ref: row.id, as_of_ms: through_ms });
+    const review = get_decision_review_for_entries.run(db, { session_ref: row.id, as_of_ms: through_ms });
     if (!review) continue;
     const entries = list_session_entries(db, review, from_ms, through_ms);
     comparisons.push(...entries.comparisons);

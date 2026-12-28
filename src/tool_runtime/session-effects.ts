@@ -31,7 +31,7 @@ import { read_session_study_analysis } from "../research/analysis-recall.js";
 import { get_owned_study_input, list_market_study_selections } from "../context/market-study.js";
 import { apply_chart_tool, build_watch_chart_drawings } from "./chart.js";
 
-export type SessionOrigin = { input: SessionInput; target: TelegramTarget | { channel: "http" } }
+export type SessionOrigin = { entry_answer?: string; input: SessionInput; target: TelegramTarget | { channel: "http" } }
   & ({ kind: "user" | "fixed_watch" } | { kind: "market_watch"; event: unknown });
 type Processing = Extract<SessionTool, { tool_name: "record_input_processing" }>;
 type Resolution = Extract<SessionTool, { tool_name: "record_clarification_resolution" }>;
@@ -60,7 +60,7 @@ function record_input_processing(db: DatabaseSync, origin: SessionOrigin, { args
     const label = origin.kind === "market_watch" ? build_market_watch_close_label(origin.event) : null;
     const muted = origin.kind === "market_watch" && (!are_ordinary_reminders_enabled(db, scope_ref)
       || db.prepare(`SELECT payload_json->>'$.ordinary_reminders_muted' muted FROM inbox_events WHERE id=?`).get(input_ref)?.muted === 1);
-    const analysis = outcome.reply.content;
+    const analysis = http && !memory_failure && !blocking && origin.entry_answer ? origin.entry_answer : outcome.reply.content;
     const annotated = label ? `${label}\n\n模型分析\n${analysis}` : analysis;
     // Preserve the complete notification if Telegram cannot fit the annotation.
     const text = http || annotated.length <= 4096 ? annotated : analysis;

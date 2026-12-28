@@ -7,7 +7,8 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { dialogue_parent, personal_binding } from "../contracts/personal.js";
 import { get_paired_session_turns, is_paired_history_current } from "../context/paired-dialogue.js";
-import { api_principal, is_discussion_input, is_discussion_only_input, session_user_message } from "../adapters/http/protocol.js";
+import { build_entry_frequency_answer } from "../context/entry-answer.js";
+import { api_principal, is_discussion_input, is_discussion_only_input, restore_user_message, session_user_message } from "../adapters/http/protocol.js";
 import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_latest_model, get_pending_tool_batch, is_tool_finished, type ToolBatch } from "../agent/loop.js";
 import { can_reference_current_record, get_session_basis, is_input_memory_current, is_model_session_context_current,
@@ -339,7 +340,10 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
         : request.tool_name === "tool_search" ? search_research_tools(z.string().parse(row.request_json), request.args,
           () => list_research_skills(db))
         : is_market_tool(tool_name) ? parse_market_result(market_tool.parse(request), args.market_result)
-          : apply_session_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true } }, request, args.market_result, args.personal)
+          : apply_session_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true },
+            ...(http_text && tool_name === "record_input_processing" && snapshot.context?.personal_memory?.entry_timing && {
+              entry_answer: build_entry_frequency_answer(restore_user_message(http_text).text ?? "", snapshot.context.personal_memory),
+            }) }, request, args.market_result, args.personal)
       : null;
     result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
       reason: (stale || account_stale) && !effect_blocked ? "item_not_applicable" : "invalid_reference" });
