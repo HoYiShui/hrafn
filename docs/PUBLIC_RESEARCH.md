@@ -93,6 +93,31 @@ mise exec -- node --import tsx --test --test-name-pattern='keeps the goal|retain
 
 刊号、报告期、预定解禁时间和上述数据与前次 BLS HTML 片段相符。馆藏只补充该期出版物的正文证据，未计入 Core 覆盖，无法据此确定 BLS 网页修改日、两种载体内容逐项相同或截止时实际可见的版本。
 
+### 在 Core 中独立读取 FRASER 馆藏
+
+用 `tool_search` 查 `FRASER` 或 `馆藏`。本次只支持上表两期。每份长文单独发起一次研究输入。`web_search` 传 `source: "fraser"`、`bls_series: "cpi"` 或 `"employment"` 和原 `known_at_ms`。可按刊号或发布日期在本地过滤。`feed_url` 是圣路易斯联储 FRASER 该期目录页。传命中的精确 `/fulltext` URL 和相同截止给 `web_fetch`，再在当前输入用 `read_web_fetch` 续读。BLS 原站 403 仍单独报告，原站正文覆盖仍为零。没有自动切源。
+
+Core 重读馆藏目录，核对系列、期次、刊号、全文回链、正文刊号及非空分页数。`fraser_citation_date` 只记录目录日期，`fraser_text_embargo` 记录馆藏正文中的预定解禁时间。日期冲突保留两项声明，发布时间置空。馆方上线时间、更新时刻和截止时版本未知。馆方声明全文由文件自动提取，可能有错误。覆盖仅指 `<pre>` 规范化文本，保留换页符，不保证表列位置、图形或与 PDF 逐字一致。
+
+仅四个固定馆藏地址使用 `/usr/bin/curl`，由 Node 校验并绑定公网 IPv4，禁用用户配置、代理和跳转，启用 HTTPS 证书校验。单个工具调用共用 8 秒，每个文档至多尝试三次，仅传输中断可重试。缺少客户端、超时、HTTP 拒绝、错刊、缺页等返回 `source_unavailable`。每个成功续读的不同起点可增加一个模型步骤，同一 Run 同一输入至多加 24 步。跨输入不能用旧令牌。
+
+2026-12-28 UTC，在独立 SQLite 上用测试模型驱动真实 Core 与 Agent。每页核对同一快照、抓取时间、截止和连续区间，拼接结果逐字等于留存快照。两份历史回执均为 `complete=true`，末页 `end_of_body=true`、`next_page_ref=null`。
+
+| 正文及抓取 UTC 毫秒 | 截止 UTC 毫秒与可见性 | 覆盖和末页证据 |
+| --- | --- | --- |
+| [CPI](https://fraser.stlouisfed.org/title/consumer-price-index-6838/october-2026-742285/fulltext) `1798423434072`，快照 `1225a245-9d61-4a33-a94e-246c14799f1d` | `1794317399999`，解禁前 1 毫秒，`publication_after_cutoff` | 38 个原文分页，23 次返回 `[0,177609)`。月增 0.4%。末段 `[176000,177609)` 注明拨款中断导致 2025 年 10 月数据缺失 |
+| [就业形势](https://fraser.stlouisfed.org/title/employment-situation-144/october-2026-742275/fulltext) `1798423446563`，快照 `8290ae71-8921-46eb-9105-bc44c58f233e` | `1793971800000`，恰到预定解禁，`by_cutoff`、`unverified` | 39 个原文分页，21 次返回 `[0,163169)`。非农增加 165,000。末段 `[160000,163169)` 注明 2025 年 3 月基准和季调因子更新 |
+
+同会话追问时模型请求含首轮末页附注，测试驱动复述该注，未新增检索或抓取。订单尝试、订单、成交、外发队列和 Telegram 输入均为零。曾遇到目录超时及正文传输失败，真实站点可用性会变化。未验证真实模型自主决策、桌面展示或原站新响应。
+
+```sh
+mise exec -- pnpm install --offline --frozen-lockfile
+node_modules/.bin/tsc -p tsconfig.json
+node --import tsx --test tests/contracts/fraser.test.ts tests/contracts/public-research.test.ts
+node --import tsx --test --test-concurrency=1 --test-name-pattern='WebFetch continues|step-limited' tests/recovery/session-access.test.ts tests/recovery/session-queue.test.ts
+HRAFN_TEST_FRASER=1 node --import tsx --test --test-name-pattern='live FRASER' tests/scenarios/public-research.test.ts
+```
+
 ### BEA 分页和同会话追问实测
 
 同日复用隔离启动流程，独立运行 BEA 样例，使用真实本机 Astra。首次启动时 CLI 配置临时提供方返回 `API_UNAVAILABLE`，尚未检索，原因未定位。另起临时环境后，Core 两次读取 BEA RSS、一次读取上表所列第三季度 GDP 第三次估计网页，均为 HTTP 200。

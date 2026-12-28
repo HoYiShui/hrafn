@@ -1,7 +1,10 @@
 import { public_market_feeds, read_public_market } from "./public-market.js";
+import { fraser_issues, get_fraser_series, list_fraser_issue, read_fraser_text } from "./fraser.js";
 import { bls_archives, bls_origin, get_bls_release_identity, is_bls_date_after_cutoff, list_bls_releases, read_bls_release } from "./bls-releases.js";
 import type { PublicMarketRequest } from "../contracts/public-market.js";
 import { Agent, get } from "node:https";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { lookup } from "node:dns/promises";
 import { isIPv4 } from "node:net";
 import { z } from "zod";
@@ -28,6 +31,7 @@ function get_web_source(url: string) {
   if (fed_release.test(url)) return "fed";
   if (ecb_release.test(url)) return "ecb";
   if (bea_release.test(url)) return "bea";
+  if (get_fraser_series(url)) return "fraser";
   if (get_bls_release_identity(url)) return "bls";
   const boc = boc_release.exec(url);
   if (boc && iso_date.safeParse(`${boc[1]}-${boc[2]}-${boc[3]}`).success) return "boc";
@@ -52,8 +56,11 @@ async function read_public_document(url: string, signal: AbortSignal, agent: Age
     try {
       return await request_public_document(url, signal, agent);
     } catch (error) {
-      if (url.startsWith(`${bls_origin}/`) || attempt >= 3 || !(error instanceof Error)
-        || !("code" in error) || error.code !== "ECONNRESET") throw error;
+      if (url.startsWith(`${bls_origin}/`) || attempt >= 3 || !(error instanceof Error) || !("code" in error)) throw error;
+      // curl reports partial transfers, TLS connection errors and receive failures numerically.
+      const interrupted = new URL(url).hostname === "fraser.stlouisfed.org" && typeof error.code === "number"
+        && [18, 35, 56].includes(error.code);
+      if (error.code !== "ECONNRESET" && !interrupted) throw error;
     }
   }
 }
@@ -65,7 +72,7 @@ export async function resolve_feed_address(host: string, address: string, signal
     if (!is_public_address(address)) throw new Error("Unavailable source");
     return address;
   }
-  if (host !== "www.bea.gov" && ![...Object.values(feeds), ...Object.values(public_market_feeds)]
+  if (host !== "fraser.stlouisfed.org" && host !== "www.bea.gov" && ![...Object.values(feeds), ...Object.values(public_market_feeds)]
     .some(url => new URL(url).hostname === host)) throw new Error("Unknown feed");
   if (is_public_address(address)) return address;
   if (!isIPv4(address) || !/^198\.(18|19)\./.test(address)) throw new Error("Unavailable source");
@@ -77,7 +84,30 @@ export async function resolve_feed_address(host: string, address: string, signal
   return answer.data;
 }
 
+// FRASER's TLS endpoint intermittently stalls with Node. Pin the checked IPv4
+// address and use the system HTTPS client without config, proxy or redirects.
+async function request_fraser_document(url: string, signal: AbortSignal) {
+  const host = "fraser.stlouisfed.org";
+  const { address } = await lookup(host, { family: 4 });
+  const ip = await resolve_feed_address(host, address, signal);
+  signal.throwIfAborted();
+  const { stdout } = await promisify(execFile)("/usr/bin/curl", ["-q", "--silent", "--noproxy", "*", "--proto", "=https",
+    "--resolve", `${host}:443:${ip}`, "--write-out", "\n%{http_code}:%{content_type}", url],
+  { signal, env: {}, encoding: "buffer", maxBuffer: 2_001_024 });
+  const end = stdout.lastIndexOf(10);
+  const status = /^(\d{3}):(.*)$/.exec(stdout.subarray(end + 1).toString());
+  if (!status || end < 0 || end > 2_000_000) throw new PublicDocumentError("invalid_document");
+  if (status[1] !== "200") throw new PublicDocumentError("http_status", Number(status[1]));
+  if (!/^text\/html(?:;|$)/i.test(status[2]!)) throw new PublicDocumentError("invalid_document");
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(stdout.subarray(0, end));
+  } catch {
+    throw new PublicDocumentError("invalid_document");
+  }
+}
+
 function request_public_document(url: string, signal: AbortSignal, agent: Agent | false) {
+  if (get_fraser_series(url) || Object.values(fraser_issues).some(issue => issue.url === url)) return request_fraser_document(url, signal);
   const allowed = url === feeds.fed || url === feeds.ecb || url === feeds.boc || url === feeds.bea ? ["application/rss+xml", "application/xml", "text/xml"]
     : url === feeds.kraken || url === feeds.coinbase || coinbase_incident_api.test(url)
       || url === public_market_feeds.mempool || url === public_market_feeds.fees
@@ -318,9 +348,9 @@ function read_coinbase_incident(json: string, entry: ReturnType<typeof build_inc
 }
 
 type ResearchRow = ReturnType<typeof list_releases>[number] | ReturnType<typeof list_incidents>[number]
-  | ReturnType<typeof list_bls_releases>[number];
+  | ReturnType<typeof list_bls_releases>[number] | ReturnType<typeof list_fraser_issue>[number];
 type ReleasePage = ReturnType<typeof read_fed_release> | ReturnType<typeof read_ecb_release>
-  | ReturnType<typeof read_boc_release> | ReturnType<typeof read_bea_release> | ReturnType<typeof read_bls_release>;
+  | ReturnType<typeof read_boc_release> | ReturnType<typeof read_bea_release> | ReturnType<typeof read_bls_release> | ReturnType<typeof read_fraser_text>;
 const boc_date = new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Toronto", year: "numeric", month: "2-digit", day: "2-digit" });
 const bea_date = new Intl.DateTimeFormat("sv-SE", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
 const ecb_date = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit" });
@@ -328,7 +358,7 @@ const ecb_date = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Berlin", y
 function get_publication(row: ResearchRow, page?: ReleasePage) {
   const publication_claims = page ? [...row.publication_claims, page.claim] : row.publication_claims;
   const archive = row.publication_claims[0];
-  if (archive?.field === "bls_archive_release_date") {
+  if (archive?.field === "bls_archive_release_date" || archive?.field === "fraser_citation_date") {
     const embargo = page?.claim;
     const publication_conflict = !!embargo?.on && archive.on !== embargo.on;
     return { publication_claims, publication_conflict, published_at_ms: publication_conflict ? null : embargo?.at_ms ?? null };
@@ -412,8 +442,9 @@ export async function read_public_research(request: PublicResearchRequest, signa
   const { tool_name: research_tool, args } = request;
   const attempted_at_ms = Date.now();
   const source = "source" in args ? args.source : get_web_source(args.url);
-  const bls_series = "source" in args ? args.bls_series : get_bls_release_identity(args.url)?.series;
-  const feed_url = source === "bls" ? bls_series && bls_archives[bls_series] : source && feeds[source];
+  const bls_series = "source" in args ? args.bls_series : get_bls_release_identity(args.url)?.series ?? get_fraser_series(args.url);
+  const feed_url = source === "fraser" ? bls_series && fraser_issues[bls_series].url
+    : source === "bls" ? bls_series && bls_archives[bls_series] : source && feeds[source];
   if (!source || !feed_url) return { research_tool, attempted_at_ms, error: "unsupported_url" };
   const known_at_ms = args.known_at_ms ?? null;
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(public_source_read_timeout_ms)]);
@@ -432,6 +463,7 @@ export async function read_public_research(request: PublicResearchRequest, signa
     let retrieved_at_ms = Date.now();
     reading = false;
     const rows = source === "kraken" || source === "coinbase" ? list_incidents(body, source)
+      : source === "fraser" ? list_fraser_issue(body, bls_series!)
       : source === "bls" ? list_bls_releases(body, bls_series!) : list_releases(body, source);
     if (!rows.length && (source === "fed" || source === "bea")) throw new Error("Missing feed items");
     if ("source" in args) {
@@ -460,7 +492,8 @@ export async function read_public_research(request: PublicResearchRequest, signa
       const html = await read_document(row.url, deadline);
       retrieved_at_ms = Date.now();
       reading = false;
-      page = source === "bls" ? read_bls_release(html, row.url) : source === "bea" ? read_bea_release(html, row.url)
+      page = source === "fraser" ? read_fraser_text(html, bls_series!)
+        : source === "bls" ? read_bls_release(html, row.url) : source === "bea" ? read_bea_release(html, row.url)
         : source === "boc" ? read_boc_release(html, row.url) : source === "ecb" ? read_ecb_release(html) : read_fed_release(html);
     }
     const text = page?.text ?? row.updates.map(update =>
@@ -469,7 +502,7 @@ export async function read_public_research(request: PublicResearchRequest, signa
       item: describe_item(row, known_at_ms, retrieved_at_ms, page), text });
   } catch (error) {
     signal.throwIfAborted();
-    const failure = source === "bls" ? { source, url: requested_url, known_at_ms,
+    const failure = source === "bls" || source === "fraser" ? { source, url: requested_url, known_at_ms,
       reason: deadline.aborted ? "timeout" as const : error instanceof PublicDocumentError ? error.reason
         : reading ? "transport" as const : "invalid_document" as const,
       ...(error instanceof PublicDocumentError && error.http_status !== undefined ? { http_status: error.http_status } : {}) } : undefined;

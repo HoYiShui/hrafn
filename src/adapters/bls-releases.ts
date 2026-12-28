@@ -42,7 +42,7 @@ function get_bls_embargo_time(on: string, weekday: string, hour: string, minute:
 const entities: Record<string, string> = { amp: "&", apos: "'", quot: '"', lt: "<", gt: ">", nbsp: " ",
   ndash: "–", mdash: "—", minus: "−", lsquo: "‘", rsquo: "’", ldquo: "“", rdquo: "”", hellip: "…" };
 const ignored_html = /<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi;
-function get_bls_text(html: string) {
+export function get_bls_text(html: string) {
   return html.replace(ignored_html, " ")
     .replace(/<\/(?:table|caption|tr|pre|h[1-6]|div|p|li)\s*>|<br\b[^>]*>/gi, "\n")
     .replace(/<\/(?:td|th)\s*>/gi, " | ").replace(/<[^>]*>/g, " ")
@@ -106,9 +106,13 @@ export function read_bls_release(html: string, url: string) {
   const text = (body_modified ? body.slice(0, start.index + body_modified.index) : body).trim();
   const header = release.slice(0, 512).replace(/\s+/g, " ");
   if (!/\bUSDL-\d{2}-\d+\b/.test(header) || !new RegExp(`\\b${title}\\b`, "i").test(release)) throw new Error("Incomplete BLS release body");
+  return { text, updated_on: modified ? get_bls_date(modified[1]!, modified[2]!, modified[3]!) : null,
+    claim: { field: "bls_release_embargo", ...parse_bls_embargo(header) } as const };
+}
+
+export function parse_bls_embargo(header: string) {
   const embargo = /\b(1[0-2]|[1-9]):([0-5]\d)\s+([ap])\.m\.\s+\(?(ET|EST|EDT)\)?\s+(\w+),\s+(\w+)\s+(\d{1,2}),\s+(\d{4})\b/i.exec(header);
   const on = embargo ? get_bls_date(embargo[6]!, embargo[7]!, embargo[8]!) : null;
   const at_ms = embargo && on ? get_bls_embargo_time(on, embargo[5]!, embargo[1]!, embargo[2]!, embargo[3]!, embargo[4]!) : null;
-  return { text, updated_on: modified ? get_bls_date(modified[1]!, modified[2]!, modified[3]!) : null,
-    claim: { field: "bls_release_embargo", at_ms, on } as const };
+  return { at_ms, on };
 }

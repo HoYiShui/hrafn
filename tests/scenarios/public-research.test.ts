@@ -281,6 +281,115 @@ test("Session Agent verifies live BEA publication, revision and paged evidence",
     t.diagnostic(`BEA GDP coverage ${pages.map(entry => `[${entry.coverage.start},${entry.coverage.end})`).join(" ")} of ${body.length}, EOF=true`);
   });
 
+for (const bls_series of ["cpi", "employment"] as const) {
+  test(`Session reads live FRASER ${bls_series} through EOF and recalls the last note`,
+    { skip: process.env.HRAFN_TEST_FRASER !== "1" }, async t => {
+      const cpi = bls_series === "cpi";
+      const id = cpi ? "USDL-26-1685" : "USDL-26-1632";
+      const edition = cpi ? "consumer-price-index-6838/october-2026-742285" : "employment-situation-144/october-2026-742275";
+      const catalog = `https://fraser.stlouisfed.org/title/${edition}`;
+      const published = Date.UTC(2026, 10, cpi ? 10 : 6, 13, 30);
+      const known_at_ms = published - Number(cpi);
+      const app = await create_core_fixture_for_tests(t);
+      const llm = await start_model_for_tests(t);
+      const runtime = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+      await app.start(runtime);
+      const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: id } });
+      const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
+      const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...runtime, ...llm.env, HRAFN_DB_PATH: app.db });
+      t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+      async function post(text: string) {
+        const response = await app.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(), body: { text } });
+        assert.equal(response.status, 201);
+      }
+      let turn = 0;
+      async function next() {
+        await wait_for_for_tests(() => llm.requests.length > turn, 12_000);
+        return llm.next(turn++);
+      }
+      await post(`查 FRASER 馆藏 ${id}，读到末页并引用末条附注。核对 ${known_at_ms} 截止时的可见性。`);
+      const first = await next();
+      assert.match(first.body.system, /FRASER/);
+      first.send([tool("discover", "tool_search", { query: "FRASER" })]);
+      const methods = await next();
+      const [method] = results.parse(methods.body.messages.at(-1)?.content)[0]!.content.matches;
+      assert.equal(method.name, "web_search");
+      assert.ok(method.input_schema.properties.source.enum.includes("fraser"));
+      methods.send([tool("search", "web_search", { source: "fraser", bls_series, query: id, known_at_ms })]);
+      const found = await next();
+      const search = web_result.parse(results.parse(found.body.messages.at(-1)?.content)[0]!.content);
+      assert.ok("items" in search && search.items[0], JSON.stringify(search));
+      assert.equal(search.source, "fraser");
+      assert.equal(search.feed_url, catalog);
+      const { url, published_at_ms } = search.items[0];
+      assert.equal(url, `${catalog}/fulltext`);
+      assert.equal(published_at_ms, null);
+      found.send([tool("fetch", "web_fetch", { url, known_at_ms })]);
+      let body = "";
+      let snapshot: string | undefined;
+      let retrieved: number | undefined;
+      while (true) {
+        const reply = await next();
+        const raw = results.parse(reply.body.messages.at(-1)?.content)[0]!.content;
+        assert.ok(raw.coverage, JSON.stringify(raw.error && raw));
+        const page = web_fetch_page.parse(raw);
+        const { item, coverage } = page;
+        snapshot ??= coverage.snapshot_ref;
+        retrieved ??= page.retrieved_at_ms;
+        assert.equal(page.source, "fraser");
+        assert.equal(page.feed_url, catalog);
+        assert.equal(item.url, url);
+        assert.equal(item.published_at_ms, published);
+        assert.equal(item.publication, cpi ? "after_cutoff" : "by_cutoff");
+        assert.equal(item.freshness?.availability, cpi ? "publication_after_cutoff" : "unverified");
+        assert.equal(item.latest_update, "unknown");
+        assert.equal(page.known_at_ms, known_at_ms);
+        assert.equal(page.retrieved_at_ms, retrieved);
+        assert.equal(coverage.snapshot_ref, snapshot);
+        assert.equal(coverage.start, body.length);
+        body += page.text;
+        if (!coverage.end_of_body) {
+          reply.send([tool(`page-${turn}`, "read_web_fetch", { page_ref: coverage.next_page_ref })]);
+          continue;
+        }
+        assert.equal(body.length, coverage.total);
+        assert.equal(body.split("\f").length, cpi ? 38 : 39);
+        assert.ok(body.startsWith("Transmission") && body.includes(id));
+        assert.match(body, cpi ? /increased 0\.4 percent/ : /rose by 165,000/);
+        const note = page.text.slice(page.text.lastIndexOf("NOTE:"));
+        assert.match(note, cpi ? /2025 lapse in appropriations\.$/ : /updated seasonal adjustment factors\.$/);
+        t.diagnostic(JSON.stringify({ url, retrieved, known_at_ms, coverage, note }));
+        const answer = `FRASER 自动提取可能有误，无法证明历史版本。${url} ${retrieved} [0,${body.length}) ${item.freshness?.availability} ${note}`;
+        reply.send([{ type: "text", text: answer }], "end_turn");
+        using db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+        const saved = JSON.parse(String(db.prepare("SELECT result_json FROM tool_calls WHERE id=?").get(snapshot)?.result_json));
+        assert.equal(body, saved.text + saved.retained_tail);
+        async function sent(text: string) {
+          await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM outbox_messages WHERE status='sent' AND content_json->>'$.text'=?").get(text));
+        }
+        await sent(answer);
+        const history = await app.api(`/v1/sessions/${session_ref}/messages?limit=10`);
+        const { messages } = await history.json() as SessionMessagesPage;
+        const receipt = messages[0]?.evidence?.web_sources?.[1]?.receipt;
+        assert.ok(receipt && "characters_read" in receipt && receipt.coverage?.complete);
+        assert.deepEqual(receipt.coverage.ranges, [[0, body.length]]);
+        assert.equal(receipt.retrieved_at_ms, retrieved);
+        await post("仅据上轮答复复述末页附注，不重新取数。");
+        const follow = await next();
+        assert.ok(JSON.stringify(follow.body.messages).includes(note));
+        follow.send([{ type: "text", text: note }], "end_turn");
+        await sent(note);
+        for (const table of ["order_attempts", "orders", "fills"]) {
+          assert.equal(db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n, 0);
+        }
+        assert.equal(db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key NOT LIKE 'http:%'").get()?.n, 0);
+        assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE source LIKE 'telegram:%'").get()?.n, 0);
+        assert.equal(db.prepare("SELECT count(*) n FROM tool_calls WHERE tool_name IN ('web_search','web_fetch')").get()?.n, 2);
+        break;
+      }
+    });
+}
+
 test("Session Agent reads a live ECB statement through EOF", { skip: process.env.HRAFN_TEST_ECB_RESEARCH !== "1" }, t =>
   read_live_release_for_tests(t, "ecb"));
 

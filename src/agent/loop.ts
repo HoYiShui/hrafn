@@ -282,7 +282,12 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
   }
   if (plan.provider === "anthropic" && previous === input.active_input_ref && db.prepare(`SELECT 1 FROM model_calls m
     JOIN checkpoints c ON c.id=m.input_checkpoint_id WHERE c.run_id=? AND json_extract(c.state_json,'$.active_input_ref')=?
-    LIMIT 1 OFFSET 11`).get(run, previous)) {
+    LIMIT 1 OFFSET (11 + (
+      -- Credit only distinct successful FRASER page advances, bounded to one long edition.
+      SELECT min(24, count(DISTINCT t.result_json->>'$.coverage.start')) FROM tool_calls t
+      JOIN agent_steps s ON s.id=t.step_id WHERE s.run_id=? AND t.input_id=?
+        AND t.tool_name='read_web_fetch' AND t.status='succeeded' AND t.result_json->>'$.source'='fraser'
+    ))`).get(run, previous, run, previous)) {
     fail_run(db, claim, "step_limit");
     return { kind: "blocked" };
   }
