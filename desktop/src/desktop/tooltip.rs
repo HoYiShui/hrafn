@@ -8,6 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod shortcut;
+use shortcut::{ShortcutColors, ShortcutPanel};
+
 // Normal prepaint walks triggers in draw order. Deferred panels consult the
 // last active trigger before painting, without intercepting clicks or scroll.
 #[derive(Default)]
@@ -253,9 +256,9 @@ impl RenderOnce for Tooltip {
         }
         let below = self.below;
         let gap = px(if entering { 6. * progress } else { 6. });
-        let mut panel = self.panel(window, cx, progress).into_any_element();
-        // GPUI's Anchored rounds offsets to whole points. Lay out in the deferred
-        // layer so pixel snapping happens once, at this window's scale factor.
+        let mut panel = self.build_panel(window, cx, progress);
+        // Draw in the deferred layer so the tooltip remains outside its
+        // trigger's layout and input regions.
         let layer = canvas(
             move |_, window, cx| {
                 if entering
@@ -265,19 +268,23 @@ impl RenderOnce for Tooltip {
                     return None;
                 }
                 let bounds = state.read(cx).bounds.get();
-                let extent = panel.layout_as_root(
-                    size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
-                    window,
-                    cx,
-                );
-                let origin = position_panel(bounds, extent, window.viewport_size(), gap, below);
-                panel.prepaint_at(origin, window, cx);
-                Some(panel)
-            },
-            |_, panel, window, cx| {
-                if let Some(mut panel) = panel {
-                    panel.paint(window, cx);
+                if let Panel::Element(element) = &mut panel {
+                    let extent = element.layout_as_root(
+                        size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                        window,
+                        cx,
+                    );
+                    let origin = position_panel(bounds, extent, window.viewport_size(), gap, below);
+                    element.prepaint_at(origin, window, cx);
                 }
+                Some((panel, bounds))
+            },
+            move |_, panel, window, cx| match panel {
+                Some((Panel::Element(mut element), _)) => element.paint(window, cx),
+                Some((Panel::Shortcut(panel), bounds)) => {
+                    panel.paint(bounds, gap, below, window, cx)
+                }
+                None => {}
             },
         )
         .absolute()
@@ -286,8 +293,13 @@ impl RenderOnce for Tooltip {
     }
 }
 
+enum Panel {
+    Element(AnyElement),
+    Shortcut(Box<ShortcutPanel>),
+}
+
 impl Tooltip {
-    fn panel(self, window: &mut Window, cx: &mut App, progress: f32) -> Div {
+    fn build_panel(self, window: &mut Window, cx: &mut App, progress: f32) -> Panel {
         let label = match self.label {
             Label::Fixed(text) => text,
             Label::Dynamic(resolve) => resolve(window, cx).into(),
@@ -306,6 +318,27 @@ impl Tooltip {
         } else {
             (p.overlay, p.border, p.text, p.subtle, p.muted)
         };
+        let max_width = px(320.).min(window.viewport_size().width - px(8.));
+        if let Some(Suffix::Keys(keys)) = &self.suffix {
+            let label_font = if cfg!(target_os = "macos") {
+                font(".SystemUIFont")
+            } else {
+                font(cx.theme().font_family.clone())
+            };
+            let colors = ShortcutColors {
+                fill: rgb(fill).into(),
+                border: rgb(border).into(),
+                text: rgb(text).into(),
+                key_fill: rgb(key_fill).into(),
+                key_text: rgb(key_text).into(),
+                dark,
+            };
+            if let Some(panel) = ShortcutPanel::new(
+                &label, keys, label_font, colors, max_width, progress, window,
+            ) {
+                return Panel::Shortcut(Box::new(panel));
+            }
+        }
         let scale = 0.95 + 0.05 * progress;
         let unit = |value| px(value * scale);
         let shortcut = matches!(self.suffix, Some(Suffix::Keys(_)));
@@ -315,12 +348,12 @@ impl Tooltip {
         let pad = 4.875 * scale * density;
         let leading = px(pad.round() / density);
         let trailing = px(((2. * pad).floor() - pad.round()) / density);
-        div()
+        let element = div()
             .flex()
             .items_center()
             .gap(unit(6.5))
             .whitespace_normal()
-            .max_w(px(320.).min(window.viewport_size().width - px(8.)))
+            .max_w(max_width)
             .opacity(progress)
             .font_family(cx.theme().font_family.clone())
             .text_size(unit(11.))
@@ -375,7 +408,8 @@ impl Tooltip {
                 Suffix::Detail(detail) => {
                     panel.child(div().text_color(rgb(key_text)).child(detail))
                 }
-            })
+            });
+        Panel::Element(element.into_any_element())
     }
 }
 
