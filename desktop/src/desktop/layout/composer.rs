@@ -233,10 +233,13 @@ impl Desktop {
                     .as_ref()
                     .or_else(|| state.send_errors.get(&request));
                 let quoted_discussion = submitted.is_quoted_discussion();
-                let receipt_status = match send_error {
+                let mut receipt_status = match send_error {
                     Some(error) => format!("{error} · 请求 {request}"),
                     None => format!("请求 {request}"),
                 };
+                if submitted.watch_layer.is_some() {
+                    receipt_status.push_str("\n原发送含 Watch 图层引用，Agent 是否采用尚未核实");
+                }
                 let status = match (
                     submitted.discussion_only && submitted.attachment.is_none(),
                     sending,
@@ -269,7 +272,7 @@ impl Desktop {
                             },
                         ))
                         .when(!sending && s.ready, |r| {
-                            let retry = button(p, request, false);
+                            let retry = button(p, request, false).aria_label("重试原发送");
                             progress_replay!({
                                 let retry = retry.relative().child(super::replay::paint_probe(
                                     super::replay::PaintedKind::ChatControl,

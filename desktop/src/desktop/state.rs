@@ -58,6 +58,7 @@ pub(super) struct SubmittedMessage {
     pub discussion: Option<Discussion>,
     #[serde(default, deserialize_with = "read_chart_context")]
     pub chart_context: Option<ChartContext>,
+    pub watch_layer: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub discussion_only: bool,
 }

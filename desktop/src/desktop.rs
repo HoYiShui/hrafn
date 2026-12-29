@@ -833,12 +833,12 @@ impl Desktop {
                     return;
                 }
             };
-        if chart_context.is_some()
+        if let Some(viewport) = &chart_context
             && s.draft_chart(cx)
                 .is_none_or(|chart| s.chart.as_ref() == Some(chart))
             && let Some((client, _)) = s.remote.as_ref()
             && self.watch_layer_port == Some(client.port)
-            && let Some(layer) = s.watch_layer_hint(cx)
+            && let Some(layer) = s.watch_layer_hint(viewport, reply_to, cx)
         {
             body["watch_layer"] = layer;
         }

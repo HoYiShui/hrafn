@@ -1,5 +1,6 @@
 use super::{layout::button, *};
 use crate::api::{DialogueAudience, DialoguePart, DialogueReference, MessageState, SessionPage};
+use gpui::prelude::FluentBuilder;
 
 pub(super) const REFERENCE_ACCESS_LOST: &str = "引用所在会话不存在或当前无权访问";
 pub(super) const REFERENCE_READ_FAILED: &str = "暂时无法读取引用，请重试";
@@ -143,7 +144,8 @@ impl Desktop {
             DialoguePart::Question => "原问题",
             DialoguePart::Reply => "原回答",
         };
-        let preview = self.sessions[index]
+        let session = &self.sessions[index];
+        let preview = session
             .get_reference_message(target)
             .and_then(|message| get_quote_text(message, target.part))
             .unwrap_or("原文未加载或当前不可查看，发送时将核验权限");
@@ -166,6 +168,16 @@ impl Desktop {
                             .truncate()
                             .text_color(rgb(p.muted))
                             .child(preview.chars().take(100).collect::<String>()),
+                    )
+                    .when(
+                        session.watch.chart_drawings().next().is_some(),
+                        |reference| {
+                            reference.child(
+                                div()
+                                    .text_color(rgb(p.muted))
+                                    .child("本次追问不附带 Watch 图层"),
+                            )
+                        },
                     ),
             )
             .child(

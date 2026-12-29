@@ -151,10 +151,19 @@ impl WatchPanel {
                     self.controls.stale_target = None;
                 }
             }
+            let mut drawings_changed = false;
             for item in &mut snapshot.follow_ups {
+                let count = item.event.sources.len();
                 item.event
                     .sources
                     .retain(|source| !removed.contains(&source.event_ref));
+                if item.event.sources.len() != count && !item.chart_drawings.is_empty() {
+                    item.chart_drawings.clear();
+                    drawings_changed = true;
+                }
+            }
+            if drawings_changed {
+                self.drawings = build_watch_drawings(snapshot);
             }
             self.scroll.remeasure_items(0..self.scroll.item_count());
         }
@@ -185,6 +194,10 @@ impl WatchPanel {
 
     pub(super) fn chart_drawings(&self) -> impl Iterator<Item = &SourcedDrawing> + Clone {
         self.drawings.iter()
+    }
+
+    pub(super) fn chart_drawings_are_stale(&self) -> bool {
+        self.failures > 0 && !self.drawings.is_empty()
     }
 
     fn clear_snapshot(&mut self) {
@@ -1991,7 +2004,9 @@ mod tests {
                 "input_ref": Uuid::new_v4(), "message_ref": Uuid::new_v4(), "seq": seq,
                 "received_at_ms": seq, "queued_at_ms": seq, "semantic_status": "processed",
                 "delivery": "sent", "text": "Core 已验收盘（UTC）\n\n模型分析\n**SOL** 收于 61.421。还要看哪里？",
-                "event": {"kind":"market_observation"},
+                "event": {"kind":"market_observation", "sources": [
+                    {"event_ref": Uuid::from_u128(seq as u128), "seq": seq}
+                ]},
                 "chart_drawings": [{"instrument":"SOL", "interval":"15m", "as_of_ms":1798249500000_i64,
                     "drawing_ref":id, "revision":seq, "removed":removed, "label":"收盘价",
                     "annotation":{"kind":"horizontal_line", "start_ms":1798248600000_i64, "price":"61.421"}}]
@@ -2019,9 +2034,36 @@ mod tests {
             Timestamp::now(),
         );
         assert_eq!(panel.chart_drawings().count(), 1);
+        assert!(panel.chart_drawings_are_stale());
+        panel.remove_dialogue_sources(&[Uuid::from_u128(2)].into());
+        assert_eq!(
+            panel
+                .chart_drawings()
+                .map(|draw| draw.seq)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        panel.apply_read(Ok(WatchSnapshot::default()), Timestamp::now());
+        assert!(panel.latest_market_reply().is_none());
+        assert_eq!(panel.chart_drawings().count(), 0);
+        assert!(!panel.chart_drawings_are_stale());
+
+        let readable = || WatchSnapshot {
+            follow_ups: vec![entry(2, false)],
+            ..Default::default()
+        };
+        panel.apply_read(Ok(readable()), Timestamp::now());
+        assert_eq!(panel.chart_drawings().count(), 1);
+        assert!(!panel.chart_drawings_are_stale());
+        panel.deactivate();
+        panel.activate();
+        assert!(panel.latest_market_reply().is_none());
+        assert_eq!(panel.chart_drawings().count(), 0);
+        panel.apply_read(Ok(readable()), Timestamp::now());
         panel.revoke_access();
         assert!(panel.latest_market_reply().is_none());
         assert_eq!(panel.chart_drawings().count(), 0);
+
         let snapshot = WatchSnapshot {
             follow_ups: vec![entry(3, true), entry(2, false)],
             ..Default::default()

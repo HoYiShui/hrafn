@@ -84,6 +84,26 @@ fn drawing_layer_summary(
     Some((label, count))
 }
 
+pub(super) fn build_watch_layer_hint<'a>(
+    drawings: impl Iterator<Item = &'a SourcedDrawing>,
+    viewport: &ChartContext,
+    reply_to: Option<DialogueReference>,
+) -> Option<serde_json::Value> {
+    // A Desktop reference quotes a paired Telegram Topic. Its current route
+    // cannot also authorize an HTTP Watch publication.
+    if reply_to.is_some() {
+        return None;
+    }
+    let mut drawings = drawings.filter(|draw| viewport.can_include_drawing(&draw.snapshot));
+    let first = drawings.next()?;
+    let drawing_refs: Vec<_> = std::iter::once(first)
+        .chain(drawings)
+        .take(8)
+        .map(|draw| draw.snapshot.drawing_ref)
+        .collect();
+    Some(json!({ "message_ref": first.event, "drawing_refs": drawing_refs }))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct DrawingKey {
     chart: ChartKey,
@@ -227,20 +247,20 @@ impl Session {
         })
     }
 
-    pub(super) fn watch_layer_hint(&self, cx: &App) -> Option<serde_json::Value> {
+    pub(super) fn watch_layer_hint(
+        &self,
+        viewport: &ChartContext,
+        reply_to: Option<DialogueReference>,
+        cx: &App,
+    ) -> Option<serde_json::Value> {
         let key = self.agent_chart()?.read(cx).market_key()?;
-        if self.agent_layer.hidden.contains(&key) {
+        if self.agent_layer.hidden.contains(&key) || self.watch.chart_drawings_are_stale() {
             return None;
         }
-        let mut marks = self
+        let marks = self
             .layer_drawings(key)
-            .filter_map(|(k, _)| (k.source == DrawingSource::Watch).then_some((k.event, k.id)));
-        let (message_ref, first) = marks.next()?;
-        let drawing_refs: Vec<_> = std::iter::once(first)
-            .chain(marks.map(|(_, id)| id))
-            .take(8)
-            .collect();
-        Some(json!({ "message_ref": message_ref, "drawing_refs": drawing_refs }))
+            .filter_map(|(key, draw)| (key.source == DrawingSource::Watch).then_some(draw));
+        build_watch_layer_hint(marks, viewport, reply_to)
     }
 
     fn layer_drawings(
@@ -821,7 +841,13 @@ impl Desktop {
             drawing_layer_summary(s.layer_drawings(chart_key).map(|(key, _)| key.source))?;
         let visible = !s.agent_layer.hidden.contains(&chart_key);
         let action = if visible { "隐藏" } else { "显示" };
-        let toggle_label = format!("{action} {label} 图层");
+        let stale_watch =
+            label != DrawingSource::Dialogue.label() && s.watch.chart_drawings_are_stale();
+        let toggle_label = if stale_watch {
+            format!("{action} {label} 图层 · Watch 为上次同步")
+        } else {
+            format!("{action} {label} 图层")
+        };
         let selected = s
             .agent_layer
             .selected
@@ -842,7 +868,9 @@ impl Desktop {
                         .bg(rgb(if visible { p.accent_fill } else { p.surface }))
                         .aria_label(toggle_label.clone())
                         .desktop_tip(Tooltip::text(toggle_label))
-                        .child(if visible {
+                        .child(if visible && stale_watch {
+                            format!("{label} · {count} · Watch 待刷新")
+                        } else if visible {
                             format!("{label} · {count}")
                         } else {
                             format!("{label} 已隐藏")

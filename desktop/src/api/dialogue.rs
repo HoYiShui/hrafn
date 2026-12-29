@@ -116,6 +116,12 @@ impl ChartContext {
             })
     }
 
+    pub(crate) fn can_include_drawing(&self, drawing: &ChartDrawing) -> bool {
+        self.instrument == drawing.instrument.label()
+            && self.interval == drawing.interval.label()
+            && drawing.as_of_ms <= self.as_of_ms
+    }
+
     pub(crate) fn get_viewport_for_discussion(
         &self,
         discussion: &Discussion,
@@ -1919,7 +1925,14 @@ mod tests {
         let session = Uuid::new_v4();
         let request = Uuid::new_v4();
         let event = Uuid::new_v4();
-        let body = r#"{ "text": "原问题" }"#;
+        let body = r#"{
+            "text": "复核原问题",
+            "reply_to": {"event_ref": "00000000-0000-4000-8000-000000000001", "part": "question"},
+            "chart_context": {"instrument": "ETH", "interval": "15m", "as_of_ms": 1770003600000,
+                "visible_from_ms": 1770000000000, "visible_to_ms": 1770003600000},
+            "watch_layer": {"message_ref": "00000000-0000-4000-8000-000000000002",
+                "drawing_refs": ["00000000-0000-4000-8000-000000000003"]}
+        }"#;
         let receipt = |status, response| Exchange {
             path: format!("/v1/receipts/{request}?scope=session:{session}"),
             submission: None,

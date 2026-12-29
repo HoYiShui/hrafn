@@ -1,5 +1,9 @@
 use super::{
-    Message, build_request, conversation::Conversation, dialogue_reference::get_quote_text,
+    Message,
+    agent_drawings::{SourcedDrawing, build_watch_layer_hint},
+    build_request,
+    conversation::Conversation,
+    dialogue_reference::get_quote_text,
     state::StateStore,
 };
 use crate::{
@@ -48,6 +52,47 @@ fn build_discussion_for_tests(
     let viewport = ChartContext::new(key, CUTOFF, VISIBLE).unwrap();
     let body = build_request(TEXT, Some(&discussion), Some(&viewport), Some(parent)).unwrap();
     (discussion, body)
+}
+
+#[test]
+fn watch_layer_references_require_an_unquoted_send_and_a_matching_viewport() {
+    let key = ChartKey::new(Instrument::Eth, Interval::H1);
+    let viewport = ChartContext::new(key, CUTOFF, VISIBLE).unwrap();
+    let drawing = |id, interval, as_of_ms| SourcedDrawing {
+        event: EVENT,
+        seq: 12,
+        snapshot: crate::api::ChartDrawing {
+            drawing_ref: id,
+            revision: 1,
+            interval,
+            instrument: key.instrument,
+            as_of_ms,
+            annotation: line("3470.5"),
+            label: "观察线".into(),
+            removed: false,
+        },
+    };
+    let drawings = [
+        drawing(Uuid::new_v4(), Interval::H1, CUTOFF + 3_600_000),
+        drawing(Uuid::new_v4(), Interval::M15, CUTOFF),
+        drawing(DRAWING, Interval::H1, CUTOFF),
+    ];
+    assert!(build_watch_layer_hint(drawings[..2].iter(), &viewport, None).is_none());
+    assert_eq!(
+        build_watch_layer_hint(drawings.iter(), &viewport, None),
+        Some(json!({"message_ref": EVENT, "drawing_refs": [DRAWING]}))
+    );
+    for part in [DialoguePart::Question, DialoguePart::Reply] {
+        let target = DialogueReference {
+            event_ref: PARENT,
+            part,
+        };
+        let (discussion, body) = build_discussion_for_tests(target, Some(DRAWING));
+        assert!(build_watch_layer_hint(drawings.iter(), &viewport, Some(target)).is_none());
+        assert_eq!(body["reply_to"], json!(target));
+        assert_eq!(body["discussion"], json!(discussion));
+        assert_eq!(body["chart_context"], json!(viewport));
+    }
 }
 
 #[test]
@@ -157,6 +202,7 @@ fn quoted_discussion_rejection_preserves_the_editable_draft_and_original_request
     let pending = restored.pending_draft().unwrap();
     assert_eq!(pending.request_id, original.request_id);
     assert_eq!(pending.body, original.body);
+    assert!(pending.message().watch_layer.is_some());
     assert!(pending.rejection.as_deref().unwrap().contains("HTTP 400"));
     assert_eq!(restored.pending.len(), 1);
     assert_eq!(restored.draft.text, TEXT);
@@ -167,9 +213,12 @@ fn quoted_discussion_rejection_preserves_the_editable_draft_and_original_request
             .draft
             .replace("补充复核收盘价".into(), Some(discussion.clone()))
     );
-    body["text"] = json!(restored.draft.text);
-    let edited = restored.queue_submission(body.to_string()).unwrap();
+    let (_, mut edited_body) = build_discussion_for_tests(parent, Some(DRAWING));
+    edited_body["text"] = json!(restored.draft.text);
+    let edited = restored.queue_submission(edited_body.to_string()).unwrap();
     assert_ne!(edited.request_id, original.request_id);
+    assert_eq!(restored.pending[0].body, original.body);
+    assert!(edited.message().watch_layer.is_none());
     assert_eq!(edited.message().reply_to, Some(parent));
     assert_eq!(edited.message().discussion.as_ref(), Some(&discussion));
     assert!(
