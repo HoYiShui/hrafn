@@ -385,11 +385,15 @@ export function get_personal_memory(db: DatabaseSync, active: string, binding?: 
   return snapshot;
 }
 
+function is_personal_entry_review_current(db: DatabaseSync, saved: PersonalMemory) {
+  return (!saved.entry_review || isDeepStrictEqual(saved.entry_review, get_entry_review(db, saved.entry_review, true)))
+    && (!saved.entry_periods || isDeepStrictEqual(saved.entry_periods, get_entry_review(db, saved.entry_periods, true).entry_periods));
+}
+
 export function can_read_personal_memory(db: DatabaseSync, saved: PersonalMemory, binding?: PersonalBinding) {
+  if (!is_personal_entry_review_current(db, saved)) return false;
   const reader = create_record_reader(db, binding);
   const current = db.prepare(`${current_memory} AND r.id=? AND r.revision=?`);
-  if (saved.entry_review && !isDeepStrictEqual(saved.entry_review, get_entry_review(db, saved.entry_review, true))) return false;
-  if (saved.entry_periods && !isDeepStrictEqual(saved.entry_periods, get_entry_review(db, saved.entry_periods, true).entry_periods)) return false;
   return saved.memories.every(item => {
     const row = current.get(item.record_ref, item.revision);
     return !!row && isDeepStrictEqual(item, get_memory(row, reader));
@@ -397,6 +401,7 @@ export function can_read_personal_memory(db: DatabaseSync, saved: PersonalMemory
 }
 
 export function can_read_personal_memory_sources(db: DatabaseSync, saved: PersonalMemory, binding?: PersonalBinding) {
+  if (!is_personal_entry_review_current(db, saved)) return false;
   const reader = create_record_reader(db, binding);
   return saved.records.every(reader.is_current_record) && saved.memories.every(item =>
     isDeepStrictEqual(item.sources, reader.list_sources(item.sources.map(source => source.event_ref)))

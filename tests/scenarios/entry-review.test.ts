@@ -13,6 +13,7 @@ import { build_entry_periods, type EntryPeriodSample } from "../../src/context/e
 import { can_read_personal_memory, get_personal_memory, get_session_personal_memory, is_session_personal_memory_current } from "../../src/context/personal-memory.js";
 import { entry_review } from "../../src/contracts/entry-review.js";
 import { personal_memory, personal_recall } from "../../src/contracts/personal-memory.js";
+import { unavailable_reply } from "../../src/runtime/client-scopes.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { create_core_fixture_for_tests, reserve_port_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
@@ -531,7 +532,7 @@ test("Personal and private session answer compound entry periods with current ev
   const core = app.launch({ ...tools, ...isolation }, entry);
   await wait_for_for_tests(() => core.stdout.includes('"kind":"core_ready"'), 30000);
   using db = new DatabaseSync(app.db, { timeout: 2000 });
-  const { post, seed } = create_entries_for_tests(app, db);
+  const { post, seed, record_original_for_tests } = create_entries_for_tests(app, db);
   const close = Date.now() + 8000;
   const commitment = `等 ${new Date(close).toISOString()} 收盘确认再进场做多`;
   const early = await seed(commitment, close - 1);
@@ -540,13 +541,28 @@ test("Personal and private session answer compound entry periods with current ev
   const unknown = await seed("等收盘确认再进场", close);
   const simulated = await seed(commitment, close, "demo");
   const topic = z.uuid().parse((await post("/v1/sessions", { name: "Synthetic entry periods" })).session_ref);
+  const note_path = "/v1/personal/memory";
+  const preference = "周报使用短句。";
+  const source = record_original_for_tests(kept.scope_ref, preference);
+  const note = await post(note_path, { action: "create", kind: "preference", text: preference, source_refs: [source] });
+  const frequency_question = "我常提前入场吗？";
+  const preference_question = "我的周报偏好是什么？";
+  const period_answer = "已收到时段统计。";
   await delay(Math.max(0, close - Date.now() + 1));
   if (!live) {
     const server = createServer(async (req, res) => {
-      for await (const _chunk of req) { /* Drain the Messages request. */ }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const request = JSON.parse(Buffer.concat(chunks).toString());
+      const input = JSON.parse(request.messages[0].content);
+      const memory = personal_memory.parse((input.context ?? input).personal_memory);
+      const examples = memory.entry_review?.cases ?? memory.entry_periods?.periods.flatMap(row => row.examples) ?? [];
+      const refs = examples.map(item => `${item.episode_ref} ${item.fill?.refs.fill_ref ?? ""}`);
+      const text = input.text === preference_question ? memory.memories.find(item => item.record_ref === note.record_ref)?.text
+        : [input.text === frequency_question ? "已核对提前入场。" : period_answer, ...refs].join("\n");
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(), stop_reason: "end_turn",
-        usage: { input_tokens: 30, output_tokens: 10 }, content: [{ type: "text", text: "已收到时段统计。" }] }));
+        usage: { input_tokens: 30, output_tokens: 10 }, content: [{ type: "text", text }] }));
     });
     server.listen(model_port, "127.0.0.1");
     await once(server, "listening");
@@ -562,8 +578,14 @@ test("Personal and private session answer compound entry periods with current ev
     actual: periods.actual, early: periods.periods.reduce((n, row) => n + row.early, 0),
     evaluated: periods.periods.reduce((n, row) => n + row.evaluated, 0),
   });
-  async function ask_for_tests(scope: string, revoked: boolean) {
-    const event = z.uuid().parse((await post(`/v1/messages?scope=${scope}`, { text: question })).event_ref);
+  const reply = z.object({ state: z.literal("reply"), text: z.string() });
+  async function read_result_for_tests(url: string) {
+    const response = await app.api(url);
+    assert.equal(response.status, 200);
+    return reply.parse(await response.json()).text;
+  }
+  async function ask_for_tests(scope: string, text: string) {
+    const event = z.uuid().parse((await post(`/v1/messages?scope=${scope}`, { text })).event_ref);
     const input = db.prepare("SELECT source_event_id,received_at FROM inbox_events WHERE id=?").get(event)!;
     await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event)?.semantic_status !== "pending",
       live ? 130000 : 20000).catch(error => {
@@ -576,9 +598,14 @@ test("Personal and private session answer compound entry periods with current ev
       JSON.stringify(rows.map(({ model, status, error_json }) => ({ model, status, error_json }))));
     const message = JSON.parse(JSON.parse(String(rows[0]!.request_json)).messages[0].content);
     const memory = personal_memory.parse((message.context ?? message).personal_memory);
+    const url = `/v1/results/${input.source_event_id}?scope=${scope}`;
+    return { event, memory, url, answer: await read_result_for_tests(url), rows, through_ms: Number(input.received_at) };
+  }
+  async function ask_periods_for_tests(scope: string, revoked: boolean) {
+    const turn = await ask_for_tests(scope, question);
+    const { memory, through_ms, rows, answer, event } = turn;
     const periods = memory.entry_periods;
     assert.ok(periods);
-    const through_ms = Number(input.received_at);
     assert.partialDeepStrictEqual(periods, { time_zone: "Asia/Shanghai", from_ms: through_ms - 48 * 3600000, through_ms,
       unbucketed: { simulated: 1 } });
     assert.deepEqual(count(periods), revoked ? { actual: 3, early: 0, evaluated: 1 } : { actual: 4, early: 1, evaluated: 2 });
@@ -592,27 +619,60 @@ test("Personal and private session answer compound entry periods with current ev
       .map(sample => sample.fill?.refs.fill_ref).sort(), [no_wait.fill, unknown.fill].sort());
     assert.equal(periods.unbucketed_examples[0]?.fill?.refs.fill_ref, simulated.fill);
     if (revoked) assert.ok(rows.every(row => [early.fill, early.episode, early.version].every(ref => !String(row.request_json).includes(ref))));
-    const response = await app.api(`/v1/results/${input.source_event_id}?scope=${scope}`);
-    const answer = z.object({ state: z.literal("reply"), text: z.string() }).parse(await response.json());
     if (live) {
       t.diagnostic(JSON.stringify({ model, scope, event, calls: rows.length, count: count(periods), band: { from: band.from_local, until: band.until_local,
-        actual: band.actual, early: band.early, evaluated: band.evaluated }, reply: answer.text }));
-      assert.match(answer.text, /北京时间|Asia\/Shanghai|UTC\s*\+\s*0?8/);
-      assert.match(answer.text, new RegExp(`${band.actual}\\s*[/／]\\s*${periods.actual}`));
-      assert.match(answer.text, new RegExp(`${band.early}\\s*[/／]\\s*${band.evaluated}`));
-      assert.ok(answer.text.includes(kept.episode) || answer.text.includes(kept.fill));
-      if (revoked) assert.ok(!answer.text.includes(early.episode) && !answer.text.includes(early.fill));
-    } else assert.equal(answer.text, "已收到时段统计。");
-    return { event, memory };
+        actual: band.actual, early: band.early, evaluated: band.evaluated }, reply: answer }));
+      assert.match(answer, /北京时间|Asia\/Shanghai|UTC\s*\+\s*0?8/);
+      assert.match(answer, new RegExp(`${band.actual}\\s*[/／]\\s*${periods.actual}`));
+      assert.match(answer, new RegExp(`${band.early}\\s*[/／]\\s*${band.evaluated}`));
+      assert.ok(answer.includes(kept.episode) || answer.includes(kept.fill));
+    } else {
+      assert.ok(answer.startsWith(period_answer));
+      if (!revoked) assert.ok(answer.includes(early.fill) && answer.includes(early.episode));
+    }
+    if (revoked) assert.ok(!answer.includes(early.episode) && !answer.includes(early.fill));
+    return turn;
   }
-  const { session_ref: personal_scope } = z.object({ session_ref: z.uuid() }).parse(await (await app.api("/v1/personal/messages?limit=1")).json());
-  await ask_for_tests(`personal:${personal_scope}`, false);
-  const before = await ask_for_tests(`session:${topic}`, false);
+  const history_url = "/v1/personal/messages?limit=50";
+  const history = z.object({ session_ref: z.uuid(), messages: z.array(z.object({ event_ref: z.uuid(), text: z.string(), result: reply })) });
+  const { session_ref } = history.parse(await (await app.api(history_url)).json());
+  const personal_scope = `personal:${session_ref}`;
+  const frequency = await ask_for_tests(personal_scope, frequency_question);
+  assert.equal(frequency.memory.entry_review?.counts.early, 1);
+  assert.equal(frequency.memory.entry_review?.evaluated, 2);
+  assert.ok(frequency.answer.includes(early.fill) && frequency.answer.includes(early.episode));
+  const personal_periods = await ask_periods_for_tests(personal_scope, false);
+  const before = await ask_periods_for_tests(`session:${topic}`, false);
+  const independent = await ask_for_tests(personal_scope, preference_question);
+  assert.equal(independent.memory.memories.find(item => item.record_ref === note.record_ref)?.sources[0]?.event_ref, source);
+  if (!live) assert.equal(independent.answer, preference);
+
+  const personal_turns = [[frequency_question, frequency], [question, personal_periods], [preference_question, independent]] as const;
+  async function read_history_for_tests() {
+    const response = await app.api(history_url);
+    assert.equal(response.status, 200);
+    const { messages } = history.parse(await response.json());
+    return personal_turns.map(([original_question, { event }]) => {
+      const item = messages.find(message => message.event_ref === event);
+      assert.ok(item);
+      assert.equal(item.text, original_question);
+      return item.result.text;
+    });
+  }
+  assert.deepEqual(await read_history_for_tests(), personal_turns.map(([, turn]) => turn.answer));
   db.prepare("UPDATE accounts SET read_authorization_json='{}' WHERE id=?").run(early.account);
   assert.equal(can_read_personal_memory(db, before.memory), false);
   assert.equal(is_session_personal_memory_current(db, topic, before.event, before.memory), false);
-  await ask_for_tests(`personal:${personal_scope}`, true);
-  await ask_for_tests(`session:${topic}`, true);
+  const expected_history = [unavailable_reply, unavailable_reply, independent.answer];
+  assert.deepEqual({ results: await Promise.all(personal_turns.map(([, turn]) => read_result_for_tests(turn.url))),
+    messages: await read_history_for_tests() }, { results: expected_history, messages: expected_history });
+
+  await post(note_path, { action: "replace", record_ref: note.record_ref, expected_revision: 1, kind: "preference", text: "周报使用完整句。" });
+  assert.equal(can_read_personal_memory(db, independent.memory), false);
+  assert.equal(await read_result_for_tests(independent.url), independent.answer);
+  assert.equal((await read_history_for_tests())[2], independent.answer);
+  await ask_periods_for_tests(personal_scope, true);
+  await ask_periods_for_tests(`session:${topic}`, true);
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM fills").get()?.n, 5);
   assert.equal(db.prepare("SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json->>'$.channel' IS NOT 'http'").get()?.n, 0);
