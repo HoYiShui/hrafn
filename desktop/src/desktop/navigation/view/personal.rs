@@ -217,7 +217,11 @@ impl Desktop {
             &menu,
             move |toggle| {
                 trigger
-                    .on_click(move |event, w, cx| toggle(event, w, cx))
+                    .occlude()
+                    .on_click(move |event, w, cx| {
+                        cx.stop_propagation();
+                        toggle(event, w, cx);
+                    })
                     .into_any_element()
             },
             window,

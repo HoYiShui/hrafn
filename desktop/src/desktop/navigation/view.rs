@@ -332,6 +332,7 @@ impl Desktop {
             .border_t_1()
             .border_color(rgb(p.border))
             .child(self.sidebar_more(window, cx))
+            .child(self.background_tasks(window, cx))
             .child(archive)
             .child(div().flex_1().min_w_0());
         if self.discovery.is_some() {
@@ -591,6 +592,55 @@ impl Desktop {
                         .desktop_tip(Tooltip::detail("筛选收藏", "⌘D 收藏当前会话")),
                     ),
             )
+    }
+
+    fn background_tasks(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let index = self.current;
+        let p = sidebar_palette(cx);
+        let available = self.sessions[index].remote.is_some() && !self.is_navigation_revoked(index);
+        let mut menu = Menu::new();
+        if available {
+            let mut targets = vec![("委派研究", IconName::Users, dock::Tab::Agents)];
+            if !self.sessions[index].is_personal() {
+                targets.push(("盯盘任务", IconName::Bell, dock::Tab::Watch));
+            }
+            for (label, icon, tab) in targets {
+                let desktop = cx.weak_entity();
+                menu = menu.item(MenuItem::new(label).icon(icon).on_click(move |window, cx| {
+                    let _ = desktop.update(cx, |app, cx| {
+                        if app.current == index
+                            && !app.is_navigation_revoked(index)
+                            && app.sessions[index].remote.is_some()
+                        {
+                            app.open_dock(tab, window, cx);
+                        }
+                    });
+                }));
+            }
+        } else {
+            menu = menu.item(MenuItem::new("当前会话无法读取后台任务").disabled(true));
+        }
+        menu_under(
+            "sidebar-tasks-menu".into(),
+            &menu,
+            move |toggle| {
+                button(p, "sidebar-tasks", false)
+                    .size(px(26.))
+                    .px_0()
+                    .rounded(px(7.))
+                    .aria_label("后台任务")
+                    .desktop_tip(Tooltip::text("后台任务"))
+                    .child(small_icon(IconName::History, p.muted))
+                    .on_click(move |event, window, cx| toggle(event, window, cx))
+                    .into_any_element()
+            },
+            window,
+            cx,
+        )
     }
 
     fn sidebar_more(
