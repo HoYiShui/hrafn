@@ -3,9 +3,11 @@ import { z } from "zod";
 import { bitcoin_result, bitcoin_source_labels, bitcoin_tool } from "../contracts/public-market.js";
 import type { DialogueBitcoinCall } from "../contracts/session-dialogue.js";
 import { get_session_tool_args_json } from "../contracts/conversation.js";
-import { type DialogueWebCall, web_source_labels, web_source_result } from "../contracts/research.js";
+import { type DialogueWebCall, web_fetch_page, web_source_labels, web_source_result } from "../contracts/research.js";
 import { get_visible_web_fetch_result } from "../tool_runtime/public-research.js";
-import { get_reply_request } from "./conversation.js";
+import type { PersonalBinding } from "../contracts/personal.js";
+import { get_reply_request, is_session_reply_current } from "./conversation.js";
+import { get_recent_history } from "./session-search.js";
 
 const source_tool = z.enum(["web_search", "web_fetch", "read_web_fetch", ...bitcoin_tool.options]);
 const call_row = z.object({ tool_call_ref: z.uuid(), tool_name: source_tool, args_json: z.string(),
@@ -119,4 +121,32 @@ export function create_dialogue_web_source_reader(db: DatabaseSync) {
     }
     return { ...(calls.length && { web_sources: calls }), ...(bitcoin_sources.length && { bitcoin_sources }) };
   };
+}
+
+const source_history = z.object({ context: z.object({ history: z.array(z.object({ input_ref: z.uuid(),
+  reply: z.string().nullable(), web_source_urls: z.array(z.url()).optional() })) }) });
+
+export function get_delivered_web_fetch_page(db: DatabaseSync, session_ref: string, input_ref: string, request_json: string,
+  source_input_ref: string, url: string, start?: number, personal?: PersonalBinding) {
+  const content = messages.parse(JSON.parse(request_json)).messages[0]?.content;
+  if (typeof content !== "string") return;
+  const history = source_history.safeParse(JSON.parse(content)).data?.context.history;
+  const turn = history?.find(item => item.input_ref === source_input_ref);
+  if (!turn || turn.reply === null || !turn.web_source_urls?.includes(url)) return;
+  const current = get_recent_history(db, session_ref, input_ref, ref => is_session_reply_current(db, ref, personal), [source_input_ref]);
+  if (current.turns[0]?.reply !== turn.reply) return;
+  const { web_sources } = create_dialogue_web_source_reader(db)(source_input_ref);
+  const load = db.prepare("SELECT result_json FROM tool_calls WHERE id=?");
+  let snapshot_ref: string | undefined;
+  for (const { tool_call_ref, receipt } of web_sources?.slice().reverse() ?? []) {
+    if (!("characters_read" in receipt) || !receipt.coverage || receipt.item.url !== url) continue;
+    const raw = load.get(tool_call_ref)?.result_json;
+    if (typeof raw !== "string") continue;
+    const page = web_fetch_page.safeParse(JSON.parse(get_visible_web_fetch_result(raw))).data;
+    if (!page || (page.research_tool === "read_web_fetch" && page.source_input_ref !== undefined)) continue;
+    snapshot_ref ??= page.coverage.snapshot_ref;
+    if (page.coverage.snapshot_ref !== snapshot_ref || (start !== undefined && page.coverage.start !== start)) continue;
+    return web_fetch_page.parse({ ...page, research_tool: "read_web_fetch", source_input_ref,
+      coverage: { ...page.coverage, next_page_ref: null } });
+  }
 }

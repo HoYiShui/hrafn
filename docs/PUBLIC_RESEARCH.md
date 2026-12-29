@@ -116,7 +116,11 @@ node_modules/.bin/tsc -p tsconfig.json
 node --import tsx --test tests/contracts/fraser.test.ts tests/contracts/public-research.test.ts
 node --import tsx --test --test-concurrency=1 --test-name-pattern='WebFetch continues|step-limited' tests/recovery/session-access.test.ts tests/recovery/session-queue.test.ts
 HRAFN_TEST_FRASER=1 node --import tsx --test --test-name-pattern='live FRASER' tests/scenarios/public-research.test.ts
+python3 ops/verify-bls-research.py --fraser
+python3 ops/verify-bls-research.py --fraser --cross-turn
 ```
+
+最后两条命令使用已授权的本机 Magpie 和临时 Core。第一条保留 CPI 和就业形势的检索、连续分页与无工具追问。`--cross-turn` 再附加一条合成 BTC 趋势线，并要求 Astra 从原快照末页核对未出现在首轮答复中的文字，检查本轮范围与原抓取信息。需要复查单期时可用 `--series cpi` 或 `--series employment`。
 
 ### BEA 分页和同会话追问实测
 
@@ -128,6 +132,8 @@ HRAFN_TEST_FRASER=1 node --import tsx --test --test-name-pattern='live FRASER' t
 ## 公开原文续读
 
 `web_fetch` 每页最多返回 8000 个 UTF-16 码元，在 Unicode 码点边界分页。`coverage` 给出同一次抓取的 `snapshot_ref`、零起点半开区间 `[start, end)`、正文总长度 `total` 和 `end_of_body`。把 `coverage.next_page_ref` 原样作为 `read_web_fetch` 的 `page_ref`。续读沿用原 URL、抓取时间和 `known_at_ms`，从同一条 ToolCall 留存的正文读取。引用只对当前 Run 的同一输入有效，并且上一页必须在当前模型请求的授权历史里。
+
+同会话追问可重读最近历史里已经交付给原答复的来源页。`context.history` 中列出对应的 `input_ref` 和 `web_source_urls`。用 `read_web_fetch` 传 `source_input_ref` 和精确 `url`。默认取该来源最近一次快照的最后一页已读正文，也可用 `start` 指定已读页的起点。重读保留原抓取时间、决策截止和快照，回执只计入本轮实际重读的区间。未读页、失效的历史和其他会话或用户的历史均不可重读。这个入口只读取本地留存内容，返回的 `next_page_ref` 为空，首轮的继续读取令牌仍仅限首轮。
 
 只有从 `start=0` 连续读到 `end_of_body=true`，才能说读完了这次提取的正文。`truncated=true` 表示当前页之后仍有剩余正文。旧回执若只有 `truncated=true`，只能确认已看到开头。任务预算耗尽或续读被拒时，答复应说明已读区间和缺口。正文覆盖沿用来源适配器的提取范围，原始页面的其他部分和订阅之外的记录仍不在覆盖范围内。
 

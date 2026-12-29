@@ -39,6 +39,7 @@ export function read_web_fetch_page(db: DatabaseSync, { host, args }: Continuati
     const page = web_fetch_page.safeParse(JSON.parse(visible_json));
     return page.success ? { page: page.data, visible_json, saved_json: row.result_json } : null;
   }
+  if (!args.page_ref) return null;
   const previous = get_saved_page(args.page_ref);
   if (!previous || previous.page.coverage.next_page_ref !== args.page_ref) return null;
   // The model must have received this exact page in its current, authorized replay.

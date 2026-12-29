@@ -6,6 +6,7 @@ import { z } from "zod";
 import { is_discussion_input, is_discussion_only_input, restore_user_message } from "../adapters/http/protocol.js";
 import type { MessagesRequest } from "../adapters/llm/messages.js";
 import { get_owned_study_input, list_market_study_selections } from "../context/market-study.js";
+import { create_dialogue_web_source_reader } from "../context/dialogue-web-sources.js";
 import { get_discussion_fibonacci_levels, get_discussion_position_metrics, get_verified_adjustments } from "../context/chart-drawings.js";
 import { build_session_context, can_reference_current_record, create_session_reply_reader, get_input_memory_failure, get_session_basis, get_session_input,
   is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
@@ -92,9 +93,14 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const position_metrics = attachment ? get_discussion_position_metrics(attachment) : [];
   const fibonacci_levels = attachment ? get_discussion_fibonacci_levels(attachment) : [];
   const projection = build_session_context(db, session_ref, scope_ref, active, personal);
+  const read_web_sources = tools.some(tool => tool.name === "read_web_fetch") ? create_dialogue_web_source_reader(db) : undefined;
   const history = projection.history.map(turn => {
     const levels = turn.discussion ? get_discussion_fibonacci_levels(turn.discussion) : [];
-    return levels.length ? { ...turn, fibonacci_levels: levels } : turn;
+    const sources = turn.reply !== null ? read_web_sources?.(turn.input_ref).web_sources : undefined;
+    const urls = new Set(sources?.flatMap(({ receipt }) =>
+      receipt.research_tool === "web_fetch" && "characters_read" in receipt && receipt.coverage ? [receipt.item.url] : []));
+    return { ...turn, ...(levels.length && { fibonacci_levels: levels }),
+      ...(urls.size && { web_source_urls: [...urls].slice(-10) }) };
   });
   const context = { ...projection, history,
     ...(fibonacci_levels.length && { fibonacci_levels }),

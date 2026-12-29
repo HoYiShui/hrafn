@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { dialogue_parent, personal_binding } from "../contracts/personal.js";
 import { get_paired_session_turns, is_paired_history_current } from "../context/paired-dialogue.js";
+import { get_delivered_web_fetch_page } from "../context/dialogue-web-sources.js";
 import { build_entry_frequency_answer } from "../context/entry-answer.js";
 import { api_principal, is_discussion_input, is_discussion_only_input, restore_user_message, session_user_message } from "../adapters/http/protocol.js";
 import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
@@ -119,12 +120,25 @@ function receipt(request: SessionTool, outcome: unknown): Receipt {
   return parsed;
 }
 
-function restore_tool_receipt(db: DatabaseSync, request: SessionTool, state: ToolState) {
+function get_prior_web_fetch_page(db: DatabaseSync, { host, args }: Extract<SessionTool, { tool_name: "read_web_fetch" }>,
+  request_json: string, personal?: SessionChannels["personal"]) {
+  if (args.source_input_ref === undefined || args.url === undefined) return;
+  return get_delivered_web_fetch_page(db, host.scope.session_ref, host.input_ref, request_json,
+    args.source_input_ref, args.url, args.start, personal);
+}
+
+function restore_tool_receipt(db: DatabaseSync, request: SessionTool, state: ToolState, personal?: SessionChannels["personal"]) {
   if (state.kind === "pending") return null;
   if (state.kind === "failed") return receipt(request, state.error);
   const { host, tool_name } = request;
   const { canonical } = state;
   const saved = tool_name === "web_fetch" ? JSON.parse(get_visible_web_fetch_result(JSON.stringify(state.value))) as unknown : state.value;
+  if (request.tool_name === "read_web_fetch" && request.args.source_input_ref !== undefined) {
+    const row = db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(host.model_call_ref);
+    if (typeof row?.request_json !== "string" || !isDeepStrictEqual(saved, get_prior_web_fetch_page(db, request, row.request_json, personal))) {
+      return receipt(request, { kind: "rejected", reason: "item_not_applicable" });
+    }
+  }
   if (is_session_read_tool(tool_name)
     && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved)
     && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved, host.model_call_ref)) {
@@ -150,14 +164,15 @@ function get_current_session_receipt(db: DatabaseSync, request: SessionTool, sav
     ? receipt(request, { kind: "rejected", reason: "item_not_applicable" }) : saved;
 }
 
-function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_instance: string, market_watch: boolean) {
+function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_instance: string, market_watch: boolean,
+  personal?: SessionChannels["personal"]) {
   const receipts: Receipt[] = [];
   for (const call of batch.tools) {
     if (!is_tool_finished(call)) continue;
     const request = session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
       host: { ...work, core_instance, input_ref: batch.input.active_input_ref, tool_call_ref: call.tool_call_ref,
         model_call_ref: batch.model_call_ref } });
-    const saved = restore_tool_receipt(db, request, get_tool_state(db, request, batch.step_ref));
+    const saved = restore_tool_receipt(db, request, get_tool_state(db, request, batch.step_ref), personal);
     if (!saved) throw new Error("Missing tool result");
     receipts.push(get_current_session_receipt(db, request, saved, market_watch));
   }
@@ -205,7 +220,7 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
         const request = session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
           host: { ...work, core_instance: args.core_instance, input_ref, tool_call_ref: call.tool_call_ref,
             model_call_ref: batch.model_call_ref } });
-        const saved = restore_tool_receipt(db, request, get_tool_state(db, request, batch.step_ref));
+        const saved = restore_tool_receipt(db, request, get_tool_state(db, request, batch.step_ref), args.personal);
         const rejected = { kind: "rejected", reason: "input_not_eligible" } as const;
         const changed = db.prepare(`UPDATE tool_calls SET status=?,error_json=?,claim_generation=?,finished_at=max(?,created_at)
           WHERE id=? AND status='running' AND result_json IS NULL AND error_json IS NULL`)
@@ -214,7 +229,7 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
       }
     }
     const market_watch = active_origin && active_origin.kind === "watch" && active_origin.source === market_watch_source;
-    const receipts = allowed && batch ? recover_receipts(db, work, batch, args.core_instance, market_watch === true) : [];
+    const receipts = allowed && batch ? recover_receipts(db, work, batch, args.core_instance, market_watch === true, args.personal) : [];
     return session_access.parse({ ...access, input_ref, allowed, candidate_input_refs: visible_input_refs,
       visible_input_refs: allowed ? visible_input_refs : [], receipts });
   }
@@ -268,7 +283,7 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
     return query ? { kind: "chart_market_query" as const, market_request: query.market_request } : null;
   }
   if (register_tool_call(db, request, step, now) === "registered") return prepare_chart_read();
-  const saved = restore_tool_receipt(db, request, get_tool_state(db, request, step));
+  const saved = restore_tool_receipt(db, request, get_tool_state(db, request, step), args.personal);
   return tool_name === "get_account_facts" || is_market_tool(tool_name) || is_research_tool(tool_name)
     ? saved : saved ? null : prepare_chart_read();
 }
@@ -278,7 +293,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
   const { host, tool_name } = request;
   const { step, origin, now, claim, completion_blocked, finish_order_input, model_call_ref, visible_input_refs } = verify_invocation(db, args);
   const state = get_tool_state(db, request, step);
-  const saved = restore_tool_receipt(db, request, state);
+  const saved = restore_tool_receipt(db, request, state, args.personal);
   const saved_context_write_ineligible = (tool_name === "record_memory" || tool_name === "record_evidence")
     && saved && saved.outcome.kind !== "rejected"
     && !is_session_model_input_authorized(db, args, host, now, { input_ref: host.input_ref, visible_input_refs, model_call_ref,
@@ -334,7 +349,9 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
           { claim, model_call_ref, snapshot, finish: finish_order_input })
         : tool_name === "get_account_facts" && args.account_result ? { session_data: { account: args.account_result.account } }
         : request.tool_name === "load_skill" ? get_research_skill(db, request.args)
-        : request.tool_name === "read_web_fetch" ? read_web_fetch_page(db, request, z.string().parse(row?.request_json))
+        : request.tool_name === "read_web_fetch" ? (request.args.page_ref
+          ? read_web_fetch_page(db, request, z.string().parse(row?.request_json))
+          : get_prior_web_fetch_page(db, request, z.string().parse(row?.request_json), args.personal))
         : request.tool_name === "web_fetch" && observation && "text" in observation ? first_page?.page
         : is_research_tool(request.tool_name) ? observation
         : request.tool_name === "tool_search" ? search_research_tools(z.string().parse(row.request_json), request.args,

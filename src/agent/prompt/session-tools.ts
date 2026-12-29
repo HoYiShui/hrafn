@@ -24,7 +24,7 @@ const when_to_use = {
   get_bitcoin_blocks: "Check recent Bitcoin activity. Block header time does not establish availability at a decision cutoff.",
   web_search: "Find recent public announcements or incidents by source and English keywords. Use boc for Bank of Canada policy rate releases and ecb for ECB press releases and monetary policy statements with Q&A. Use bea for U.S. Bureau of Economic Analysis releases such as PCE inflation and GDP. Use bls with bls_series cpi or employment for official U.S. CPI and payroll releases. Use fraser with the same series for independent FRASER automated text (October 2026 only). Use kraken or coinbase for the corresponding venue's status feed. Pass the decision cutoff and check whether a match came from current incident updates or a current BEA feed summary.",
   web_fetch: "Verify the exact source URL from a search hit and retain the same cutoff. Check freshness.availability, body coverage and whether another page is available.",
-  read_web_fetch: "Pass coverage.next_page_ref as page_ref to continue this snapshot. Use the returned range and end_of_body to report actual coverage.",
+  read_web_fetch: "Continue the active snapshot with page_ref, or reread a delivered page using context.history's input_ref as source_input_ref and one of its web_source_urls as url. Use the returned range and end_of_body to report actual coverage.",
   load_skill: "Choose a relevant method from skills and pass its skill and version. Search again if unavailable.",
   get_candles: "Check historical closes or volume at a UTC cutoff. Page backward using the earliest returned open as the next cutoff." + ema20_instructions,
   get_market_snapshot: "Check current pricing or funding. A snapshot cannot reconstruct an earlier order book.",

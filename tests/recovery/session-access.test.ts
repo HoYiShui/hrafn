@@ -1174,6 +1174,69 @@ test("WebFetch continues the retained source across Core restart and denies revo
   t.diagnostic("Restarted Core returned original [8000,16000) with zero source reads. Revocation returned HTTP 403 and restoring access left the denied batch without receipts.");
 });
 
+test("WebFetch rereads only delivered pages for the same speaker and rejects recovery after revocation", t => {
+  const app = setup_for_tests(t);
+  const url = "https://www.federalreserve.gov/newsevents/pressreleases/monetary20250101a.htm";
+  const known_at_ms = Date.UTC(2020, 0, 1);
+  const source_input_ref = app.send(first, "Read the first page of the statement");
+  const source_claim = app.claim();
+  const read_tool = (id: string, name: string, input: object) => ({ type: "tool_use", id, name, input });
+  const fetch = app.reply(source_claim, [read_tool("fetch", "web_fetch", { url, known_at_ms })]);
+  const server = app.channels([first, second]);
+  const request = app.register(source_claim, fetch, 0, server);
+  const first_page = "a".repeat(8000);
+  const retrieved_at_ms = Date.now();
+  const { mode, run } = session_operations.commit_session_tool;
+  const streamed = run_transaction(app.db, mode, 1, undefined, () => run(app.db, { ...server, request, research_result: {
+    research_tool: "web_fetch", source: "fed", feed_url: "https://www.federalreserve.gov/feeds/press_monetary.xml",
+    retrieved_at_ms, known_at_ms, observed_after_cutoff: true, untrusted: true,
+    item: { url, title: "Synthetic statement", published_at_ms: null, updated_at_ms: null, publication: "unknown", latest_update: "unknown" },
+    text: first_page + "Retained but unread tail",
+  } }));
+  assert.equal(streamed.outcome.kind, "accepted");
+  const head = web_fetch_page.parse(streamed.outcome.value);
+  assert.equal(app.complete(source_claim, fetch), "completed");
+  app.complete_single_tool(source_claim, app.reply(source_claim, [disposition]));
+  assert.equal(app.finalize(source_claim), "succeeded");
+  const delivery_time = Date.now();
+  const owner = randomUUID();
+  const message_ref = z.uuid().parse(app.db.prepare("SELECT id FROM outbox_messages WHERE dedupe_key=?")
+    .get(`telegram:reply:${source_input_ref}`)?.id);
+  const delivery = claim_session_reply_for_tests(app, message_ref, owner, delivery_time);
+  database_operations.record_outbox_outcome.run(app.db, { id: message_ref, owner, now: delivery_time,
+    claim_generation: delivery.claim_generation, outcome: { kind: "sent", remote_id: "701" } });
+
+  const reread = (id: string, input = {}) => read_tool(id, "read_web_fetch", { source_input_ref, url, ...input });
+  app.send(second, "Try to read the other speaker's page");
+  const foreign_claim = app.claim();
+  const foreign = app.reply(foreign_claim, [reread("foreign")]);
+  const rejected = { kind: "rejected", reason: "invalid_reference" };
+  assert.deepEqual(app.commit(app.register(foreign_claim, foreign, 0)).outcome, rejected);
+  assert.equal(app.complete(foreign_claim, foreign), "completed");
+  app.complete_single_tool(foreign_claim, app.reply(foreign_claim, [disposition]));
+  assert.equal(app.finalize(foreign_claim), "succeeded");
+
+  app.send(first, "Check the original page and whether the tail was read");
+  const claim = app.claim();
+  const batch = app.reply(claim, [reread("last"), reread("missing", { start: head.coverage.end }),
+    read_tool("old-token", "read_web_fetch", { page_ref: head.coverage.next_page_ref }),
+    reread("pending", { start: 0 })], server);
+  const saved = app.commit(app.register(claim, batch, 0, server), server);
+  assert.deepEqual(saved.outcome, { kind: "accepted", value: { ...head, research_tool: "read_web_fetch", source_input_ref,
+    coverage: { ...head.coverage, next_page_ref: null } } });
+  assert.equal(head.text, first_page);
+  assert.deepEqual(app.commit(app.register(claim, batch, 1, server), server).outcome, rejected);
+  assert.deepEqual(app.commit(app.register(claim, batch, 2, server), server).outcome, rejected);
+  const pending = app.register(claim, batch, 3, server);
+  assert.ok(app.access(claim, server).receipts.some(receipt => receipt.tool_call_ref === saved.tool_call_ref));
+  const revoked = app.access(claim, app.channels([second], server.core_instance));
+  assert.equal(revoked.allowed, false);
+  assert.deepEqual(revoked.receipts, []);
+  assert.throws(() => app.commit(pending, server), /Revoked Session tool batch/);
+  assert.equal(app.access(claim, server).allowed, false);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM tool_calls WHERE tool_name='web_fetch'").get()?.n, 1);
+});
+
 test("Session completion after a lost denial cannot resume the rejected conversation", t => {
   const app = setup_for_tests(t);
   const a = app.send(first, "original question");

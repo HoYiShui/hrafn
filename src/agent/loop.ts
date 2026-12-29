@@ -287,6 +287,7 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
       SELECT min(24, count(DISTINCT t.result_json->>'$.coverage.start')) FROM tool_calls t
       JOIN agent_steps s ON s.id=t.step_id WHERE s.run_id=? AND t.input_id=?
         AND t.tool_name='read_web_fetch' AND t.status='succeeded' AND t.result_json->>'$.source'='fraser'
+        AND t.args_json->>'$.page_ref' IS NOT NULL
     ))`).get(run, previous, run, previous)) {
     fail_run(db, claim, "step_limit");
     return { kind: "blocked" };
