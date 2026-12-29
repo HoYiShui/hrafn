@@ -1136,6 +1136,9 @@ impl Render for Desktop {
             .children(self.navigation_overlay(window, cx))
             .children(self.settings_dialog(cx));
         self.navigation_actions(div().size_full(), cx)
+            .when(!ely_core::primitives::lent(window, cx), |root| {
+                root.key_context("HrafnDesktop")
+            })
             .on_action(cx.listener(move |app, _: &dock::OpenBrowser, window, cx| {
                 if app.is_settings_open()
                     || app.is_session_navigation_open()
@@ -1160,6 +1163,9 @@ impl Render for Desktop {
                 cx.listener(|app, _: &appearance::OpenAppearance, _, cx| app.open_appearance(cx)),
             )
             .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                if ely_core::primitives::lent(window, cx) {
+                    return;
+                }
                 if app.archive_shortcut(event, window, cx)
                     || app.prompt_stash_shortcut(event, window, cx)
                     || app.redirect_composer_input(event, window, cx)

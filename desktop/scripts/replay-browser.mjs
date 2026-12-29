@@ -64,6 +64,8 @@ try {
     'stroke,cmd-shift-j', 'wait,440', 'button,browser-address',
     'stroke,cmd-shift-j', 'wait,440', 'no-button,browser-address');
   assert.equal(closed.draft, draft);
+  await inspect('button,sidebar-more', 'wait,250', 'stroke,cmd-shift-j', 'wait,440',
+    'no-button,browser-address', 'stroke,escape', 'wait,250');
   await inspect('stroke,cmd-shift-j', 'wait,440', 'no-button,browser-zoom-in',
     'button,browser-address', `commit,${url}`, 'button,browser-go');
   await assertWidth(1);

@@ -1213,7 +1213,6 @@ impl Desktop {
 
     pub(super) fn navigation_actions(&self, root: Div, cx: &Context<Self>) -> Div {
         self.toolbar_actions(root, cx)
-            .key_context("HrafnDesktop")
             .on_action(
                 cx.listener(|app, _: &LocateSession, window, cx| app.locate_session(window, cx)),
             )
