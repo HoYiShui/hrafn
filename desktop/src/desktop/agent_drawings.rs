@@ -17,7 +17,20 @@ fn drawing_link_text<'a>(label: &'a str, market: &str) -> &'a str {
 
 #[cfg(test)]
 mod drawing_link_tests {
-    use super::drawing_link_text;
+    use super::{DrawingSource::*, drawing_layer_summary, drawing_link_text};
+
+    #[test]
+    fn layer_summary_identifies_the_drawings_that_toggle_together() {
+        assert_eq!(drawing_layer_summary([]), None);
+        assert_eq!(drawing_layer_summary([Watch]), Some(("Watch", 1)));
+        assert_eq!(
+            drawing_layer_summary([Dialogue, Dialogue]),
+            Some(("Agent", 2))
+        );
+        for sources in [[Dialogue, Watch], [Watch, Dialogue]] {
+            assert_eq!(drawing_layer_summary(sources), Some(("Agent / Watch", 2)));
+        }
+    }
 
     #[test]
     fn only_remove_a_complete_repeated_market_label() {
@@ -53,6 +66,22 @@ impl DrawingSource {
             Self::Watch => "Watch",
         }
     }
+}
+
+fn drawing_layer_summary(
+    sources: impl IntoIterator<Item = DrawingSource>,
+) -> Option<(&'static str, usize)> {
+    let mut sources = sources.into_iter();
+    let first = sources.next()?;
+    let mut label = first.label();
+    let mut count = 1;
+    for source in sources {
+        if source != first {
+            label = "Agent / Watch";
+        }
+        count += 1;
+    }
+    Some((label, count))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -788,11 +817,11 @@ impl Desktop {
         let s = &self.sessions[index];
         let chart = s.agent_chart()?.read(cx);
         let chart_key = chart.market_key()?;
-        let count = s.layer_drawings(chart_key).count();
-        if count == 0 {
-            return None;
-        }
+        let (label, count) =
+            drawing_layer_summary(s.layer_drawings(chart_key).map(|(key, _)| key.source))?;
         let visible = !s.agent_layer.hidden.contains(&chart_key);
+        let action = if visible { "隐藏" } else { "显示" };
+        let toggle_label = format!("{action} {label} 图层");
         let selected = s
             .agent_layer
             .selected
@@ -811,15 +840,12 @@ impl Desktop {
                         .border_1()
                         .border_color(rgb(p.border))
                         .bg(rgb(if visible { p.accent_fill } else { p.surface }))
-                        .desktop_tip(Tooltip::text(if visible {
-                            "隐藏 Agent 图层"
-                        } else {
-                            "显示 Agent 图层"
-                        }))
+                        .aria_label(toggle_label.clone())
+                        .desktop_tip(Tooltip::text(toggle_label))
                         .child(if visible {
-                            format!("Agent · {count}")
+                            format!("{label} · {count}")
                         } else {
-                            "Agent 已隐藏".into()
+                            format!("{label} 已隐藏")
                         })
                         .on_click(cx.listener(move |app, _, _, cx| {
                             if app.current != index {
