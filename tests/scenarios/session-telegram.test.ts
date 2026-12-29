@@ -168,11 +168,28 @@ test("Topic approval feedback identifies the original request and exact card aft
   assert.deepEqual(original.map(event => event.text), ["记录甲方案", "记录乙方案"]);
   assert.deepEqual(sibling_page.map(event => event.text), ["记录相邻话题方案"]);
 
+  // A cold Agent can leave a Topic input pending long enough for a receipt before its card.
+  const cards = new Set([first.remote, second.remote, other.remote]);
+  assert.equal(cards.size, 3);
+  const receipts = new Map([...original, ...sibling_page].map(event => [
+    `recover:withdraw_text:${event.event_ref}`, sibling_page.includes(event) ? topic_id + 1 : topic_id,
+  ]));
+  for (const [remote, args] of tg.messages) {
+    if (cards.has(remote)) continue;
+    const buttons = markup.parse(args.reply_markup).inline_keyboard.flat();
+    assert.equal(buttons.length, 1);
+    const action = buttons[0]!.callback_data;
+    assert.ok(receipts.has(action));
+    assert.equal(args.message_thread_id, receipts.get(action));
+    assert.match(String(args.text), /收到.*放弃/u);
+    receipts.delete(action);
+  }
+  const before_clicks = tg.messages.size;
   click_card(104, { ...first, remote: other.remote });
   click_card(105, second);
   click_card(106, first);
-  await wait_for_for_tests(() => tg.messages.size === 6);
-  const feedback = [...tg.messages.values()].slice(3);
+  await wait_for_for_tests(() => tg.messages.size === before_clicks + 3);
+  const feedback = [...tg.messages.values()].slice(before_clicks);
   const [invalid, second_result, first_result] = await Promise.all([read_result(104, topic), read_result(105, topic), read_result(106, topic)]);
   assert.match(invalid.text, /原确认卡/u);
   assert.equal(invalid.reply_to, undefined);
@@ -203,7 +220,7 @@ test("Topic approval feedback identifies the original request and exact card aft
   assert.deepEqual(await read_result(106, topic), first_result);
   assert.deepEqual(await read_messages(topic), original);
   assert.equal(tg.calls.filter(call => call.method === "sendMessage").length, prior_sends);
-  assert.equal(tg.messages.size, 6);
+  assert.equal(tg.messages.size, before_clicks + 3);
 });
 
 function topic_for_tests(tg: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>>, db: DatabaseSync) {

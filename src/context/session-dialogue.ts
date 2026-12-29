@@ -8,8 +8,8 @@ import { z } from "zod";
 import { restore_user_message } from "../adapters/http/protocol.js";
 import { client_principal as principal, create_dialogue_memory_reader } from "./dialogue-evidence.js";
 import { create_dialogue_web_source_reader } from "./dialogue-web-sources.js";
-import { session_listing, session_messages_request, session_navigation_listing, session_navigation_request,
-  type SessionListing, type SessionMessage, type SessionMessagesPage } from "../contracts/session-dialogue.js";
+import { chart_context, is_same_chart_market, session_listing, session_messages_request, session_navigation_listing,
+  session_navigation_request, type SessionListing, type SessionMessage, type SessionMessagesPage } from "../contracts/session-dialogue.js";
 import { list_order_approval_choices } from "../trading/order-proposals.js";
 import { get_session_approval_status } from "../trading/session-proposals.js";
 import { max_api_response_bytes } from "../contracts/session-history.js";
@@ -130,6 +130,7 @@ export const session_dialogue_operations = {
     const last_seq = before === undefined ? Number.MAX_SAFE_INTEGER : before - 1;
     const rows = db.prepare(`SELECT e.id event_ref, e.seq, e.source_event_id request_id, e.received_at received_at_ms,
       e.payload_json->>'$.text' input_text, (${client_result_input}) result_eligible, e.run_id,
+      CASE WHEN e.source='http' AND e.kind='user_message' THEN e.payload_json->'chart_context' END chart_context_json,
       e.payload_json->'dialogue_parent' parent, e.payload_json->'forum_audience' IS NOT NULL shared,
       e.source, o.target_snapshot_json->>'$.channel' reply_channel, o.result_remote_message_id, ${client_result_columns}
       ${session_tables} JOIN inbox_events e ON c.id=e.scope_id ${client_result_joins}
@@ -166,6 +167,12 @@ export const session_dialogue_operations = {
           WHERE c.id=:scope_ref AND e.id=:ref AND e.source<>'http' AND ${access.input}`)
           .get({ ...access.params, scope_ref: session.scope_ref!, ref })),
         result: result ?? { state: row.run_id === null && row.semantic_status === "pending" ? "received" : "unavailable" } };
+      if (message.discussion && typeof row.chart_context_json === "string") {
+        const context = chart_context.safeParse(JSON.parse(row.chart_context_json)).data;
+        if (context && is_same_chart_market(context, message.discussion) && context.as_of_ms === message.discussion.as_of_ms) {
+          message.chart_context = context;
+        }
+      }
       const memories = telegram ? [] : list_memories(input.event_ref);
       const reply_ref = result?.state === "reply" && row.reply_channel === "http" && row.status === "sent" && row.delivery === "api_available"
         && typeof row.replacement_text !== "string" && is_reply_current(input.event_ref)

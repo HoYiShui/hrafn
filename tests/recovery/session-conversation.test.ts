@@ -993,6 +993,49 @@ test("Session dialogue joins a late reply and restores the BTC discussion over l
     discussion: late.messages[0]?.discussion, unauthorized_status: unauthorized.status, cli_receipt: cli_receipt.status, cli_result: cli_result.status }));
 });
 
+test("Session history roundtrips only the viewport submitted with the matching HTTP chart attachment", async t => {
+  const app = await setup_for_tests(t, () => assert.fail("Unexpected model call"));
+  const session = await app.create("选区对照");
+  const other_session = await app.create("另一会话");
+  const hour = 3_600_000;
+  const start = Date.UTC(2026, 11, 26, 15);
+  const identity = { instrument: "BTC", interval: "1h", as_of_ms: Date.UTC(2026, 11, 28, 21) };
+  const discussion = { venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", ...identity,
+    annotations: [{ kind: "rectangle", start_ms: start, end_ms: start + 6 * hour, start_price: "47000", end_price: "51000" }] };
+  const viewport = { ...identity, visible_from_ms: start - 2 * hour, visible_to_ms: start + 9 * hour };
+  const endpoint = `/v1/messages?scope=session:${session}`;
+  const receipt = z.object({ event_ref: z.uuid(), seq: z.int() });
+  const submit = async (id: string, fields: object) => {
+    const response = await app.api(endpoint, { method: "POST", id, body: { text: id, ...fields } });
+    assert.equal(response.status, 201);
+    return receipt.parse(await response.json());
+  };
+  const matching = await submit("matching", { discussion, chart_context: viewport });
+  const legacy = await submit("legacy", { discussion });
+  const other_cutoff = await submit("other-cutoff", { discussion, chart_context: { ...viewport, as_of_ms: identity.as_of_ms + hour } });
+  const text_only = await submit("text-only", { chart_context: viewport });
+  const rejected = await app.api(endpoint, { method: "POST", id: "other-market",
+    body: { text: "other-market", discussion, chart_context: { ...viewport, instrument: "ETH" } } });
+  assert.equal(rejected.status, 400);
+
+  const history = (session_ref: string) => `/v1/sessions/${session_ref}/messages?limit=50`;
+  const get = async (session_ref: string) => {
+    const response = await app.api(history(session_ref));
+    assert.equal(response.status, 200);
+    return z.object({ schema_version: z.literal(1), messages: z.array(receipt.extend({
+      discussion: z.unknown(), chart_context: z.unknown().optional(),
+    })) }).parse(await response.json()).messages;
+  };
+  assert.deepEqual(await get(session), [
+    { ...matching, discussion, chart_context: viewport },
+    { ...legacy, discussion },
+    { ...other_cutoff, discussion },
+    { ...text_only, discussion: null },
+  ]);
+  assert.deepEqual(await get(other_session), []);
+  assert.equal((await fetch(`http://127.0.0.1:${app.port}${history(session)}`)).status, 401);
+});
+
 test("Session and General progress independently and preserve the first confirmation refusal", async t => {
   let held: ServerResponse | undefined;
   const app = await setup_for_tests(t, (body, res) => {

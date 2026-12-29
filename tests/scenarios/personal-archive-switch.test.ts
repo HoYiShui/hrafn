@@ -120,7 +120,7 @@ test("Personal archives and restores the same conversation across Core, Telegram
     await window.until(s => s.personal !== null, "Personal discovery");
     await window.inspect("button,personal-session");
     await expect_window(a);
-    await window.inspect("key,cmd-l", `commit,${pending}`, "key,enter");
+    await window.inspect("nav,title,主会话", "key,cmd-l", `commit,${pending}`, "key,enter");
     await window.until(s => s.pending_results === 2, "two visible pending inputs in A");
     await window.inspect("key,cmd-l", `commit,${draft_a}`, `nav,draft,${draft_a}`, "shot,drafting-a");
   } else {
@@ -170,10 +170,10 @@ test("Personal archives and restores the same conversation across Core, Telegram
     const main = await expect_window(b);
     const archived = main.index + 1;
     await window.inspect(`nav,draft,${draft_b}`, `nav,status,${main.index},false,false,0`, "button,session-archive-list",
-      `nav,rows,个人助手 · ${a.slice(0, 8)}`, `nav,status,${archived},false,false,1`, "shot,archive-unread-after-restart",
+      "nav,rows,归档会话 1", `nav,status,${archived},false,false,1`, "shot,archive-unread-after-restart",
       `button,session-open-${archived}`);
     await expect_window(a);
-    await window.inspect(`nav,draft,${draft_a}`, `nav,status,${archived},false,false,0`, "shot,original-draft-pending");
+    await window.inspect("nav,title,归档会话 1", `nav,draft,${draft_a}`, `nav,status,${archived},false,false,0`, "shot,original-draft-pending");
     const control = `dialogue-reference-${old_page.messages[2]!.event_ref}`;
     await window.until(s => s.reference.reference_controls.includes(control), "original reference is painted");
     await window.inspect(`button,${control}`);
@@ -188,7 +188,7 @@ test("Personal archives and restores the same conversation across Core, Telegram
   await receive(105, `/switch ${b}`);
   if (window) {
     await expect_window(b);
-    await window.inspect(`nav,draft,${draft_b}`, "shot,telegram-restored-b");
+    await window.inspect("nav,title,主会话", `nav,draft,${draft_b}`, "shot,telegram-restored-b");
   }
   await receive(106, "Telegram 切回后发到乙");
   assert.deepEqual((await page()).messages.map(row => row.text), ["Telegram 切回后发到乙"]);

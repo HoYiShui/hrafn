@@ -156,6 +156,7 @@ export type SessionMessage = {
   received_at_ms: number;
   text: string | null;
   discussion: DiscussionAttachment | null;
+  chart_context?: ChartContext;
   discussion_only?: true;
   attachment?: { name: string; line_count: number };
   evidence?: DialogueEvidence;
