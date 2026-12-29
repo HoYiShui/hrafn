@@ -20,6 +20,7 @@ pub(super) struct ShortcutColors {
 
 struct ShortcutLine {
     text: ShapedLine,
+    color: Hsla,
     baseline: Pixels,
     height: Pixels,
 }
@@ -30,6 +31,13 @@ fn line_baseline(height: Pixels, ascent: Pixels, descent: Pixels) -> Pixels {
     // as GPUI already does for the shaped runs used during paint.
     let descent = descent.abs().round();
     ascent + ((height - ascent - descent) / 2.).floor()
+}
+
+// Core Graphics places a glyph at the preceding subdivision of the device
+// pixel. The number of subdivisions decreases as the em gets larger.
+fn glyph_x(pen: Pixels, em: Pixels, density: f32) -> Pixels {
+    let phases = (100. / (3. * f32::from(em) * density)).ceil().clamp(1., 5.);
+    (pen * density * phases).floor() / phases / density
 }
 
 impl ShortcutLine {
@@ -58,16 +66,34 @@ impl ShortcutLine {
         };
         Self {
             text: text_system.shape_line(text.clone(), font_size, &[run], None),
+            color,
             baseline,
             height,
         }
     }
 
     fn paint(&self, mut origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
-        // Give GPUI an origin that produces the line-box baseline while retaining
-        // its glyph positioning and font fallback. Only the baseline snaps vertically.
         let density = window.scale_factor();
         let baseline = snap_edge(origin.y + self.baseline, density);
+        // Keep GPUI's shaped advances and fallback runs. Snap only the final
+        // device positions, without accumulating error from preceding glyphs.
+        if cfg!(target_os = "macos")
+            && self
+                .text
+                .runs
+                .iter()
+                .all(|run| run.glyphs.iter().all(|glyph| !glyph.is_emoji))
+        {
+            let em = self.text.font_size;
+            for run in &self.text.runs {
+                for glyph in &run.glyphs {
+                    let x = glyph_x(origin.x + glyph.position.x, em, density);
+                    let pen = point(x, baseline + glyph.position.y);
+                    let _ = window.paint_glyph(pen, run.font_id, glyph.id, em, self.color);
+                }
+            }
+            return;
+        }
         origin.y = baseline - (self.height + self.text.ascent - self.text.descent) / 2.;
         let _ = self
             .text
@@ -340,6 +366,16 @@ fn add_continuous_rect(path: &mut PathBuilder, bounds: Bounds<Pixels>, radius: P
 mod tests {
     use super::{BORDER, KEY_PADDING, ShortcutLayout, position_panel, snap_edge};
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn glyph_pens_snap_left_at_the_device_em_size() {
+        use super::glyph_x;
+        assert_eq!(glyph_x(px(12.22), px(11.), 2.), px(12.));
+        assert_eq!(glyph_x(px(12.25), px(11.), 2.), px(12.25));
+        assert_eq!(glyph_x(px(12.49), super::KEY_FONT_SIZE, 2.), px(12.25));
+        assert_eq!(glyph_x(px(12.49), px(11.), 1.), px(12.25));
+        assert_eq!(glyph_x(px(12.49), px(18.), 2.), px(12.));
+    }
 
     #[test]
     fn shortcut_baseline_uses_distance_below_the_baseline_for_both_metric_conventions() {
