@@ -7,7 +7,7 @@ import { get_latest_candle_reclaim_check } from "./reclaim-check.js";
 import { get_watch_chart_line } from "../watch/submitted-line.js";
 import { get_submitted_trend_line } from "../watch/trend-line.js";
 import { get_triggered_trend_retest } from "../watch/chart-retest.js";
-import { get_closed_candle_check, get_close_streak_check, get_combined_close_check } from "../watch/close-display.js";
+import { format_trend_line_price, get_closed_candle_check, get_close_streak_check, get_combined_close_check } from "../watch/close-display.js";
 import { get_cross_interval_close_check } from "../watch/cross-interval-close.js";
 import { source_version } from "../contracts/facts.js";
 import { market_watch_sample } from "../contracts/market-watch.js";
@@ -86,7 +86,10 @@ export function project_desktop_watch(db: DatabaseSync, session_ref: string, row
   const { applicable, user_paused, reclaim, streak, ...references } = watch;
   const reclaim_check = applicable && reclaim ? get_latest_candle_reclaim_check(db, row.watch_ref) : undefined;
   const detail = reclaim ? format_reclaim_condition(reclaim) : streak ? format_streak_condition(streak) : undefined;
-  return { ...row, ...references, ...((reclaim || streak) && { trigger_details: reclaim || streak }),
+  // Keep the stored sampling detail exact, including for older registrations.
+  const trend_detail = references.trend_line && typeof row.detail === "string"
+    ? row.detail.replace(/(?<=采样线价 )\d+(?:\.\d+)?\/[1-9]\d*$/, format_trend_line_price) : undefined;
+  return { ...row, ...(trend_detail && { detail: trend_detail }), ...references, ...((reclaim || streak) && { trigger_details: reclaim || streak }),
     ...(reclaim_check && { reclaim_check }),
     ...(detail && (typeof row.detail !== "string" || !row.detail.startsWith(detail))
       && { detail: [detail, row.detail].filter(Boolean).join(" · ") }), ...(!applicable && (user_paused || row.status === "active" || row.status === "pending") && {

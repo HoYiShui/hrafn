@@ -136,9 +136,23 @@ async function start_watch_core_for_tests(t: TestContext, bid_mode: "live" | "mi
     async function register(price: string, line?: object, replaces?: string) {
       const trigger = { kind: "price_cross", instrument: "BTC", price, direction: "down", cooldown_ms: 0, once: true, line };
       const draft = { kind: "observation", system_version_ref: version, scope: { kind: "session", session_ref }, purpose: "首次触线", trigger };
-      const registered = await command(replaces ? { kind: "replace_watch", args: { kind: "observation", watch_ref: replaces,
-        expected_revision: watch(replaces)?.revision, reason: "采用用户修订线", draft } }
-        : { kind: "register_watch", args: { kind: "create", draft } });
+      const replace = (watch_ref: string, expected_revision: number) => command({ kind: "replace_watch",
+        args: { kind: "observation", watch_ref, expected_revision, reason: "采用用户修订线", draft } });
+      if (replaces) {
+        const current = watch(replaces);
+        assert.ok(current && current.detail === live_bid_unknown);
+        const previous = z.int().min(2).parse(current.revision) - 1;
+        const lines = db.prepare("SELECT id, intent_json FROM watches ORDER BY id");
+        const before = lines.all();
+        const stale = await replace(replaces, previous);
+        assert.equal(stale.state, "refused");
+        assert.equal(stale.watch_ref, undefined);
+        assert.deepEqual(lines.all(), before);
+        assert.deepEqual(watch(replaces), current);
+      }
+      const registered = replaces ? await replace(replaces, z.int().positive().parse(watch(replaces)?.revision))
+        : await command({ kind: "register_watch", args: { kind: "create", draft } });
+      assert.equal(registered.state, "registered");
       const ref = z.uuid().parse(registered.watch_ref);
       await wait_for_for_tests(() => watch(ref)?.status === "active");
       return ref;
@@ -248,6 +262,9 @@ test("the same public quotes miss the legacy minute Watch and hit the live revis
   const original = await session.register("110336", original_line);
   const superseded = await session.register("110336", original_line);
   const submitted = await session.submit_line(cutoff_price);
+  // The first live health update increments the revision even before any quote.
+  // Let it commit before reading expected_revision for the replacement.
+  await wait_for_for_tests(() => core.watch(superseded)?.detail === live_bid_unknown);
   const revised = await session.register(cutoff_price, submitted, superseded);
   assert.partialDeepStrictEqual(core.watch(superseded), { status: "superseded", trigger_generation: 0 });
   const socket = await exchange.connection();

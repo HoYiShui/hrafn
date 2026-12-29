@@ -2627,7 +2627,7 @@ async function run_native_chart_watch_for_tests(t: TestContext, directory: strin
     return active;
   };
   const text = (step: WatchModelStep, answer: string) => step.send([{ type: "text", text: answer }], "end_turn");
-  const send = (question: string) => desktop.inspect("click,320,780", `commit,${question}`, "key,enter");
+  const send = (question: string) => desktop.inspect("key,cmd-l", `commit,${question}`, "key,enter");
   const latest = await desktop.until(s => s.ready && !!s.chart?.bars, "first chart open");
   assert.equal(latest.index, 0);
   await desktop.inspect("resize,1350,860");
@@ -2639,7 +2639,7 @@ async function run_native_chart_watch_for_tests(t: TestContext, directory: strin
   for (const [index, scenario] of scenarios.entries()) {
     if (index) await desktop.inspect(`button,session-open-${index}`);
     await desktop.until(s => s.index === index && s.ready && !!s.chart?.bars, "scenario open");
-    await desktop.inspect("button,15m");
+    await desktop.inspect("button,chart-interval-trigger", "button,chart-interval-15m");
     const initial = await desktop.until(s => s.chart?.interval_ms === quarter && s.chart.bars > 20, "BTC 15m chart loaded");
     const axes = initial.chart!.axes;
     const a = get_chart_pixel_for_tests(axes, anchor - quarter, archive?.selected.h ?? "49900");
@@ -3279,19 +3279,28 @@ test("Topic 15m Watch merges at the hour, stays silent and resumes at the next f
   await wait_for_for_tests(() => typeof events().find(event => event.source_event_id === `${session}:${resumed}`)?.processing_json === "string");
 });
 
-for (const action of ["pause_watch", "cancel_watch", "replace_watch", "retest"] as const) {
-  const name = action === "retest" ? "BTC trend-line Watch registers in chat, runs without a client and returns one traced retest"
-    : `BTC trend-line Watch sampled page expires after ${action}`;
-  test(name, { timeout: 60_000 }, t => exercise_trend_line_for_tests(t, action));
+const trend_line_cases = {
+  pause_watch: "sampled page expires after pause_watch",
+  cancel_watch: "sampled page expires after cancel_watch",
+  replace_watch: "sampled page expires after replace_watch",
+  retest: "registers in chat, runs without a client and returns one traced retest",
+  invalidated: "keeps the original reply after natural invalidation at close",
+  recover: "keeps the original reply across a Core sample interruption and recovery",
+} as const;
+for (const action of Object.keys(trend_line_cases) as (keyof typeof trend_line_cases)[]) {
+  test(`BTC trend-line Watch ${trend_line_cases[action]}`, { timeout: 60_000 }, t => exercise_trend_line_for_tests(t, action));
 }
 
-async function exercise_trend_line_for_tests(t: import("node:test").TestContext,
-  action: "pause_watch" | "cancel_watch" | "replace_watch" | "retest") {
+async function exercise_trend_line_for_tests(t: TestContext, action: keyof typeof trend_line_cases) {
   const minute = candle_interval_ms["15m"] / 15;
   const bids = new Map([[-4, "96"], [-3, "98"], [-2, "99"], [-1, "100"], [1, "101"]]);
   const cutoff = Math.floor(Date.now() / day) * day - day;
   const fixture = await create_http_watch_fixture_for_tests(t, { close_at_ms: cutoff, start_before_ms: 4 * minute + 1000,
-    replay_only: true, best_bid_at: now => ({ time: now - 5000, price: bids.get(Math.floor((now - cutoff) / minute)) ?? "90" }) });
+    replay_only: true, best_bid_at: now => {
+      const offset = Math.floor((now - cutoff) / minute);
+      return { time: now - (action === "recover" && offset === 1 ? minute : 5000), price: bids.get(offset) ?? "90" };
+    }, ...(action === "invalidated" && { candles_at: req => [{ s: req.coin, i: req.interval,
+      t: req.endTime + 1 - candle_interval_ms[req.interval], T: req.endTime, o: "100", h: "102", l: "98", c: "99", v: "2.3" }] }) });
   const { f, db, close, llm, start_agent_for_tests, restart_core_for_tests, create_for_tests } = fixture;
   const { session_ref, path, version_ref, get_follow_up_for_tests, get_delivery_for_tests } = await create_chart_watch_session_for_tests(fixture);
   const other = await create_for_tests("Separate HTTP session");
@@ -3313,11 +3322,9 @@ async function exercise_trend_line_for_tests(t: import("node:test").TestContext,
   const registration_result = get_tool_result_for_tests(registered, "trend");
   assert.equal(registration_result.error, false);
   const { watch_ref } = z.object({ watch_ref: z.uuid(), registration: z.literal("pending") }).parse(registration_result.value);
-  registered.send([{ type: "text", text: "已提交趋势线观察。" }], "end_turn");
-  const state = () => db.prepare(`SELECT status,pinned_version_id,trigger_generation,registration_json->>'$.input_ref' origin_ref
+  const state = () => db.prepare(`SELECT status,pinned_version_id,trigger_generation,revision,registration_json->>'$.input_ref' origin_ref
     FROM watches WHERE id=?`).get(watch_ref);
-  await wait_for_for_tests(() => state()?.status === "active"
-    && db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event_ref)?.semantic_status === "processed");
+  await wait_for_for_tests(() => state()?.status === "active");
   assert.partialDeepStrictEqual(state(), { origin_ref: event_ref, pinned_version_id: version_ref });
   const checks = () => db.prepare(`SELECT id,content_json FROM context_records WHERE source=? AND scope_json->>'$.watch_ref'=? ORDER BY rowid`)
     .all(market_watch_source, watch_ref).map(row => ({ record_ref: row.id, ...JSON.parse(String(row.content_json)) }));
@@ -3330,20 +3337,63 @@ async function exercise_trend_line_for_tests(t: import("node:test").TestContext,
   // There is no client connection between registration and follow-up retrieval.
   const { get_session_history_result, is_session_history_snapshot_current } = await import("../../src/context/session-search.js");
   const reader = { read_record: () => undefined, is_reply_current: () => false };
-  const page = () => get_session_history_result(db, session_ref, event_ref, { tool_name: "list_watches", args: {} }, reader);
+  const page = () => get_session_history_result(db, session_ref, event_ref, { tool_name: "list_watches", args: { status: "active" } }, reader);
   const current = (saved: unknown) => is_session_history_snapshot_current(db, session_ref, saved, reader);
+  const historical = (saved: unknown) => is_session_history_snapshot_current(db, session_ref, saved, reader,
+    undefined, undefined, { kind: "reply" });
   const waiting = page();
   assert.ok(waiting && current(waiting));
-  await sample(-4);
-  assert.equal(current(waiting), false, "a first sample changes the user-visible sampling status");
-  const sampled = page();
-  assert.ok(sampled && current(sampled));
-  await sample(-3);
-  assert.notDeepEqual(page(), sampled, "the projected price advanced the Watch revision");
-  assert.ok(current(sampled), "a new quote alone must not invalidate a research reply");
-  const foreign = { ...sampled, access_digest: "invalid" };
-  assert.equal(current(foreign), false);
-  if (action !== "retest") {
+  if (action !== "invalidated") {
+    await sample(-4);
+    assert.equal(current(waiting), false, "a first sample changes the user-visible sampling status");
+  }
+  registered.send([tool("list", "list_watches", { status: "active" }),
+    tool("chart", "get_chart_context", { instrument: "BTC", interval: "1h", limit: 2 })]);
+  const listed = await llm.next(2);
+  const list_result = get_tool_result_for_tests(listed, "list");
+  assert.equal(list_result.error, false);
+  const sampled = z.looseObject({}).parse(JSON.parse(z.object({ context_json: z.string() }).parse(list_result.value).context_json));
+  const { watches: [{ revision: sampled_revision }] } = z.object({ watches: z.tuple([z.object({ revision: z.int() })]) }).parse(sampled);
+  assert.partialDeepStrictEqual(sampled, { input_ref: event_ref,
+    watches: [{ watch_ref, revision: state()?.revision, status: "active",
+      sampling_status: action === "invalidated" ? "awaiting_first_sample" : "sampled" }] });
+  assert.ok(current(sampled));
+  const chart = chart_context_result.parse(get_tool_result_for_tests(listed, "chart").value);
+  listed.send([tool("draw", "draw_chart", { context_ref: chart.context_ref, drawings: [{ annotation: mark, label: "最初的 BTC 趋势线" }] })]);
+  const original = await llm.next(3);
+  const original_drawings = get_accepted_drawings_for_tests(original, "draw");
+  const original_text = "已沿原图登记趋势线，收盘确认后等待回踩。";
+  if (action !== "invalidated") {
+    await sample(-3);
+    assert.notDeepEqual(page(), sampled, "the projected price advanced the Watch revision");
+    assert.ok(current(sampled), "continuous valid samples preserve the in-flight page when only the revision changes");
+  }
+  original.send([{ type: "text", text: original_text }], "end_turn");
+  const messages_path = `${path}/messages?limit=20`;
+  async function get_messages_for_tests(ref = path) {
+    const response = await f.api(`${ref}/messages?limit=20`);
+    assert.equal(response.status, 200);
+    return z.object({ messages: z.array(z.looseObject({ event_ref: z.uuid() })) }).parse(await response.json()).messages;
+  }
+  async function get_original_for_tests() {
+    return (await get_messages_for_tests()).find(message => message.event_ref === event_ref);
+  }
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM outbox_messages WHERE dedupe_key=?").get(`http:reply:${event_ref}`)?.status === "sent");
+  const original_message = await get_original_for_tests();
+  assert.partialDeepStrictEqual(original_message, { result: { state: "reply", text: original_text, chart_drawings: original_drawings },
+    discussion: { annotations: [{ kind: "horizontal_line", start_ms: mark.start_ms, price: "95" }, mark] } });
+  assert.ok(z.object({ reply_ref: z.uuid() }).safeParse(original_message?.evidence).success);
+  assert.equal((await f.api(messages_path, { authorized: false })).status, 401);
+  assert.deepEqual(await get_messages_for_tests(`/v1/sessions/${other}`), []);
+  const { get_reply_request, is_model_session_context_current, is_session_context_result_current } =
+    await import("../../src/context/conversation.js");
+  const reply_request = get_reply_request(db, event_ref);
+  assert.ok(reply_request);
+  const is_model_current = () => is_model_session_context_current(db, session_ref, event_ref, reply_request.request_json, reply_request);
+  assert.ok(is_model_current());
+  const foreign = { ...sampled, access_digest: "0".repeat(64) };
+  assert.equal(historical(foreign), false);
+  if (action === "pause_watch" || action === "cancel_watch" || action === "replace_watch") {
     const request = (kind: string) => ({ kind, args: { kind: "observation", watch_ref, reason: "Synthetic user control",
       expected_revision: db.prepare("SELECT revision FROM watches WHERE id=?").get(watch_ref)?.revision,
       ...(kind === "replace_watch" ? { draft: { kind: "observation", purpose: "Revised BTC line",
@@ -3351,31 +3401,97 @@ async function exercise_trend_line_for_tests(t: import("node:test").TestContext,
         trigger: { kind: "chart_retest", instrument: "BTC", interval: "15m", direction: "down", line: { event_ref, annotation_index: 1 } },
       } } : {}) } });
     const before_control = page();
+    if (action === "pause_watch") {
+      const pause = request(action);
+      const stale_pause = await fixture.post_for_tests(path, { ...pause, args: { ...pause.args, expected_revision: sampled_revision } });
+      assert.partialDeepStrictEqual(stale_pause, { state: "refused", reason: "invalid_watch" });
+      assert.deepEqual(page(), before_control);
+    }
     const result = await fixture.post_for_tests(path, request(action));
     assert.equal(state()?.status, { pause_watch: "interrupted", cancel_watch: "cancelled", replace_watch: "superseded" }[action], JSON.stringify(result));
     if (action === "pause_watch") assert.equal(result.state, "paused");
     if (action === "replace_watch") assert.notEqual(z.uuid().parse(result.watch_ref), watch_ref);
     assert.equal(current(sampled), false);
-    assert.equal(current(before_control), false);
+    assert.equal(historical(before_control), false);
+    assert.doesNotMatch(JSON.stringify(await get_original_for_tests()), new RegExp(original_text));
     if (action === "pause_watch") {
       assert.equal((await fixture.post_for_tests(path, request("resume_watch"))).state, "resumed");
       await sample(-2);
       assert.equal(state()?.status, "active");
-      assert.equal(current(before_control), false, "returning to active cannot erase a control change");
-      assert.equal(current(sampled), false);
+      assert.equal(historical(before_control), false, "returning to active cannot erase a control change");
+      assert.equal(historical(sampled), false);
+      assert.doesNotMatch(JSON.stringify(await get_original_for_tests()), new RegExp(original_text));
     }
     assert.equal(wakes(), 0);
     assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
     return;
   }
+  function assert_old_page_stale_for_tests() {
+    assert.equal(current(sampled), false);
+    assert.equal(is_session_context_result_current(db, session_ref, event_ref, list_result.value, reply_request!.model_call_ref), false);
+    assert.equal(is_model_current(), false);
+  }
+  async function silence_watch_for_tests() {
+    const review = await llm.next(4);
+    const event = db.prepare("SELECT id FROM inbox_events WHERE source=?").get(market_watch_source);
+    assert.ok(event);
+    review.send([silence]);
+    await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event.id!)?.semantic_status === "processed");
+  }
+  if (action === "recover") {
+    for (const offset of [-2, -1, 0]) await sample(offset);
+    assert.partialDeepStrictEqual(checks().at(-1), { stage: "confirmed", sample: { kind: "candles", status: "current" } });
+    await sample(1);
+    assert.partialDeepStrictEqual(checks().at(-1), { stage: "interrupted", sample: { status: "unknown" } });
+    assert.partialDeepStrictEqual(state(), { status: "active", trigger_generation: 0 });
+    assert_old_page_stale_for_tests();
+    assert.deepEqual(await get_original_for_tests(), original_message);
+    await silence_watch_for_tests();
+    await sample(2);
+    assert.partialDeepStrictEqual(checks().at(-1), { stage: "waiting", sample: { status: "current" } });
+    await restart_core_for_tests(time(2), { wait_for_today: false });
+    assert_old_page_stale_for_tests();
+    assert.deepEqual(await get_original_for_tests(), original_message);
+    assert.deepEqual(await get_follow_up_for_tests(), []);
+    return;
+  }
+  if (action === "invalidated") {
+    await sample(-4);
+    assert_old_page_stale_for_tests();
+    assert.deepEqual(await get_original_for_tests(), original_message);
+    for (const offset of [-3, -2, -1, 0]) await sample(offset);
+    assert.partialDeepStrictEqual(checks().at(-1), { stage: "invalidated", disposition: "invalidated",
+      sample: { kind: "candles", candles: [{ close: "99" }] } });
+    assert.partialDeepStrictEqual(state(), { status: "completed", trigger_generation: 0 });
+    await silence_watch_for_tests();
+    await restart_core_for_tests(time(0), { wait_for_today: false });
+    assert_old_page_stale_for_tests();
+    assert.deepEqual(await get_original_for_tests(), original_message);
+    assert.deepEqual(await get_follow_up_for_tests(), []);
+    return;
+  }
   for (const offset of [-2, -1, 0]) await sample(offset);
   assert.ok(current(sampled), "every revision between the sampled page and close has a current receipt");
   assert.equal(wakes(), 0);
-  assert.equal(llm.requests.length, 2);
+  assert.equal(llm.requests.length, 4);
+  const borrowed_text = "本轮只查询前一轮登记的观察。";
+  const borrowed = await f.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(),
+    body: { text: "请列出当前观察。" } });
+  assert.equal(borrowed.status, 201);
+  const { event_ref: borrowed_ref } = z.object({ event_ref: z.uuid() }).parse(await borrowed.json());
+  (await llm.next(4)).send([tool("borrowed-list", "list_watches", { status: "active" })]);
+  const borrowed_step = await llm.next(5);
+  const borrowed_result = get_tool_result_for_tests(borrowed_step, "borrowed-list");
+  assert.equal(borrowed_result.error, false);
+  assert.partialDeepStrictEqual(JSON.parse(z.object({ context_json: z.string() }).parse(borrowed_result.value).context_json),
+    { input_ref: borrowed_ref, watches: [{ watch_ref, status: "active" }] });
+  borrowed_step.send([{ type: "text", text: borrowed_text }], "end_turn");
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM outbox_messages WHERE dedupe_key=?").get(`http:reply:${borrowed_ref}`)?.status === "sent");
+  assert.partialDeepStrictEqual((await get_messages_for_tests()).find(message => message.event_ref === borrowed_ref), { result: { text: borrowed_text } });
   await restart_core_for_tests(time(0), { wait_for_today: false });
   await sample(1);
-  assert.equal(current(sampled), false, "the prior active page expires on a terminal retest");
-  const review = await llm.next(2);
+  assert_old_page_stale_for_tests();
+  const review = await llm.next(6);
   const { input_ref } = get_watch_input_for_tests(review);
   const model_input = JSON.parse(String(review.body.messages[0]?.content)).inputs.find((input: { active: boolean }) => input.active);
   const rows = checks();
@@ -3395,7 +3511,7 @@ async function exercise_trend_line_for_tests(t: import("node:test").TestContext,
     tool("altered", "draw_chart", { ...drawing, drawings: [{ annotation: { ...mark, end_price: "96" }, label: "错误线价" }] }),
     tool("original", "draw_chart", drawing),
   ]);
-  const drawn = await llm.next(3);
+  const drawn = await llm.next(7);
   assert.equal(get_tool_result_for_tests(drawn, "altered").error, true);
   const chart_drawings = get_accepted_drawings_for_tests(drawn, "original");
   assert.partialDeepStrictEqual(chart_drawings, [{ annotation: mark, interval: "1h" }]);
@@ -3414,8 +3530,46 @@ async function exercise_trend_line_for_tests(t: import("node:test").TestContext,
   await new Promise<void>(resolve => setTimeout(resolve, 1100));
   assert.equal(wakes(), 1);
   assert.deepEqual(checks(), rows);
-  assert.equal((await get_follow_up_for_tests()).length, 1);
+  assert.deepEqual(await get_follow_up_for_tests(), [reply]);
   assert.partialDeepStrictEqual(state(), { status: "completed", trigger_generation: 1 });
+  assert.deepEqual(await get_original_for_tests(), original_message, "reopening returns the exact original reply, drawing and evidence");
+  const borrowed_after = (await get_messages_for_tests()).find(message => message.event_ref === borrowed_ref);
+  assert.partialDeepStrictEqual(borrowed_after, { result: { text: "当前无法查看这条回复。请重新查询。" } });
+  assert.equal(borrowed_after?.evidence, undefined);
+  assert.equal(is_session_history_snapshot_current(db, session_ref, sampled, reader,
+    { input_ref: event_ref, model_call_ref: reply_request.model_call_ref }, undefined, { kind: "reply" }), false);
+
+  db.exec("SAVEPOINT watch_history_proof");
+  try {
+    const supersede = db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,source_revision,revision,
+      content_json,schema_version,observed_at,created_at,supersedes_id)
+      SELECT ?,'receipt',session_id,scope_json,'user',source_revision,revision+1,content_json,schema_version,observed_at,created_at,id
+      FROM context_records WHERE id=?`);
+    assert.equal(supersede.run(randomUUID(), confirmation.record_ref).changes, 1);
+    assert.equal(historical(sampled), false, "an identical check from a non-Core source cannot fill a missing revision");
+  } finally {
+    db.exec("ROLLBACK TO watch_history_proof; RELEASE watch_history_proof");
+  }
+  assert.ok(historical(sampled));
+  const episode = randomUUID();
+  const opening = randomUUID();
+  const closure = randomUUID();
+  for (const id of [opening, closure]) db.prepare(`INSERT INTO context_records
+    (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+    VALUES (?,'evidence',?,'{}','synthetic',1,'{}',1,?)`).run(id, session_ref, close);
+  db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,
+    closure_record_id,started_at,finished_at) SELECT ?,id,system_id,default_version_id,'ended',?,?,?,? FROM trading_sessions WHERE id=?`)
+    .run(episode, opening, closure, close, Date.now(), session_ref);
+  const superseding_version = await fixture.post_for_tests(path, { kind: "system_version", completed_episode_refs: [episode],
+    content: { trading_logic: "Revised strategy", entry_exit_conditions: "Revised entries", position_management: "Revised management" } });
+  assert.equal(superseding_version.state, "presented", JSON.stringify(superseding_version));
+  const approved = await fixture.post_for_tests(path, z.looseObject({}).parse(superseding_version.approve));
+  assert.notEqual(z.uuid().parse(approved.version_ref), version_ref);
+  assert.equal(historical(sampled), false, "losing the pinned version's applicability still hides history");
+  const revoked_message = await get_original_for_tests();
+  assert.partialDeepStrictEqual(revoked_message, { result: { text: "当前无法查看这条回复。请重新查询。" } });
+  assert.equal(revoked_message?.evidence, undefined);
+  assert.deepEqual(await get_follow_up_for_tests(), []);
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   t.diagnostic(JSON.stringify({ mode: "controlled_http_core", session_ref, event_ref, watch_ref, input_ref, message_ref: reply!.message_ref,
     stage_receipts: rows, chart_drawings, event_count_after_restart: wakes(), original_client_sources: desktop.follow_up[0]!.event.sources }));

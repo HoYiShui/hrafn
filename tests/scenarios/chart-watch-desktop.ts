@@ -97,7 +97,7 @@ export async function verify_chart_watch_gap_for_tests(t: TestContext,
   async function open_chart(phase: string) {
     const desktop = await start_chart_watch_window_for_tests(t, core, sessions, output, phase);
     await desktop.until(s => s.ready && !!s.chart?.bars, `${phase} connected`);
-    await desktop.inspect("resize,1350,860", "button,15m");
+    await desktop.inspect("resize,1350,860", "button,chart-interval-trigger", "button,chart-interval-15m");
     const state = await desktop.until(s => s.chart?.interval_ms === quarter && s.chart.last_ms === cutoff - quarter,
       `${phase} shows the same last closed candle`);
     assert.equal(state.chart?.as_of_ms, cutoff);

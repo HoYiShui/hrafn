@@ -8,6 +8,7 @@ import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { api_principal, post_user_message } from "../../src/adapters/http/protocol.js";
 import { project_desktop_watch } from "../../src/context/desktop-history.js";
+import { build_market_watch_close_label } from "../../src/watch/close-display.js";
 import { public_market_identity } from "../../src/contracts/market.js";
 import { market_watch_source } from "../../src/contracts/watch.js";
 import { ingress_operations } from "../../src/runtime/ingress.js";
@@ -116,8 +117,15 @@ function setup_for_tests(t: TestContext) {
   const events = () => db.prepare(`SELECT e.id,${current_market_watch} current,json_array_length(payload_json,'$.checks') checks
     FROM inbox_events e WHERE source=? ORDER BY seq`).all(market_watch_source);
   const chart = (watch_ref: string) => project_desktop_watch(db, session_ref, { watch_ref })?.chart_line;
+  const desktop_detail = (watch_ref: string) => {
+    const row = db.prepare(`SELECT id watch_ref, registration_json->>'$.detail' detail FROM watches WHERE id=?`).get(watch_ref);
+    assert.ok(row);
+    return project_desktop_watch(db, session_ref, row)?.detail;
+  };
   const advance = () => execute(operations.advance_watches);
-  return { post, register, register_draft, chart, draft, target, state, restart, approve_version, prepare, sample, checks, events, advance };
+  const latest_event = () => JSON.parse(z.string().parse(db.prepare(`SELECT payload_json FROM inbox_events
+    WHERE source=? ORDER BY seq DESC LIMIT 1`).get(market_watch_source)?.payload_json));
+  return { post, register, register_draft, chart, desktop_detail, draft, target, state, restart, approve_version, prepare, sample, checks, events, latest_event, advance };
 }
 
 test("original chart line stays silent, replacement survives reopen and emits one linked retest", async t => {
@@ -250,6 +258,22 @@ test("same-slot opposing lines share a close, invalidation wins over retest and 
 });
 
 const rising_line = { kind: "trend_line", start_ms: close - 15 * minute, start_price: "85", end_ms: close - 5 * minute, end_price: "95" };
+
+test("a repeating trend projection stays exact in the receipt but readable in the reminder", async t => {
+  const f = setup_for_tests(t);
+  const watch = f.register_draft(f.draft(undefined, {}, rising_line));
+  for (const [offset, price] of [[-4, "96"], [-3, "98"], [-2, "99"], [-1, "100"], [0, "101"], [1, "101"]] as const) {
+    await f.sample(offset, price);
+  }
+  assert.equal(f.state(watch).trigger_generation, 1);
+  const event = f.latest_event();
+  assert.partialDeepStrictEqual(event, { checks: [{ projected_price: "60710000/600000" }] });
+  const label = build_market_watch_close_label(event);
+  assert.match(label ?? "", /线价 ≈97\.183333[\s\S]*线价 100[\s\S]*线价 ≈101\.18333/);
+  assert.doesNotMatch(label ?? "", /\d+\/\d+/);
+  assert.match(z.string().parse(f.desktop_detail(watch)), /采样线价 ≈101\.18333$/);
+  assert.deepEqual(event, f.latest_event());
+});
 
 test("a missing trend-line close resets the trace across restart", async t => {
   const f = setup_for_tests(t);

@@ -1,3 +1,4 @@
+import { Decimal } from "decimal.js";
 import { z } from "zod";
 import { candle_query, combined_close_sample, parse_watch_candle, type MarketWatchSample } from "../contracts/market-watch.js";
 import { candle_close_all_trigger, candle_close_streak_trigger, channel_close_trigger } from "../contracts/watch.js";
@@ -90,6 +91,14 @@ export function build_market_watch_display_for_model(event: unknown) {
   return { ...parsed.data, checks };
 }
 
+// The verified receipt keeps the exact fraction used for comparison.
+export function format_trend_line_price(price: string) {
+  const slash = price.indexOf("/");
+  if (slash === -1) return price;
+  const projection = new Decimal(price.slice(0, slash)).div(price.slice(slash + 1));
+  return `≈${projection.toSignificantDigits(8).toFixed()}`;
+}
+
 export function build_market_watch_close_label(event: unknown) {
   const parsed = market_observation.safeParse(event);
   if (!parsed.success) return null;
@@ -100,9 +109,9 @@ export function build_market_watch_close_label(event: unknown) {
     if (retest) {
       const { prior: { touch, close }, sample, projected_price } = retest;
       conditions.add(`Core 已验趋势线回踩（UTC） · ${format_retest_condition(retest.trigger)}\n`
-        + `触碰 ${format_close_time_utc(touch.source_time_ms)} 买一 ${touch.price} / 线价 ${touch.projected_price}\n`
-        + `确认 ${format_close_time_utc(close.source_time_ms)} 收 ${close.price} / 线价 ${close.projected_price}\n`
-        + `回踩 ${format_close_time_utc(sample.source_time_ms)} 买一 ${sample.price} / 线价 ${projected_price}`);
+        + `触碰 ${format_close_time_utc(touch.source_time_ms)} 买一 ${touch.price} / 线价 ${format_trend_line_price(touch.projected_price)}\n`
+        + `确认 ${format_close_time_utc(close.source_time_ms)} 收 ${close.price} / 线价 ${format_trend_line_price(close.projected_price)}\n`
+        + `回踩 ${format_close_time_utc(sample.source_time_ms)} 买一 ${sample.price} / 线价 ${format_trend_line_price(projected_price)}`);
       continue;
     }
     const combined = get_combined_close_check(check);
