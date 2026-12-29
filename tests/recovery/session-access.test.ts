@@ -527,7 +527,11 @@ test("Session market study follow-up reads timestamped evidence across turns and
   assert.equal(app.complete(claim, batch), "completed");
   const next = app.prepare(claim);
   assert.equal(next.kind, "model");
-  const results = JSON.parse(next.model.request_json).messages.at(-1).content;
+  const { messages } = JSON.parse(next.model.request_json);
+  const results = messages.at(-1).content;
+  const timestamps = JSON.parse(messages[0].content).context.study_update_times;
+  assert.deepEqual(timestamps, Object.fromEntries([...recent.outcome.value.studies, ...value.studies].map(study =>
+    [String(study.updated_at_ms), new Date(Number(study.updated_at_ms)).toISOString()])));
   assert.equal(results[1].tool_use_id, by_ref.id);
   assert.deepEqual(JSON.parse(results[1].content), value);
   assert.doesNotMatch(next.model.request_json, /private_artifact/);

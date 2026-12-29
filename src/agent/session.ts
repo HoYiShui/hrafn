@@ -15,7 +15,7 @@ import { list_input_watch_cancellations } from "../context/session-results.js";
 import { is_session_account_read_current } from "../context/facts.js";
 import { list_input_watch_registrations } from "../context/session-search.js";
 import { is_watch_proposal_read_current } from "../context/watch-closes.js";
-import { parse_session_reply, record_evidence_receipt, watch_registration_receipt } from "../contracts/conversation.js";
+import { market_studies_result, parse_session_reply, record_evidence_receipt, watch_registration_receipt } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import { isDeepStrictEqual } from "node:util";
 import { get_saved_paired_history, type PersonalBinding, type PersonalTurns } from "../contracts/personal.js";
@@ -121,6 +121,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const basis = get_session_basis(db, session_ref, active);
   const messages: MessageParam[] = [];
   const replayed_model_call_refs: string[] = [];
+  const study_update_times = new Map<number, string>();
   const watch_registration_failures: { tool_use_id: string; reason: z.infer<typeof stale_registration>["reason"] }[] = [];
   const cancellations = new Map(list_input_watch_cancellations(db, session_ref, active).map(row => [row.tool_call_ref, row]));
   const rejected_proportion = db.prepare(`SELECT 1 FROM tool_calls t WHERE t.input_id=? AND t.status='failed'
@@ -201,6 +202,11 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       return is_session_context_result_current(db, session_ref, active, saved, undefined, personal)
         || is_session_context_result_current(db, session_ref, active, saved, model_call_ref, personal);
     })) {
+      for (const [index, result] of results.entries()) {
+        if (result.is_error || calls[index]?.tool_name !== "read_market_studies") continue;
+        const { studies } = market_studies_result.parse(JSON.parse(result.content));
+        for (const { updated_at_ms } of studies) study_update_times.set(updated_at_ms, new Date(updated_at_ms).toISOString());
+      }
       messages.push({ role: "assistant", content }, { role: "user", content: results });
       if (market_observation) replayed_model_call_refs.push(model_call_ref);
       continue;
@@ -243,6 +249,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   });
   const model_inputs = chart_evidence.length ? audience.map(input => input.active ? { ...input, chart_evidence } : input) : audience;
   messages.unshift({ role: "user", content: JSON.stringify({ inputs: model_inputs, context: { ...context, paired_history,
+    ...(study_update_times.size && { study_update_times: Object.fromEntries(study_update_times) }),
     ...(watch_registration_failures.length && { watch_registration_failures }) }, basis }) });
   const instructions = build_session_prompt({ mode, tools, preferences,
     has_discussion_history: context.history.some(input => !!input.discussion),
