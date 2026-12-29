@@ -46,8 +46,7 @@ fn browser_icon_button(
         .bg(transparent_black())
         .border_1()
         .border_color(transparent_black())
-        .child(Icon::new(icon).size(IconSize::Sm).color(colors.fg))
-        .desktop_tip(Tooltip::text(label).with_delay(Duration::from_millis(500)));
+        .child(Icon::new(icon).size(IconSize::Sm).color(colors.fg));
     if disabled {
         return button
             .aria_description(i18n::text(cx, "state.unavailable", &[]))
@@ -56,6 +55,7 @@ fn browser_icon_button(
             .cursor_not_allowed();
     }
     button
+        .desktop_tip(Tooltip::text(label).with_delay(Duration::from_millis(500)))
         .cursor_pointer()
         .tab_index(0)
         .hover(|style| style.bg(colors.hover))

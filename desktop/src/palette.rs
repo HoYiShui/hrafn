@@ -207,6 +207,13 @@ const SIDEBAR_LIGHT: Palette = Palette {
 };
 
 impl Palette {
+    pub(crate) fn muted_fill(cx: &App) -> u32 {
+        match cx.try_global::<Theme>().map_or(Mode::Light, Theme::mode) {
+            Mode::Light => LIGHT.subtle,
+            Mode::Dark => 0x363a4f,
+        }
+    }
+
     pub(crate) fn sidebar(cx: &App) -> &'static Self {
         match cx.try_global::<Theme>().map_or(Mode::Light, Theme::mode) {
             Mode::Light => &SIDEBAR_LIGHT,

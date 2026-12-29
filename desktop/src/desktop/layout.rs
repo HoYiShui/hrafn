@@ -69,7 +69,7 @@ fn base_button(id: impl Into<ElementId>) -> Stateful<Div> {
         .whitespace_nowrap()
 }
 
-pub(super) fn button(p: &'static Palette, id: impl Into<ElementId>, chosen: bool) -> Stateful<Div> {
+pub(super) fn focusable_button(p: &'static Palette, id: impl Into<ElementId>) -> Stateful<Div> {
     base_button(id)
         .role(Role::Button)
         .tab_index(0)
@@ -78,6 +78,10 @@ pub(super) fn button(p: &'static Palette, id: impl Into<ElementId>, chosen: bool
                 BoxShadow::new(px(0.), px(0.), rgb(p.focus).into()).spread_radius(px(1.)),
             ])
         })
+}
+
+pub(super) fn button(p: &'static Palette, id: impl Into<ElementId>, chosen: bool) -> Stateful<Div> {
+    focusable_button(p, id)
         .text_color(rgb(if chosen { p.accent } else { p.muted }))
         .when(chosen, |b| b.bg(rgb(p.accent_fill)))
         .hover(move |s| {

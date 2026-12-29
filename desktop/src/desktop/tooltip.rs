@@ -300,7 +300,7 @@ impl Tooltip {
                 0x1e2030,
                 sidebar.border_strong,
                 sidebar.text,
-                0x363a4f,
+                Palette::muted_fill(cx),
                 sidebar.muted,
             )
         } else {

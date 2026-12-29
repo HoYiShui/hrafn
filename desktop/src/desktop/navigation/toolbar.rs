@@ -2,7 +2,7 @@ use super::*;
 use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use crate::desktop::{
     chrome::{SIDEBAR_TOOL_GAP, SIDEBAR_TOOL_SIZE},
-    layout::{button, glyph, row},
+    layout::{focusable_button, glyph, row},
 };
 use ely_core::primitives::FocusRing;
 use gpui::prelude::FluentBuilder;
@@ -166,8 +166,26 @@ impl Desktop {
                     keys: &'static str,
                     svg: &'static [u8],
                     enabled: bool| {
+            let hovered = enabled && self.navigation.hovered_tool == Some(id);
+            let mode = HoverListenerMode::InputModalityIndependent;
             let control = if enabled {
-                button(p, id, false)
+                // GPUI's style-only hover is suppressed by keyboard input even when
+                // the tooltip's hitbox remains under the pointer after Escape.
+                focusable_button(p, id)
+                    .hover_listener_mode(mode)
+                    .on_hover(cx.listener(move |app, inside, _, cx| {
+                        let current = &mut app.navigation.hovered_tool;
+                        if *inside {
+                            *current = Some(id);
+                        } else if *current == Some(id) {
+                            *current = None;
+                        } else {
+                            return;
+                        }
+                        cx.notify();
+                    }))
+                    .when(hovered, |b| b.bg(rgb(Palette::muted_fill(cx))))
+                    .active(|s| s.bg(rgb(p.pressed)))
             } else {
                 window_button_probe!(row(), id)
                     .id(id)
@@ -178,15 +196,14 @@ impl Desktop {
             control
                 .size(SIDEBAR_TOOL_SIZE)
                 .px_0()
-                .rounded(px(6.))
+                .rounded(px(12.))
                 .aria_label(format!("{label} {keys}"))
                 .when(!searching && (enabled || id == "new-session"), |b| {
-                    let tip = Tooltip::with_meta(label, keys).below();
-                    b.desktop_tip(if id == "search-sessions" {
-                        tip.with_hover_mode(HoverListenerMode::InputModalityIndependent)
-                    } else {
-                        tip
-                    })
+                    b.desktop_tip(
+                        Tooltip::with_meta(label, keys)
+                            .below()
+                            .with_hover_mode(mode),
+                    )
                 })
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .when(!enabled, |b| {
@@ -196,22 +213,16 @@ impl Desktop {
                 .group(id)
                 .relative()
                 .child(
-                    div()
-                        .flex()
-                        .opacity(0.6)
-                        .when(enabled, |d| d.group_hover(id, |s| s.opacity(1.)))
-                        .child(
-                            glyph(svg, 15., p.text)
-                                .when(id == "toggle-sidebar" && rotation != 0., |icon| {
-                                    icon.with_transformation(Transformation::rotate(radians(
-                                        rotation,
-                                    )))
-                                })
-                                .id("toolbar-icon")
-                                .when(enabled && !cx.reduce_motion(), |icon| {
-                                    icon.group_active(id, |s| s.size(px(13.5)))
-                                }),
-                        ),
+                    div().flex().opacity(if hovered { 1. } else { 0.6 }).child(
+                        glyph(svg, 15., p.text)
+                            .when(id == "toggle-sidebar" && rotation != 0., |icon| {
+                                icon.with_transformation(Transformation::rotate(radians(rotation)))
+                            })
+                            .id("toolbar-icon")
+                            .when(enabled && !cx.reduce_motion(), |icon| {
+                                icon.group_active(id, |s| s.size(px(13.5)))
+                            }),
+                    ),
                 )
         };
         let history = |id, direction, caption: &str, keys, svg| {
