@@ -23,7 +23,8 @@ import { inbound_record_request, ingress_operations } from "./ingress.js";
 import { can_read_personal_reply } from "../context/personal.js";
 import { personal_binding } from "../contracts/personal.js";
 import { can_access_analysis_input } from "../research/tasks.js";
-import { workspace_action, workspace_epoch as workspace_epoch_schema, type WorkspaceAction } from "../contracts/workspace-action.js";
+import { get_workspace_target } from "../context/dialogue-web-sources.js";
+import { workspace_action, workspace_epoch as workspace_epoch_schema } from "../contracts/workspace-action.js";
 import { get_effective_model_config } from "../store/model-config.js";
 
 const scope_row = z.object({ id: z.string(), kind: z.enum(["general", "session"]) });
@@ -68,9 +69,10 @@ export const client_result_joins = `LEFT JOIN agent_runs r ON r.id=e.run_id
     AND o.dedupe_key=(CASE WHEN e.source='http' THEN 'http:reply:' ELSE 'telegram:reply:' END)||e.id
     AND (o.id=json_extract(e.processing_json,'$.message_ref') OR json_extract(e.processing_json,'$.kind')='telegram_command')`;
 
-function get_workspace_action_from_reply(db: DatabaseSync, event_ref: string, workspace_epoch: string) {
-  const saved = db.prepare(`SELECT e.processing_json->'$.workspace_action' action_json
-    FROM inbox_events e JOIN tool_calls t ON t.id=e.processing_json->>'$.tool_call_ref' AND t.input_id=e.id
+function get_workspace_action_from_reply(db: DatabaseSync, event_ref: string, workspace_epoch: string,
+  personal?: z.infer<typeof personal_binding>) {
+  const saved = db.prepare(`SELECT e.processing_json->'$.workspace_action' action_json, c.session_id, m.request_json
+    FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id JOIN tool_calls t ON t.id=e.processing_json->>'$.tool_call_ref' AND t.input_id=e.id
     JOIN model_calls m ON m.id=t.model_call_id AND m.status='succeeded'
     WHERE e.id=? AND e.source='http' AND e.kind='user_message' AND e.principal_json=?
       AND e.payload_json->>'$.workspace_epoch'=? AND e.processing_json->>'$.workspace_epoch'=?
@@ -78,13 +80,16 @@ function get_workspace_action_from_reply(db: DatabaseSync, event_ref: string, wo
       AND t.tool_name='record_input_processing' AND t.status='succeeded' AND t.canonical_call_id IS NULL`)
     .get(event_ref, JSON.stringify(api_principal), workspace_epoch, workspace_epoch);
   if (typeof saved?.action_json !== "string" || get_effective_model_config(db).kind === "disabled") return;
-  return workspace_action.safeParse(JSON.parse(saved.action_json)).data;
+  const action = workspace_action.safeParse(JSON.parse(saved.action_json)).data;
+  if (action && typeof saved.session_id === "string" && typeof saved.request_json === "string") {
+    return get_workspace_target(db, saved.session_id, event_ref, saved.request_json, action, personal);
+  }
 }
 
 type ReplyDelivery = Omit<z.infer<typeof reply_delivery>, "status"> & { status: z.infer<typeof outbox_status> | "available" };
 export type ClientResult =
   | { state: "reply"; text: string; delivery: ReplyDelivery; chart_drawings?: ChartDrawing[]; order_view_ref?: string;
-    workspace_epoch?: string; workspace_action?: WorkspaceAction;
+    workspace_epoch?: string; workspace_action?: NonNullable<ReturnType<typeof get_workspace_target>>;
     reply_to?: { event_ref: string; part: "reply" }; notice?: never }
   | { state: "failed"; notice?: string; text?: never }
   | ({ state: "stopped"; text?: never } & Partial<ReturnType<typeof get_stopped_text_recovery>>)
@@ -111,7 +116,7 @@ export function project_client_result(db: DatabaseSync, row: Record<string, SQLO
     const workspace_epoch = args.workspace_epoch;
     const action = workspace_epoch && original && row.kind === "session" && row.disposition === "session"
       && row.semantic_status === "processed" && row.outcome === "reply" && row.status === "sent" && row.delivery === "api_available"
-      ? get_workspace_action_from_reply(db, args.event_ref, workspace_epoch) : undefined;
+      ? get_workspace_action_from_reply(db, args.event_ref, workspace_epoch, args.personal) : undefined;
     return { state: "reply" as const, text, ...(drawings.length && { chart_drawings: drawings }),
       ...(order_view_ref && { order_view_ref }), ...(workspace_epoch && action && { workspace_epoch, workspace_action: action }),
       ...(origin?.event_ref && { reply_to: { event_ref: origin.event_ref, part: "reply" as const } }),

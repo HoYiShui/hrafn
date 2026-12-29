@@ -29,7 +29,86 @@ function assert_no_action(body: unknown) {
   assert.doesNotMatch(JSON.stringify(body), /"workspace_(epoch|action)"\s*:/);
 }
 
-test("workspace completion accepts four strict actions on a reply and advertises them only on eligible HTTP turns", () => {
+test("research actions bind a delivered HTTP reply and its exact WebFetch receipt", { timeout: 35_000 }, async t => {
+  const app = await create_core_fixture_for_tests(t);
+  const model = await start_model_for_tests(t);
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  await app.start({ ...tools, NODE_OPTIONS: "--import=./tests/scenarios/public-research-transport.mjs",
+    HRAFN_TEST_RESEARCH_BODY: "Synthetic research evidence." }, "src/bootstrap/role-process.ts");
+  await start_agent_for_tests(t, { ...tools, ...model.env, HRAFN_DB_PATH: app.db });
+  async function create(name: string) {
+    const response = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name } });
+    return z.object({ session_ref: z.uuid() }).parse(await response.json()).session_ref;
+  }
+  const session = await create("Research");
+  const other = await create("Other");
+  async function send(id: string, ref = session) {
+    const response = await app.api(`/v1/messages?scope=session:${ref}`, { method: "POST", id, body: { text: id } });
+    assert.equal(response.status, 201);
+    return receipt_schema.extend({ seq: z.int() }).parse(await response.json());
+  }
+  const result = (id: string, ref = session) => app.api(`/v1/results/${id}?scope=session:${ref}&progress=1`);
+  async function completed(id: string, ref = session) {
+    const deadline = performance.now() + 6000;
+    do {
+      const response = await result(id, ref);
+      assert.equal(response.status, 200);
+      const body = z.looseObject({ state: z.string(), progress: z.object({ stage: z.string() }) }).parse(await response.json());
+      if (body.progress.stage === "completed") {
+        assert.equal(body.state, "reply");
+        return body;
+      }
+      assert.notEqual(body.state, "failed");
+      await delay(20);
+    } while (performance.now() < deadline);
+    assert.fail(`Expected completed ${id}`);
+  }
+  const url = "https://www.federalreserve.gov/newsevents/pressreleases/monetary20250101a.htm";
+  const { event_ref: source_input_ref, seq } = await send("report");
+  (await model.next(0)).send([tool("fetch", "web_fetch", { url })]);
+  const fetched = await model.next(1);
+  assert.match(JSON.stringify(fetched.body.messages.at(-1)), /Synthetic research evidence/);
+  fetched.send([{ type: "text", text: "Synthetic report" }], "end_turn");
+  await completed("report");
+  const history = await app.api(`/v1/sessions/${session}/messages?before=${seq + 1}&limit=50`);
+  const source = z.object({ messages: z.array(z.object({ event_ref: z.uuid(), evidence: z.object({
+    web_sources: z.array(z.object({ tool_call_ref: z.uuid(), receipt: z.object({ item: z.object({ url: z.literal(url) }) }) })),
+  }) })) }).parse(await history.json()).messages[0]!;
+  assert.equal(source.event_ref, source_input_ref);
+  const tool_call_ref = source.evidence.web_sources[0]!.tool_call_ref;
+  let turn = 2;
+  for (const kind of ["open_research_report", "open_browser_page"] as const) {
+    const receipt = await send(kind);
+    const request = await model.next(turn++);
+    assert.match(JSON.stringify(request.body.messages[0]), /web_source_urls/);
+    request.send([completion({ kind, source_input_ref, url })]);
+    const reply = await completed(kind);
+    assert.equal(reply.workspace_epoch, receipt.workspace_epoch);
+    assert.deepEqual(reply.workspace_action, { kind, source_input_ref, seq, tool_call_ref });
+  }
+  for (const [id, ref, address] of [["foreign", other, url], ["wrong-url", session, `${url}?other`]] as const) {
+    await send(id, ref);
+    (await model.next(turn++)).send([completion({ kind: "open_browser_page", source_input_ref, url: address })]);
+    assert_no_action(await completed(id, ref));
+  }
+  const db = new DatabaseSync(app.db, { timeout: 1000 });
+  t.after(() => db.close());
+  // Revoke only the original fetch after both actions have already been delivered.
+  const expired = db.prepare(`UPDATE agent_runs SET error_json=json_object('kind','access_denied','model_call_ref',
+    (SELECT model_call_id FROM tool_calls WHERE id=?)) WHERE id=(SELECT run_id FROM inbox_events WHERE id=?)`)
+    .run(tool_call_ref, source_input_ref);
+  assert.equal(expired.changes, 1);
+  for (const id of ["open_browser_page", "open_research_report"]) {
+    const stale = await completed(id);
+    assert_no_action(stale);
+  }
+  db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), session);
+  const revoked = await result("open_browser_page");
+  assert.equal(revoked.status, 404);
+  assert_no_action(await revoked.json());
+});
+
+test("workspace completion accepts strict actions on a reply and advertises them only on eligible HTTP turns", () => {
   const parse = (input: object) => JSON.parse(get_session_tool_args_json("record_input_processing", input));
   for (const action of [interval, open, viewport, indicator]) assert.deepEqual(parse(done(action)), done(action));
   for (const invalid of [{ ...interval, interval: "2h" }, { ...open, tab: "settings" },

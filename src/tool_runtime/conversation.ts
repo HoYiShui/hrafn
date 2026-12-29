@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { dialogue_parent, personal_binding } from "../contracts/personal.js";
 import { get_paired_session_turns, is_paired_history_current } from "../context/paired-dialogue.js";
-import { get_delivered_web_fetch_page } from "../context/dialogue-web-sources.js";
+import { get_delivered_web_fetch_page, get_workspace_target } from "../context/dialogue-web-sources.js";
 import { build_entry_frequency_answer } from "../context/entry-answer.js";
 import { api_principal, is_discussion_input, is_discussion_only_input, restore_user_message, session_user_message } from "../adapters/http/protocol.js";
 import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
@@ -343,6 +343,8 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
       && request.args.outcome.kind === "reply" && request.args.outcome.workflow !== undefined
       && origin.workspace_epoch === host.core_instance && get_effective_model_config(db).kind !== "disabled"
       && visible_input_refs.every(ref => get_origin(db, args, host, ref, host.run_ref, now))
+      && get_workspace_target(db, host.scope.session_ref, host.input_ref, z.string().parse(row?.request_json),
+        request.args.outcome.workflow.workspace_action, args.personal) !== undefined
       && !!db.prepare(`SELECT 1 FROM json_each(?,'$.tools') tool, json_tree(tool.value,'$.input_schema') field
         WHERE tool.value->>'$.name'='record_input_processing' AND field.key='workspace_action'`).get(z.string().parse(row?.request_json));
     const observation = args.research_result;

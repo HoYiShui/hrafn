@@ -126,16 +126,34 @@ export function create_dialogue_web_source_reader(db: DatabaseSync) {
 const source_history = z.object({ context: z.object({ history: z.array(z.object({ input_ref: z.uuid(),
   reply: z.string().nullable(), web_source_urls: z.array(z.url()).optional() })) }) });
 
-export function get_delivered_web_fetch_page(db: DatabaseSync, session_ref: string, input_ref: string, request_json: string,
-  source_input_ref: string, url: string, start?: number, personal?: PersonalBinding) {
+function get_delivered_web_sources(db: DatabaseSync, session_ref: string, input_ref: string, request_json: string,
+  source_input_ref: string, url: string, personal?: PersonalBinding) {
   const content = messages.parse(JSON.parse(request_json)).messages[0]?.content;
   if (typeof content !== "string") return;
   const history = source_history.safeParse(JSON.parse(content)).data?.context.history;
   const turn = history?.find(item => item.input_ref === source_input_ref);
   if (!turn || turn.reply === null || !turn.web_source_urls?.includes(url)) return;
   const current = get_recent_history(db, session_ref, input_ref, ref => is_session_reply_current(db, ref, personal), [source_input_ref]);
-  if (current.turns[0]?.reply !== turn.reply) return;
+  const original = current.turns[0];
+  if (!original || original.reply !== turn.reply) return;
   const { web_sources } = create_dialogue_web_source_reader(db)(source_input_ref);
+  return { seq: original.seq, web_sources };
+}
+
+export function get_workspace_target(db: DatabaseSync, session_ref: string, input_ref: string, request_json: string,
+  action: import("../contracts/workspace-action.js").WorkspaceAction, personal?: PersonalBinding) {
+  if (!("source_input_ref" in action)) return action;
+  const { kind, source_input_ref, url } = action;
+  const source = get_delivered_web_sources(db, session_ref, input_ref, request_json, source_input_ref, url, personal);
+  const call = source?.web_sources?.findLast(({ receipt }) => receipt.research_tool === "web_fetch"
+    && "characters_read" in receipt && receipt.coverage && receipt.item.url === url);
+  // Desktop resolves the address from the refreshed receipt, never from model text.
+  if (source && call) return { kind, source_input_ref, seq: source.seq, tool_call_ref: call.tool_call_ref };
+}
+
+export function get_delivered_web_fetch_page(db: DatabaseSync, session_ref: string, input_ref: string, request_json: string,
+  source_input_ref: string, url: string, start?: number, personal?: PersonalBinding) {
+  const web_sources = get_delivered_web_sources(db, session_ref, input_ref, request_json, source_input_ref, url, personal)?.web_sources;
   const load = db.prepare("SELECT result_json FROM tool_calls WHERE id=?");
   let snapshot_ref: string | undefined;
   for (const { tool_call_ref, receipt } of web_sources?.slice().reverse() ?? []) {
