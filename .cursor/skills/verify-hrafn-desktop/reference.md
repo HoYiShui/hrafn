@@ -1,6 +1,6 @@
 # Alma Desktop Tooltip 参考规格与状态清单
 
-Phase 0 的参考是本机 Alma Desktop 0.4.3188，Go + MyGo。目标是当前 Hrafn Desktop 工作树的 Rust + GPUI/Ely 独立 Preview。源码配置和物理像素分别记录。参考基准与判据尚待冻结，产品开发准入尚未完成。
+Phase 0 的参考是本机 Alma Desktop 0.4.3188，Go + MyGo。目标是当前 Hrafn Desktop 工作树的 Rust + GPUI/Ely 独立 Preview。源码配置和物理像素分别记录。[顶栏几何与键帽基准](baselines.md)已冻结，其余行为分项核实。
 
 ## 来源和复查方式
 

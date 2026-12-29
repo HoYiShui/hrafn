@@ -107,6 +107,7 @@ final class Receipt {
     var type = CGEventType.mouseMoved
     var timestamp: UInt64?
     var buttonEvents = 0
+    var scrolls = [[Int64]]()
     var interrupted = false
 }
 func observeInput(_ pid: pid_t, _ receipt: Receipt) throws -> CFMachPort {
@@ -119,6 +120,9 @@ func observeInput(_ pid: pid_t, _ receipt: Receipt) throws -> CFMachPort {
             r.interrupted = true
         } else if type != .mouseMoved {
             r.buttonEvents += 1
+            if type == .scrollWheel {
+                r.scrolls.append([Int64(event.timestamp),event.getIntegerValueField(.scrollWheelEventDeltaAxis1),event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),event.getIntegerValueField(.scrollWheelEventMomentumPhase)])
+            }
         }
         if type == r.type && r.tag != 0 && event.getIntegerValueField(.eventSourceUserData) == r.tag && event.location == r.location {
             r.timestamp = event.timestamp

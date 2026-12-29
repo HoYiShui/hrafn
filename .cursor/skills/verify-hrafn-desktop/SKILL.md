@@ -5,7 +5,17 @@ description: Drive real macOS Alma and signed Hrafn Desktop Preview windows for 
 
 # Hrafn Desktop Tooltip 实机复验
 
-从仓库根目录运行。先看[入口地图](features/README.md)、[当前参考](reference.md)及[调用清单](locations.tsv)。这套工具仍处于基准验证阶段。不能依据它给全组件放行。
+从仓库根目录运行。先看[入口地图](features/README.md)、[当前参考](reference.md)及[调用清单](locations.tsv)。2026-12-29 18:34:20 北京时间起按[逐行为冻结与交接规则](baselines.md)执行。每项先核实并记录 Alma 参考、Preview 实测基线、判据及原错检出证据，再实现该项。无需等待其他项冻结。保留全部入口与调用点、九维全状态、每批双窗实操及最终独立复验。首批编译即复测，局部结果不能给整体放行。稳定画面任何非零差异不得自行判通过。见[当前实机迁移记录](progress.md)。
+
+## 三类验收与交接
+
+2026-12-29 19:21 北京时间确认。通用界面对照本机 Alma，专业图表对照 TradingView，交易协作保留 Hrafn 定位及业务语义。Rust + GPUI/Ely 保持不变。Pstack 与仓库规范决定具体实现、取证工具、轮数、角色和顺序。下列命令是可重放的实验配置。换工具仍须保留行为和证明力。
+
+- Visual Parity 验动画前后与各稳定状态的原始画面及控件相对位置。零像素差异，例外带证据交用户裁决。
+- Interaction Parity 验功能、触发条件、操作反馈和状态变化，保留命中及消失证据。禁用、错误状态和合法操作均要验证。
+- Motion Parity 验实际时机、时长、缓动、轨迹、连续切换、中断恢复、流畅度和减少动态效果。中间帧用于测量变化，不要求逐像素相等。缺中间帧、无法区分掉帧与采样稀疏时单列，不能凭起终点放行。
+
+九维保留所有入口、可达状态与边界，真实双窗与独立复核不减。Phase 0 只交付 Tooltip 与工作流复用评估。后续按 Design System、Sidebar、Title Strip & Layout、Chat View、Composer、Workspace Dock 十个既定标签与联动、Chart 顺序由 Product 复核后续派。路线已确认，无需再找用户批准路线。Personal 摘要只由 Product 发送。
 
 ## Launch
 
@@ -117,6 +127,19 @@ HRAFN_ACTIVE_HOVER=1 "$V/verify" capture --fixture --driver "$RUN/capture" --out
 ```
 
 冷启动复跑还要对比连续同一窗口和交替前台。保持焦点连续录制五轮 `search,outside,toggle`，两侧分别使用 `--alma` 或 `--preview`。`repeat.py` 的 `--side preview` 只核三相端点一致性。热区外负例需同目录、同轮次、同状态的真实中心正例。见[本次实测](results.md)。
+
+## 旧综合判定暂停用于动效放行
+
+[独立反例](../../../.local/tooltip-parity/evidence/anchor05/independent/tool-audit-complete.json)中 `same-images-different-interior-motion-timing` 改变中段时间后仍获旧 `compare.py` 的 PASS。反方向上，采样时钟相同但中间像素序列不同会触发旧综合 FAIL。旧结果仅供回归调查，不能用来判定 Motion Parity 或整体通过。保留原工具与原基准不变。原始稳定帧、真实输入和位置证据各自独立核查，`stable_visual` 也不能证明热区之外从未出现提示。新动效观察器仅收集数据。待可独立复验中段时钟、轨迹与呈现节拍后再评估自动放行能力。
+
+## Motion evidence
+
+```sh
+python3 "$V/motion.py" "$RUN/toolbar-paired" "$RUN/motion.json" \
+  --release "$PWD/.local/tooltip-parity/Hrafn Preview.app/Contents/MacOS/Hrafn"
+```
+
+按事件原始时间给出首次变化、稳定、完全退出区间和最大采样间隔。逐样本记录原位变化外接矩形、相邻采集是否相同及最终连通实色范围上的颜色响应。颜色响应是前后差向量上的投影，不等于物理透明度。其他画面变化也会改变外接矩形。时间区间分离提示复查，重叠不证明相等。截屏间隔不是呈现间隔，重复截图也不等于掉帧。需要另查连续移入、退出中重入、焦点中断、实际呈现节拍和减少动态效果。该工具只给 `BLOCKED` 或 `UNVERIFIED`。不要用动画中间帧不同否决稳定画面。
 
 ## Evidence
 

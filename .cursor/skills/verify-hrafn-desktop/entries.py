@@ -54,7 +54,7 @@ def measure(t, out, side, negative):
                 residual_px=int(residual.sum()),limits=limits)
 
 
-def inspect(case, key, roots, dest):
+def inspect(case, key, roots, dest, expected=None):
     dest.mkdir()
     record = {'status':'UNVERIFIED','type':case['expected'],'blocks':[]}
     first = None
@@ -66,7 +66,7 @@ def inspect(case, key, roots, dest):
             name = key+'-'+side
             folders = [p/name for p in roots if (p/name/'trace.json').is_file()]
             check(len(folders)==1,'missing or ambiguous recording '+name)
-            t = read_trace(folders[0],case,index)
+            t = read_trace(folders[0],case,index,expected)
             negative = case['expected']=='absent'
             row = measure(t,dest,side,negative)
             record[side] = row
@@ -74,7 +74,7 @@ def inspect(case, key, roots, dest):
                 trial = key.rsplit('-',1)[1]
                 center = folders[0].parent/f'search-{trial}-{side}'
                 check(center.resolve()!=folders[0].resolve(),'self control')
-                row['absence'] = inspect_absence(t,read_trace(center,SPEC['cases']['search'],index))
+                row['absence'] = inspect_absence(t,read_trace(center,SPEC['cases']['search'],index,expected))
                 if row['absence']['frames_changed']:
                     row['limits'].append('negative phase changed, inspect unmodified frames')
             record['blocks'].extend(side+': '+s for s in row['limits'])
@@ -99,13 +99,16 @@ def main():
     parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--cases',required=True)
     parser.add_argument('--repeat',type=int,default=1,choices=range(1,21))
+    parser.add_argument('--release',type=Path,help='Verified signed Preview executable used to capture these inputs')
     args = parser.parse_args()
+    import hashlib
+    expected = hashlib.sha256(args.release.read_bytes()).hexdigest() if args.release else None
     args.out.mkdir(parents=True,exist_ok=False)
     rows = {}
     for name in args.cases.split(','):
         for i in range(args.repeat):
             k = f'{name}-{i}'
-            row = inspect(SPEC['cases'][name],k,args.sources,args.out/k)
+            row = inspect(SPEC['cases'][name],k,args.sources,args.out/k,expected)
             rows[k] = row
             print(k,row['status'],row['blocks'])
     (args.out/'report.json').write_text(json.dumps(rows,indent=2,ensure_ascii=False))

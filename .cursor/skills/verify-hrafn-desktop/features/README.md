@@ -1,6 +1,10 @@
 # Hrafn Desktop Tooltip 验证地图
 
-Phase 0 以运行中的 Alma 0.4.3188 为参考。连续事件监听版录制 140 条轨迹。搜索、收起和四个内点共 30 轮局部 FAIL。完整基准尚未冻结。见[参考规格](../reference.md)、[逐位置映射](../locations.tsv)、[源码清单](../../../../.local/tooltip-parity/evidence/inventory.tsv)、[完整比较](../../../../.local/tooltip-parity/evidence/review.ytCJ2e/monitored-full/report.json)和[局部差分](../../../../.local/tooltip-parity/evidence/review.ytCJ2e/monitored-fill/report.json)。
+Phase 0 以运行中的 Alma 0.4.3188 为参考。连续事件监听版录制 140 条轨迹。搜索、收起和四个内点共 30 轮局部 FAIL。[开发按独立行为冻结](../baselines.md)，顶栏定位和键帽已冻结。见[参考规格](../reference.md)、[逐位置映射](../locations.tsv)、[源码清单](../../../../.local/tooltip-parity/evidence/inventory.tsv)、[完整比较](../../../../.local/tooltip-parity/evidence/review.ytCJ2e/monitored-full/report.json)和[局部差分](../../../../.local/tooltip-parity/evidence/review.ytCJ2e/monitored-fill/report.json)。
+
+## 当前迁移进度
+
+[新旧调用位置](../migration.tsv)按文件、动作和旧行号连接[历史状态表](../locations.tsv)，覆盖 74 处实际调用、原顶栏延时覆盖和新增浏览器共用入口。旧延时覆盖合入顶栏默认即时提示，新增包装只服务四个浏览器按钮。源码迁移不产生实机通过结果。下表及各入口页原有观察作为历史基准，按[各版实机结果](../progress.md)查看后续证据。失焦拖动和普通悬停分开。稳定画面、真实交互和动效各自判定，缺任何一类不能整体放行。
 
 ## Sub-features
 
@@ -51,6 +55,6 @@ HRAFN_ACTIVE_HOVER=1 "$V/verify" capture --driver "$RUN/capture" \
 
 - `selectors` 按 Alma、Preview 排列，匹配 `AXTitle`、`AXDescription` 或 `AXHelp`，末尾 `*` 匹配前缀。驱动要求唯一可见矩形，使用其中心作为进入点，并将选择器与解析出的锚点写入轨迹。固定 `label` 的用例仍核对原锚点矩形。两种字段都未提供时，用 AX 或实拍补证坐标。`adjacent` 切换前再次查找新建按钮，记录第二选择器和实测矩形。`forward` 的负例还需要本轮有效搜索正例与禁用状态证据。无对应锚点的侧会被跳过，个人头像仍保留双侧验收范围。
 - 静态像素、相对位置、延迟、动效、消失和负例分别判定。固定原始坐标与底图，保留未对齐样本。采样区间重叠时保留时序不确定性。
-- 可比且断言全部等效记 `PASS`。任何非零像素差异或已证实的行为差异记 `FAIL`。输入、身份、锚点或比较条件受阻记 `BLOCKED`。未采集、未覆盖或缺可比样本的项目记 `UNVERIFIED`，附原因。单侧观察写入所属入口页。
+- 可比且断言全部等效记 `PASS`。稳定画面的任何非零像素差异或已证实的行为差异记 `FAIL`。动画中间帧记录时间和变化轨迹，逐帧像素相等不作判据。按[旧比较器审计](../SKILL.md#旧综合判定暂停用于动效放行)暂停旧综合动效放行。输入、身份、锚点或比较条件受阻记 `BLOCKED`。未采集、未覆盖或缺可比样本的项目记 `UNVERIFIED`，附原因。单侧观察写入所属入口页。
 - 后台任务和最近访问的功能独立。点击与按下、滚轮、键盘和快捷键、重新激活、菜单／Popover／Modal 互斥，以及长文混排、浅色、不同显示器或缩放、Reduce Motion 开启需对应实拍。现有采集器支持的相位见各入口页。
 - 0.4.3155 的旧 Preview、调查和拖动差分保存在兄弟仓库 `hrafn` 的历史目录。历史普通比较报告有 25 项 `BLOCKED`、12 项 `UNVERIFIED`。后续组件可复用实例识别、锚点见证、串行取证和比较结构，再分别建立组件自己的匹配状态、区域及断言。见 [0.4.3155 历史普通比较](../../../../../hrafn/.local/tooltip-parity/evidence/compare01/report.json)和 [历史拖动差分](../../../../../hrafn/.local/tooltip-parity/evidence/gesture-diff02/report.json)。
