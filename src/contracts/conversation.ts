@@ -181,7 +181,7 @@ const catalog = {
     + "For up, open and close are at or above price and low is strictly below. For down, open and close are at or below price and high is strictly above. "
     + "Use only the same bar and do not infer a trade sequence or time within it. Use cooldown_ms 0 if no cooldown was requested. "
     + "Use price_cross for sampled Hyperliquid Mainnet perpetual best bid crossing a decimal price up or down, with per-Watch cooldown_ms. "
-    + "Use chart_retest for sampled bid touch, next strict directional candle close and later bid retest. "
+    + "Use chart_retest for sampled bid touch, next strict directional candle close and later bid retest. For a submitted trend_line in the HTTP Session, cite its input and annotation index in line and omit price. Ask for both anchors as a chart attachment if the original line cannot be identified. "
     + "For a user horizontal line include line {event_ref, annotation_index} from that message. Require min_close_volume only when requested. "
     + "An unmet close condition or adverse bid at invalidation_price invalidates. Use expires_at_ms for an explicit deadline. "
     + "Use review for an explicit one-time fixed reminder. Leave basis out when no evidence record is needed. Each basis entry must "

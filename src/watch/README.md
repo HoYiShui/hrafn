@@ -27,6 +27,14 @@ HTTP 会话中的 Agent 可以调用 `register_watch`，参数示例如下。Cor
 
 在工作树根目录运行 `mise exec -- node --import tsx --test tests/scenarios/watch-chart-retest.test.ts`。测试使用临时 SQLite 和合成行情，输出原线、替换线和中断回执 ID。可从末次回执的 `prior.touch.record_ref`、`prior.close.record_ref` 追到触碰和收盘样本。场景覆盖原线零命中、改线一次命中、关闭重开数据库、重复写回、收盘前后缺口、撤权、暂停恢复、到期和同分钟多条件。
 
+## 趋势线触碰、收盘和回踩
+
+在原 HTTP 会话附上含 `trend_line` 的图表，说明突破方向、确认周期及回踩后要复评的问题。沿用 `chart_retest`，填 `line: {event_ref, annotation_index}` 并省略 `price`。`event_ref` 指向用户原始图表消息，`annotation_index` 从零起算。图表周期用于回看原图，`trigger.interval` 用于确认收盘。替换趋势线时引用新消息，旧 Watch 结束，新 Watch 从头采样。
+
+Core 以原图两端点向后一致延长。每分钟按 Hyperliquid 主网 BTC 永续买一的交易所源时间比较线价，确认时按指定周期已收盘成交 K 线的 UTC 收盘时间比较线价。两次报价各用自己的线价。压线可算触碰或回踩，确认必须严格位于指定方向一侧。缺样或跳过分钟会中断，恢复后重新等待触碰。条件持续判断到回踩、失效、取消或过期。每个完成的 Watch 最多产生一次回踩事件。
+
+原会话回执的 `trend_line` 保存原消息引用、标注序号及两个原始端点。`projected_price` 是该次采样线价，循环小数以精确分数表示。回踩回执的 `prior.touch.record_ref` 和 `prior.close.record_ref` 分别指回触碰及确认，附各自成交或报价时间、价格和线价。跟进可以绘制原始趋势线副本，Core 校验两端点必须和原图一致。绘图或监测本身不增加交易权限。
+
 ## BTC 和 ETH 同周期收盘观察
 
 在已确认系统版本的会话里说「请观察 BTC 和 ETH，只有同一个已收盘的 15 分钟周期里，BTC 收盘高于 70000，且 ETH 收盘不低于 3500 时才叫我」。Agent 通过 `register_watch` 登记一条观察，在 Telegram 由原 Topic 的确认卡授权。HTTP 可直接使用下列 `trigger`，范围、用途和版本沿用上面的登记示例。

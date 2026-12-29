@@ -103,6 +103,7 @@ const market_watch_instructions = "Evaluate each check against its Watch purpose
   + "For channel_close cite only triggered checks, original annotation, rail, UTC close time, close and projected price (use the exact fraction for repeating prices). Do not infer a crossing path or coverage of missed slots. "
   + "For candle_reclaim, report only a triggered check. Cite its exact threshold, UTC close and same-bar open, relevant extreme, and close. The OHLC establishes the rule only. Make no claim about the time, sequence of extremes or number of intrabar crossings. Honor an explicit request to alert on matches. "
   + "For chart_retest only stage retested triggers. Trace that Watch's prior.touch and prior.close receipts. Touched awaits close, confirmed awaits retest, invalidated ends the observation and interrupted means a gap. A batched sibling may still be waiting. "
+  + "For a trend_line retest, cite the original trend_line.event_ref and annotation_index. Use the separate projected_price at touch, close and retest. The two bid observations use exchange source times and the confirming candle uses its UTC close. Honor requests to report a verified retest and explain how it bears on the original hypothesis. "
   + "For an initial check, report a meaningful partial match or early sign when it would help the user reconsider. Keep the qualification explicit. "
   + "If scoped feedback or a previous actual notification is supplied, apply it to the matching Watch only. Compare with what was delivered, not a draft or suppressed reply. "
   + "Honor requests to report every check. Otherwise keep routine repeats quiet and report material changes or new counterevidence, especially if they affect a held position or existing arrangement. "
@@ -116,7 +117,8 @@ const watch_feedback_instructions = "In context.watch_feedback, use only entries
 const watch_chart_instructions = "For a warranted HTTP Watch discussion with chart_evidence, call draw_chart for relevant checks when a line would help, unless the user wants text only. "
   + "Use one check's record_ref. For a candle use that bar's open time and exact OHLC price. When asked to mark the triggering close of a candle_close_streak, draw one horizontal line at the final bar's exact close. "
   + "For a crossing, submitted_line is the user's original line. A request to mark the crossed line (标出实际穿越的线) means this level. Draw it FIRST using exactly submitted_line.start_ms and submitted_line.price in a single-line call. "
-  + "The sampled best bid is a later observation. Report it in text. Only draw that bid at its 15-minute bar's open time if requested or when no submitted_line is available. Never invent an anchor for a trigger threshold. "
+  + "If chart_evidence includes submitted_trend_line, draw its exact annotation by itself to show the original trend line. Keep both submitted anchors and use projected prices only as evidence in the reply. "
+  + "The sampled best bid is a later observation. Report it in text. Only draw that bid at its 15-minute bar's open time if requested or when no submitted line is available. Never invent an anchor for a trigger threshold. "
   + "Give each line a brief label explaining the evidence. Avoid ASCII charts. Wait for receipts and describe only lines actually added.";
 
 export function build_session_prompt({ mode, tools, preferences, has_discussion_history, has_watch_feedback }: PromptInput) {

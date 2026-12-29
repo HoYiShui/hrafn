@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { restore_user_message } from "../../src/adapters/http/protocol.js";
 import { load_chart_watch_archive_for_tests, type ChartWatchArchive } from "./chart-watch-archive.js";
@@ -3277,6 +3277,174 @@ test("Topic 15m Watch merges at the hour, stays silent and resumes at the next f
   assert.match(mixed.body.system, /"unknown", including missed_slot, provides no close evidence/);
   mixed.send([silence]);
   await wait_for_for_tests(() => typeof events().find(event => event.source_event_id === `${session}:${resumed}`)?.processing_json === "string");
+});
+
+test("BTC trend-line Watch registers in chat, runs without a client and returns one traced retest", { timeout: 60_000 }, async t => {
+  const minute = candle_interval_ms["15m"] / 15;
+  const bids = new Map([[-4, "96"], [-3, "98"], [-2, "99"], [-1, "100"], [1, "101"]]);
+  const cutoff = Math.floor(Date.now() / day) * day - day;
+  const fixture = await create_http_watch_fixture_for_tests(t, { close_at_ms: cutoff, start_before_ms: 4 * minute + 1000,
+    replay_only: true, best_bid_at: now => ({ time: now - 5000, price: bids.get(Math.floor((now - cutoff) / minute)) ?? "90" }) });
+  const { f, db, close, llm, start_agent_for_tests, restart_core_for_tests, create_for_tests } = fixture;
+  const { session_ref, path, version_ref, get_follow_up_for_tests, get_delivery_for_tests } = await create_chart_watch_session_for_tests(fixture);
+  const other = await create_for_tests("Separate HTTP session");
+  const mark = { kind: "trend_line", start_ms: close - 15 * minute, start_price: "85", end_ms: close - 5 * minute, end_price: "95" };
+  const posted = await f.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(), body: {
+    text: "这是我的 BTC 突破假设。观察第二条趋势线，向上触线后等 15 分钟收盘确认，再回踩时提醒我并回看原线。",
+    discussion: { instrument: "BTC", instrument_type: "perpetual", venue: "hyperliquid", network: "MAINNET", interval: "1h",
+      as_of_ms: close - 5 * minute, annotations: [{ kind: "horizontal_line", start_ms: mark.start_ms, price: "95" }, mark] },
+  } });
+  assert.equal(posted.status, 201);
+  const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await posted.json());
+  start_agent_for_tests();
+  const registration = await llm.next(0);
+  assert.match(JSON.stringify(registration.body.tools.find(tool => tool.name === "register_watch")), /Core projects both anchors/);
+  registration.send([tool("trend", "register_watch", { kind: "create", draft: { kind: "observation", purpose: "复评 BTC 突破假设",
+    trigger: { kind: "chart_retest", instrument: "BTC", interval: "15m", direction: "up", line: { event_ref, annotation_index: 1 } },
+  } })]);
+  const registered = await llm.next(1);
+  const registration_result = get_tool_result_for_tests(registered, "trend");
+  assert.equal(registration_result.error, false);
+  const { watch_ref } = z.object({ watch_ref: z.uuid(), registration: z.literal("pending") }).parse(registration_result.value);
+  registered.send([{ type: "text", text: "已提交趋势线观察。" }], "end_turn");
+  const state = () => db.prepare(`SELECT status,pinned_version_id,trigger_generation,registration_json->>'$.input_ref' origin_ref
+    FROM watches WHERE id=?`).get(watch_ref);
+  await wait_for_for_tests(() => state()?.status === "active"
+    && db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event_ref)?.semantic_status === "processed");
+  assert.partialDeepStrictEqual(state(), { origin_ref: event_ref, pinned_version_id: version_ref });
+  const checks = () => db.prepare(`SELECT id,content_json FROM context_records WHERE source=? AND scope_json->>'$.watch_ref'=? ORDER BY rowid`)
+    .all(market_watch_source, watch_ref).map(row => ({ record_ref: row.id, ...JSON.parse(String(row.content_json)) }));
+  const wakes = () => db.prepare("SELECT count(*) n FROM inbox_events WHERE source=?").get(market_watch_source)?.n;
+  const time = (offset: number) => close + offset * minute + 11_000;
+  async function sample(offset: number) {
+    t.mock.timers.setTime(time(offset));
+    await wait_for_for_tests(() => checks().at(-1)?.slot_ms === close + offset * minute);
+  }
+  // There is no client connection between registration and follow-up retrieval.
+  for (const offset of [-4, -3, -2, -1, 0]) await sample(offset);
+  assert.equal(wakes(), 0);
+  assert.equal(llm.requests.length, 2);
+  await restart_core_for_tests(time(0), { wait_for_today: false });
+  await sample(1);
+  const review = await llm.next(2);
+  const { input_ref } = get_watch_input_for_tests(review);
+  const model_input = JSON.parse(String(review.body.messages[0]?.content)).inputs.find((input: { active: boolean }) => input.active);
+  const rows = checks();
+  assert.deepEqual(rows.map(row => [row.stage, row.projected_price]), [
+    ["waiting", "96.1"], ["touched", "97.1"], ["touched", "98.1"], ["touched", "99.1"], ["confirmed", "100"], ["retested", "101.1"],
+  ]);
+  const touch = { record_ref: rows[1].record_ref, price: "98", projected_price: "97.1", source_time_ms: close - 3 * minute + 6000 };
+  const confirmation = { record_ref: rows[4].record_ref, price: "101", projected_price: "100", source_time_ms: close };
+  const trigger_proof = { record_ref: rows[5].record_ref, watch_ref, stage: "retested", projected_price: "101.1",
+    trend_line: { event_ref, annotation_index: 1, annotation: mark }, prior: { touch, close: confirmation },
+    sample: { kind: "best_bid", price: "101", source_time_ms: close + minute + 6000, venue: "hyperliquid", network: "MAINNET" } };
+  assert.partialDeepStrictEqual(model_input.event.checks[0], trigger_proof);
+  assert.partialDeepStrictEqual(rows[4].sample, { kind: "candles", basis: "perpetual_trade_ohlcv", candles: [{ close: "101", close_time_ms: close }] });
+  assert.partialDeepStrictEqual(model_input.chart_evidence, [{ record_ref: rows[5].record_ref, submitted_trend_line: trigger_proof.trend_line }]);
+  const drawing = { context_ref: rows[5].record_ref, drawings: [{ annotation: mark, label: "原 BTC 趋势线" }] };
+  review.send([
+    tool("altered", "draw_chart", { ...drawing, drawings: [{ annotation: { ...mark, end_price: "96" }, label: "错误线价" }] }),
+    tool("original", "draw_chart", drawing),
+  ]);
+  const drawn = await llm.next(3);
+  assert.equal(get_tool_result_for_tests(drawn, "altered").error, true);
+  const chart_drawings = get_accepted_drawings_for_tests(drawn, "original");
+  assert.partialDeepStrictEqual(chart_drawings, [{ annotation: mark, interval: "1h" }]);
+  drawn.send([{ type: "text", text: "观察到回踩，回看原趋势线和触发凭证。" }], "end_turn");
+  await wait_for_for_tests(() => get_delivery_for_tests(input_ref)?.kind === "api_available");
+  const [reply] = await get_follow_up_for_tests();
+  assert.match(reply!.text, /Core 已验趋势线回踩[\s\S]*买一 98 \/ 线价 97\.1[\s\S]*收 101 \/ 线价 100[\s\S]*买一 101 \/ 线价 101\.1/);
+  assert.partialDeepStrictEqual(reply, { input_ref, delivery: "sent", chart_drawings, event: { checks: [trigger_proof] } });
+  const desktop = z.looseObject({ follow_up: z.array(http_follow_up), watches: z.array(z.unknown()) })
+    .parse(await (await f.api(`${path}?desktop=1&limit=100`)).json());
+  assert.partialDeepStrictEqual(desktop.follow_up[0]!.event, { sources: [{ event_ref }], checks: [trigger_proof] });
+  assert.partialDeepStrictEqual(desktop.watches[0], { origin: { event_ref }, trend_line: trigger_proof.trend_line, close_ref: confirmation.record_ref });
+  assert.deepEqual(http_history.parse(await (await f.api(`/v1/sessions/${other}`)).json()).follow_up, []);
+  await restart_core_for_tests(time(1), { wait_for_today: false });
+  t.mock.timers.setTime(time(2));
+  await new Promise<void>(resolve => setTimeout(resolve, 1100));
+  assert.equal(wakes(), 1);
+  assert.deepEqual(checks(), rows);
+  assert.equal((await get_follow_up_for_tests()).length, 1);
+  assert.partialDeepStrictEqual(state(), { status: "completed", trigger_generation: 1 });
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  t.diagnostic(JSON.stringify({ mode: "controlled_http_core", session_ref, event_ref, watch_ref, input_ref, message_ref: reply!.message_ref,
+    stage_receipts: rows, chart_drawings, event_count_after_restart: wakes(), original_client_sources: desktop.follow_up[0]!.event.sources }));
+});
+
+const captured_trend_bbo = process.env.HRAFN_TREND_PUBLIC_BBO;
+const captured_trend_candle = process.env.HRAFN_TREND_PUBLIC_CANDLE;
+test("BTC trend-line Watch verifies public BTC samples at their original times", { skip: !captured_trend_bbo, timeout: 60_000 }, async t => {
+  const cutoff = Date.parse("2026-12-28T14:30:00Z");
+  const minute = 60_000;
+  const schema = z.tuple([z.object({ s: z.literal("BTC"), i: z.literal("15m"), t: z.int(), T: z.int(),
+    o: z.string(), h: z.string(), l: z.string(), c: z.string(), v: z.string() })]);
+  const read = captured_trend_candle ? undefined : await reference_candles_for_tests({ coin: "BTC", interval: "15m",
+    startTime: cutoff - 15 * minute, endTime: cutoff - 1 });
+  if (read) assert.equal(read.status, 200);
+  const [bar] = schema.parse(read ? await read.json() : JSON.parse(await readFile(captured_trend_candle!, "utf8")));
+  assert.equal(bar.T, cutoff - 1);
+  const quote = z.object({ observed_at_ms: z.int(), wire: z.object({ coin: z.literal("BTC"), time: z.int(),
+    levels: z.tuple([z.tuple([z.object({ px: z.string(), sz: z.string() })]), z.tuple([z.object({ px: z.string(), sz: z.string() })])]) }) });
+  const archive = (await readFile(captured_trend_bbo!, "utf8")).trim().split("\n").map(row => quote.safeParse(JSON.parse(row)).data);
+  const slots = [cutoff - 2 * minute, cutoff - minute, cutoff + minute];
+  const bids = slots.map(slot => {
+    const bid = archive.find(row => row && Math.floor(row.wire.time / minute) * minute === slot);
+    assert.ok(bid, `No public best bid at ${new Date(slot).toISOString()}`);
+    assert.ok(bid.observed_at_ms >= bid.wire.time);
+    return bid;
+  });
+  const fixture = await create_http_watch_fixture_for_tests(t, { close_at_ms: cutoff, start_before_ms: 2 * minute + 1000,
+    public_candles: !captured_trend_candle, candles_at: () => [bar], replay_only: true, best_bid_at: now => {
+      const bid = bids.find(row => Math.floor(row.wire.time / minute) === Math.floor(now / minute));
+      assert.ok(bid);
+      const [[buy], [sell]] = bid.wire.levels;
+      return { time: bid.wire.time, price: buy.px, size: buy.sz, ask: sell.px, ask_size: sell.sz };
+    } });
+  const { f, db, llm, start_agent_for_tests, restart_core_for_tests } = fixture;
+  const { session_ref, register_watch_for_tests, get_follow_up_for_tests, get_delivery_for_tests } = await create_chart_watch_session_for_tests(fixture);
+  const mark = { kind: "trend_line", start_ms: cutoff - 15 * minute, start_price: "48406", end_ms: cutoff - 3 * minute, end_price: "48418" };
+  const source = await f.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(), body: { text: "在这条 BTC 趋势线下方收盘后等回踩。",
+    discussion: { instrument: "BTC", instrument_type: "perpetual", venue: "hyperliquid", network: "MAINNET", interval: "15m", as_of_ms: mark.end_ms, annotations: [mark] } } });
+  assert.equal(source.status, 201);
+  const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await source.json());
+  const watch_ref = await register_watch_for_tests("用公开样本复验原线", { kind: "chart_retest", instrument: "BTC", interval: "15m",
+    direction: "down", line: { event_ref, annotation_index: 0 } });
+  start_agent_for_tests();
+  (await llm.next(0)).send([{ type: "text", text: "收到原图。" }], "end_turn");
+  await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event_ref)?.semantic_status === "processed");
+  const rows = () => db.prepare(`SELECT id,content_json FROM context_records WHERE source=? AND scope_json->>'$.watch_ref'=? ORDER BY rowid`)
+    .all(market_watch_source, watch_ref).map(row => ({ record_ref: row.id, ...JSON.parse(String(row.content_json)) }));
+  for (const slot of [slots[0]!, slots[1]!, cutoff, slots[2]!]) {
+    t.mock.timers.setTime(slot + 13_000);
+    await wait_for_for_tests(() => rows().at(-1)?.slot_ms === slot, 9000);
+  }
+  const receipts = rows();
+  assert.deepEqual(receipts.map(row => row.stage), ["waiting", "touched", "confirmed", "retested"]);
+  const [first, touch, confirmation, hit] = receipts;
+  for (const [row, bid] of [[first, bids[0]!], [touch, bids[1]!], [hit, bids[2]!]] as const) {
+    assert.equal(row.sample.source_time_ms, bid.wire.time);
+    assert.equal(row.sample.price, bid.wire.levels[0][0].px);
+  }
+  assert.partialDeepStrictEqual(confirmation.sample, { source_time_ms: cutoff, basis: "perpetual_trade_ohlcv",
+    candles: [{ open: bar.o, high: bar.h, low: bar.l, close: bar.c, volume: bar.v,
+      open_time_ms: bar.t, close_time_ms: bar.T + 1 }] });
+  const review = await llm.next(1);
+  const { input_ref } = get_watch_input_for_tests(review);
+  review.send([{ type: "text", text: "复验：BTC 收盘确认后，观察到买一回踩原趋势线。" }], "end_turn");
+  await wait_for_for_tests(() => get_delivery_for_tests(input_ref)?.kind === "api_available");
+  const before = await get_follow_up_for_tests();
+  assert.equal(before.length, 1);
+  assert.match(before[0]!.text, /Core 已验趋势线回踩/);
+  assert.partialDeepStrictEqual(before[0]!.event, { checks: [{ record_ref: hit.record_ref, trend_line: { event_ref, annotation: mark },
+    prior: { touch: { record_ref: touch.record_ref }, close: { record_ref: confirmation.record_ref } } }] });
+  await restart_core_for_tests(slots[2]! + 13_000, { wait_for_today: false });
+  assert.deepEqual(await get_follow_up_for_tests(), before);
+  assert.equal(db.prepare("SELECT trigger_generation FROM watches WHERE id=?").get(watch_ref)?.trigger_generation, 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE source=?").get(market_watch_source)?.n, 1);
+  t.diagnostic(JSON.stringify({ mode: captured_trend_candle ? "captured_public_bids_and_candle_replay" : "captured_public_bids_with_public_http_candle",
+    session_ref, event_ref, watch_ref, input_ref,
+    message_ref: before[0]!.message_ref, independent_bar: bar, bids, receipts, follow_up: before[0], trigger_generation: 1 }));
 });
 
 test("Topic Watch uses public mainnet closes, stays silent or reaches the original Topic", t => run_watch_dialogue_for_tests(t, "hyperliquid"));

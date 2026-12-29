@@ -65,9 +65,9 @@ function setup_for_tests(t: TestContext) {
     return z.uuid().parse(confirmed.version_ref);
   }
   const system_version_ref = approve_version("Watch");
-  function draft(price: string, options: object = {}) {
-    const message = post_user_message.parse({ text: "观察水平线", discussion: { ...market, interval: "15m", as_of_ms: start,
-      annotations: [{ kind: "horizontal_line", start_ms: close - 15 * minute, price }] } });
+  function draft(price: string | undefined, options: object = {}, annotation: object = { kind: "horizontal_line", start_ms: close - 15 * minute, price }) {
+    const message = post_user_message.parse({ text: "观察原图", discussion: { ...market, interval: "15m", as_of_ms: start,
+      annotations: [annotation] } });
     const event = execute(operations.record_inbound_event, { received_at: start, authorization: { scope_ref, source: "http", principal: api_principal },
       event: { kind: "user_message", source_event_id: randomUUID(), payload_json: JSON.stringify(message) } });
     assert.equal(event.kind, "accepted");
@@ -80,8 +80,7 @@ function setup_for_tests(t: TestContext) {
       .parse(db.prepare("SELECT *,registration_json->>'$.reason' reason FROM watches WHERE id=?").get(ref));
   }
   const target = (watch_ref: string) => ({ kind: "observation", watch_ref, expected_revision: state(watch_ref).revision, reason: "调整观察" });
-  function register(price: string, options: object = {}, previous?: string, now = start) {
-    const value = draft(price, options);
+  function register_draft(value: ReturnType<typeof draft>, previous?: string, now = start) {
     const receipt = post(previous ? { kind: "replace_watch", args: { ...target(previous), draft: value } }
       : { kind: "register_watch", args: { kind: "create", draft: value } }, now);
     const pending = execute(operations.list_pending_watches).find(w => w.watch_ref === receipt.watch_ref);
@@ -89,6 +88,7 @@ function setup_for_tests(t: TestContext) {
     assert.equal(execute(operations.record_registration, { ...pending, market_watch: true, now }), true);
     return pending.watch_ref;
   }
+  const register = (price: string, options: object = {}, previous?: string, now = start) => register_draft(draft(price, options), previous, now);
   async function prepare(index: number, price: string | null) {
     const slot = close + index * minute;
     const tickets = execute(operations.list_due_market_watches, { slot });
@@ -109,13 +109,15 @@ function setup_for_tests(t: TestContext) {
   const sample = async (index: number, price: string | null) => (await prepare(index, price))();
   const checks = (ref: string) => db.prepare(`SELECT id,content_json->>'stage' stage,content_json->>'disposition' disposition,
     content_json->>'$.prior.touch.record_ref' touch,content_json->>'$.prior.close.record_ref' confirmation,
-    content_json->>'$.next.interruption_ref' interruption FROM context_records WHERE source=? AND scope_json->>'watch_ref'=? ORDER BY rowid`)
+    content_json->>'$.next.interruption_ref' interruption,content_json->>'$.sample.reason' sample_reason,
+    content_json->>'$.projected_price' projected_price,content_json->>'$.skipped_slots' skipped_slots
+    FROM context_records WHERE source=? AND scope_json->>'watch_ref'=? ORDER BY rowid`)
     .all(market_watch_source, ref);
   const events = () => db.prepare(`SELECT e.id,${current_market_watch} current,json_array_length(payload_json,'$.checks') checks
     FROM inbox_events e WHERE source=? ORDER BY seq`).all(market_watch_source);
   const chart = (watch_ref: string) => project_desktop_watch(db, session_ref, { watch_ref })?.chart_line;
   const advance = () => execute(operations.advance_watches);
-  return { post, register, chart, draft, target, state, restart, approve_version, prepare, sample, checks, events, advance };
+  return { post, register, register_draft, chart, draft, target, state, restart, approve_version, prepare, sample, checks, events, advance };
 }
 
 test("original chart line stays silent, replacement survives reopen and emits one linked retest", async t => {
@@ -245,4 +247,48 @@ test("same-slot opposing lines share a close, invalidation wins over retest and 
   assert.equal(f.events().at(-1)?.current, 1);
   f.approve_version("Revoked", close + 2 * minute);
   assert.ok(f.events().every(event => event.current === 0));
+});
+
+const rising_line = { kind: "trend_line", start_ms: close - 15 * minute, start_price: "85", end_ms: close - 5 * minute, end_price: "95" };
+
+test("a missing trend-line close resets the trace across restart", async t => {
+  const f = setup_for_tests(t);
+  const flat = f.draft("95", {}, rising_line);
+  assert.notEqual(f.post({ kind: "register_watch", args: { kind: "create", draft: flat } }).state, "registered");
+  const missing = f.register_draft(f.draft(undefined, {}, rising_line));
+  for (const [offset, price] of [[-4, "96"], [-3, "98"], [-2, "99"], [-1, "100"]] as const) await f.sample(offset, price);
+  await f.sample(0, null);
+  f.restart();
+  await f.sample(1, null);
+  assert.equal(f.events().length, 1);
+  await f.sample(2, "101");
+  const gap = f.checks(missing);
+  assert.deepEqual(gap.map(row => row.stage), ["waiting", "touched", "touched", "touched", "interrupted", "interrupted", "waiting"]);
+  assert.partialDeepStrictEqual(gap[1], { projected_price: "58310000/600000" });
+  assert.partialDeepStrictEqual(gap[4], { sample_reason: "source_unavailable", interruption: gap[4]?.id });
+  assert.equal(gap[5]?.interruption, gap[4]?.id);
+  assert.equal(f.events()[0]?.current, 0);
+  assert.equal(f.state(missing).trigger_generation, 0);
+  t.diagnostic(JSON.stringify({ mode: "controlled_missing_close", watch_ref: missing, gap, events: f.events() }));
+});
+
+test("trend-line confirmation must be strict and a withdrawn original fences an in-flight sample", async t => {
+  const f = setup_for_tests(t);
+  const withdrawn = f.draft(undefined, {}, rising_line);
+  const old = f.register_draft(withdrawn);
+  const sibling = f.register_draft(f.draft(undefined, {}, rising_line));
+  for (const [offset, price] of [[-4, "96"], [-3, "98"], [-2, "99"], [-1, "100"]] as const) await f.sample(offset, price);
+  const commit_close = await f.prepare(0, "100");
+  assert.equal(f.post({ kind: "withdraw_text", input_ref: withdrawn.trigger.line.event_ref }, close).state, "withdrawn");
+  commit_close();
+  commit_close();
+  f.advance();
+  assert.deepEqual(f.checks(old).map(row => row.stage), ["waiting", "touched", "touched", "touched"]);
+  assert.equal(f.state(old).status, "cancelled");
+  const rejected = f.checks(sibling).at(-1);
+  assert.partialDeepStrictEqual(rejected, { stage: "invalidated", projected_price: "100", disposition: "invalidated" });
+  assert.equal(f.state(sibling).trigger_generation, 0);
+  assert.deepEqual(f.events().map(event => event.checks), [1]);
+  t.diagnostic(JSON.stringify({ mode: "controlled_revocation_and_strict_close", withdrawn_watch_ref: old, sibling_watch_ref: sibling,
+    withdrawn_receipts: f.checks(old), rejected, events: f.events() }));
 });

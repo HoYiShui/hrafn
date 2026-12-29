@@ -5,6 +5,8 @@ import { close_streak_evidence, format_streak_condition } from "../watch/close-s
 import { format_reclaim_condition, get_candle_reclaim_check } from "../watch/candle-reclaim.js";
 import { get_latest_candle_reclaim_check } from "./reclaim-check.js";
 import { get_watch_chart_line } from "../watch/submitted-line.js";
+import { get_submitted_trend_line } from "../watch/trend-line.js";
+import { get_triggered_trend_retest } from "../watch/chart-retest.js";
 import { get_closed_candle_check, get_close_streak_check, get_combined_close_check } from "../watch/close-display.js";
 import { get_cross_interval_close_check } from "../watch/cross-interval-close.js";
 import { source_version } from "../contracts/facts.js";
@@ -53,7 +55,8 @@ function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: stri
   const line_origin = source_ref ? get_client_dialogue_source(db, session_ref, source_ref) : origin;
   if (rail && !line_origin) return;
   const chart_line = line_origin && (!trigger || submitted_line) ? get_watch_chart_line(line_origin.input_text, watch.trigger_json) : undefined;
-  if (submitted_line && !chart_line) return;
+  const trend_line = line_origin && trigger && get_submitted_trend_line(line_origin.input_text, trigger);
+  if (submitted_line && !chart_line && (!trend_line || watch.applicable !== 1)) return;
   const expired = rail ? !watch.terminal && (watch.reason === "expired" || (watch.status === "interrupted"
     && typeof watch.last_close_ms === "number" && watch.last_close_ms <= Date.now()))
     : trigger && !watch.terminal && (watch.status === "completed" && watch.reason === "expired"
@@ -67,7 +70,8 @@ function get_watch_source(db: DatabaseSync, session_ref: string, watch_ref: stri
     ? watch.status === "active" && watch.paused !== 1 ? "pause" : user_paused ? "resume" : undefined
     : undefined;
   const streak = typeof watch.trigger_json === "string" && candle_close_streak_trigger.safeParse(JSON.parse(watch.trigger_json)).data;
-  return { ...(rail && { trigger_details: rail }), ...(line_origin && { origin: { event_ref: line_origin.event_ref, seq: line_origin.seq } }), ...(chart_line && { chart_line }),
+  return { ...(rail && { trigger_details: rail }), ...(line_origin && { origin: { event_ref: line_origin.event_ref, seq: line_origin.seq } }),
+    ...(chart_line && { chart_line }), ...(trend_line && { trend_line, trigger_details: trigger }),
     episode_ref: watch.episode_ref, ...check, ...(stage && { stage }), ...(control && { control }),
     ...(stage === "expired" && { status: "completed", detail: "观察已到期" }),
     ...(stage === "unsampled" && watch.status === "active" && { detail: "等待有效采样" }),
@@ -95,7 +99,7 @@ const follow_up_event = z.object({ kind: z.string(), watch_ref: z.uuid().optiona
   observed_at_ms: z.int().optional(), acquired_at_ms: z.int().optional(),
   checks: z.array(z.object({ watch_ref: z.uuid(), record_ref: z.uuid().optional(), disposition: z.enum(["triggered", "baseline", "no_crossing", "cooldown", "unknown", "invalidated"]).optional(),
     stage: z.enum(["waiting", "touched", "confirmed", "interrupted", "invalidated", "retested"]).optional(),
-    channel: z.unknown().optional(), projected_price: z.string().optional(),
+    channel: z.unknown().optional(), trend_line: z.unknown().optional(), prior: z.unknown().optional(), projected_price: z.string().optional(),
     sample: z.unknown(), query: z.unknown().optional(), trigger: z.unknown().optional(), streak: close_streak_evidence.optional(),
     cooldown_until_ms: z.int().nonnegative().nullable().optional() })).optional() });
 
@@ -135,7 +139,9 @@ export function project_desktop_follow_up(db: DatabaseSync, session_ref: string,
   if (!refs.size) return;
   const sources = [...refs].map(ref => get_watch_source(db, session_ref, ref));
   if (sources.some(source => !source || source.stage === "expired")) return;
-  const checks_public = checks?.map(({ sample, channel, projected_price, record_ref, query, trigger, cooldown_until_ms, streak, ...fields }) => {
+  const checks_public = checks?.map(({ sample, channel, trend_line, prior, projected_price, record_ref, query, trigger, cooldown_until_ms, streak, ...fields }) => {
+    const trend = get_triggered_trend_retest({ ...fields, trigger, sample, trend_line, prior, projected_price, record_ref });
+    if (trend) return { ...fields, ...trend, query };
     const combined = get_combined_close_check({ sample, query, trigger, disposition: fields.disposition });
     if (combined) return { ...fields, record_ref, sample: { kind: "candle_close_all", status: "current",
       interval: combined.query.interval, source_time_ms: combined.query.as_of_ms, observed_at_ms: combined.sample.observed_at_ms,

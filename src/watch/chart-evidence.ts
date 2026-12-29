@@ -14,6 +14,8 @@ import { current_market_watch } from "./lifecycle.js";
 import { get_market_watch_slot } from "./market.js";
 import { api_principal } from "../adapters/http/protocol.js";
 import { get_watch_chart_line } from "./submitted-line.js";
+import { get_submitted_trend_line } from "./trend-line.js";
+import { get_triggered_trend_retest } from "./chart-retest.js";
 
 const draw_chart_args = chart_catalog.draw_chart[0];
 type DrawChartArgs = z.infer<typeof draw_chart_args>;
@@ -103,7 +105,12 @@ export function list_watch_chart_evidence(db: DatabaseSync, input: WatchChartInp
     });
     const line = typeof row.input_text === "string" && get_watch_chart_line(row.input_text, row.trigger_json);
     const submitted_line = line && line.as_of_ms <= value.as_of_ms && line.start_ms <= line.as_of_ms ? line : undefined;
-    return anchors.length ? [{ ...value, anchors, ...(submitted_line && { submitted_line }) }] : [];
+    const retest = saved.success && get_triggered_trend_retest(JSON.parse(saved.data.check_json));
+    const trend = retest && typeof row.input_text === "string" && get_submitted_trend_line(row.input_text, retest.trigger);
+    const submitted_trend_line = trend && retest && trend.as_of_ms <= value.as_of_ms && isDeepStrictEqual(trend, retest.trend_line)
+      && draw_chart_args.shape.drawings.element.shape.annotation.safeParse(trend.annotation).success ? trend : undefined;
+    return anchors.length || submitted_trend_line
+      ? [{ ...value, anchors, ...(submitted_line && { submitted_line }), ...(submitted_trend_line && { submitted_trend_line }) }] : [];
   });
   const by_ref = Map.groupBy(evidence, ({ record_ref }) => record_ref);
   return evidence.filter(({ record_ref }) => by_ref.get(record_ref)?.length === 1);
@@ -112,13 +119,16 @@ export function list_watch_chart_evidence(db: DatabaseSync, input: WatchChartInp
 export function get_watch_chart_market(db: DatabaseSync, input: WatchChartInput, { context_ref, drawings }: DrawChartArgs) {
   const [evidence] = list_watch_chart_evidence(db, input, context_ref);
   if (!evidence) return;
-  const { instrument, interval, as_of_ms, submitted_line } = evidence;
+  const { instrument, interval, as_of_ms, submitted_line, submitted_trend_line } = evidence;
   // A submitted threshold and a later bid are distinct facts, potentially on different charts.
   if (drawings.every(({ annotation }) => "kind" in annotation && annotation.kind === "horizontal_line"
     && evidence.anchors.some(({ start_ms, prices }) => annotation.start_ms === start_ms && prices.includes(annotation.price)))) {
     return { instrument, interval, as_of_ms };
   }
   const mark = drawings.length === 1 && drawings[0]?.annotation;
+  if (submitted_trend_line && isDeepStrictEqual(mark, submitted_trend_line.annotation)) {
+    return { instrument, interval: submitted_trend_line.interval, as_of_ms };
+  }
   if (submitted_line && mark && "kind" in mark && mark.kind === "horizontal_line"
     && mark.start_ms === submitted_line.start_ms && mark.price === submitted_line.price) {
     return { instrument, interval: submitted_line.interval, as_of_ms };

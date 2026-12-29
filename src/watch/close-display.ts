@@ -8,6 +8,7 @@ import { evaluate_channel_close, format_channel_condition } from "./channel-clos
 import { format_close_conditions } from "./combined-close.js";
 import { format_cross_interval_condition, get_cross_interval_close_check } from "./cross-interval-close.js";
 import { format_reclaim_condition, get_candle_reclaim_check } from "./candle-reclaim.js";
+import { format_retest_condition, get_triggered_trend_retest } from "./chart-retest.js";
 
 export const market_observation = z.looseObject({ kind: z.literal("market_observation"), checks: z.array(z.unknown()) });
 const candle_check = z.looseObject({ query: candle_query, sample: z.unknown(), trigger: z.unknown().optional(),
@@ -95,6 +96,15 @@ export function build_market_watch_close_label(event: unknown) {
   const closes = new Map<string, Set<string>>();
   const conditions = new Set<string>();
   for (const check of parsed.data.checks) {
+    const retest = get_triggered_trend_retest(check);
+    if (retest) {
+      const { prior: { touch, close }, sample, projected_price } = retest;
+      conditions.add(`Core 已验趋势线回踩（UTC） · ${format_retest_condition(retest.trigger)}\n`
+        + `触碰 ${format_close_time_utc(touch.source_time_ms)} 买一 ${touch.price} / 线价 ${touch.projected_price}\n`
+        + `确认 ${format_close_time_utc(close.source_time_ms)} 收 ${close.price} / 线价 ${close.projected_price}\n`
+        + `回踩 ${format_close_time_utc(sample.source_time_ms)} 买一 ${sample.price} / 线价 ${projected_price}`);
+      continue;
+    }
     const combined = get_combined_close_check(check);
     if (combined) {
       const time = format_close_time_utc(combined.query.as_of_ms);

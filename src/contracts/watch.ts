@@ -44,10 +44,11 @@ export const cross_interval_close_trigger = z.strictObject({ kind: z.literal("cr
   .refine(({ conditions: [first, second] }) => first.interval !== second.interval, "Use two distinct candle intervals");
 export type CrossIntervalClose = z.infer<typeof cross_interval_close_trigger>;
 export const chart_retest_trigger = z.strictObject({ kind: z.literal("chart_retest"), instrument: watch_instrument,
-  interval: candle_interval, price: price_cross_trigger.shape.price, direction: price_cross_trigger.shape.direction,
-  line: z.strictObject({ event_ref: z.uuid(), annotation_index: z.int().nonnegative() }).optional(),
+  interval: candle_interval, price: price_cross_trigger.shape.price.optional(), direction: price_cross_trigger.shape.direction,
+  line: submitted_line.optional(),
   expires_at_ms: instant.optional(), invalidation_price: price_cross_trigger.shape.price.optional(),
-  min_close_volume: z.string().regex(/^\d{1,64}(?:\.\d{1,64})?$/).pipe(decimal).optional() });
+  min_close_volume: z.string().regex(/^\d{1,64}(?:\.\d{1,64})?$/).pipe(decimal).optional() })
+  .refine(({ price, line }) => price !== undefined || line !== undefined, "Supply a level or reference a submitted trend line");
 export type ChartRetest = z.infer<typeof chart_retest_trigger>;
 export const channel_close_trigger = candle_close_trigger.extend({ kind: z.literal("channel_close"),
   event_ref: z.uuid(), annotation_index: z.int().min(0).max(7), as_of_ms: instant,

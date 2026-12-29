@@ -62,15 +62,22 @@ function is_session_model_tool(name: string, mode: SessionPromptMode, has_chart_
   return true;
 }
 
-function build_watch_chart_tool(tool: ModelTool): ModelTool | undefined {
+function build_watch_chart_tool(tool: ModelTool, has_trend_line: boolean): ModelTool | undefined {
   const drawings = get_schema_object(tool.input_schema.properties?.drawings);
   const drawing = get_schema_object(drawings?.items);
-  const horizontal = get_schema_variant(get_schema_object(drawing?.properties?.annotation), "kind", "horizontal_line");
+  const schema = get_schema_object(drawing?.properties?.annotation);
+  const horizontal = get_schema_variant(schema, "kind", "horizontal_line");
   if (!drawings || !drawing || !horizontal) return;
+  const two_points = has_trend_line && get_schema_variant(schema, "kind", "trend_line");
+  const annotation = two_points ? { oneOf: [horizontal, { ...two_points,
+    properties: { ...two_points.properties, kind: { type: "string" as const, const: "trend_line" } } }] } : horizontal;
+  const copy = two_points ? { ...watch_chart_copy,
+    description: `${watch_chart_copy.description} A submitted_trend_line can be copied in a separate call using the exact original annotation.` }
+    : watch_chart_copy;
   return describe_model_tool({ ...tool, input_schema: { ...tool.input_schema,
     properties: { ...tool.input_schema.properties, drawings: { ...drawings,
-      items: { ...drawing, properties: { ...drawing.properties, annotation: horizontal } } } },
-  } }, watch_chart_copy);
+      items: { ...drawing, properties: { ...drawing.properties, annotation } } } },
+  } }, copy);
 }
 
 function build_completion_tool(tool: ModelTool, mode: SessionPromptMode): ModelTool | undefined {
@@ -105,12 +112,12 @@ function build_completion_tool(tool: ModelTool, mode: SessionPromptMode): ModelT
 }
 
 export function build_session_model_tools(mode: SessionPromptMode, has_chart_evidence: boolean,
-  catalog: readonly ModelTool[] = session_tools, has_study_selection = false): ModelTool[] {
+  catalog: readonly ModelTool[] = session_tools, has_study_selection = false, has_trend_line = false): ModelTool[] {
   const eligible = catalog.filter(tool => tool.name === "start_market_study" ? mode === "discussion" && has_study_selection
     : is_session_model_tool(tool.name, mode, has_chart_evidence));
   const memory = get_model_memory_capabilities(eligible.find(tool => tool.name === "record_memory")?.input_schema);
   const tools = eligible.flatMap(tool => {
-    const selected = mode === "http_watch" && tool.name === "draw_chart" ? build_watch_chart_tool(tool)
+    const selected = mode === "http_watch" && tool.name === "draw_chart" ? build_watch_chart_tool(tool, has_trend_line)
       : tool.name === "record_input_processing" && mode !== "http" && mode !== "telegram" ? build_completion_tool(tool, mode)
       : describe_model_tool(tool);
     if (!selected) return [];

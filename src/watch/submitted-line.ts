@@ -17,10 +17,11 @@ export function get_watch_chart_line(input_text: string, trigger_json: SQLOutput
 
 function get_submitted_line(input_text: string, trigger: z.infer<typeof chart_line_trigger>) {
   const discussion = restore_user_message(input_text).discussion;
-  if (!discussion || discussion.instrument !== trigger.instrument) return;
+  if (!discussion || discussion.instrument !== trigger.instrument || trigger.price === undefined) return;
+  const price = trigger.price;
   const matches = discussion.annotations.flatMap((mark, annotation_index) => {
     if (trigger.line && trigger.line.annotation_index !== annotation_index) return [];
-    if (!("kind" in mark) || mark.kind !== "horizontal_line" || !new Decimal(trigger.price).eq(mark.price)) return [];
+    if (!("kind" in mark) || mark.kind !== "horizontal_line" || !new Decimal(price).eq(mark.price)) return [];
     return [{ annotation_index, instrument: discussion.instrument, interval: discussion.interval,
       as_of_ms: discussion.as_of_ms, start_ms: mark.start_ms, price: mark.price, direction: trigger.direction }];
   });

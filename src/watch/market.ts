@@ -13,6 +13,7 @@ import { define_operation } from "../store/db-operation.js";
 import { evaluate_candle_reclaim, format_reclaim_condition } from "./candle-reclaim.js";
 import { evaluate_retest, get_retest_progress, get_retest_query } from "./chart-retest.js";
 import { applicable, sampled_observation } from "./lifecycle.js";
+import { get_submitted_trend_line, is_trend_line_watch, trend_line_origin } from "./trend-line.js";
 import { evaluate_combined_close, format_close_conditions, get_close_leg } from "./combined-close.js";
 import { evaluate_close_streak, format_streak_condition } from "./close-streak.js";
 import { evaluate_cross_interval_close, format_cross_interval_condition, get_cross_interval_close_duration } from "./cross-interval-close.js";
@@ -32,11 +33,12 @@ const bid_baseline = z.strictObject({ price: positive_price, source_time_ms: ins
 const row = z.object({ watch_ref: z.uuid(), session_id: z.uuid(), pinned_version_id: z.uuid(), revision: z.int().positive(),
   capability_status: z.string(), detail: z.string().nullable(), registered_at_ms: instant, resumed_at_ms: instant.nullable(),
   control_revision: z.int().nullable(), previous_slot: instant.nullable(),
-  channel_json: z.string().nullable(), legacy_trigger_slot: instant.nullable(),
+  channel_json: z.string().nullable(), trend_line_input: z.string().nullable(), legacy_trigger_slot: instant.nullable(),
   last_trigger_source_time_ms: instant.nullable(), baseline_json: z.string().nullable(), intent_json: z.string() });
 type Watch = z.infer<typeof row>;
 const active_market_watches = `SELECT w.id watch_ref,w.session_id,w.pinned_version_id,w.revision,w.intent_json,w.capability_status,
     w.registration_json->'$.channel' channel_json,
+    CASE WHEN ${is_trend_line_watch} THEN (SELECT origin.payload_json->>'$.text' ${trend_line_origin}) END trend_line_input,
     json_extract(w.registration_json,'$.market_registered_at_ms') registered_at_ms,
     json_extract(w.registration_json,'$.resumed_at_ms') resumed_at_ms,
     json_extract(w.registration_json,'$.control_revision') control_revision,
@@ -60,7 +62,8 @@ function get_due_check(watch: Watch, slot: number) {
   const cutoff = Math.min(slot, channel?.end_ms ?? slot);
   const as_of_ms = cutoff - cutoff % duration;
   const registered = Math.max(watch.registered_at_ms,
-    channel || trigger.kind === "cross_interval_close" ? (watch.resumed_at_ms ?? 0) : 0);
+    channel || trigger.kind === "cross_interval_close" || (trigger.kind === "chart_retest" && trigger.price === undefined)
+      ? (watch.resumed_at_ms ?? 0) : 0);
   const since = Math.max(watch.previous_slot ?? 0, registered - registered % duration,
     channel ? (Math.ceil(channel.start_ms / duration) - 1) * duration : 0);
   if (as_of_ms <= since) return null;
@@ -222,8 +225,23 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
       sample = closed;
     }
     const resumed = watch.resumed_at_ms !== null && (watch.previous_slot ?? -1) <= watch.resumed_at_ms;
-    const retest = due.trigger.kind === "chart_retest"
-      ? evaluate_retest(due.trigger, get_retest_progress(watch.baseline_json), sample, due.skipped_slots, record_ref, resumed) : null;
+    let retest;
+    if (trigger.kind === "chart_retest") {
+      const trend_line = watch.trend_line_input ? get_submitted_trend_line(watch.trend_line_input, trigger) : undefined;
+      if (trigger.price === undefined && !trend_line) continue;
+      if (trend_line && sample.status === "current" && sample.source_time_ms <= Math.max(watch.registered_at_ms, watch.resumed_at_ms ?? 0)) {
+        sample = { status: "unknown", reason: "no_fresh_data" };
+      }
+      // Confirmation uses the one scheduled bar. Other bars in the shared read carry no evidence for this stage.
+      if (trend_line && sample.status === "current" && sample.kind === "candles") {
+        const { previous_candles: _history, ...closed } = sample;
+        sample = closed;
+      }
+      const { sample: evaluated, ...progress } = evaluate_retest(trigger, get_retest_progress(watch.baseline_json),
+        sample, skipped_slots, record_ref, resumed, trend_line);
+      sample = evaluated;
+      retest = progress;
+    }
     const baseline = sample.status === "current" && sample.kind === "best_bid" ? { price: sample.price, source_time_ms: sample.source_time_ms } : null;
     const check = { trigger, purpose, condition, skipped_slots, watch_ref, watch_revision: revision, system_version_ref: watch.pinned_version_id,
       ...(combined ?? { query, sample, ...(channel && { channel }), ...(projection ?? retest ?? reclaim ?? (streak && { disposition: streak.disposition, streak: streak.streak }) ?? (trigger.kind === "price_cross" && sample.status === "current" && sample.kind === "best_bid"

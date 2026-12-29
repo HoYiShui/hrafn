@@ -10,7 +10,8 @@ import { enqueue_market_watch_recheck, market_watch_recheck_key } from "../runti
 import { define_operation } from "../store/db-operation.js";
 import { format_reclaim_condition } from "./candle-reclaim.js";
 import { get_channel_source, format_channel_condition } from "./channel-close.js";
-import { is_retest_line_valid } from "./chart-retest.js";
+import { format_retest_condition, is_retest_line_valid } from "./chart-retest.js";
+import { is_trend_line_watch, trend_line_origin } from "./trend-line.js";
 import { format_close_conditions } from "./combined-close.js";
 import { format_cross_interval_condition } from "./cross-interval-close.js";
 import { format_streak_condition } from "./close-streak.js";
@@ -27,6 +28,7 @@ const current_scope = `EXISTS (SELECT 1 FROM trading_sessions s
   JOIN trading_systems t ON t.id=s.system_id AND t.status='active'
   LEFT JOIN trading_episodes e ON e.id=w.episode_id AND e.session_id=s.id AND e.status='ongoing'
   WHERE s.id=w.session_id AND s.status='active' AND s.system_id=w.system_id
+    AND (NOT ${is_trend_line_watch} OR EXISTS (SELECT 1 ${trend_line_origin}))
     AND (json_extract(w.intent_json,'$.trigger.kind') IS NOT 'mark_replay' OR
       (json_extract(w.intent_json,'$.trigger.signal') IS '${mark_signal}'
         AND json_type(w.intent_json,'$.condition') IS NULL)) AND
@@ -117,7 +119,7 @@ function is_valid_draft(db: DatabaseSync, input: SessionInput, draft: Observatio
   if (draft.trigger.kind === "channel_close" && (draft.scope.kind !== "session"
     || !get_channel_source(db, input, draft.trigger))) return false;
   if (draft.trigger.kind === "price_cross" && !is_price_cross_line_valid(db, input, draft.trigger)) return false;
-  if (draft.trigger.kind === "chart_retest" && (!is_retest_line_valid(db, input.session_ref, draft.trigger)
+  if (draft.trigger.kind === "chart_retest" && (!is_retest_line_valid(db, input, draft.trigger)
     || (draft.trigger.expires_at_ms !== undefined && draft.trigger.expires_at_ms <= input.now))) return false;
   if (draft.basis?.some(source => !db.prepare(`SELECT 1 FROM context_records r WHERE r.session_id=? AND r.id=?
     AND r.revision=? AND r.kind IN ('evidence','correction') AND NOT EXISTS (SELECT 1 FROM context_records WHERE supersedes_id=r.id)`)
@@ -142,6 +144,7 @@ export function create_observation(db: DatabaseSync, input: SessionInput, draft:
         channel, last_close_ms,
         detail: draft.trigger.kind === "mark_replay" ? mark_scope
           : draft.trigger.kind === "channel_close" ? format_channel_condition(draft.trigger)
+          : draft.trigger.kind === "chart_retest" ? `${format_retest_condition(draft.trigger)} · 等待注册`
           : draft.trigger.kind === "candle_reclaim" ? `${format_reclaim_condition(draft.trigger)} · 等待注册`
           : draft.trigger.kind === "candle_close_streak" ? `${format_streak_condition(draft.trigger)} · 等待注册`
           : draft.trigger.kind === "cross_interval_close" ? `${format_cross_interval_condition(draft.trigger)} · 等待注册` : undefined }), input.now);
@@ -324,6 +327,7 @@ export const registration_operations = {
         .run(supported ? "active" : "interrupted", supported ? "degraded" : "unavailable", supported ? "registered" : "unsupported",
           trigger.kind === "candle_close_all" ? `${trigger.interval} 同一收盘 · ${format_close_conditions(trigger)} · ${detail}`
             : trigger.kind === "channel_close" ? `${format_channel_condition(trigger)} · ${detail}`
+            : trigger.kind === "chart_retest" ? `${format_retest_condition(trigger)} · ${detail}`
             : trigger.kind === "candle_reclaim" ? `${format_reclaim_condition(trigger)} · ${detail}`
             : trigger.kind === "candle_close_streak" ? `${format_streak_condition(trigger)} · ${detail}`
             : trigger.kind === "cross_interval_close" ? `${format_cross_interval_condition(trigger)} · ${detail}` : detail,

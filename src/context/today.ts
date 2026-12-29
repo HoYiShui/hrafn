@@ -138,7 +138,7 @@ export const get_today = define_operation("read", session_navigation_request, (d
       invalidated: "条件已失效", retested: "已回踩触发" }[row.stage];
     const state = row.status === "pending" ? "待生效" : stage ?? (row.status === "interrupted" ? "已中断"
       : row.capability !== "available" ? "监测能力未确认" : "观察中");
-    const line = row.trigger.kind === "chart_retest" ? `${row.trigger.direction === "up" ? "↑" : "↓"}${row.trigger.price} · ${row.trigger.interval}` : "";
+    const line = row.trigger.kind === "chart_retest" ? `${row.trigger.direction === "up" ? "↑" : "↓"}${row.trigger.price ?? "趋势线"} · ${row.trigger.interval}` : "";
     const evidence = !check ? line || "暂无采样" : check.kind === "unknown" ? "采样缺失"
       : `${hit ? "最近采样已触发" : check.kind === "close" ? "收盘价" : "最近采样"} · ${check.price}`;
     const gap = row.stage === "interrupted" || row.stage === "invalidated" || (row.status === "interrupted" && origin?.paused !== 1);
