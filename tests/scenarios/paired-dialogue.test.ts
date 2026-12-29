@@ -3,13 +3,17 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { resolve } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { type TestContext, test } from "node:test";
 import { z } from "zod";
 import { is_paired_history_current } from "../../src/context/paired-dialogue.js";
 import { personal_context_current } from "../../src/context/personal.js";
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, start_agent_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
 
 const reference_frames = process.env.HRAFN_DIALOGUE_REFERENCE_FRAMES;
@@ -108,7 +112,9 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     const parent = { event_ref: origin.id, part: "reply" };
     const attachment = { name: "private-brief.csv", body: "private-cell\n42" };
     const follow = { text: "private-account-marker", reply_to: parent, ...(!general && { attachment }) };
-    const post = (id: string, body: object) => app.api(path, { method: "POST", id, body });
+    const history_ref = z.object({ session_ref: z.uuid() }).parse(await (await app.api(page)).json()).session_ref;
+    const desktop_scope = general ? `personal:${history_ref}` : scope;
+    const post = (id: string, body: object) => app.api(`/v1/messages?scope=${desktop_scope}`, { method: "POST", id, body });
     const local = await post("local", follow);
     t.diagnostic(JSON.stringify({ simulated: true, scope, follow, status: local.status }));
     assert.equal(local.status, 201);
@@ -185,8 +191,11 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     await get_turn_for_tests(6);
     assert.doesNotMatch(requests[5]!, /shared-marker|private-account-marker|forum-marker|answer-[1345]/);
     // The sending client never polled the result before the restart.
-    const recovered = await app.api(`/v1/results/local?scope=${scope}`);
+    const recovered = await app.api(`/v1/results/local?scope=${desktop_scope}`);
     assert.equal(recovered.status, 200);
+    const recovered_receipt = await app.api(`/v1/receipts/local?scope=${desktop_scope}`);
+    assert.equal(recovered_receipt.status, 200);
+    assert.partialDeepStrictEqual(await recovered_receipt.json(), { event_ref: local_ref });
     const result = await recovered.json();
     assert.partialDeepStrictEqual(result, { event_ref: local_ref, state: "reply", text: "answer-3\n> forum-marker" });
     const repeated = await post("local", follow);
@@ -217,7 +226,9 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     assert.deepEqual(JSON.parse(pending).messages.at(-1).reply_to, { event_ref: origin.id, part: "question" });
     assert.match(requests[6]!, /shared-marker/);
     const pending_ref = z.uuid().parse(JSON.parse(pending).messages.at(-1).event_ref);
-    assert.equal((await post("unsent", { ...follow, reply_to: { ...parent, event_ref: pending_ref } })).status, 404);
+    for (const part of ["question", "reply"]) {
+      assert.equal((await post(`unsent-${part}`, { ...follow, reply_to: { event_ref: pending_ref, part } })).status, 404);
+    }
     await replay_reference_for_tests(app, scope, "question", origin.id, pending_ref);
     restarted.child.kill("SIGTERM");
     await restarted.finished;
@@ -258,6 +269,7 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     assert.deepEqual(db.prepare(`SELECT source_event_id FROM inbox_events WHERE semantic_status='pending'
       AND kind='user_message' ORDER BY source_event_id`).all().map(row => row.source_event_id), ["506", "507", "after-revoke"]);
     agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], agent_env);
+    await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
     await wait_for_for_tests(() => db.prepare(`SELECT count(*) n FROM outbox_messages WHERE status='sent'
       AND dedupe_key LIKE '%:reply:%'`).get()?.n === 9, 8000);
     const after_revoke = requests.slice(7);
@@ -274,4 +286,230 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
     t.diagnostic(`loopback ${general ? "General/Personal" : "Topic/Desktop"} quotes: "forum-marker" → HTTP answer; "shared-marker" → Telegram sendMessage`);
     assert.doesNotMatch(requests[4]!, /private-account-marker|answer-[234]|other-speaker|forged-parent|watch_summary|study_summary|personal_memory/);
+  });
+
+const desktop = resolve(import.meta.dirname, "../../desktop");
+const run_native = process.env.HRAFN_DESKTOP_QUOTE_REPLAY === "1";
+const reference = z.object({ event_ref: z.uuid(), part: z.enum(["question", "reply"]) });
+const page = z.object({ session_ref: z.uuid(), messages: z.array(z.object({ event_ref: z.uuid(), text: z.string(),
+  reply_to: reference.optional(), audience: z.string().optional(), result: z.object({ state: z.string(), text: z.string().optional() }) })) });
+const receipt = z.object({ event_ref: z.uuid() });
+const replay_frame = z.object({ active_scope: z.string(), index: z.number(), draft: z.string(), ready: z.boolean(),
+  initial_discovery: z.boolean(), telegram: z.array(z.uuid()), reference: z.object({ draft_reply_to: reference.nullable(),
+    pending_quotes: z.array(z.tuple([z.uuid(), z.boolean()])), reference_controls: z.array(z.string()),
+    reference_targets: z.array(z.string()) }) });
+
+async function listen_for_tests(t: TestContext, server: ReturnType<typeof createServer>) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return address.port;
+}
+
+function launch_window_for_tests(t: TestContext, root: string, port: number, token: string, topic: string) {
+  const child = spawn("target/debug/examples/window", ["--watch", "--gpu", join(root, randomUUID()), "--stdin"], {
+    cwd: desktop, stdio: ["pipe", "pipe", "inherit"], timeout: 110_000,
+    env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HRAFN_DESKTOP_BACKGROUND: "1",
+      HRAFN_DESKTOP_STATE_DIR: root, HRAFN_DESKTOP_SESSIONS: topic, API_PORT: String(port), API_AUTH_TOKEN: token },
+  });
+  const exited = once(child, "exit");
+  t.after(async () => { child.kill(); await exited; });
+  child.stdin.on("error", () => {});
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  async function inspect(...commands: string[]) {
+    child.stdin.write([...commands, "inspect-chart", ""].join("\n"));
+    for (;;) {
+      const { done, value } = await lines.next();
+      assert.ok(!done, "Desktop replay closed before inspect-chart");
+      if (value.startsWith("CHART ")) return replay_frame.parse(JSON.parse(value.slice(6)));
+    }
+  }
+  async function until(predicate: (frame: z.infer<typeof replay_frame>) => boolean, label: string) {
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      const frame = await inspect();
+      if (predicate(frame)) return frame;
+      assert.ok(Date.now() < deadline, `${label}: ${JSON.stringify(frame)}`);
+      await delay(120);
+    }
+  }
+  return { inspect, until, async close() { child.stdin.end(); assert.deepEqual(await exited, [0, null]); } };
+}
+
+for (const general of [true, false]) test(`native Desktop private follow-up to Telegram ${general ? "General" : "Topic"}`,
+  { skip: !run_native, timeout: 120_000 }, async t => {
+    const app = await create_core_fixture_for_tests(t);
+    const tg = await create_telegram_fixture_for_tests(t);
+    const sockets = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+    const env = { ...sockets, ...tg.env_for_database(app.db) };
+    const core = await app.start({ ...env, HRAFN_PERSONAL_TELEGRAM: `781:${chat_id}:${user_id}` });
+    const model = "quote-replay";
+    const model_requests: string[] = [];
+    const model_port = await listen_for_tests(t, createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      model_requests.push(Buffer.concat(chunks).toString());
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(), stop_reason: "end_turn",
+        usage: { input_tokens: 10, output_tokens: 5 }, content: [{ type: "text", text: `quote-answer-${model_requests.length}` }] }));
+    }));
+    await start_agent_for_tests(t, { ...sockets, HRAFN_DB_PATH: app.db, TEST_MODEL: model, TEST_MODEL_KEY: randomUUID(),
+      TEST_MODEL_URL: `http://127.0.0.1:${model_port}` });
+    tg.updates.push(telegram_message_for_tests(801, "general-origin"), telegram_message_for_tests(802, "topic-origin", { thread: topic_id }));
+    await wait_for_for_tests(() => tg.messages.size === 2, 8000);
+    using db = new DatabaseSync(app.db, { readOnly: true });
+    const topic = z.uuid().parse(db.prepare(`SELECT c.session_id FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id
+      WHERE e.source='telegram:781' AND e.source_event_id='802'`).get()?.session_id);
+    const topic_scope = `session:${topic}`;
+    const scope = general ? "general" : topic_scope;
+    const path = general ? "/v1/personal/messages?limit=10" : `/v1/sessions/${topic}/messages?limit=10`;
+    const response = await app.api(path);
+    assert.equal(response.status, 200);
+    const initial = page.parse(await response.json());
+    const original = initial.messages.find(row => row.text === (general ? "general-origin" : "topic-origin"));
+    assert.ok(original?.result.text);
+    const event_ref = original.event_ref;
+    const wire_scope = general ? `personal:${initial.session_ref}` : scope;
+    const post_path = `/v1/messages?scope=${wire_scope}`;
+    const posts: { key: string; body: string; status: number; response: string }[] = [];
+    const unexpected_writes: string[] = [];
+    const port = await listen_for_tests(t, createServer(async (req, res) => {
+      const url = req.url ?? "";
+      const method = req.method ?? "";
+      const reply = (status: number, body = "{}") => res.writeHead(status, { "Content-Type": "application/json" }).end(body);
+      if (req.headers.authorization !== `Bearer ${app.token}`) return reply(401);
+      if (method === "POST" && url.startsWith("/v1/messages?")) {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const body = Buffer.concat(chunks).toString();
+        const key = String(req.headers["idempotency-key"]);
+        if (url !== post_path) {
+          unexpected_writes.push(url);
+          return reply(400);
+        }
+        const index = posts.length;
+        const post = { key, body, status: 0, response: "" };
+        posts.push(post);
+        if (index === 0 || index === 3) {
+          post.status = 503;
+          return reply(post.status);
+        }
+        try {
+          const result = await app.api(url, { method, id: key, body });
+          post.response = await result.text();
+          post.status = result.status;
+        } catch {
+          post.status = 502;
+        }
+        return reply(post.status, post.response);
+      }
+      if (method !== "GET") unexpected_writes.push(`${method} ${url}`);
+      if (method !== "GET" || !/^\/v1\/(?:sessions(?:\/[^/?]+(?:\/messages)?)?|personal\/messages|receipts\/[^/?]+|results\/[^/?]+)(?:\?|$)/.test(url)) return reply(404);
+      try {
+        const result = await app.api(url);
+        return reply(result.status, await result.text());
+      } catch {
+        return reply(503);
+      }
+    }));
+    const root = await mkdtemp(join(tmpdir(), "hrafn-desktop-quote-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const launch = () => launch_window_for_tests(t, root, port, app.token, topic);
+    let window = launch();
+    const open = (name: string) => window.until(s => s.active_scope === name && s.ready && !s.initial_discovery, name);
+    const topic_window = await open(topic_scope);
+    const topic_button = `button,session-open-${topic_window.index}`;
+    const personal_button = "button,personal-session";
+    if (general) await window.inspect(personal_button);
+    await open(scope);
+    const select = (part: "question" | "reply") => window.inspect(`button,${part}-${event_ref}`, `button,${part}-actions-quote-${event_ref}`);
+    assert.deepEqual((await select("reply")).reference.draft_reply_to, { event_ref, part: "reply" });
+    await window.inspect("commit,private-question");
+    await window.inspect(general ? topic_button : personal_button);
+    const sibling = await open(general ? topic_scope : "general");
+    assert.equal(sibling.draft, "");
+    assert.equal(sibling.reference.draft_reply_to, null);
+    await window.inspect(general ? personal_button : topic_button);
+    const restored = await open(scope);
+    assert.equal(restored.draft, "private-question");
+    assert.deepEqual(restored.reference.draft_reply_to, { event_ref, part: "reply" });
+    const cancelled = await window.inspect("button,cancel-quote");
+    assert.equal(cancelled.draft, "private-question");
+    assert.equal(cancelled.reference.draft_reply_to, null);
+    assert.equal(posts.length, 0);
+    assert.deepEqual((await select("question")).reference.draft_reply_to, { event_ref, part: "question" });
+    await window.inspect("key,enter");
+    await wait_for_for_tests(() => posts[0]?.status === 503);
+    await window.close();
+    window = launch();
+    const recovered = await window.until(s => !s.initial_discovery && s.active_scope === scope && s.ready && s.reference.pending_quotes.length === 1, "original conversation and pending quote restored together");
+    const pending = z.uuid().parse(posts[0]?.key);
+    assert.deepEqual(recovered.reference.pending_quotes, [[pending, false]]);
+    assert.equal(posts.length, 1);
+    await window.inspect(`button,${pending}`);
+    await wait_for_for_tests(() => posts[1]?.status === 201);
+    assert.equal(posts[1]?.key, pending);
+    assert.equal(posts[1]?.body, posts[0]?.body);
+    async function reach_original(post: (typeof posts)[number], part: "question" | "reply") {
+      const { event_ref: accepted } = receipt.parse(JSON.parse(post.response));
+      const link = `dialogue-reference-${accepted}`;
+      await window.until(s => s.reference.reference_controls.includes(link) && s.draft === "", `receipt for ${part}`);
+      await window.inspect(`button,${link}`);
+      await window.until(s => s.reference.reference_targets.includes(`reference-target-${part}-${event_ref}`), `original ${part}`);
+      return accepted;
+    }
+    const question = await reach_original(posts[1]!, "question");
+    await select("reply");
+    await window.inspect("commit,private-reply", "key,enter");
+    await wait_for_for_tests(() => posts[2]?.status === 201);
+    const reply = await reach_original(posts[2]!, "reply");
+    await wait_for_for_tests(() => model_requests.length === 4);
+    const before = page.parse(await (await app.api(path)).json());
+    for (const [id, part] of [[question, "question"], [reply, "reply"]] as const) {
+      const persisted = before.messages.find(row => row.event_ref === id);
+      assert.equal(persisted?.text, `private-${part}`);
+      assert.equal(persisted.audience, undefined);
+      assert.deepEqual(persisted.reply_to, { event_ref, part });
+      const raw = model_requests.find(request => request.includes(`private-${part}`));
+      assert.ok(raw, `model received the private ${part} follow-up`);
+      const { messages } = JSON.parse(raw);
+      const envelope = JSON.parse((general ? messages.at(-1) : messages[0]).content);
+      assert.deepEqual((general ? envelope : envelope.inputs[0]).reply_to, { event_ref, part });
+      const paired = general ? envelope.personal_history : envelope.context.paired_history;
+      // Personal history also includes completed private turns. Topic's paired history is forum-only.
+      const previous = general && part === "reply" ? [{ event_ref: question, seq: 2,
+        question: "private-question", reply: "quote-answer-3", origin: "desktop", audience: "private",
+        reply_to: { event_ref, part: "question" } }] : [];
+      assert.deepEqual(paired, [{ event_ref, seq: 1, question: original.text, reply: original.result.text,
+        origin: "telegram", audience: "forum" }, ...previous]);
+    }
+    await select("reply");
+    await window.inspect("commit,private-revoked", "key,enter");
+    await wait_for_for_tests(() => posts[3]?.status === 503);
+    core.child.kill("SIGTERM");
+    await core.finished;
+    await app.start(env);
+    await window.until(s => s.ready && !s.telegram.includes(event_ref), "revoked archive disappears");
+    const revoked = z.uuid().parse(posts[3]?.key);
+    await window.inspect(`button,${revoked}`);
+    await wait_for_for_tests(() => posts[4]?.status === 404);
+    const rejected = await window.until(s => s.reference.pending_quotes.some(([id, rejected]) => id === revoked && rejected), "revoked retry rejected");
+    assert.deepEqual(rejected.reference.reference_controls, []);
+    assert.equal(posts[4]?.key, revoked);
+    assert.equal(posts[4]?.body, posts[3]?.body);
+    const after = await (await app.api(path)).text();
+    assert.ok(!after.includes(event_ref));
+    assert.doesNotMatch(after, /private-revoked|quote-answer-|reply_to/);
+    assert.deepEqual(posts.map(({ status }) => status), [503, 201, 201, 503, 404]);
+    for (const [index, part] of ["question", "question", "reply", "reply", "reply"].entries()) {
+      assert.deepEqual(JSON.parse(posts[index]!.body), { text: `private-${index >= 3 ? "revoked" : part}`, reply_to: { event_ref, part } });
+    }
+    assert.deepEqual(unexpected_writes, []);
+    assert.equal(model_requests.length, 4);
+    assert.equal(tg.calls.filter(call => call.method === "sendMessage").length, 2);
+    assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+    await window.close();
+    t.diagnostic(`${scope}: 503 → same-key 201, question and reply links return to ${event_ref}, revoked same-key retry → 404, zero extra Telegram sends`);
   });

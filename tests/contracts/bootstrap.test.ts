@@ -373,7 +373,8 @@ function create_assembled_project_for_tests(
     const file = `src/adapters/${adapter}.ts`;
     cpSync(fileURLToPath(new URL(`../../${file}`, import.meta.url)), join(project, file));
   }
-  for (const contract of ["facts", "hl-testnet", "ingress-authority", "market", "parsers", "personal", "session-dialogue", "strict-json"]) {
+  for (const contract of ["facts", "hl-testnet", "ingress-authority", "market", "parsers", "personal", "session-dialogue", "strict-json",
+    "watch", "workspace-action"]) {
     cpSync(fileURLToPath(new URL(`../../src/contracts/${contract}.ts`, import.meta.url)),
       join(project, `src/contracts/${contract}.ts`));
   }
