@@ -7,6 +7,9 @@ import { restore_user_message } from "../../src/adapters/http/protocol.js";
 import { parse_role_config } from "../../src/bootstrap/config.js";
 import { start_core } from "../../src/bootstrap/core.js";
 import { chart_context_result, chart_drawing_result } from "../../src/contracts/chart.js";
+import { parse_session_reply, session_access_response, session_receipt } from "../../src/contracts/conversation.js";
+import { run_transaction } from "../../src/store/db-connection.js";
+import { database_operations } from "../../src/store/db-operations.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
 import { start_model_for_tests, tool } from "./watch-model-fixture.js";
@@ -174,8 +177,8 @@ test("paired Topic saves the two current-input memories before delivering chart 
   const saved_refs = stored_receipts.map(row => z.uuid().parse(row.record_ref));
   const visible_memories = (context: Record<string, unknown>) => z.array(z.object({ record_ref: z.uuid() })).parse(context.records)
     .map(record => record.record_ref).filter(ref => saved_refs.includes(ref)).sort();
-  const derived = { target: { kind: "create" }, sources: [{ record_ref: saved_refs[0], revision: 1 }],
-    content: "110296 改线后的提醒口径仍待确认。" };
+  const original_source = { record_ref: z.uuid().parse(saved_refs[0]), revision: 1 };
+  const derived = { target: { kind: "create" }, sources: [original_source], content: "110296 改线后的提醒口径仍待确认。" };
   const follow_ref = await submit("same-person", { text: "上次讨论还有什么需要确认？" });
   const follow = await next_model(follow_ref);
   assert.deepEqual(visible_memories(follow.context), [...saved_refs].sort());
@@ -203,10 +206,12 @@ test("paired Topic saves the two current-input memories before delivering chart 
     assert.deepEqual(memories, []);
     assert.ok(memory_contents.every(content => !JSON.stringify(turn.context).includes(content)));
     assert.ok(!JSON.stringify(turn.context).includes(clarification));
-    turn.step.send([tool("stale-source", "record_memory", { ...derived, content: "重新保存引用。" })]);
+    turn.step.send([tool("stale-read", "build_session_context", { source: original_source }),
+      tool("stale-source", "record_memory", { ...derived, content: "重新保存引用。" })]);
     const rejected = await next_model(ref);
     const rejection = get_tool_result_for_tests(rejected.step, "stale-source");
     assert.deepEqual(rejection, { error: true, value: { kind: "rejected", reason: "invalid_reference" } });
+    assert.deepEqual(get_tool_result_for_tests(rejected.step, "stale-read"), rejection);
     assert.equal(rejected.context.memory_save_failed, true);
     answer_for_tests(rejected.step, "已核对引用。");
     const failure_notice = (await result(key)).text;
@@ -214,4 +219,87 @@ test("paired Topic saves the two current-input memories before delivering chart 
     assert.equal(failure_notice, "这次保存记忆未成功。请先核对已有记忆，只补充缺失的内容。");
   }
   await forum_turn(603, "Forum after revocation", 43);
+
+  // Drive the saved batch without the Agent completing the step before Core restarts.
+  agent.child.kill("SIGTERM");
+  await agent.finished;
+  await stop_core();
+  await start_core_for_tests(user_id);
+  const read_ref = await submit("same-person-read", { text: "请查出改线依据的原始版本。" });
+  using store = new DatabaseSync(app.db, { timeout: 2000 });
+  function execute_for_tests<R>(operation: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
+    return run_transaction(store, operation.mode, 1, undefined, () => operation.run(store, args));
+  }
+  async function post_to_tools_for_tests(path: string, body: object) {
+    const response = await fetch(`http://127.0.0.1:${tools.TOOL_RUNTIME_PORT}${path}`, { method: "POST",
+      headers: { authorization: `Bearer ${tools.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(5000) });
+    const value: unknown = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(value));
+    return value;
+  }
+  const scope_ref = z.uuid().parse(db.prepare("SELECT scope_id FROM inbox_events WHERE id=?").get(read_ref)?.scope_id);
+  const claim = execute_for_tests(database_operations.claim_scope_work, { scope_ref, lease_owner: randomUUID(), lease_ms: 60_000 });
+  assert.ok(claim);
+  const { scope: run_scope, run_ref, claim_generation } = claim;
+  const work = { scope: run_scope, run_ref, claim_generation };
+  const access_for_tests = async () => session_access_response.parse(await post_to_tools_for_tests("/v1/session/access", work));
+  const { core_instance, ...initial } = await access_for_tests();
+  assert.equal(initial.input_ref, read_ref);
+  assert.equal(initial.allowed, true);
+  const step = execute_for_tests(database_operations.prepare_run_step,
+    { claim, model: { provider: "anthropic", model: model.env.TEST_MODEL, access: initial } });
+  assert.equal(step.kind, "model");
+  const snapshot = turn_snapshot.parse(JSON.parse(z.string().parse(JSON.parse(step.model.request_json).messages[0]?.content)));
+  assert.ok(visible_memories(snapshot.context).includes(original_source.record_ref));
+  const response_json = JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model: model.env.TEST_MODEL,
+    stop_reason: "tool_use", usage: { input_tokens: 10, output_tokens: 8 }, content: [
+      tool("read-version", "build_session_context", { source: original_source }),
+      tool("read-context", "build_session_context", {}),
+    ] });
+  const batch = execute_for_tests(database_operations.record_model_reply, { claim, model_call_ref: step.model_call_ref,
+    reply: { response_json, tools: parse_session_reply(response_json).tools } });
+  assert.ok(batch);
+  const receipts: z.infer<typeof session_receipt>[] = [];
+  for (const call of batch.tools) {
+    const host = { ...work, core_instance, model_call_ref: batch.model_call_ref, input_ref: read_ref, tool_call_ref: call.tool_call_ref };
+    receipts.push(session_receipt.parse(await post_to_tools_for_tests("/v1/tools", { kind: "session_tool", host,
+      tool_name: call.tool_name, args: JSON.parse(call.args_json) })));
+  }
+  const [exact, full] = receipts;
+  const context_json = z.object({ context_json: z.string() });
+  await t.test("reads the original record at revision 1 under the same pairing", () => {
+    assert.equal(exact?.outcome.kind, "accepted", JSON.stringify(exact?.outcome));
+    const record = JSON.parse(context_json.parse(exact.outcome.value).context_json);
+    assert.partialDeepStrictEqual(record, original_source);
+    assert.equal(JSON.parse(z.string().parse(record.content_json)).content, memory_contents[0]);
+  });
+  assert.equal(full?.outcome.kind, "accepted");
+  assert.deepEqual(visible_memories(object.parse(JSON.parse(context_json.parse(full.outcome.value).context_json))), [...saved_refs].sort());
+  const stored = db.prepare("SELECT status,result_json FROM tool_calls WHERE id=?").get(full.tool_call_ref);
+  assert.equal(stored?.status, "succeeded");
+  assert.equal(stored.result_json, JSON.stringify(full.outcome.value));
+
+  await stop_core();
+  await start_core_for_tests(user_id);
+  const recovered = await access_for_tests();
+  assert.notEqual(recovered.core_instance, core_instance);
+  assert.equal(recovered.allowed, true);
+  await t.test("recovers the persisted context read after reconnecting under the same pairing", () => {
+    const saved = recovered.receipts.find(receipt => receipt.tool_call_ref === full.tool_call_ref);
+    assert.equal(saved?.outcome.kind, "accepted", JSON.stringify(saved?.outcome));
+    assert.deepEqual(saved, full);
+    assert.deepEqual(recovered.receipts, receipts);
+  });
+  for (const [key, binding_user] of [["changed-person", 43], ["revoked", undefined]] as const) {
+    await stop_core();
+    await start_core_for_tests(binding_user);
+    const denied = await access_for_tests();
+    assert.equal(denied.input_ref, read_ref);
+    assert.equal(denied.allowed, false, key);
+    assert.deepEqual(denied.receipts, [], key);
+    assert.doesNotMatch(JSON.stringify(denied), private_revision);
+    for (const ref of saved_refs) assert.ok(!JSON.stringify(denied).includes(ref));
+    t.diagnostic(JSON.stringify({ recovery_binding: key, allowed: denied.allowed, receipts: denied.receipts }));
+  }
 });

@@ -222,7 +222,7 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
     case "update_drawing":
     case "remove_drawing": return kind === "user" ? apply_chart_tool(db, input, request, market_result, personal) : null;
     case "build_session_context": {
-      const value = request.args.source ? get_readable_record(db, session_ref, request.args.source, input_ref)
+      const value = request.args.source ? get_readable_record(db, session_ref, request.args.source, input_ref, undefined, personal)
         : build_session_context(db, session_ref, scope_ref, input_ref, personal);
       return value ? { context_json: JSON.stringify(value) } : null;
     }

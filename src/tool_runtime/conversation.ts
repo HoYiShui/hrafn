@@ -141,10 +141,10 @@ function restore_tool_receipt(db: DatabaseSync, request: SessionTool, state: Too
       return receipt(request, { kind: "rejected", reason: "item_not_applicable" });
     }
   }
-  const chart_personal = tool_name === "get_chart_context" ? personal : undefined;
+  const read_personal = tool_name === "get_chart_context" || tool_name === "build_session_context" ? personal : undefined;
   if (is_session_read_tool(tool_name)
-    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved, undefined, chart_personal)
-    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved, host.model_call_ref, chart_personal)) {
+    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved, undefined, read_personal)
+    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved, host.model_call_ref, read_personal)) {
     return receipt(request, { kind: "rejected", reason: "item_not_applicable" });
   }
   const result = { kind: "accepted", value: saved };
