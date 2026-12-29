@@ -103,7 +103,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         if self.can_navigate_sessions(cx)
-            && !self.appearance_open
+            && !self.is_settings_open()
             && let Some(index) = self.history_target(direction)
         {
             self.navigate_to_session(index, Some(direction), window, cx);
@@ -112,7 +112,7 @@ impl Desktop {
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.navigation.renaming.is_some()
-            || self.appearance_open
+            || self.is_settings_open()
             || self.navigation.resize_origin.is_some()
             || self.navigation.query.read(cx).edits().1
         {
@@ -132,7 +132,7 @@ impl Desktop {
     }
 
     pub(super) fn start_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_navigate_sessions(cx) && !self.appearance_open && self.can_create_session() {
+        if self.can_navigate_sessions(cx) && !self.is_settings_open() && self.can_create_session() {
             self.create_session(window, cx);
         }
     }
@@ -165,7 +165,7 @@ impl Desktop {
         let now = cx.background_executor().now();
         let feedback = &self.navigation.toolbar_feedback;
         let reduced = is_motion_reduced(cx);
-        let covered = self.navigation.has_overlay() || self.appearance_open;
+        let covered = self.navigation.has_overlay() || self.is_settings_open();
         let coverage = match (covered, feedback.covered) {
             (true, _) => ToolbarCoverage::Covered,
             (false, true) => ToolbarCoverage::Restoring,

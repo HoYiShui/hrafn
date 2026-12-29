@@ -45,6 +45,12 @@ macro_rules! window_replay_fixture {
                         assert!(focus.is_focused(window), "{detail} focus");
                     }
                     "active" => assert_eq!(self.navigation_title(self.current), detail),
+                    "current-is-personal-main" => {
+                        assert_eq!(self.personal == Some(self.current), detail.parse::<bool>().unwrap());
+                    }
+                    "personal-settings" => {
+                        assert_eq!(self.settings_page == Some(settings::SettingsPage::PersonalHistory), detail.parse::<bool>().unwrap());
+                    }
                     "title" => crate::window_replay::assert_navigation_title_for_tests(detail),
                     "title-at" => {
                         let (index, expected) = detail.split_once(',').unwrap();
@@ -865,6 +871,8 @@ fn main() {
         online,
         "online replay requires the isolated Core credential"
     );
+    let hidden = args.next_if(|arg| arg == "--hidden").is_some();
+    assert!(!hidden || gpu, "--hidden requires --gpu");
     let output = std::path::PathBuf::from(args.next().expect("new screenshot directory"));
     std::fs::create_dir(&output).unwrap();
     // An external replay can wait for real HTTP events between commands without
@@ -882,7 +890,7 @@ fn main() {
         });
         rx
     });
-    launch::run(move |desktop, cx| {
+    launch::run(!hidden, move |desktop, cx| {
         #[cfg(feature = "progress-replay")]
         cx.set_global(desktop::replay::ReplayClipboard::default());
         let handle: AnyWindowHandle = desktop.into();

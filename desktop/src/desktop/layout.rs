@@ -1134,10 +1134,10 @@ impl Render for Desktop {
                 r.child(self.sidebar_chrome(window, cx))
             })
             .children(self.navigation_overlay(window, cx))
-            .children(self.appearance_dialog(cx));
+            .children(self.settings_dialog(cx));
         self.navigation_actions(div().size_full(), cx)
             .on_action(cx.listener(|app, _: &dock::OpenBrowser, window, cx| {
-                if app.appearance_open
+                if app.is_settings_open()
                     || app.is_session_navigation_open()
                     || app.sessions[app.current].find.is_overlay_open()
                 {

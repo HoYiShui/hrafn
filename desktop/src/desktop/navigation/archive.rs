@@ -25,7 +25,7 @@ impl Desktop {
             || key.modifiers.alt
             || self.sessions[self.current].is_personal()
             || self.is_session_navigation_open()
-            || self.appearance_open
+            || self.is_settings_open()
             || !self.can_navigate_sessions(cx)
             || self.sessions[self.current].find.is_overlay_open()
         {

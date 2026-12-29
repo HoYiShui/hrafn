@@ -4,11 +4,11 @@
 //! HRAFN_REPLAY_WINDOW="${CARGO_TARGET_DIR:-target}/debug/examples/window" cargo test --locked --offline --test session_navigation -- --ignored --nocapture
 //! ```
 //! Each run saves frames and synthetic navigation state under target/navigation-<uuid>.
-//! This covers GPUI client rendering and input dispatch with loopback reads.
+//! This covers GPUI rendering and input dispatch in hidden windows with a loopback fixture.
 //! Visible macOS windows, system IME and side-by-side Alma interaction remain manual checks.
 use serde_json::json;
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     process::Command,
     sync::{
@@ -50,12 +50,14 @@ fn replay_session_navigation_for_tests() {
             "event":{"kind":"discussion_timer","watch_ref":Uuid::new_v4(),"due_at_ms":1760000000000_i64}});
         for stream in server.incoming() {
             let mut stream = stream.unwrap();
-            let mut lines = BufReader::new(&stream).lines();
-            let Some(Ok(request)) = lines.next() else {
+            let mut reader = BufReader::new(&stream);
+            let mut request = String::new();
+            if reader.read_line(&mut request).unwrap() == 0 {
                 continue;
-            };
-            assert!(request.starts_with("GET "));
-            let target = request.split_whitespace().nth(1).unwrap();
+            }
+            let mut request = request.split_whitespace();
+            let method = request.next().unwrap();
+            let target = request.next().unwrap();
             let path = target.split('?').next().unwrap();
             let avatar_phase = phase.load(Ordering::SeqCst);
             let avatar_fixture = avatar_phase > 0;
@@ -64,7 +66,47 @@ fn replay_session_navigation_for_tests() {
             } else {
                 personal
             };
+            if method == "POST" {
+                assert_eq!(path, "/v1/personal/main");
+                assert_eq!(avatar_phase, 5, "only the explicit restore should write");
+                let mut content_length = None;
+                loop {
+                    let mut header = String::new();
+                    assert!(reader.read_line(&mut header).unwrap() > 0);
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = Some(value.trim().parse().unwrap());
+                    }
+                }
+                let mut body = vec![0; content_length.unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    json!({"archive":replacement,"restore":personal}),
+                );
+                phase.store(6, Ordering::SeqCst);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                continue;
+            }
+            assert_eq!(method, "GET");
             let data = match path {
+                "/v1/sessions" if avatar_phase >= 5 => {
+                    let (main, past) = if avatar_phase == 5 {
+                        (replacement, personal)
+                    } else {
+                        (personal, replacement)
+                    };
+                    json!({"schema_version":1,"sessions":[{"session_ref":trade,"name":"隔离复盘"}],
+                        "personal":{"session_ref":main,"name":"个人助手"},
+                        "personal_archives":[{"session_ref":past,"name":"个人助手"}]})
+                }
                 "/v1/sessions" if avatar_fixture => {
                     if avatar_phase == 3 {
                         phase.store(4, Ordering::SeqCst);
@@ -87,6 +129,14 @@ fn replay_session_navigation_for_tests() {
                     json!({"schema_version":1,"sessions":[{"session_ref":trade,"name":"隔离复盘",
                     "activity":{"running":true,"awaiting_confirmation":false,"latest_activity_ms":1760000000000_i64}}],
                     "personal":{"session_ref":id,"name":"个人助手"}})
+                }
+                "/v1/personal/messages" if avatar_phase >= 5 => {
+                    let id = [personal, replacement]
+                        .into_iter()
+                        .find(|id| target.ends_with(&format!("&conversation={id}")))
+                        .unwrap_or_else(|| panic!("{target}"));
+                    json!({"schema_version":1,"session_ref":id,"name":"个人助手","binding_epoch":epoch,
+                        "messages":[],"next_before":null})
                 }
                 "/v1/personal/messages" if avatar_fixture => {
                     if target.ends_with(&format!("&conversation={personal}")) {
@@ -147,7 +197,7 @@ fn replay_session_navigation_for_tests() {
                 .env("API_AUTH_TOKEN", token.to_string());
         }
         let result = cmd
-            .arg("--gpu")
+            .args(["--gpu", "--hidden"])
             .arg(root.join(name))
             .args(commands)
             .status()
@@ -262,6 +312,9 @@ fn replay_session_navigation_for_tests() {
             "commit,日常",
             "key,enter",
             "nav,active,日常",
+            "key,cmd-l",
+            "commit,待恢复的个人草稿",
+            "nav,draft,待恢复的个人草稿",
             "shot,personal",
         ],
     );
@@ -321,15 +374,20 @@ fn replay_session_navigation_for_tests() {
             "right,132,85",
             "wait,250",
             "shot,avatar-menu",
-            "stroke,escape",
-            "button,session-archive-list",
+            "stroke,down",
+            "stroke,down",
+            "stroke,right",
+            "stroke,enter",
+            "nav,active,以往的主会话",
+            "nav,current-is-personal-main,false",
+            "no-button,composer-send-enabled",
             "no-button,personal-session",
             "nav,rows,以往的主会话/归档会话 2/归档会话 1",
             "button,session-open-6",
             "nav,title,归档会话 1",
             "button,session-open-4",
             "nav,title,以往的主会话",
-            "has-button,personal-change-main",
+            "no-button,personal-change-main",
             "shot,avatar-archive",
             "button,session-archive-list",
             "button,personal-session",
@@ -389,6 +447,62 @@ fn replay_session_navigation_for_tests() {
             "button,session-archive-list",
             "nav,rows,",
             "shot,avatar-revoked",
+            "button,sidebar-more",
+            "wait,250",
+            "stroke,up",
+            "stroke,right",
+            "stroke,enter",
+            "nav,personal-settings,true",
+            "no-button,personal-history-open-4",
+            "no-button,personal-history-make-main-4",
+            "stroke,escape",
+            "nav,personal-settings,false",
         ],
     );
+    avatar_phase.store(5, Ordering::SeqCst);
+    let open_settings = [
+        "button,sidebar-more",
+        "wait,250",
+        "stroke,up",
+        "stroke,right",
+        "stroke,enter",
+        "nav,personal-settings,true",
+    ];
+    let mut restore = vec![
+        "wait,1200",
+        "nav,active,隔离复盘",
+        "stroke,cmd-shift-backspace",
+        "button,sidebar-more",
+        "wait,250",
+        "stroke,up",
+        "stroke,up",
+        "stroke,enter",
+        "appearance,system,native,true",
+        "stroke,escape",
+        "appearance,system,native,false",
+    ];
+    restore.extend(open_settings);
+    restore.extend([
+        "no-button,personal-history-open-2",
+        "no-button,personal-history-make-main-2",
+        "button,personal-history-open-4",
+        "nav,personal-settings,false",
+        "nav,active,日常",
+        "nav,current-is-personal-main,false",
+        "wait,450",
+        "nav,draft,待恢复的个人草稿",
+        "no-button,composer-send-enabled",
+    ]);
+    restore.extend(open_settings);
+    restore.extend([
+        "button,personal-history-make-main-4",
+        "wait,650",
+        "nav,personal-settings,false",
+        "nav,active,日常",
+        "nav,current-is-personal-main,true",
+        "nav,draft,待恢复的个人草稿",
+        "has-button,composer-send-enabled",
+    ]);
+    run("personal-settings", true, &restore);
+    assert_eq!(avatar_phase.load(Ordering::SeqCst), 6);
 }

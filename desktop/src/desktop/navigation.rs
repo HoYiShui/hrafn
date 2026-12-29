@@ -552,12 +552,12 @@ impl Desktop {
         change: PersonalMainChange,
         window: &Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some((client, current_change)) = self.get_personal_main_change(index) else {
-            return;
+            return false;
         };
         if self.navigation.personal_change_pending || change != current_change {
-            return;
+            return false;
         }
         let client = client.clone();
         let PersonalMainChange { archive, restore } = change;
@@ -619,6 +619,7 @@ impl Desktop {
         })
         .detach();
         cx.notify();
+        true
     }
 
     pub(super) fn is_navigation_revoked(&self, index: usize) -> bool {

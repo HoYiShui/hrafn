@@ -333,7 +333,7 @@ impl Desktop {
                 cx.listener(|app, _: &appearance::OpenAppearance, _, cx| app.open_appearance(cx)),
             )
             .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !app.appearance_open {
+                if event.keystroke.key == "escape" && !app.is_settings_open() {
                     app.exit_trade_replay(window, cx);
                     cx.stop_propagation();
                 }
@@ -424,7 +424,7 @@ impl Desktop {
                         )
                         .child(self.render_replay_charts(replay, width, cx))
                         .child(self.fill_review(&replay.chart, true, cx))
-                        .children(self.appearance_dialog(cx)),
+                        .children(self.settings_dialog(cx)),
                 ),
             )
             .into_any_element()

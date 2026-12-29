@@ -3,8 +3,12 @@ use ely_core::{Assets, theme::Theme};
 use gpui::*;
 use std::borrow::Cow;
 
-pub fn run(ready: impl FnOnce(WindowHandle<desktop::Desktop>, &mut App) + 'static) {
-    let background = std::env::var("HRAFN_DESKTOP_BACKGROUND").as_deref() == Ok("1");
+pub fn run(
+    show_window: bool,
+    ready: impl FnOnce(WindowHandle<desktop::Desktop>, &mut App) + 'static,
+) {
+    let background =
+        !show_window || std::env::var("HRAFN_DESKTOP_BACKGROUND").as_deref() == Ok("1");
     gpui_platform::application()
         .with_assets(Assets)
         .run(move |cx| {
@@ -38,7 +42,7 @@ pub fn run(ready: impl FnOnce(WindowHandle<desktop::Desktop>, &mut App) + 'stati
                         window_min_size: Some(size(px(912.), px(624.))),
                         focus: !background,
                         app_owns_titlebar_drag: true,
-                        show: true,
+                        show: show_window,
                         titlebar: Some(TitlebarOptions {
                             title: Some("Hrafn".into()),
                             appears_transparent: true,

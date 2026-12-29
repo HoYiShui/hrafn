@@ -1,6 +1,7 @@
 use super::*;
 use crate::desktop::{
     layout::*,
+    settings::SettingsPage,
     tooltip::{Tooltip, TooltipExt},
 };
 use ely_core::{
@@ -652,6 +653,7 @@ impl Desktop {
         let desktop = cx.weak_entity();
         let help = desktop.clone();
         let search = desktop.clone();
+        let settings = desktop.clone();
         let menu = Menu::new()
             .item(
                 MenuItem::new("搜索会话")
@@ -678,22 +680,41 @@ impl Desktop {
                     .on_click(move |_, cx| {
                         let _ = desktop.update(cx, |app, cx| app.open_appearance(cx));
                     }),
+            )
+            .item(
+                MenuItem::submenu(
+                    "设置",
+                    Menu::new().item(MenuItem::new("个人助手").icon(IconName::User).on_click(
+                        move |_, cx| {
+                            let _ = settings.update(cx, |app, cx| {
+                                app.open_settings(SettingsPage::PersonalHistory, cx);
+                            });
+                        },
+                    )),
+                )
+                .icon(IconName::Settings),
             );
         let p = sidebar_palette(cx);
         menu_under(
             "sidebar-actions-menu".into(),
             &menu,
             move |toggle| {
-                button(p, "sidebar-more", false)
-                    .size(px(26.))
-                    .px_0()
-                    .rounded(px(7.))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .aria_label("更多")
-                    .desktop_tip(Tooltip::text("更多"))
-                    .child(small_icon(IconName::Ellipsis, p.muted))
-                    .on_click(move |event, window, cx| toggle(event, window, cx))
-                    .into_any_element()
+                window_button_probe!(
+                    row().child(
+                        button(p, "sidebar-more", false)
+                            .size(px(26.))
+                            .px_0()
+                            .rounded(px(7.))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| window
+                                .prevent_default())
+                            .aria_label("更多")
+                            .desktop_tip(Tooltip::text("更多"))
+                            .child(small_icon(IconName::Ellipsis, p.muted))
+                            .on_click(move |event, window, cx| toggle(event, window, cx))
+                    ),
+                    "sidebar-more"
+                )
+                .into_any_element()
             },
             window,
             cx,

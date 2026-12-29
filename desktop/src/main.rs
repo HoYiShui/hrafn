@@ -30,5 +30,5 @@ mod launch;
 mod palette;
 
 fn main() {
-    launch::run(|_, _| {});
+    launch::run(true, |_, _| {});
 }

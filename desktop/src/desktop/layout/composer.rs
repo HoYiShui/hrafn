@@ -17,7 +17,7 @@ impl Desktop {
             && !self.is_shared_personal_archive(index)
             && !self.is_navigation_revoked(index)
             && !self.is_session_navigation_open()
-            && !self.appearance_open
+            && !self.is_settings_open()
             && !s.find.is_overlay_open()
             && s.continuity.can_edit()
     }
@@ -374,6 +374,11 @@ impl Desktop {
                         }
                     }))
             });
+        let send_button = if ready {
+            window_button_probe!(row().child(send_button), "composer-send-enabled")
+        } else {
+            row().child(send_button)
+        };
         let status = if over_limit {
             ATTACHMENT_LIMIT
         } else if s.remote.is_none() && !self.workspace.sidebar_visible() {

@@ -51,6 +51,7 @@ mod research_skills;
 mod resources;
 mod result_poll;
 mod selection;
+mod settings;
 mod state;
 mod strong_text;
 mod studies;
@@ -161,7 +162,7 @@ pub struct Desktop {
     current: usize,
     focus: FocusHandle,
     prompt_stash: layout::PromptStash,
-    appearance_open: bool,
+    settings_page: Option<settings::SettingsPage>,
     workspace: Workspace,
     dock_auto_hide: bool,
     workspace_follow: workspace_follow::WorkspaceFollow,
@@ -220,7 +221,7 @@ impl Desktop {
             current: 0,
             focus: cx.focus_handle(),
             prompt_stash: Default::default(),
-            appearance_open: false,
+            settings_page: None,
             workspace: Workspace::default(),
             dock_auto_hide: false,
             workspace_follow: workspace_follow::WorkspaceFollow::new(window),

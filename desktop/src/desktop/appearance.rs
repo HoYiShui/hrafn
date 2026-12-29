@@ -1,18 +1,14 @@
 use super::{
     Desktop,
     layout::{choice_button, row},
+    settings::SettingsPage,
     state::state_root,
 };
-use crate::palette::{self, OverlayElevation, Palette};
-use ely_core::{
-    buttons::{Button, ButtonVariant},
-    motion,
-    primitives::{Backdrop, FocusScope, give_back, take_focus},
-    theme::{ActiveTheme, Mode, Radius, TextSize},
-};
+use crate::palette::{self, Palette};
+use ely_core::theme::Mode;
 use gpui::*;
 use serde::{Deserialize, Serialize};
-use std::{fs, io, rc::Rc};
+use std::{fs, io};
 
 const FILE_NAME: &str = "appearance.json";
 
@@ -107,13 +103,7 @@ fn select_appearance(choice: Appearance, cx: &mut App) {
 
 impl Desktop {
     pub(super) fn open_appearance(&mut self, cx: &mut Context<Self>) {
-        self.appearance_open = true;
-        cx.notify();
-    }
-
-    pub(super) fn appearance_dialog(&self, cx: &Context<Self>) -> Option<AppearanceDialog> {
-        self.appearance_open
-            .then(|| AppearanceDialog(cx.weak_entity()))
+        self.open_settings(SettingsPage::Appearance, cx);
     }
 
     #[cfg(feature = "replay-gpu")]
@@ -137,115 +127,48 @@ impl Desktop {
         assert_eq!(serde_json::to_value(preference.choice).unwrap(), choice);
         assert_eq!(cx.global::<ely_core::theme::Theme>().mode(), expected);
         assert_eq!(native, expected);
-        assert_eq!(self.appearance_open, open);
+        assert_eq!(self.settings_page == Some(SettingsPage::Appearance), open);
         assert!(preference.error.is_none(), "{:?}", preference.error);
     }
 }
 
-#[derive(IntoElement)]
-pub(super) struct AppearanceDialog(WeakEntity<Desktop>);
-
-impl RenderOnce for AppearanceDialog {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let id = ElementId::from("hrafn-appearance");
-        let takeover = take_focus((id.clone(), "takeover"), window, cx);
-        let focus = takeover.read(cx).focus.clone();
-        let first = window.use_keyed_state((id.clone(), "first"), cx, |_, cx| {
-            cx.focus_handle().tab_index(0).tab_stop(true)
-        });
-        if focus.is_focused(window) {
-            window.focus(&first.read(cx).clone(), cx);
-        }
-        let close = Rc::new(move |window: &mut Window, cx: &mut App| {
-            give_back(&takeover, window, cx);
-            let _ = self.0.update(cx, |app, cx| {
-                app.appearance_open = false;
-                cx.notify();
-            });
-        });
-        let preference = cx.global::<Preference>();
-        let p = Palette::get(cx);
-        let theme = cx.theme();
-        let choices = [
-            ("appearance-light", "浅色", Appearance::Light),
-            ("appearance-dark", "深色", Appearance::Dark),
-            ("appearance-system", "跟随系统", Appearance::System),
-        ];
-        let done = close.clone();
-        let escape = close.clone();
-        let card = div()
-            .id(id.clone())
-            .w(theme.dialog_width())
-            .flex()
-            .flex_col()
-            .gap_5()
-            .p_6()
-            .rounded(theme.radius(Radius::Xl))
-            .bg(rgb(p.overlay))
-            .border_1()
-            .border_color(rgb(Palette::overlay_border(cx)))
-            .shadow(Palette::overlay_shadows(cx, OverlayElevation::Floating, 1., 1.).to_vec())
-            .child(
-                div()
-                    .text_size(theme.text_size(TextSize::Lg))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("外观"),
-            )
-            .child(
-                row()
-                    .gap(px(8.))
-                    .children(choices.map(|(key, label, choice)| {
-                        let selected = preference.choice == choice;
-                        let control = choice_button(p, key, selected)
-                            .child(label)
-                            .on_click(move |_, _, cx| select_appearance(choice, cx));
-                        if choice == Appearance::Light {
-                            control.track_focus(first.read(cx))
-                        } else {
-                            control
-                        }
-                    })),
-            )
-            .children(preference.error.as_ref().map(|error| {
-                div()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded_md()
-                    .bg(rgb(p.error_fill))
-                    .text_color(rgb(p.negative))
-                    .child(error.clone())
+pub(super) fn appearance_controls(first: &FocusHandle, cx: &App) -> Vec<AnyElement> {
+    let preference = cx.global::<Preference>();
+    let p = Palette::get(cx);
+    let choices = [
+        ("appearance-light", "浅色", Appearance::Light),
+        ("appearance-dark", "深色", Appearance::Dark),
+        ("appearance-system", "跟随系统", Appearance::System),
+    ];
+    let mut controls = vec![
+        row()
+            .gap(px(8.))
+            .children(choices.map(|(key, label, choice)| {
+                let selected = preference.choice == choice;
+                let control = choice_button(p, key, selected)
+                    .child(label)
+                    .on_click(move |_, _, cx| select_appearance(choice, cx));
+                if choice == Appearance::Light {
+                    control.track_focus(first)
+                } else {
+                    control
+                }
             }))
-            .child(
-                row().justify_end().child(
-                    Button::new("appearance-done", "完成")
-                        .variant(ButtonVariant::Ghost)
-                        .on_click(move |_, window, cx| done(window, cx)),
-                ),
-            );
-        let arrive =
-            Animation::new(motion::duration(motion::BASE, cx)).with_easing(motion::ease_out_cubic);
-        Backdrop::new((id.clone(), "scrim"))
-            .on_dismiss(move |window, cx| close(window, cx))
-            .child(
-                div()
-                    .on_key_down(move |event, window, cx| {
-                        if event.keystroke.key == "escape" {
-                            cx.stop_propagation();
-                            escape(window, cx);
-                        }
-                    })
-                    .child(
-                        FocusScope::new(&focus)
-                            .trap()
-                            .node((id.clone(), "scope"), Role::Dialog, "外观", None)
-                            .child(div().child(card).with_animation(
-                                (id.clone(), "in"),
-                                arrive,
-                                |card, t| card.opacity(t).pt(motion::NUDGE * (1. - t)),
-                            )),
-                    ),
-            )
+            .into_any_element(),
+    ];
+    if let Some(error) = &preference.error {
+        controls.push(
+            div()
+                .px(px(12.))
+                .py(px(8.))
+                .rounded_md()
+                .bg(rgb(p.error_fill))
+                .text_color(rgb(p.negative))
+                .child(error.clone())
+                .into_any_element(),
+        );
     }
+    controls
 }
 
 #[cfg(target_os = "macos")]

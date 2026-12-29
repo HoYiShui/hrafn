@@ -1,6 +1,10 @@
 use super::*;
 use crate::desktop::tooltip::{Tooltip, TooltipExt};
-use ely_core::theme::{Mode, Theme};
+use ely_core::{
+    buttons::{Button, ButtonVariant},
+    primitives::Takeover,
+    theme::{Mode, Theme},
+};
 use std::{
     cell::RefCell,
     f32::consts::TAU,
@@ -121,36 +125,118 @@ impl Desktop {
                 }),
         );
         if change.restore.is_none() {
-            let mut history = Menu::new();
-            let mut has_history = false;
-            for past in self.list_navigation_sessions(true, "") {
-                let Some((_, target)) = self.get_personal_main_change(past) else {
-                    continue;
-                };
-                if target.restore.is_none() {
-                    continue;
-                }
-                has_history = true;
-                let desktop = cx.weak_entity();
-                history = history.item(
+            let mut history = self.list_personal_history().peekable();
+            if history.peek().is_some() {
+                let items = history.map(|(past, target)| {
+                    let desktop = cx.weak_entity();
                     MenuItem::new(self.navigation_title(past).to_owned()).on_click(move |w, cx| {
                         let _ = desktop.update(cx, |app, cx| {
-                            if app.can_navigate_sessions(cx)
-                                && app
-                                    .get_personal_main_change(past)
-                                    .is_some_and(|(_, current)| current == target)
-                            {
+                            if app.can_open_personal_history(past, target, cx) {
                                 app.open_navigation_session(past, w, cx);
                             }
                         });
-                    }),
-                );
-            }
-            if has_history {
+                    })
+                });
+                let history = items.fold(Menu::new(), Menu::item);
                 menu = menu.item(MenuItem::submenu("历史对话", history).icon(IconName::History));
             }
         }
         menu.separator()
+    }
+
+    fn list_personal_history(&self) -> impl Iterator<Item = (usize, PersonalMainChange)> + '_ {
+        self.list_navigation_sessions(true, "")
+            .into_iter()
+            .filter_map(|index| {
+                let (_, target) = self.get_personal_main_change(index)?;
+                target.restore.map(|_| (index, target))
+            })
+    }
+
+    fn can_open_personal_history(
+        &self,
+        index: usize,
+        target: PersonalMainChange,
+        cx: &App,
+    ) -> bool {
+        self.can_navigate_sessions(cx)
+            && self
+                .get_personal_main_change(index)
+                .is_some_and(|(_, current)| current == target)
+    }
+
+    pub(in crate::desktop) fn personal_history_settings(
+        &self,
+        desktop: WeakEntity<Self>,
+        takeover: &Entity<Takeover>,
+        cx: &App,
+    ) -> Vec<AnyElement> {
+        let p = Palette::get(cx);
+        let busy = self.navigation.personal_change_pending;
+        let mut history = self.list_personal_history().peekable();
+        let empty = history.peek().is_none();
+        let rows = history.map(|(index, target)| {
+            let title = self.navigation_title(index);
+            let open = desktop.clone();
+            let open_focus = takeover.clone();
+            let make_main = desktop.clone();
+            let make_main_focus = takeover.clone();
+            row()
+                .gap(px(8.))
+                .py(px(4.))
+                .child(div().flex_1().min_w_0().truncate().child(title.to_owned()))
+                .child(window_button_probe!(
+                    div().flex_shrink_0().child(
+                        Button::new(("open", index), "打开")
+                            .name(format!("打开{title}"))
+                            .size(ControlSize::Sm)
+                            .on_click(move |_, w, cx| {
+                                let _ = open.update(cx, |app, cx| {
+                                    if app.can_open_personal_history(index, target, cx) {
+                                        app.close_settings(&open_focus, w, cx);
+                                        app.open_navigation_session(index, w, cx);
+                                    }
+                                });
+                            }),
+                    ),
+                    format!("personal-history-open-{index}")
+                ))
+                .child(window_button_probe!(
+                    div().flex_shrink_0().child(
+                        Button::new(("make-main", index), "设为主对话")
+                            .name(format!("将{title}设为主对话"))
+                            .variant(ButtonVariant::Ghost)
+                            .size(ControlSize::Sm)
+                            .disabled(busy)
+                            .on_click(move |_, w, cx| {
+                                let _ = make_main.update(cx, |app, cx| {
+                                    if app.change_personal_main(index, target, w, cx) {
+                                        app.close_settings(&make_main_focus, w, cx);
+                                    }
+                                });
+                            }),
+                    ),
+                    format!("personal-history-make-main-{index}")
+                ))
+        });
+        vec![
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("历史对话"))
+                .when(empty, |content| {
+                    content.child(div().text_color(rgb(p.muted)).child("暂无历史对话"))
+                })
+                .child(
+                    div()
+                        .id("personal-history-list")
+                        .max_h(px(288.))
+                        .overflow_y_scroll()
+                        .children(rows),
+                )
+                .into_any_element(),
+        ]
     }
 
     pub(super) fn personal_avatar(
