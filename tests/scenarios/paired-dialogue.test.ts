@@ -177,7 +177,9 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     t.diagnostic(JSON.stringify({ snapshot, desktop, forum, sent: [...tg.messages.values()] }));
     assert.deepEqual(before.messages.map(m => m.result.text), ["answer-1", "answer-3\n> forum-marker", "answer-4", "answer-5\n> shared-marker"]);
     assert.deepEqual(tg.messages.get(Number(origin.remote)), { chat_id: String(chat_id), text: "answer-1", ...(!general && { message_thread_id: topic_id }) });
+    assert.notEqual(back.message.message_id, Number(origin.remote));
     assert.deepEqual([...tg.messages.values()].at(-1), { chat_id: String(chat_id), text: "answer-5\n> shared-marker",
+      reply_parameters: { message_id: back.message.message_id, allow_sending_without_reply: true },
       ...(!general && { message_thread_id: topic_id }) });
     assert.deepEqual(before.messages.at(-1)?.reply_to, parent);
     assert.equal(before.messages[2]?.audience, "forum");
