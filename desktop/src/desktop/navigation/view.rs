@@ -525,7 +525,7 @@ impl Desktop {
             .rounded(px(7.))
             .focus_ring(cx)
             .aria_label(format!("筛选会话，当前{}", active.label()))
-            .desktop_tip(Tooltip::text(format!("筛选会话 · {}", active.label())))
+            .desktop_tip(Tooltip::text(format!("筛选会话 · {}", active.label())).below())
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .child(
                 div()
