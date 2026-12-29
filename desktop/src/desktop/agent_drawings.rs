@@ -669,6 +669,9 @@ impl Desktop {
             })
             .p(px(4.))
             .gap(px(4.));
+        // Hiding the selected live copy removes its source actions. Keep the
+        // visibility toggle at the trailing edge so it stays under the pointer.
+        let mut live_toggle = None;
         if has_versions {
             for (id, label, original, shown) in [
                 ("version-agent", "Agent 原版", true, !chart.hide_original),
@@ -679,31 +682,34 @@ impl Desktop {
                 }
                 let target = entity.clone();
                 let visibility = format!("{}{label}", if shown { "隐藏" } else { "显示" });
-                bar = bar.child(
-                    button(p, id, shown)
-                        .h(px(24.))
-                        .aria_label(visibility.clone())
-                        .desktop_tip(Tooltip::text(visibility))
-                        .child(label)
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if app.current != index
-                                || app.sessions[index].visible_chart() != Some(&target)
-                            {
-                                return;
+                let toggle = button(p, id, shown)
+                    .h(px(24.))
+                    .aria_label(visibility.clone())
+                    .desktop_tip(Tooltip::text(visibility))
+                    .child(label)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if app.current != index
+                            || app.sessions[index].visible_chart() != Some(&target)
+                        {
+                            return;
+                        }
+                        target.update(cx, |c, cx| {
+                            c.cancel();
+                            if original {
+                                c.hide_original = shown;
+                            } else {
+                                c.hide_adjusted = shown;
+                                c.clear_hidden_selection();
                             }
-                            target.update(cx, |c, cx| {
-                                c.cancel();
-                                if original {
-                                    c.hide_original = shown;
-                                } else {
-                                    c.hide_adjusted = shown;
-                                    c.clear_hidden_selection();
-                                }
-                                cx.notify();
-                            });
                             cx.notify();
-                        })),
-                );
+                        });
+                        cx.notify();
+                    }));
+                if history {
+                    bar = bar.child(toggle);
+                } else {
+                    live_toggle = Some(toggle);
+                }
             }
         }
         if let Some((id, revision)) = source {
@@ -712,7 +718,10 @@ impl Desktop {
                 .drawing_revision(key, id, revision)
                 .is_none()
             {
-                return Some(bar.child(format!("Agent v{revision} 原版暂不可用")));
+                return Some(
+                    bar.child(format!("Agent v{revision} 原版暂不可用"))
+                        .children(live_toggle),
+                );
             }
             for (name, label, open_chart) in [
                 ("version-chart", format!("回原图 · v{revision}"), true),
@@ -728,42 +737,49 @@ impl Desktop {
                     continue;
                 }
                 let target = entity.clone();
-                bar = bar.child(button(p, name, false).h(px(24.)).child(label).on_click(
-                    cx.listener(move |app, _, window, cx| {
-                        if app.current != index
-                            || app.sessions[index].visible_chart() != Some(&target)
-                        {
-                            return;
-                        }
-                        let Some((row, snapshot)) = app.sessions[index]
-                            .conversation
-                            .drawing_revision(key, id, revision)
-                        else {
-                            return;
-                        };
-                        if open_chart {
-                            let original =
-                                Discussion::new(key, snapshot.as_of_ms, vec![snapshot.annotation]);
-                            app.open_sourced_snapshot(
-                                index,
-                                SnapshotOrigin::Agent(row),
-                                original,
-                                0,
-                                window,
-                                cx,
-                            );
-                            if let Some(snapshot) = &mut app.sessions[index].history_chart {
-                                snapshot.source = Some((id, revision));
-                                snapshot.source_chart = Some(key);
+                bar = bar.child(
+                    button(p, name, false)
+                        .h(px(24.))
+                        .aria_label(label.clone())
+                        .child(label)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if app.current != index
+                                || app.sessions[index].visible_chart() != Some(&target)
+                            {
+                                return;
                             }
-                        } else {
-                            app.reveal_drawing_message(index, row, window, cx);
-                        }
-                    }),
-                ));
+                            let Some((row, snapshot)) = app.sessions[index]
+                                .conversation
+                                .drawing_revision(key, id, revision)
+                            else {
+                                return;
+                            };
+                            if open_chart {
+                                let original = Discussion::new(
+                                    key,
+                                    snapshot.as_of_ms,
+                                    vec![snapshot.annotation],
+                                );
+                                app.open_sourced_snapshot(
+                                    index,
+                                    SnapshotOrigin::Agent(row),
+                                    original,
+                                    0,
+                                    window,
+                                    cx,
+                                );
+                                if let Some(snapshot) = &mut app.sessions[index].history_chart {
+                                    snapshot.source = Some((id, revision));
+                                    snapshot.source_chart = Some(key);
+                                }
+                            } else {
+                                app.reveal_drawing_message(index, row, window, cx);
+                            }
+                        })),
+                );
             }
         }
-        Some(bar)
+        Some(bar.children(live_toggle))
     }
 
     pub(super) fn agent_layer_panel(&self, cx: &Context<Self>) -> Option<Div> {
@@ -880,6 +896,7 @@ impl Desktop {
                                             .child(
                                                 button(p, "agent-source", false)
                                                     .h(px(26.))
+                                                    .aria_label("查看原消息")
                                                     .child("查看原消息")
                                                     .on_click(cx.listener(
                                                         move |app, _, window, cx| {
@@ -934,6 +951,7 @@ impl Desktop {
                                                 r.child(
                                                     button(p, "agent-adopt", true)
                                                         .h(px(26.))
+                                                        .aria_label(adopt_label)
                                                         .child(adopt_label)
                                                         .on_click(cx.listener(
                                                             move |app, _, _, cx| {
