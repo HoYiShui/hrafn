@@ -122,26 +122,27 @@ const LIGHT: Palette = Palette {
 };
 
 const DARK: Palette = Palette {
-    background: 0x19191b,
-    surface: 0x232326,
-    sidebar: 0x1f1f21,
-    subtle: 0x2b2b2e,
-    overlay: 0x262629,
-    border: 0x363639,
-    border_strong: 0x525256,
-    text: 0xeeeeef,
-    prose: 0xd6d7df,
-    inline_code: 0xd3b7fa,
-    inline_fill: 0x393248,
-    muted: 0xababaf,
-    accent: 0xaebcff,
-    accent_fill: 0x2d3858,
-    accent_hover: 0x39466c,
-    on_accent: 0x1a2345,
-    hover: 0x303034,
-    pressed: 0x404045,
-    focus: 0x9bacff,
-    selection: 0x3a5079,
+    // UI roles are sRGB design values. The price plot has its own contrast scale.
+    background: 0x24273a,
+    surface: 0x24273a,
+    sidebar: 0x181926,
+    subtle: 0x363a4f,
+    overlay: 0x1e2030,
+    border: 0x363a4f,
+    border_strong: 0x484e64,
+    text: 0xcad3f5,
+    prose: 0xcad3f5,
+    inline_code: 0xc6a0f6,
+    inline_fill: 0x303344,
+    muted: 0xa5adcb,
+    accent: 0xb9a3ea,
+    accent_fill: 0x393952,
+    accent_hover: 0x484761,
+    on_accent: 0x181926,
+    hover: 0x303344,
+    pressed: 0x494d64,
+    focus: 0x8aadf4,
+    selection: 0x494d64,
     search_match: 0x594828,
     search_active: 0x885c2c,
     positive: 0x65cbb2,
@@ -178,19 +179,13 @@ const DARK: Palette = Palette {
 
 // Keep sidebar contrast independent of chart and document colors.
 const SIDEBAR_DARK: Palette = Palette {
-    // Design values in sRGB, independent of the display's ICC profile.
-    sidebar: 0x181926,
     selection: 0x252534,
     hover: 0x2a2a36,
-    pressed: 0x303344,
-    text: 0xcad3f5,
+    pressed: DARK.hover,
     prose: 0xa1a1a9,
-    muted: 0xa5adcb,
     border: 0x2c2c32,
-    border_strong: 0x484e64,
-    accent: 0xb9a3ea,
-    accent_fill: 0x303344,
-    accent_hover: 0x393952,
+    accent_fill: DARK.hover,
+    accent_hover: DARK.accent_fill,
     ..DARK
 };
 const SIDEBAR_LIGHT: Palette = Palette {
@@ -208,10 +203,7 @@ const SIDEBAR_LIGHT: Palette = Palette {
 
 impl Palette {
     pub(crate) fn muted_fill(cx: &App) -> u32 {
-        match cx.try_global::<Theme>().map_or(Mode::Light, Theme::mode) {
-            Mode::Light => LIGHT.subtle,
-            Mode::Dark => 0x363a4f,
-        }
+        Self::get(cx).subtle
     }
 
     pub(crate) fn sidebar(cx: &App) -> &'static Self {

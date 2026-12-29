@@ -1,5 +1,6 @@
 use super::{workspace::DIVIDER, *};
 use crate::desktop::tooltip::{Tooltip, TooltipExt};
+use ely_core::theme::ActiveTheme;
 mod composer;
 #[path = "studio.rs"]
 pub(super) mod studio;
@@ -52,6 +53,10 @@ pub(super) fn icon(p: &'static Palette, data: &'static [u8]) -> Div {
         .child(glyph(data, 18., p.muted))
 }
 
+const UI_SIZE: Pixels = px(13.);
+const UI_LINE: Pixels = px(19.5);
+const CONTROL_RADIUS: Pixels = px(6.5);
+
 fn base_button(id: impl Into<ElementId>) -> Stateful<Div> {
     let id = id.into();
     window_button_probe!(row(), id)
@@ -62,9 +67,9 @@ fn base_button(id: impl Into<ElementId>) -> Stateful<Div> {
         .h(px(32.))
         .px(px(8.))
         .gap(px(4.))
-        .rounded(px(8.))
-        .text_size(px(14.))
-        .line_height(px(20.))
+        .rounded(CONTROL_RADIUS)
+        .text_size(UI_SIZE)
+        .line_height(UI_LINE)
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
 }
@@ -1086,9 +1091,9 @@ impl Render for Desktop {
                     "PingFang SC".into(),
                     "Noto Sans CJK SC".into(),
                 ])),
-                ..font("Geist")
+                ..font(cx.theme().font_family.clone())
             })
-            .text_size(px(14.))
+            .text_size(UI_SIZE)
             .text_color(rgb(p.text))
             .child(self.sidebar(window, cx))
             .child(

@@ -17,7 +17,13 @@ pub fn run(ready: impl FnOnce(WindowHandle<desktop::Desktop>, &mut App) + 'stati
                 ])
                 .expect("Desktop fonts");
             desktop::appearance::init(cx);
-            Theme::update(cx, |theme| theme.font_family = "Geist".into());
+            Theme::update(cx, |theme| {
+                theme.font_family = if cfg!(target_os = "macos") {
+                    ".SystemUIFont".into()
+                } else {
+                    "Geist".into()
+                };
+            });
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit()

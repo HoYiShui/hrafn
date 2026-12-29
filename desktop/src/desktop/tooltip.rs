@@ -336,18 +336,8 @@ impl Tooltip {
         };
         let p = Palette::get(cx);
         let dark = matches!(cx.theme().mode(), Mode::Dark);
-        let (fill, border, text, key_fill, key_text) = if dark {
-            let sidebar = Palette::sidebar(cx);
-            (
-                0x1e2030,
-                sidebar.border_strong,
-                sidebar.text,
-                Palette::muted_fill(cx),
-                sidebar.muted,
-            )
-        } else {
-            (p.overlay, p.border, p.text, p.subtle, p.muted)
-        };
+        let (fill, text, key_fill, key_text) = (p.overlay, p.text, p.subtle, p.muted);
+        let border = if dark { p.border_strong } else { p.border };
         let max_width = px(320.).min(window.viewport_size().width - px(8.));
         if !matches!(self.suffix, Some(Suffix::Detail(_))) {
             let keys = match &self.suffix {
