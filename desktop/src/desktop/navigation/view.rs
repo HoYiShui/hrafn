@@ -17,11 +17,27 @@ fn sidebar_palette(cx: &App) -> &'static Palette {
     Palette::sidebar(cx)
 }
 
-fn icon(name: IconName, color: u32) -> Icon {
-    Icon::new(name)
-        .size(IconSize::Xl)
-        .scale(0.75)
-        .color(rgb(color))
+fn sidebar_footer_button(p: &'static Palette, id: &'static str, selected: bool) -> Stateful<Div> {
+    focusable_button(p, id)
+        .min_w(px(23.375))
+        .h(px(18.5))
+        .px(px(5.5))
+        .gap(px(3.))
+        .rounded_full()
+        .group(id)
+        .bg(rgb(p.text).opacity(0.045))
+        .when(selected, |b| {
+            b.bg(rgb(p.accent_fill)).text_color(rgb(p.accent))
+        })
+        .hover(move |b| b.bg(rgb(p.text).opacity(0.07)))
+        .active(move |b| b.bg(rgb(p.pressed)))
+}
+
+fn footer_icon(p: &Palette, id: &'static str, name: IconName) -> Div {
+    row()
+        .opacity(0.63)
+        .group_hover(id, |icon| icon.opacity(1.))
+        .child(Icon::new(name).size(IconSize::Xs).color(rgb(p.text)))
 }
 
 fn shortcut_row(action: &'static str, keys: &'static str, p: &Palette) -> Div {
@@ -301,11 +317,7 @@ impl Desktop {
             .enumerate()
             .filter(|(i, _)| !self.is_navigation_revoked(*i) && self.is_session_archived(*i))
             .count();
-        let archive = button(p, "session-archive-list", archived)
-            .h(px(26.))
-            .px(px(5.))
-            .gap(px(3.))
-            .rounded(px(6.))
+        let archive = sidebar_footer_button(p, "session-archive-list", archived)
             .focus_ring(cx)
             .aria_expanded(archived)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -320,18 +332,19 @@ impl Desktop {
             archive
                 .aria_label(format!("已归档 {archive_count}"))
                 .desktop_tip(Tooltip::detail("已归档", archive_count.to_string()))
-                .child(small_icon(IconName::Archive, p.muted))
+                .child(footer_icon(p, "session-archive-list", IconName::Archive))
                 .when(archive_count > 0, |b| {
                     b.child(auxiliary_text(p.muted).child(archive_count.to_string()))
                 })
         };
         let mut footer = row()
-            .gap(px(3.))
+            .gap(px(4.875))
             .flex_shrink_0()
             .mx(px(14.5))
-            .h(px(51.))
+            .h(px(51.5))
+            .pb(px(4.5))
             .border_t_1()
-            .border_color(rgb(p.border))
+            .border_color(rgb(p.text).opacity(0.07))
             .child(self.sidebar_more(window, cx))
             .child(self.background_tasks(window, cx))
             .child(archive)
@@ -344,10 +357,7 @@ impl Desktop {
             };
             footer =
                 footer.child(
-                    button(p, "refresh-navigation", false)
-                        .size(px(26.))
-                        .px_0()
-                        .rounded(px(6.))
+                    sidebar_footer_button(p, "refresh-navigation", false)
                         .aria_label(label)
                         .focus_ring(cx)
                         .desktop_tip(Tooltip::text(label))
@@ -355,7 +365,7 @@ impl Desktop {
                         .on_click(cx.listener(|app, _, window, cx| {
                             app.refresh_navigation_sessions(window, cx)
                         }))
-                        .child(icon(IconName::RefreshCw, p.muted)),
+                        .child(footer_icon(p, "refresh-navigation", IconName::RefreshCw)),
                 );
         }
         div()
@@ -629,14 +639,11 @@ impl Desktop {
             "sidebar-tasks-menu".into(),
             &menu,
             move |toggle| {
-                button(p, "sidebar-tasks", false)
-                    .size(px(26.))
-                    .px_0()
-                    .rounded(px(7.))
+                sidebar_footer_button(p, "sidebar-tasks", false)
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .aria_label("后台任务")
                     .desktop_tip(Tooltip::text("后台任务"))
-                    .child(small_icon(IconName::History, p.muted))
+                    .child(footer_icon(p, "sidebar-tasks", IconName::History))
                     .on_click(move |event, window, cx| toggle(event, window, cx))
                     .into_any_element()
             },
@@ -701,10 +708,9 @@ impl Desktop {
             move |toggle| {
                 window_button_probe!(
                     row().child(
-                        button(p, "sidebar-more", false)
-                            .size(px(26.))
-                            .px_0()
-                            .rounded(px(7.))
+                        sidebar_footer_button(p, "sidebar-more", false)
+                            .w(px(26.125))
+                            .bg(gpui::transparent_black())
                             .on_mouse_down(MouseButton::Left, |_, window, _| window
                                 .prevent_default())
                             .aria_label("更多")
