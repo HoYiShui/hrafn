@@ -96,6 +96,22 @@ pub(super) fn button(p: &'static Palette, id: impl Into<ElementId>, chosen: bool
         .active(|s| s.bg(rgb(p.pressed)))
 }
 
+pub(super) fn choice_button(
+    p: &'static Palette,
+    id: impl Into<ElementId>,
+    selected: bool,
+) -> Stateful<Div> {
+    button(p, id, selected)
+        .aria_selected(selected)
+        .border_1()
+        .border_color(rgb(if selected { p.focus } else { p.border }))
+        .when(selected, |control| {
+            control.shadow(vec![
+                BoxShadow::new(px(0.), px(1.), rgba(p.shadow).into()).blur_radius(px(1.)),
+            ])
+        })
+}
+
 fn adjustment_label(
     p: &'static Palette,
     mark: Annotation,

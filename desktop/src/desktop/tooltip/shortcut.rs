@@ -1,4 +1,5 @@
 use super::position_panel;
+use crate::palette::{OverlayElevation, Palette};
 use gpui::*;
 
 const BORDER: Pixels = px(1.);
@@ -15,7 +16,6 @@ pub(super) struct ShortcutColors {
     pub text: Hsla,
     pub key_fill: Hsla,
     pub key_text: Hsla,
-    pub dark: bool,
 }
 
 struct ShortcutLine {
@@ -225,30 +225,10 @@ impl ShortcutPanel {
         let origin = position_panel(control, self.layout.size, viewport, gap, below);
         let surface = self.layout.get_surface_bounds(origin, density);
         let radius = px(7.) * self.scale;
-        let shadow_color = |dark, light| {
-            rgba(if self.colors.dark { dark } else { light })
-                .opacity(self.opacity)
-                .into()
-        };
-        // GPUI's blur parameter is sigma. The reference's blur lengths are twice sigma.
         window.paint_drop_shadows(
             surface,
             radius.into(),
-            &[
-                BoxShadow::new(
-                    px(0.),
-                    px(2.) * self.scale,
-                    shadow_color(0x00000040, 0x14161e1f),
-                )
-                .blur_radius(px(3.) * self.scale)
-                .spread_radius(px(-1.) * self.scale),
-                BoxShadow::new(
-                    px(0.),
-                    px(1.) * self.scale,
-                    shadow_color(0x0000002e, 0x14161e0f),
-                )
-                .blur_radius(px(1.) * self.scale),
-            ],
+            &Palette::overlay_shadows(cx, OverlayElevation::Compact, self.scale, self.opacity),
         );
         let stroke = snap_edge(BORDER * self.scale, density).max(px(1. / density));
         paint_surface(

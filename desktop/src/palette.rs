@@ -1,7 +1,13 @@
 //! Shared Desktop color roles. Read `Palette::get(cx)` during render so new
 //! views follow application appearance, including changes while they are open.
 use ely_core::theme::{ActiveTheme, Mode, Palette as ElyPalette, Theme};
-use gpui::{App, WindowAppearance, rgb, rgba};
+use gpui::{App, BoxShadow, WindowAppearance, px, rgb, rgba};
+
+#[derive(Clone, Copy)]
+pub(crate) enum OverlayElevation {
+    Compact,
+    Floating,
+}
 
 pub(crate) struct Palette {
     pub background: u32,
@@ -204,6 +210,47 @@ const SIDEBAR_LIGHT: Palette = Palette {
 impl Palette {
     pub(crate) fn muted_fill(cx: &App) -> u32 {
         Self::get(cx).subtle
+    }
+
+    pub(crate) fn overlay_border(cx: &App) -> u32 {
+        let palette = Self::get(cx);
+        match cx.theme().mode() {
+            Mode::Light => palette.border,
+            Mode::Dark => palette.border_strong,
+        }
+    }
+
+    pub(crate) fn overlay_shadows(
+        cx: &App,
+        elevation: OverlayElevation,
+        scale: f32,
+        opacity: f32,
+    ) -> [BoxShadow; 2] {
+        let dark = cx.theme().mode() == Mode::Dark;
+        let (drop_y, drop_sigma, spread, contact_sigma, drop_alpha, contact_alpha) =
+            match (elevation, dark) {
+                (OverlayElevation::Compact, true) => (2., 3., -1., 1., 0.25, 0.18),
+                (OverlayElevation::Compact, false) => (2., 3., -1., 1., 0.12, 0.06),
+                (OverlayElevation::Floating, true) => (4., 6., -3., 1.5, 0.28, 0.16),
+                (OverlayElevation::Floating, false) => (4., 6., -3., 1.5, 0.12, 0.06),
+            };
+        let tint = rgb(if dark { 0x000000 } else { 0x14161e });
+        // The native reference specifies a CSS blur length, while GPUI takes sigma.
+        [
+            BoxShadow::new(
+                px(0.),
+                px(drop_y * scale),
+                tint.alpha(drop_alpha * opacity).into(),
+            )
+            .blur_radius(px(drop_sigma * scale))
+            .spread_radius(px(spread * scale)),
+            BoxShadow::new(
+                px(0.),
+                px(scale),
+                tint.alpha(contact_alpha * opacity).into(),
+            )
+            .blur_radius(px(contact_sigma * scale)),
+        ]
     }
 
     pub(crate) fn sidebar(cx: &App) -> &'static Self {

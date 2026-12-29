@@ -3,6 +3,7 @@ use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use crate::desktop::{
     chrome::{SidebarToolbarLayout, ToolbarButtonBounds},
     layout::{focusable_button, glyph, row},
+    motion::is_motion_reduced,
 };
 use ely_core::{primitives::FocusRing, theme::ActiveTheme};
 use gpui::prelude::FluentBuilder;
@@ -13,7 +14,7 @@ mod feedback;
 mod icons;
 
 pub(super) use feedback::ToolbarFeedback;
-use feedback::track_toolbar_button;
+use feedback::{ToolbarCoverage, track_toolbar_button};
 
 const BUTTON_RADIUS: Pixels = px(12.);
 const ICON_SIZE: Pixels = px(15.);
@@ -159,16 +160,31 @@ impl Desktop {
         &self,
         layout: SidebarToolbarLayout,
         window: &mut Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let now = cx.background_executor().now();
         let feedback = &self.navigation.toolbar_feedback;
-        let reduced = cx.reduce_motion() || cx.theme().reduced_motion;
-        if !reduced && feedback.is_animating(now) {
-            window.request_animation_frame();
+        let reduced = is_motion_reduced(cx);
+        let covered = self.navigation.has_overlay() || self.appearance_open;
+        let coverage = match (covered, feedback.covered) {
+            (true, _) => ToolbarCoverage::Covered,
+            (false, true) => ToolbarCoverage::Restoring,
+            (false, false) => ToolbarCoverage::Exposed,
+        };
+        if covered != feedback.covered {
+            let view = cx.weak_entity();
+            window.defer(cx, move |_, cx| {
+                let _ = view.update(cx, |app, cx| {
+                    app.navigation.toolbar_feedback.set_covered(covered);
+                    cx.notify();
+                });
+            });
         }
         let active = window.is_window_active();
-        let tracking = active && !feedback.suspended;
+        let tracking = active && !feedback.suspended && coverage == ToolbarCoverage::Exposed;
+        if tracking && !reduced && feedback.is_animating() {
+            window.request_animation_frame();
+        }
         let p = if self.workspace.sidebar_visible() {
             Palette::sidebar(cx)
         } else {
@@ -192,10 +208,12 @@ impl Desktop {
                     enabled: bool| {
             let history = matches!(id, "session-back" | "session-forward");
             let hovered = enabled && tracking && feedback.current == Some(id);
+            let hover_opacity = feedback.opacity(id, now, reduced);
+            let press_scale = feedback.scale(id, now, reduced);
             let opacity = if !enabled {
                 if history { 0.2 } else { 0.35 }
             } else if tracking {
-                feedback.opacity(id, now, reduced)
+                hover_opacity
             } else {
                 0.6
             };
@@ -213,11 +231,7 @@ impl Desktop {
             } else {
                 transparent_black().into()
             };
-            let scale = if enabled && active {
-                feedback.scale(id, now, reduced)
-            } else {
-                1.
-            };
+            let scale = if enabled && tracking { press_scale } else { 1. };
             let control = if enabled {
                 focusable_button(p, id)
             } else {
@@ -234,17 +248,17 @@ impl Desktop {
                 .rounded(BUTTON_RADIUS)
                 .aria_label(format!("{label} {keys}"))
                 .when(
-                    tracking
-                        && !searching
-                        && feedback.allows_tooltip(id)
-                        && (enabled || id == "new-session"),
+                    tracking && (enabled || id == "new-session" && feedback.allows_tooltip(id)),
                     |b| {
-                        b.desktop_tip(
-                            Tooltip::with_meta(label, keys)
-                                .below()
-                                .with_toolbar_bounds(bounds)
-                                .with_hover_mode(HoverListenerMode::InputModalityIndependent),
-                        )
+                        let tip = Tooltip::with_meta(label, keys)
+                            .below()
+                            .with_toolbar_bounds(bounds)
+                            .with_hover_mode(HoverListenerMode::InputModalityIndependent);
+                        b.desktop_tip(if enabled {
+                            tip.with_visibility(feedback.shows_tooltip(id))
+                        } else {
+                            tip
+                        })
                     },
                 )
                 .focus_ring(cx)
@@ -275,6 +289,7 @@ impl Desktop {
                 bounds,
                 id,
                 enabled,
+                coverage,
                 |app| &mut app.navigation.toolbar_feedback,
                 cx,
             )
@@ -441,7 +456,7 @@ mod tests {
             fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let now = cx.background_executor().now();
                 let reduced = cx.reduce_motion();
-                if self.feedback.is_animating(now) && !reduced {
+                if self.feedback.is_animating() && !reduced {
                     window.request_animation_frame();
                 }
                 let layout = super::SidebarToolbarLayout::new(px(266.), 1., window.scale_factor());
@@ -469,6 +484,7 @@ mod tests {
                         bounds,
                         "search",
                         true,
+                        super::ToolbarCoverage::Exposed,
                         |view| &mut view.feedback,
                         cx,
                     ),
@@ -486,6 +502,7 @@ mod tests {
                         toggle_bounds,
                         "toggle",
                         true,
+                        super::ToolbarCoverage::Exposed,
                         |view| &mut view.feedback,
                         cx,
                     ),
@@ -585,13 +602,15 @@ mod tests {
             assert_eq!(feedback.current, Some("search"));
             assert!(feedback.allows_tooltip("search"));
             assert!(!feedback.allows_tooltip("toggle"));
+            assert!(!feedback.shows_tooltip("search"));
+            assert!(!feedback.shows_tooltip("toggle"));
         });
         cx.simulate_mouse_up(toggle_left_edge, left, modifiers);
         frame_after(cx, 200);
         cx.read(|app| {
             let tool = view.read(app);
             assert_eq!(tool.feedback.current, Some("toggle"));
-            assert!(tool.feedback.allows_tooltip("toggle"));
+            assert!(tool.feedback.shows_tooltip("toggle"));
             assert_eq!(tool.clicks, 1);
             assert_eq!(tool.toggle_clicks, 1);
         });

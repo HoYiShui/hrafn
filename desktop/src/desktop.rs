@@ -34,6 +34,7 @@ mod markdown;
 mod markdown_view;
 mod memory;
 mod memory_source;
+mod motion;
 mod navigation;
 mod online;
 mod order_proposals;
