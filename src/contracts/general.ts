@@ -2,6 +2,7 @@ import { memory_correction, memory_quote, personal_memory } from "./personal-mem
 import { personal_study_summary } from "./study.js";
 import { personal_watch_summary } from "./personal-watch.js";
 import { personal_turns } from "./personal.js";
+import { side_chat_context } from "./side-chat.js";
 import { z } from "zod";
 import { candles_result, is_market_tool, market_catalog, market_snapshot_result, market_tool, parse_market_result,
   type MarketResultByName } from "./market.js";
@@ -74,6 +75,7 @@ export const general_access = general_work.extend({
   personal_memory: personal_memory.optional(),
   study_summary: personal_study_summary.optional(),
   watch_summary: personal_watch_summary.optional(),
+  side_chat: side_chat_context.optional(),
 });
 
 export const general_access_response = general_access.extend({ core_instance: z.uuidv4() });

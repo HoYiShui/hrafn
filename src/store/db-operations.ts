@@ -5,6 +5,7 @@ import { study_access_operations, study_operations } from "../research/tasks.js"
 import { can_delegate_study } from "../context/personal.js";
 import { personal_memory_operations } from "../context/personal-memory.js";
 import { session_dialogue_operations } from "../context/session-dialogue.js";
+import { side_chat_operations } from "../context/side-chat.js";
 import { list_chart_fills } from "../context/chart-fills.js";
 import { list_session_plans } from "../context/session-plans.js";
 import { review_entries } from "../context/entry-review.js";
@@ -45,6 +46,7 @@ export const database_operations = {
   ...client_scope_operations,
   ...personal_conversation_operations,
   ...session_dialogue_operations,
+  ...side_chat_operations,
   ...personal_memory_operations,
   ...study_operations,
   ...study_access_operations(can_delegate_study),

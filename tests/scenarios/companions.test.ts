@@ -1,0 +1,121 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { z } from "zod";
+import { side_chat_context } from "../../src/contracts/side-chat.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, start_agent_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, user_id } from "./telegram-fixture.js";
+import { start_model_for_tests } from "./watch-model-fixture.js";
+
+const receipt = z.object({ event_ref: z.uuid(), seq: z.int() });
+const navigation = z.object({ personal: z.object({ session_ref: z.uuid() }), personal_archives: z.array(z.unknown()).optional() });
+const page = z.object({ messages: z.array(z.object({ text: z.string(), result: z.object({ state: z.string(), text: z.string().optional() }) })) });
+const active_input = z.object({ text: z.string(), side_chat: side_chat_context });
+const reply = (text: string) => [{ type: "text", text }];
+
+test("side chat sends and continues in one isolated scope without touching the source Session", { timeout: 45_000 }, async t => {
+  const app = await create_core_fixture_for_tests(t);
+  const model = await start_model_for_tests(t);
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  await app.start(tools);
+  const session = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "Companions" } });
+  assert.equal(session.status, 200);
+  const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await session.json());
+  const path = `/v1/sessions/${session_ref}/side-chat`;
+  const send = (url: string, text: string, id = randomUUID(), authorized = true) =>
+    app.api(url, { method: "POST", id, body: { text }, authorized });
+  assert.equal((await app.api(path, { authorized: false })).status, 401);
+  assert.equal((await send(path, "denied", randomUUID(), false)).status, 401);
+  assert.equal((await send(`/v1/sessions/${randomUUID()}/side-chat`, "unknown")).status, 404);
+  assert.deepEqual(page.parse(await (await app.api(path)).json()).messages, []);
+  await start_agent_for_tests(t, { ...tools, ...model.env, HRAFN_DB_PATH: app.db }, 8000);
+  using sql = new DatabaseSync(app.db, { readOnly: true });
+  const processed = (id: string) => wait_for_for_tests(() =>
+    sql.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(id)?.semantic_status === "processed", 8000);
+  const source_input = "原文代号是松柏。";
+  const source_reply = "已记下松柏。";
+  const question = "代号是什么？";
+  const answer = "代号是松柏。";
+  const main = await send(`/v1/messages?scope=session:${session_ref}`, source_input);
+  assert.equal(main.status, 201);
+  const main_ref = receipt.parse(await main.json()).event_ref;
+  (await model.next(0)).send(reply(source_reply), "end_turn");
+  await processed(main_ref);
+  const original = await (await app.api(`/v1/sessions/${session_ref}/messages?limit=10`)).json();
+  const study_list = `/v1/sessions/${session_ref}/studies`;
+  assert.deepEqual(await (await app.api(study_list)).json(), { schema_version: 1, studies: [] });
+
+  const request = randomUUID();
+  const [first, repeated] = await Promise.all([send(path, question, request), send(path, question, request)]);
+  assert.equal(first.status, 201);
+  assert.equal(repeated.status, 201);
+  const ack = receipt.parse(await first.json());
+  assert.deepEqual(receipt.parse(await repeated.json()), ack);
+  assert.equal((await send(path, "different", request)).status, 409);
+  const model_first = await model.next(1);
+  assert.deepEqual(model_first.body.tools, []);
+  assert.deepEqual(active_input.parse(JSON.parse(z.string().parse(model_first.body.messages.at(-1)?.content))), {
+    text: question, side_chat: { parent_turns: [{ event_ref: main_ref, question: source_input, reply: source_reply }], previous_turns: [] },
+  });
+  model_first.send(reply(answer), "end_turn");
+  await processed(ack.event_ref);
+  assert.deepEqual(page.parse(await (await app.api(path)).json()).messages, [{ text: question, result: { state: "reply", text: answer } }]);
+  const next = await send(path, "再说一次");
+  assert.equal(next.status, 201);
+  const follow = receipt.parse(await next.json());
+  assert.equal(follow.seq, ack.seq + 1);
+  const model_follow = await model.next(2);
+  assert.deepEqual(active_input.parse(JSON.parse(z.string().parse(model_follow.body.messages.at(-1)?.content))).side_chat.previous_turns,
+    [{ event_ref: ack.event_ref, question, reply: answer }]);
+  model_follow.send(reply("松柏。"), "end_turn");
+  await processed(follow.event_ref);
+  assert.deepEqual(await (await app.api(`/v1/sessions/${session_ref}/messages?limit=10`)).json(), original);
+  const next_page = page.parse(await (await app.api(`${path}?before=${follow.seq}`)).json());
+  assert.equal(next_page.messages[0]?.result.text, answer);
+  const { scope_id } = z.object({ scope_id: z.uuid() }).parse(sql.prepare("SELECT scope_id FROM side_chats").get());
+  const { personal, personal_archives } = navigation.parse(await (await app.api("/v1/sessions?navigation=1")).json());
+  assert.deepEqual(personal_archives ?? [], []);
+  assert.equal((await app.api(`/v1/personal/messages?limit=10&conversation=${scope_id}`)).status, 404);
+  assert.equal((await app.api(`/v1/results/${request}?scope=personal:${scope_id}`)).status, 404);
+  assert.equal((await app.api(`/v1/results/${request}`)).status, 404);
+  assert.equal((await app.api("/v1/personal/main", { method: "POST", body: { archive: personal.session_ref, restore: scope_id } })).status, 404);
+  assert.deepEqual((await app.api(`/v1/personal/${personal.session_ref}/agents`).then(r => r.json())), { schema_version: 1, studies: [], more: [] });
+  assert.deepEqual(await (await app.api(study_list)).json(), { schema_version: 1, studies: [] }, "ordinary tool calls never become agents");
+});
+
+test("paired original text and side replies disappear after the source grant is removed", { timeout: 45_000 }, async t => {
+  const app = await create_core_fixture_for_tests(t);
+  const telegram = await create_telegram_fixture_for_tests(t);
+  const model = await start_model_for_tests(t);
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const env = { ...tools, ...telegram.env_for_database(app.db) };
+  const core = await app.start({ ...env, HRAFN_PERSONAL_TELEGRAM: `781:${chat_id}:${user_id}` });
+  await start_agent_for_tests(t, { ...tools, ...model.env, HRAFN_DB_PATH: app.db }, 8000);
+  using sql = new DatabaseSync(app.db, { readOnly: true });
+  const { personal } = navigation.parse(await (await app.api("/v1/sessions?navigation=1")).json());
+  const path = `/v1/personal/${personal.session_ref}/side-chat`;
+  telegram.updates.push(telegram_message_for_tests(743, "撤权后隐藏的原文"));
+  const original = await model.next(0);
+  original.send(reply("原会话回复"), "end_turn");
+  await wait_for_for_tests(() => sql.prepare("SELECT 1 FROM outbox_messages WHERE dedupe_key LIKE 'telegram:reply:%' AND status='sent'").get() !== undefined, 8000);
+  const send = (text: string) => app.api(path, { method: "POST", id: randomUUID(), body: { text } });
+  const side = await send("引用原文");
+  assert.equal(side.status, 201);
+  const { event_ref } = receipt.parse(await side.json());
+  const before = await model.next(1);
+  assert.match(JSON.stringify(before.body), /撤权后隐藏的原文/);
+  before.send(reply("引用：撤权后隐藏的原文"), "end_turn");
+  await wait_for_for_tests(() => sql.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event_ref)?.semantic_status === "processed", 8000);
+  assert.equal(page.parse(await (await app.api(path)).json()).messages[0]?.result.state, "reply");
+  core.child.kill("SIGTERM");
+  await core.finished;
+  await app.start(env);
+  assert.deepEqual(page.parse(await (await app.api(path)).json()).messages, [{ text: "引用原文", result: { state: "unavailable" } }]);
+  assert.equal((await send("继续私聊")).status, 201);
+  const after = await model.next(2);
+  const context = active_input.parse(JSON.parse(z.string().parse(after.body.messages.at(-1)?.content))).side_chat;
+  assert.deepEqual(context, { parent_turns: [], previous_turns: [] });
+  after.send(reply("现在没有可读的原文。"), "end_turn");
+  assert.equal(telegram.calls.filter(call => call.method === "sendMessage").length, 1);
+});

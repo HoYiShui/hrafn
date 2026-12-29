@@ -1,7 +1,8 @@
 import { personal_ranking } from "../context/personal-ranking.js";
+import { get_side_chat_context, is_side_chat_context_current } from "../context/side-chat.js";
 import { get_personal_memory, list_personal_candidates, record_personal_memory } from "../context/personal-memory.js";
 import { get_personal_watch_summary } from "../context/personal-watch.js";
-import { dialogue_parent, personal_binding } from "../contracts/personal.js";
+import { dialogue_parent, get_active_envelope, personal_binding } from "../contracts/personal.js";
 import { get_personal_study_summary, get_personal_turns, get_saved_personal_memory, personal_context_current } from "../context/personal.js";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -62,7 +63,8 @@ function get_general_input(db: DatabaseSync, args: z.infer<typeof access_request
     .get(work.scope.scope_ref, work.run_ref, Number(bound_inputs_only ?? false));
   const input_ref = general_access.shape.input_ref.parse(current?.id ?? null);
   const authorized = input_ref !== null && !!get_authorized_target(db, args, work, input_ref, current?.run_id === null ? null : work.run_ref)
-    && (typeof current?.request_json !== "string" || personal_context_current(db, input_ref, current.request_json, args.personal));
+    && (typeof current?.request_json !== "string" || (personal_context_current(db, input_ref, current.request_json, args.personal)
+      && is_side_chat_context_current(db, input_ref, current.request_json, args.personal)));
   return { authorized, input_ref, work, claim, current, prior };
 }
 
@@ -72,7 +74,8 @@ function get_general_access(db: DatabaseSync, args: z.infer<typeof access_reques
     ? get_personal_study_summary(db, input_ref, current?.request_json ?? current?.previous_request) : undefined;
   const memory = authorized && input_ref && study_summary !== null
     ? get_personal_memory(db, input_ref, args.personal, current?.request_json ?? current?.previous_request, args.ranking) : undefined;
-  const allowed = authorized && study_summary !== null && memory !== null;
+  const side_chat = authorized && input_ref ? get_side_chat_context(db, input_ref, args.personal) : undefined;
+  const allowed = authorized && study_summary !== null && memory !== null && side_chat !== null;
   const history = allowed && input_ref ? get_personal_turns(db, input_ref, args.personal, study_summary, memory ?? undefined) : undefined;
   const watch_summary = allowed && input_ref ? get_personal_watch_summary(db, input_ref) : undefined;
   const receipts = [];
@@ -89,7 +92,8 @@ function get_general_access(db: DatabaseSync, args: z.infer<typeof access_reques
     }
   }
   return general_access.parse({ ...work, schema_version: 1, kind: "general_access", input_ref, allowed, receipts,
-    ...(memory && { personal_memory: memory }), ...(study_summary && { study_summary }), ...(history && { personal_history: history }), ...(watch_summary && { watch_summary }) });
+    ...(memory && { personal_memory: memory }), ...(study_summary && { study_summary }), ...(history && { personal_history: history }),
+    ...(watch_summary && { watch_summary }), ...(side_chat && { side_chat }) });
 }
 
 function verify_invocation(db: DatabaseSync, args: Invocation) {
@@ -99,8 +103,14 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
   if (!target) throw new Error("Unauthorized input");
   const request = db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(host.model_call_ref);
   const request_json = z.string().parse(request?.request_json);
-  if (!personal_context_current(db, host.input_ref, request_json, args.personal)) {
-    throw new Error("Personal context is no longer readable");
+  if (!personal_context_current(db, host.input_ref, request_json, args.personal)
+    || !is_side_chat_context_current(db, host.input_ref, request_json, args.personal)) {
+    throw new Error("General context is no longer readable");
+  }
+  const envelope = get_active_envelope(request_json);
+  if (envelope && typeof envelope === "object" && "side_chat" in envelope &&
+    (args.request.tool_name !== "record_general_input_processing" || args.request.args.outcome.kind !== "reply")) {
+    throw new Error("Side chat only supports private text replies");
   }
   const { tool_name, args: input } = args.request;
   if (tool_name === "record_general_input_processing" && input.outcome.kind === "personal_memory_edit") {

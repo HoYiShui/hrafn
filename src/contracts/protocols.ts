@@ -4,6 +4,7 @@
 import type { DecisionPlan } from "./decision-plan.js";
 import type { MarketArgsByName, MarketResultByName } from "./market.js";
 import type { MemoryCorrection } from "./personal-memory.js";
+import type { WorkspaceAction } from "./workspace-action.js";
 
 declare const brand: unique symbol;
 type Branded<T, Name extends string> = T & { readonly [brand]: Name };
@@ -224,7 +225,7 @@ export type NoReplyDisposition = Readonly<{
 }>;
 export type InputProcessingArgs =
   | Readonly<{ kind: "done"; basis: string;
-      outcome: Readonly<{ kind: "reply"; reply: MessageDraft }> | NoReplyDisposition
+      outcome: Readonly<{ kind: "reply"; reply: MessageDraft; workflow?: Readonly<{ workspace_action: WorkspaceAction }> }> | NoReplyDisposition
         | Readonly<{ kind: "business_effect"; effect: InputCompletionEffect }> }>
   | Readonly<{ kind: "blocking_clarification"; targets: NonEmpty<BlockingTarget>;
       question: MessageDraft }>;

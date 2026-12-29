@@ -1,5 +1,6 @@
 import { dialogue_parent, forum_audience } from "../../contracts/personal.js";
 import { z } from "zod";
+import { workspace_epoch } from "../../contracts/workspace-action.js";
 import { chart_context, discussion_attachment, is_same_chart_market, watch_layer, type DiscussionAttachment } from "../../contracts/session-dialogue.js";
 
 export const loopback = "127.0.0.1";
@@ -61,7 +62,9 @@ const discussion_input = z.strictObject({ text: z.string().refine(text => is_dis
   && Buffer.byteLength(text) <= max_body_bytes) });
 const chart_metadata = { chart_context: chart_context.optional(), watch_layer: watch_layer.optional() };
 const stored_discussion_input = discussion_input.extend({ ...chart_metadata, dialogue_parent: dialogue_parent.optional(), attachment_body: attachment_body.optional() });
-export const session_user_message = z.union([stored_user_message.extend(chart_metadata), stored_discussion_input]);
+export const session_user_message = z.union([
+  stored_user_message.extend({ ...chart_metadata, workspace_epoch: workspace_epoch.optional() }), stored_discussion_input,
+]);
 export const post_user_message = z.union([
   user_message.extend({ reply_to: dialogue_parent.optional(), attachment: z.strictObject({ name: attachment_info.shape.name, body: attachment_body }) })
     .transform(({ text, reply_to, attachment: { name, body } }): z.input<typeof stored_discussion_input> => ({ attachment_body: body,

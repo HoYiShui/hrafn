@@ -29,24 +29,26 @@ function duration_count(raw: string) {
   return 10 * (tens[1] ? digits.indexOf(tens[1]) : 1) + (tens[2] ? digits.indexOf(tens[2]) : 0);
 }
 
-export function is_early_entry_review_query(text: string) {
-  return review_history.test(text) && /(?:提前|过早)(?:进场|入场|开仓)|(?:进场|入场|开仓)(?:太早|过早)/.test(text);
+export function is_entry_timing_review_query(text: string) {
+  return review_history.test(text) && (
+    /(?:提前|过早)(?:进场|入场|开仓)|(?:进场|入场|开仓)(?:太早|过早)/.test(text)
+    || (/收盘|收线/.test(text) && /进场|入场|开仓|提前|履行|遵守|抢跑/.test(text)));
 }
 
 export function get_entry_window(text: string, through_ms: number) {
   const execution = (/成交|进场|开仓|入场|执行/.test(text)
     && /偏差|滑点|偏离|事前|原计划|批准时间|成交差额|计划.{0,12}(差|比较|对比|一致)|对比.{0,12}计划/.test(text))
     || (/减仓|解除套保|解套保|保护线/.test(text) && /复盘|对比|偏差|事前|批准时|原计划/.test(text));
-  const close_review = review_history.test(text) && /收盘|收线/.test(text) && /进场|入场|开仓|提前|履行|遵守/.test(text);
-  if (!execution && !close_review && !is_early_entry_review_query(text)) return;
+  if (!execution && !is_entry_timing_review_query(text)) return;
   // Parse the whole count so an unsupported explicit duration cannot silently become three months.
-  const duration = /(?:最近|过去|近)\s*([\d零〇一二两三四五六七八九十百千万.点]+)\s*个?\s*(月|周|天|日|年)/.exec(text);
+  const duration = /(?:最近|过去|近)\s*([\d零〇一二两三四五六七八九十百千万半.点]+)\s*个?\s*(月|周|天|日|年|小时)/.exec(text);
   if (!duration) return { from_ms: get_month_start(through_ms, 3), through_ms };
   const n = duration_count(duration[1]!);
   if (!Number.isSafeInteger(n) || n <= 0) return;
   const unit = duration[2];
+  const hours = unit === "小时" ? 1 : unit === "周" ? 7 * 24 : 24;
   const from_ms = unit === "月" || unit === "年" ? get_month_start(through_ms, n * (unit === "年" ? 12 : 1))
-    : Math.max(0, through_ms - n * (unit === "周" ? 7 : 1) * 86400000);
+    : Math.max(0, through_ms - n * hours * 3600000);
   if (Number.isFinite(from_ms)) return { from_ms, through_ms };
 }
 

@@ -1926,6 +1926,28 @@ test("tool input fragments never become preview or visible tool progress for int
   assert.equal(final.text, undefined);
 });
 
+test("a streamed workspace action appears only on the completed HTTP Session reply", async t => {
+  const { app, create, next } = await setup(t);
+  const input = await create("Streaming workspace action", "stream-workspace", { text: "切到4h" });
+  const response = await next(0);
+  begin(response);
+  response.write(start_text() + text_delta(0, "将图表切到4小时。"));
+  await wait_for_snapshot(input.read, s => !!s.progress.preview);
+  const action = { kind: "set_chart_interval", interval: "4h" };
+  const args = { kind: "done", basis: "Active request", outcome: {
+    kind: "reply", reply: { content: "将图表切到4小时。" }, workflow: { workspace_action: action },
+  } };
+  response.write(block_stop(0) + block_start(1, { type: "tool_use", name: "record_input_processing", id: "workspace-finish", input: {} })
+    + block_delta(1, { type: "input_json_delta", partial_json: JSON.stringify(args) }) + block_stop(1));
+  await wait_for_snapshot(input.read, s => !s.progress.preview);
+  assert.doesNotMatch(await (await app.api(input.url)).text(), /"workspace_(epoch|action)"\s*:/);
+  response.end(stop("tool_use"));
+  await wait_for_snapshot(input.read, s => s.state === "reply");
+  const result = z.looseObject({ workspace_epoch: z.uuidv4(), workspace_action: z.unknown() })
+    .parse(await (await app.api(input.url)).json());
+  assert.deepEqual(result.workspace_action, action);
+});
+
 test("a cross-fragment credential echo is held back and the complete reply is rejected", async t => {
   const { create, next, key, db } = await setup(t);
   const input = await create("Streaming credential guard", "stream-credential");

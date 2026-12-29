@@ -322,7 +322,8 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
       plan.access.kind === "general_access" ? plan.access.personal_history : undefined,
       plan.access.kind === "general_access" ? plan.access.watch_summary : undefined,
       plan.access.kind === "general_access" ? plan.access.study_summary : undefined,
-      plan.access.kind === "general_access" ? plan.access.personal_memory : undefined) };
+      plan.access.kind === "general_access" ? plan.access.personal_memory : undefined,
+      plan.access.kind === "general_access" ? plan.access.side_chat : undefined) };
   const step = start_step(db, run, "model", now);
   const call = model_call_ref.parse(randomUUID());
   if (first_preferences) {

@@ -1,3 +1,4 @@
+import { is_side_chat_context_current } from "../context/side-chat.js";
 import { http_personal_input_owner, personal_context_current, resolve_personal_binding } from "../context/personal.js";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -74,7 +75,8 @@ export async function route_model_invocation(db: DatabaseSync, directory: string
         !isDeepStrictEqual(call.input.visible_input_refs, access.kind === "session_access" ? access.visible_input_refs : [access.input_ref])) {
         reject_http(403, "MODEL_DENIED");
       }
-      if (scope.kind === "general" && !personal_context_current(db, access.input_ref, call.request_json, personal)) {
+      if (scope.kind === "general" && (!personal_context_current(db, access.input_ref, call.request_json, personal)
+        || !is_side_chat_context_current(db, access.input_ref, call.request_json, personal))) {
         reject_http(403, "MODEL_DENIED");
       }
       const row = db.prepare("SELECT binding_json FROM run_model_bindings WHERE run_id=?").get(run_ref);

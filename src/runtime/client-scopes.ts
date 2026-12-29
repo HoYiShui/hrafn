@@ -6,6 +6,7 @@ import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text, 
 import { create_session } from "../contracts/session.js";
 import { can_accept_telegram } from "../store/telegram-config.js";
 import { get_general_root, get_personal_main } from "../store/personal-conversations.js";
+import { regular_conversation } from "../store/side-chat-access.js";
 import { start_session } from "./start-session.js";
 import { enqueue_message, has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "../context/active-recap.js";
@@ -16,12 +17,14 @@ import { get_legacy_memory_clarification_reply, is_session_reply_current } from 
 import { get_failed_text_notice, get_pending_text_notice, get_stopped_text_recovery, model_pause_notice } from "./session-text.js";
 import { failed_session_input, unresolved_stopped_text } from "./session-queue.js";
 import { define_operation } from "../store/db-operation.js";
-import { scope_selector } from "../adapters/http/protocol.js";
+import { api_principal, scope_selector } from "../adapters/http/protocol.js";
 import { get_delivered_topic_proposal, get_telegram_decision_origin } from "../trading/proposal-views.js";
 import { inbound_record_request, ingress_operations } from "./ingress.js";
 import { can_read_personal_reply } from "../context/personal.js";
 import { personal_binding } from "../contracts/personal.js";
 import { can_access_analysis_input } from "../research/tasks.js";
+import { workspace_action, workspace_epoch as workspace_epoch_schema, type WorkspaceAction } from "../contracts/workspace-action.js";
+import { get_effective_model_config } from "../store/model-config.js";
 
 const scope_row = z.object({ id: z.string(), kind: z.enum(["general", "session"]) });
 // Paired history also consults delivery receipts. Resolve the schema after both modules load.
@@ -31,9 +34,10 @@ const topic_text = inbound_record_request.omit({ event: true }).extend({
   target: telegram_target, text: telegram_text, message_id: telegram_message_id.optional(), reply: topic_reply.optional(),
 });
 const topic_receipt_grace_ms = 2000;
-const unavailable_reply = "当前无法查看这条回复。请重新查询。";
+export const unavailable_reply = "当前无法查看这条回复。请重新查询。";
 const client_result_request = z.object({ event_ref: z.uuid(), scope_ref: z.string(),
-  simulate: z.boolean().optional(), testnet: testnet_grants.optional(), personal: personal_binding.optional() });
+  simulate: z.boolean().optional(), testnet: testnet_grants.optional(), personal: personal_binding.optional(),
+  workspace_epoch: workspace_epoch_schema.optional() });
 
 export const client_result_input = `(c.kind='general' OR (c.kind='session' AND (
   json_extract(e.processing_json,'$.kind') IN ('session_command','withdrawn_text')
@@ -64,9 +68,23 @@ export const client_result_joins = `LEFT JOIN agent_runs r ON r.id=e.run_id
     AND o.dedupe_key=(CASE WHEN e.source='http' THEN 'http:reply:' ELSE 'telegram:reply:' END)||e.id
     AND (o.id=json_extract(e.processing_json,'$.message_ref') OR json_extract(e.processing_json,'$.kind')='telegram_command')`;
 
+function get_workspace_action_from_reply(db: DatabaseSync, event_ref: string, workspace_epoch: string) {
+  const saved = db.prepare(`SELECT e.processing_json->'$.workspace_action' action_json
+    FROM inbox_events e JOIN tool_calls t ON t.id=e.processing_json->>'$.tool_call_ref' AND t.input_id=e.id
+    JOIN model_calls m ON m.id=t.model_call_id AND m.status='succeeded'
+    WHERE e.id=? AND e.source='http' AND e.kind='user_message' AND e.principal_json=?
+      AND e.payload_json->>'$.workspace_epoch'=? AND e.processing_json->>'$.workspace_epoch'=?
+      AND json_type(e.processing_json,'$.workspace_action')='object'
+      AND t.tool_name='record_input_processing' AND t.status='succeeded' AND t.canonical_call_id IS NULL`)
+    .get(event_ref, JSON.stringify(api_principal), workspace_epoch, workspace_epoch);
+  if (typeof saved?.action_json !== "string" || get_effective_model_config(db).kind === "disabled") return;
+  return workspace_action.safeParse(JSON.parse(saved.action_json)).data;
+}
+
 type ReplyDelivery = Omit<z.infer<typeof reply_delivery>, "status"> & { status: z.infer<typeof outbox_status> | "available" };
 export type ClientResult =
   | { state: "reply"; text: string; delivery: ReplyDelivery; chart_drawings?: ChartDrawing[]; order_view_ref?: string;
+    workspace_epoch?: string; workspace_action?: WorkspaceAction;
     reply_to?: { event_ref: string; part: "reply" }; notice?: never }
   | { state: "failed"; notice?: string; text?: never }
   | ({ state: "stopped"; text?: never } & Partial<ReturnType<typeof get_stopped_text_recovery>>)
@@ -90,8 +108,12 @@ export function project_client_result(db: DatabaseSync, row: Record<string, SQLO
       ? list_input_chart_drawings(db, args.event_ref) : [];
     const origin = row.disposition === "session_command" ? get_telegram_decision_origin(db, args.event_ref) : undefined;
     const order_view_ref = original ? z.uuid().safeParse(row.order_view_ref).data : undefined;
+    const workspace_epoch = args.workspace_epoch;
+    const action = workspace_epoch && original && row.kind === "session" && row.disposition === "session"
+      && row.semantic_status === "processed" && row.outcome === "reply" && row.status === "sent" && row.delivery === "api_available"
+      ? get_workspace_action_from_reply(db, args.event_ref, workspace_epoch) : undefined;
     return { state: "reply" as const, text, ...(drawings.length && { chart_drawings: drawings }),
-      ...(order_view_ref && { order_view_ref }),
+      ...(order_view_ref && { order_view_ref }), ...(workspace_epoch && action && { workspace_epoch, workspace_action: action }),
       ...(origin?.event_ref && { reply_to: { event_ref: origin.event_ref, part: "reply" as const } }),
       delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
   }
@@ -252,14 +274,14 @@ export const client_scope_operations = {
   get_general_request_scope: define_operation("read", z.object({ source: z.string(), source_event_id: z.string(),
     principal: inbound_record_request.shape.authorization.shape.principal }), (db, args) => {
     const saved = db.prepare(`SELECT c.id FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id
-      WHERE c.kind='general' AND e.source=? AND e.source_event_id=? AND e.principal_json=?`)
+      WHERE c.kind='general' AND ${regular_conversation} AND e.source=? AND e.source_event_id=? AND e.principal_json=?`)
       .get(args.source, args.source_event_id, JSON.stringify(args.principal))?.id;
     const id = typeof saved === "string" ? saved : get_personal_main(db);
     return id ? { id, kind: "general" as const } : null;
   }),
   get_client_scope: define_operation("read", scope_selector, (db, selector) => {
     const row = selector === "general" || selector.startsWith("personal:")
-      ? db.prepare("SELECT id,kind FROM conversation_scopes WHERE kind='general' AND id=?")
+      ? db.prepare(`SELECT c.id,c.kind FROM conversation_scopes c WHERE c.kind='general' AND c.id=? AND ${regular_conversation}`)
         .get((selector === "general" ? get_general_root(db) : selector.slice("personal:".length)) ?? null)
       : db.prepare("SELECT id, kind FROM conversation_scopes WHERE kind='session' AND session_id=?")
         .get(selector.slice("session:".length));

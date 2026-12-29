@@ -99,6 +99,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       const analyses = new AnalysisRunner(db, generations, config.HRAFN_STUDY_PYTHON);
       const previews = config.HRAFN_SESSION_MESSAGES_STREAM ? new SessionPreviews() : undefined;
       const route_market_candles = create_market_candles_route(market, shutdown.signal);
+      const instance = config.TOOL_RUNTIME_PORT && config.TOOL_RUNTIME_TOKEN ? start_core_instance(path, shutdown.signal) : undefined;
       const stop_http = api.kind === "enabled" ? await start_http(api, async request => {
         if (request.pathname === credential_path) return route_credentials(config.HRAFN_CONFIG_DIR, request);
         if (is_exchange_management_path(request.pathname)) return route_exchanges(request);
@@ -113,15 +114,14 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
         if (request.pathname === market_live_path) return route_market_live(live_market, request);
         if (request.pathname === market_candles_path) return route_market_candles(request);
         return route_api_request(db, request, telegram.poll_status, sessions, api_auth, telegram.access, previews, generations,
-          config.HRAFN_PERSONAL_TELEGRAM, config.HRAFN_PERSONAL_EMBEDDING_SOCKET);
+          config.HRAFN_PERSONAL_TELEGRAM, config.HRAFN_PERSONAL_EMBEDDING_SOCKET, instance?.id);
       }, shutdown.signal) : undefined;
       const tasks: Promise<void>[] = [];
       using model_db = config.TOOL_RUNTIME_PORT ? new DatabaseSync(path, { timeout: 100 }) : undefined;
       model_db?.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;");
       let stop_tools;
       try {
-        if (model_db && config.TOOL_RUNTIME_PORT && config.TOOL_RUNTIME_TOKEN) {
-          const instance = start_core_instance(path, shutdown.signal);
+        if (instance && model_db && config.TOOL_RUNTIME_PORT && config.TOOL_RUNTIME_TOKEN) {
           release_model_claims_from_stopped_cores(model_db, instance);
           stop_tools = await start_http({ kind: "enabled", host: loopback,
             port: config.TOOL_RUNTIME_PORT, auth_token: config.TOOL_RUNTIME_TOKEN },

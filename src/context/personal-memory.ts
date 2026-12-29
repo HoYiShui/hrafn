@@ -10,12 +10,14 @@ import { memory_correction_source, memory_edit, memory_query, memory_record, per
 import { http_session_input_owner } from "../runtime/session-stop.js";
 import { define_operation } from "../store/db-operation.js";
 import { is_fact_attribution_input } from "../trading/fact-attribution.js";
-import { get_entry_review, get_entry_window, is_early_entry_review_query } from "./entry-review.js";
+import { get_entry_review, get_entry_window, is_entry_timing_review_query } from "./entry-review.js";
 import { get_dialogue_access } from "./dialogue-access.js";
 import { get_personal_access, get_saved_personal_memory, is_personal_input } from "./personal.js";
 
 type MemoryRecord = PersonalMemory["records"][number];
+type EntryWindow = NonNullable<ReturnType<typeof get_entry_window>>;
 const excerpt_length = 480;
+const entry_report = /收(?:盘|线)[前后][^，。；\n]{0,16}(?:入场|进场|开仓)|等到收(?:盘|线)[^，。；\n]{0,12}才(?:入场|进场|开仓)|(?:入场|进场|开仓)比计划(?:早|晚)|(?:没有|没)抢跑/;
 
 function quote_record(source: MemoryRecord, text: string): MemoryRecord {
   return { ...source, text, partial: text !== source.text };
@@ -74,11 +76,14 @@ function create_record_reader(db: DatabaseSync, binding?: PersonalBinding) {
     }
     return matches;
   }
-  function search_full_text(query: RegExp, limit: number) {
+  function search_full_text(query: RegExp, limit: number, session_window?: EntryWindow & { active: string }) {
     const matches = [];
-    const rows = db.prepare(`${records} ORDER BY e.received_at DESC,e.id DESC`).iterate(params);
+    const bounds = session_window ? `AND c.kind='session' AND e.source='http' AND e.id<>:active
+      AND json_type(e.payload_json,'$.forum_audience') IS NULL AND e.received_at BETWEEN :from_ms AND :through_ms` : "";
+    const rows = db.prepare(`${records} ${bounds} ORDER BY e.received_at DESC,e.id DESC`).iterate({ ...params, ...session_window });
     for (const row of rows) {
       const original = get_original(row);
+      if (session_window && original && /[?？]/.test(original.text)) continue;
       const match = original && query.exec(original.text);
       if (match) matches.push(build_excerpt(original, match.index));
       if (matches.length > limit) break;
@@ -156,11 +161,12 @@ function get_private_session_memory_query(db: DatabaseSync, session_ref: string,
   if (typeof row?.text !== "string" || is_fact_attribution_input(row.text)) return;
   const text = restore_user_message(row.text).text;
   if (!text) return;
-  const window = is_early_entry_review_query(text) ? get_entry_window(text, Number(row.received_at)) : undefined;
-  return { text, window };
+  const timing_query = is_entry_timing_review_query(text);
+  const window = timing_query ? get_entry_window(text, Number(row.received_at)) : undefined;
+  return { text, timing_query, window };
 }
 
-function get_entry_timing(db: DatabaseSync, window: NonNullable<ReturnType<typeof get_entry_window>>) {
+function get_entry_timing(db: DatabaseSync, window: EntryWindow) {
   const { from_ms, through_ms, counts, evaluated, cases, more } = get_entry_review(db, window, true);
   return { from_ms, through_ms, counts, evaluated, cases, more };
 }
@@ -170,23 +176,29 @@ const memory_segmenter = new Intl.Segmenter("zh", { granularity: "word" });
 export function get_session_personal_memory(db: DatabaseSync, session_ref: string, active: string): PersonalMemory | undefined {
   const query = get_private_session_memory_query(db, session_ref, active);
   if (!query?.text) return;
-  const { text, window } = query;
+  const { text, timing_query, window } = query;
   const terms = [...new Set([...memory_segmenter.segment(text.toLowerCase())]
     .filter(part => part.isWordLike && part.segment.length > 1).map(part => part.segment))].slice(0, 8);
   // ICU can split 入场 into two discarded characters. Match the trading terms directly for habit reviews.
-  if (is_early_entry_review_query(text)) terms.push("入场", "进场", "开仓", "抢跑");
+  if (timing_query) terms.push("入场", "进场", "开仓", "抢跑");
   if (!terms.length) return;
   // TradingSession replay has no Personal Telegram grant. Use Desktop originals throughout the dependency chain.
   const limit = 6;
-  const memories = list_memory_notes(db, create_record_reader(db), terms, limit, false);
-  if (memories.length || window) return { memories: memories.slice(0, limit), records: [], more: memories.length > limit,
+  const reader = create_record_reader(db);
+  const memories = list_memory_notes(db, reader, terms, limit, false);
+  const records = window ? reader.search_full_text(entry_report, limit, { ...window, active }) : [];
+  if (memories.length || window) return { memories: memories.slice(0, limit), records: records.slice(0, limit),
+    more: memories.length > limit || records.length > limit,
     retrieval: "literal", ...(window && { entry_timing: get_entry_timing(db, window) }) };
 }
 
 export function is_session_personal_memory_current(db: DatabaseSync, session_ref: string, active: string, saved: PersonalMemory) {
   const query = get_private_session_memory_query(db, session_ref, active);
-  if (!query?.text || saved.entry_review || saved.records.length) return false;
-  if (saved.entry_timing && (!query.window || !isDeepStrictEqual(saved.entry_timing, get_entry_timing(db, query.window)))) return false;
+  if (!query?.text || saved.entry_review) return false;
+  const { window } = query;
+  if (saved.entry_timing && (!window || !isDeepStrictEqual(saved.entry_timing, get_entry_timing(db, window)))) return false;
+  if (saved.records.some(record => !window || record.origin !== "http" || !record.session_ref || record.event_ref === active
+    || record.received_at_ms < window.from_ms || record.received_at_ms > window.through_ms)) return false;
   return can_read_personal_memory(db, saved);
 }
 

@@ -63,7 +63,13 @@ export function read_schema_sql(): string {
 }
 
 export function identify_schema(db: DatabaseSync, schema_sql = read_schema_sql()): ReturnType<typeof identify_catalog> {
-  const personal = schema_sql.match(/-- Personal conversation migration[\s\S]+?(?=PRAGMA user_version = 1;)/)?.[0];
+  const side_chat = schema_sql.match(/-- Side chat migration[\s\S]+?(?=PRAGMA user_version = 1;)/)?.[0];
+  if (side_chat && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='side_chats'").get()) {
+    const previous = identify_schema(db, schema_sql.replace(side_chat, ""));
+    if (previous.kind !== "current" && previous.kind !== "upgradeable") return previous;
+    return { kind: "upgradeable", sql: (previous.kind === "current" ? "" : previous.sql + ";\n") + side_chat } as const;
+  }
+  const personal = schema_sql.match(/-- Personal conversation migration[\s\S]+?(?=-- Side chat migration|PRAGMA user_version = 1;)/)?.[0];
   if (personal && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='personal_main_conversation'").get()) {
     const previous = identify_schema(db, schema_sql.replace(personal, ""));
     if (previous.kind !== "current" && previous.kind !== "upgradeable") return previous;

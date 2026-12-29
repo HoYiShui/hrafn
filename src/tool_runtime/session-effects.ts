@@ -31,7 +31,7 @@ import { read_session_study_analysis } from "../research/analysis-recall.js";
 import { get_owned_study_input, list_market_study_selections } from "../context/market-study.js";
 import { apply_chart_tool, build_watch_chart_drawings } from "./chart.js";
 
-export type SessionOrigin = { entry_answer?: string; input: SessionInput; target: TelegramTarget | { channel: "http" } }
+export type SessionOrigin = { entry_answer?: string; workspace_epoch?: string | undefined; input: SessionInput; target: TelegramTarget | { channel: "http" } }
   & ({ kind: "user" | "fixed_watch" } | { kind: "market_watch"; event: unknown });
 type Processing = Extract<SessionTool, { tool_name: "record_input_processing" }>;
 type Resolution = Extract<SessionTool, { tool_name: "record_clarification_resolution" }>;
@@ -68,7 +68,10 @@ function record_input_processing(db: DatabaseSync, origin: SessionOrigin, { args
       key: `${kind === "market_watch" ? market_watch_reply : `${target.channel}:reply:`}${input_ref}`, target_json: JSON.stringify(target),
       content_json: JSON.stringify({ text }), delivery: muted ? "muted" : target.channel, now });
   }
+  const workflow = kind === "user" && target.channel === "http" && origin.workspace_epoch === host.core_instance
+    && !memory_failure && !origin.entry_answer && args.kind === "done" && args.outcome.kind === "reply" ? args.outcome.workflow : undefined;
   const processing = JSON.stringify({ kind: "session", result: { session_ref }, message_ref, tool_call_ref: host.tool_call_ref,
+    ...(workflow && { workspace_epoch: origin.workspace_epoch, workspace_action: workflow.workspace_action }),
     basis: blocking ? "blocking_clarification" : memory_failure ? "memory_result" : args.basis,
     ...(memory_failure && { memory_failure }), ...(closed_clarifications && { closed_clarifications }), ...(attribution && { attribution }),
     outcome: outcome.kind === "reply" ? { kind: "reply" } : outcome });

@@ -1,4 +1,4 @@
-import { personal_memory } from "../contracts/personal-memory.js";
+import { personal_memory, personal_source_path } from "../contracts/personal-memory.js";
 
 const reasons: Record<string, string> = {
   unknown_close: "收盘时间不明", unknown_source: "成交来源不明", missing_entry_fill: "缺入场成交",
@@ -31,14 +31,24 @@ export function build_entry_frequency_answer(text: string, snapshot: unknown) {
     lines.push(`${detail}\n${item.review_url}`);
   }
   if (review.more || Object.values(counts).some(count => count > 1)) lines.push("每类仅列一例，完整记录见上方回顾。");
+  const source = (id: string) => `${personal_source_path}?event_ref=${id}`;
   for (const note of memory.memories) {
-    const source = (id: string) => `/v1/personal/memory/source?event_ref=${id}`;
     const links = [note.sources[0] && `原话 ${source(note.sources[0].event_ref)}`,
       note.counterexamples[0] && `反例 ${source(note.counterexamples[0].event_ref)}`,
       note.correction && `更正 ${source(note.correction.event_ref)}`].filter(Boolean);
     const line = [`${kinds[note.kind]}（不计入样本）「${note.text}」 ${note.record_ref} v${note.revision}`, ...links].join("\n");
     if (lines.join("\n").length + line.length > 4050) {
       lines.push("部分笔记未展开，请在个人记忆中核对。");
+      break;
+    }
+    lines.push(line);
+  }
+  const linked = new Set(memory.memories.flatMap(note => [note.sources[0]?.event_ref, note.counterexamples[0]?.event_ref, note.correction?.event_ref]));
+  for (const record of memory.records) {
+    if (linked.has(record.event_ref)) continue;
+    const line = `自述${record.partial ? "节选" : ""}（不计入样本）「${record.text}」\n${source(record.event_ref)}`;
+    if (lines.join("\n").length + line.length > 4050) {
+      lines.push("部分自述未展开，请在个人记忆中核对。");
       break;
     }
     lines.push(line);

@@ -11,6 +11,7 @@ import { get_adverse_limit_delta } from "../../src/context/decision-review.js";
 import { get_entry_review, get_entry_window } from "../../src/context/entry-review.js";
 import { can_read_personal_memory, get_personal_memory, get_session_personal_memory, is_session_personal_memory_current } from "../../src/context/personal-memory.js";
 import { entry_review } from "../../src/contracts/entry-review.js";
+import { personal_memory } from "../../src/contracts/personal-memory.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { create_core_fixture_for_tests, reserve_port_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
@@ -29,6 +30,8 @@ test("Personal uses calendar months and explicit durations", () => {
   const end = Date.UTC(2024, 4, 31, 12);
   assert.equal(get_entry_window(question, end)?.from_ms, Date.UTC(2024, 1, 29, 12));
   assert.equal(get_entry_window("过去两周我是否提前进场，没等收盘？", end)?.from_ms, end - 14 * 86400000);
+  assert.deepEqual(get_entry_window("过去 48 小时，我有几次没等收盘就开仓？也请给反例。", end),
+    { from_ms: end - 48 * 3600000, through_ms: end });
   assert.deepEqual(get_entry_window("我常提前入场吗？", end), { from_ms: Date.UTC(2024, 1, 29, 12), through_ms: end });
   assert.equal(get_entry_window("过去两周我经常开仓太早吗？", end)?.from_ms, end - 14 * 86400000);
   for (const [words, days] of [["十一", 11], ["二十", 20], ["二十一", 21], ["九十九", 99]] as const) {
@@ -38,7 +41,7 @@ test("Personal uses calendar months and explicit durations", () => {
   }
   assert.equal(get_entry_window("过去十二个月我常提前入场吗？", end)?.from_ms, Date.UTC(2023, 4, 31, 12));
   assert.equal(get_entry_window("近两周有没有提前入场？", end)?.from_ms, end - 14 * 86400000);
-  for (const invalid of ["零", "0", "十十", "二三", "1十"]) {
+  for (const invalid of ["零", "0", "十十", "二三", "1十", "半"]) {
     assert.equal(get_entry_window(`过去${invalid}天我常提前入场吗？`, end), undefined);
   }
   assert.equal(get_entry_window("今天收盘价多少", end), undefined);
@@ -97,7 +100,16 @@ function create_entries_for_tests(app: Awaited<ReturnType<typeof create_core_fix
       VALUES (?,?,'perp',?,?,?,'user',?,'100','1','0','USDC',?,?,?)`).run(fill, account, exchange_fill_id, session, episode, proof, source, at, recorded);
     return { session, episode, fill, account, scope_ref, version, binding_ref };
   }
-  return { post, seed };
+  function record_original_for_tests(scope: string, text: string) {
+    const id = randomUUID();
+    const now = Date.now();
+    db.prepare(`INSERT INTO inbox_events(id,scope_id,source,source_event_id,kind,seq,payload_json,principal_json,
+      schema_version,received_at,semantic_status,processing_json,processed_at) SELECT ?,?,'http',?,'user_message',max(seq)+1,?,?,1,?,
+      'processed','{"kind":"session"}',? FROM inbox_events WHERE scope_id=?`)
+      .run(id, scope, randomUUID(), JSON.stringify({ text }), JSON.stringify(api_principal), now, now, scope);
+    return id;
+  }
+  return { post, seed, record_original_for_tests };
 }
 
 test("private entry review compares confirmed plans with attributed episode starts across sessions", async t => {
@@ -205,7 +217,7 @@ test("private session entry timing survives interpretation changes and rechecks 
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
   await app.start(tools);
   using db = new DatabaseSync(app.db, { timeout: 2000 });
-  const { post, seed } = create_entries_for_tests(app, db);
+  const { post, seed, record_original_for_tests } = create_entries_for_tests(app, db);
   const live = process.env.HRAFN_ENTRY_OLLAMA === "1";
   const deadline = Date.now() + 4000;
   const rule = `等 ${new Date(deadline).toISOString()} 收盘确认再进场做多`;
@@ -233,15 +245,6 @@ test("private session entry timing survives interpretation changes and rechecks 
     await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 10000);
   }
   const note = "/v1/personal/memory";
-  function record_original_for_tests(scope: string, text: string) {
-    const id = randomUUID();
-    const now = Date.now();
-    db.prepare(`INSERT INTO inbox_events(id,scope_id,source,source_event_id,kind,seq,payload_json,principal_json,
-      schema_version,received_at,semantic_status,processing_json,processed_at) SELECT ?,?,'http',?,'user_message',max(seq)+1,?,?,1,?,
-      'processed','{"kind":"session"}',? FROM inbox_events WHERE scope_id=?`)
-      .run(id, scope, randomUUID(), JSON.stringify({ text }), JSON.stringify(api_principal), now, now, scope);
-    return id;
-  }
   const support = record_original_for_tests(early.scope_ref, "复盘甲，这次收盘前入场。");
   const counter = record_original_for_tests(kept.scope_ref, "复盘乙，这次等到收盘才入场。");
   const display = "我长期偏好入场回顾使用 UTC";
@@ -266,7 +269,7 @@ test("private session entry timing survives interpretation changes and rechecks 
     const rendered = build_entry_frequency_answer(question, memory);
     assert.ok(rendered && rendered.includes("提前 1/2，未提前 1 笔") && rendered.includes("收盘时间不明"));
     assert.equal(build_entry_frequency_answer(`${question}顺便对比我的两套计划。`, memory), undefined);
-    for (const ref of [support, counter]) assert.equal(rendered.includes(ref), memory.memories.length === 2);
+    for (const ref of [support, counter]) assert.ok(rendered.includes(ref));
     for (const [sample, status] of [[early, "early"], [kept, "fulfilled"], [unknown, "insufficient"]] as const) {
       const item: z.infer<typeof entry_review>["cases"][number] | undefined = timing.cases.find(row => row.episode_ref === sample.episode);
       assert.equal(item?.status, status);
@@ -328,4 +331,137 @@ test("private session entry timing survives interpretation changes and rechecks 
   assert.equal(is_session_personal_memory_current(db, b, withdrawn.event, withdrawn.memory), false);
   assert.equal(get_session_personal_memory(db, b, withdrawn.event)?.entry_timing?.evaluated, 1);
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
+test("private compound entry review refreshes the exact denominator after revocation", { timeout: 360000 }, async t => {
+  const live = process.env.HRAFN_ENTRY_ASTRA === "1";
+  const app = await create_core_fixture_for_tests(t);
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const model_port = live ? 3425 : await reserve_port_for_tests();
+  const model = live ? "codex/gpt-6.3-astra" : "synthetic-entry-review";
+  const model_url = `http://127.0.0.1:${model_port}`;
+  // The live replay uses the existing Magpie Messages gateway. Guard both roles against market and delivery traffic.
+  const network_guard = `import http from 'node:http'; import https from 'node:https';
+    import { syncBuiltinESMExports } from 'node:module';
+    const reject = () => { throw new Error('Network disabled in isolated entry review'); };
+    http.get = http.request = https.get = https.request = reject;
+    syncBuiltinESMExports();
+    globalThis.WebSocket = class { constructor() { reject(); } };
+    const fetch_local = globalThis.fetch;
+    globalThis.fetch = (resource, options) => {
+      const url = new URL(resource instanceof Request ? resource.url : resource);
+      if (url.href !== '${model_url}/v1/messages' && url.origin !== 'http://127.0.0.1:${tools.TOOL_RUNTIME_PORT}') reject();
+      return fetch_local(resource, { ...options, redirect: 'error' });
+    };`;
+  const isolation = live ? { NODE_OPTIONS: `--import=data:text/javascript;base64,${Buffer.from(network_guard).toString("base64")}` } : {};
+  const entry = live ? "src/bootstrap/role-process.ts" : undefined;
+  const core = app.launch({ ...tools, ...isolation }, entry);
+  await wait_for_for_tests(() => core.stdout.includes('"kind":"core_ready"'), 30000);
+  using db = new DatabaseSync(app.db, { timeout: 2000 });
+  const { post, seed, record_original_for_tests } = create_entries_for_tests(app, db);
+  const deadline = Date.now() + 4000;
+  const rule = `等 ${new Date(deadline).toISOString()} 收盘确认再进场做多`;
+  const early = await seed(rule, deadline - 1);
+  const kept = await seed(rule, deadline);
+  await delay(Math.max(0, deadline - Date.now() + 1));
+  const support_text = "银杉样本。这次收盘前入场，当时只做了小额试仓，原因未确定。";
+  const counter_text = "山杏样本。我等到收盘确认才入场。";
+  const support = record_original_for_tests(early.scope_ref, support_text);
+  const counterexample = record_original_for_tests(kept.scope_ref, counter_text);
+  const inference = "推测银杉样本提前开仓是追涨。";
+  const judgment = "银杉样本只是一笔小额试仓，提前的原因未确认。";
+  const correction = `请更正银杉样本那条提前开仓的记忆。${judgment}这是当次判断。`;
+  const original = z.object({ record_ref: z.uuid(), revision: z.literal(1) }).parse(await post("/v1/personal/memory", {
+    action: "create", kind: "inference", text: inference, source_refs: [support], counterexample_refs: [counterexample],
+  }));
+  if (!live) {
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const request = JSON.parse(Buffer.concat(chunks).toString());
+      const input = JSON.parse(request.messages[0].content);
+      const content = input.text === correction ? { type: "tool_use", name: "record_general_input_processing", id: randomUUID(), input: {
+        basis: "Explicit correction of the sampled inference", outcome: { kind: "personal_memory_edit", quote: correction,
+          edit: { action: "replace", record_ref: original.record_ref, expected_revision: 1, kind: "judgment", text: judgment },
+          reply: { content: "已更正为当次判断。" } },
+      } } : request.messages.length === 1 ? { type: "tool_use", name: "build_session_context", id: randomUUID(), input: {} }
+        : { type: "text", text: "已分别复盘统计和反例。" };
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(),
+        stop_reason: content.type === "tool_use" ? "tool_use" : "end_turn", usage: { input_tokens: 30, output_tokens: 10 }, content: [content] }));
+    });
+    server.listen(model_port, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => { server.close(); server.closeAllConnections(); });
+  }
+  const agent = app.launch({ ...tools, ...isolation, TEST_MODEL: model, TEST_MODEL_URL: model_url,
+    TEST_MODEL_KEY: live ? "model" : randomUUID(), TEST_MODEL_MAX: "4096", TEST_MODEL_TIMEOUT: "120000" }, entry, "agent");
+  await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 30000);
+  const question = "只做历史复盘。过去 48 小时，我有几次没等收盘就开仓？请刷新会话上下文，给出提前/可判定的比例，并举一条没有抢跑的反例及其回查引用。另请按现有记忆核对银杉样本提前开仓的动机，并引用可读原话。";
+  const snapshot = z.object({ personal_memory }).transform(x => x.personal_memory);
+  const requests = db.prepare(`SELECT m.request_json, m.model, m.status FROM checkpoints c
+    JOIN model_calls m ON m.input_checkpoint_id=c.id WHERE c.state_json->>'$.active_input_ref'=? ORDER BY c.sequence`);
+  async function finish_for_tests(event: string) {
+    await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event)?.semantic_status !== "pending",
+      live ? 160000 : 20000);
+  }
+  async function ask_for_tests(expected_early: number, evaluated: number, revision: number) {
+    const session = z.uuid().parse((await post("/v1/sessions", { name: "Synthetic compound entry review" })).session_ref);
+    const event = z.uuid().parse((await post(`/v1/messages?scope=session:${session}`, { text: question })).event_ref);
+    const input = db.prepare("SELECT source_event_id, received_at FROM inbox_events WHERE id=?").get(event)!;
+    const through_ms = Number(input.received_at);
+    await finish_for_tests(event);
+    const rows = requests.all(event);
+    assert.ok(rows.length >= 2 && rows.every(row => row.status === "succeeded" && row.model === model));
+    const first = JSON.parse(String(rows[0]?.request_json));
+    const memory = snapshot.parse(JSON.parse(first.messages[0].content).context);
+    const timing = memory.entry_timing;
+    assert.ok(timing);
+    assert.partialDeepStrictEqual(timing, { from_ms: through_ms - 48 * 3600000, through_ms, evaluated,
+      counts: { early: expected_early, fulfilled: 1 } });
+    assert.equal(timing.cases.find(row => row.status === "fulfilled")?.fill?.refs.fill_ref, kept.fill);
+    const [note] = memory.memories;
+    assert.partialDeepStrictEqual(note, { revision, kind: revision === 1 ? "inference" : "judgment",
+      sources: [{ event_ref: support, text: support_text }], counterexamples: [{ event_ref: counterexample, text: counter_text }] });
+    if (revision === 2) {
+      assert.ok(note?.correction && correction.includes(note.correction.text));
+      assert.ok(rows.every(row => !String(row.request_json).includes(inference)));
+    }
+    const refresh = db.prepare(`SELECT status, args_json, result_json FROM tool_calls
+      WHERE input_id=? AND tool_name='build_session_context' AND status='succeeded' ORDER BY rowid LIMIT 1`).get(event);
+    assert.ok(refresh);
+    assert.deepEqual(JSON.parse(String(refresh.args_json)), {});
+    const receipt = JSON.parse(String(refresh.result_json));
+    assert.deepEqual(snapshot.parse(JSON.parse(receipt.context_json)), memory);
+    const continuation = JSON.parse(String(rows[1]?.request_json));
+    const result_block = z.array(z.object({ type: z.literal("tool_result"), content: z.string() }))
+      .parse(continuation.messages.at(-1).content)[0];
+    assert.deepEqual(JSON.parse(result_block!.content), receipt);
+    if (!expected_early) {
+      assert.ok(!String(refresh.result_json).includes(early.fill));
+      assert.ok(rows.every(row => !String(row.request_json).includes(early.fill)));
+    }
+    const result = await app.api(`/v1/results/${input.source_event_id}?scope=session:${session}`);
+    const answer = z.object({ state: z.literal("reply"), text: z.string() }).parse(await result.json());
+    if (live) {
+      t.diagnostic(JSON.stringify({ model, event, calls: rows.length, through_ms, counts: timing.counts,
+        revision, correction_ref: note?.correction?.event_ref, answer: answer.text }));
+      assert.match(answer.text, new RegExp(`${expected_early}\\s*[/／]\\s*${evaluated}`));
+      assert.ok(answer.text.includes(kept.fill) || answer.text.includes(kept.episode));
+      assert.match(answer.text, /试仓/);
+    } else assert.equal(answer.text, "已分别复盘统计和反例。");
+  }
+  await ask_for_tests(1, 2, 1);
+  const corrected = z.uuid().parse((await post("/v1/messages?scope=general", { text: correction })).event_ref);
+  await finish_for_tests(corrected);
+  const edit = db.prepare(`SELECT args_json, status FROM tool_calls WHERE input_id=?
+    AND tool_name='record_general_input_processing' ORDER BY rowid DESC LIMIT 1`).get(corrected);
+  assert.equal(edit?.status, "succeeded");
+  assert.partialDeepStrictEqual(JSON.parse(String(edit?.args_json)), { outcome: { kind: "personal_memory_edit",
+    edit: { action: "replace", record_ref: original.record_ref, expected_revision: 1, kind: "judgment" } } });
+  db.prepare("UPDATE accounts SET read_authorization_json='{}' WHERE id=?").run(early.account);
+  await ask_for_tests(0, 1, 2);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM fills").get()?.n, 2);
+  assert.equal(db.prepare("SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json->>'$.channel' IS NOT 'http'").get()?.n, 0);
 });

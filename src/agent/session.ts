@@ -86,8 +86,11 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     : discussion_only ? "answer" : discussion ? "discussion"
     : active_input.channel === "http" && is_fact_attribution_input(active_input.text) ? "attribute" : active_input.channel;
   const has_study_selection = mode === "discussion" && list_market_study_selections(db, watch_input, Date.now()).length > 0;
+  const can_offer_workspace_action = mode === "http" && !!db.prepare(`SELECT 1 FROM inbox_events
+    WHERE id=? AND source='http' AND json_type(payload_json,'$.workspace_epoch')='text'`).get(active);
+  const has_trend_line = chart_evidence.some(evidence => evidence.submitted_trend_line !== undefined);
   const tools = build_session_model_tools(mode, chart_evidence.length > 0, undefined, has_study_selection,
-    chart_evidence.some(evidence => evidence.submitted_trend_line !== undefined))
+    { has_trend_line, can_offer_workspace_action })
     .filter(tool => !["read_market_studies", "read_study_analysis"].includes(tool.name)
       || get_owned_study_input(db, watch_input)?.semantic_status === "pending");
   const research_tools = list_research_tools(tools);

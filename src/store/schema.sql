@@ -1635,5 +1635,22 @@ BEGIN SELECT RAISE(ABORT,'Personal main conversation must be General'); END;
 CREATE TRIGGER personal_main_conversation_no_delete BEFORE DELETE ON personal_main_conversation
 BEGIN SELECT RAISE(ABORT,'preserve Personal main conversation'); END;
 
+-- Side chat migration
+CREATE TABLE side_chats (
+    parent_scope_id TEXT PRIMARY KEY REFERENCES conversation_scopes(id),
+    scope_id TEXT NOT NULL UNIQUE REFERENCES conversation_scopes(id),
+    before_seq INTEGER NOT NULL CHECK (before_seq >= 1),
+    CHECK (parent_scope_id <> scope_id)
+) STRICT;
+CREATE TRIGGER side_chats_scope_guard BEFORE INSERT ON side_chats
+WHEN NOT EXISTS (SELECT 1 FROM conversation_scopes WHERE id=NEW.scope_id AND kind='general')
+  OR EXISTS (SELECT 1 FROM personal_main_conversation WHERE scope_id=NEW.scope_id)
+  OR EXISTS (SELECT 1 FROM side_chats WHERE scope_id=NEW.parent_scope_id OR parent_scope_id=NEW.scope_id)
+BEGIN SELECT RAISE(ABORT,'invalid side chat scope'); END;
+CREATE TRIGGER side_chats_no_update BEFORE UPDATE ON side_chats
+BEGIN SELECT RAISE(ABORT,'immutable side chat source'); END;
+CREATE TRIGGER side_chats_no_delete BEFORE DELETE ON side_chats
+BEGIN SELECT RAISE(ABORT,'preserve side chat source'); END;
+
 PRAGMA user_version = 1;
 COMMIT;

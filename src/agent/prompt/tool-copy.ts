@@ -269,6 +269,7 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
     "targets[].kind": "Use proposal for a whole proposal or item for only an affected item.",
     "targets[].proposal_ref": "Reference of the affected current proposal.", "targets[].item_ref": "Reference of one affected current item.",
     "question.content": "Ask the concrete user-facing question needed to resolve these targets.",
+    "outcome.workflow.workspace_action": "One concrete Desktop workspace change explicitly requested in the active HTTP message. Leave workflow out of other replies.",
   } },
   record_general_input_processing: { description: "Close an already addressed input silently. For a Desktop answer, use a final assistant text message so the user can read it as you write. Never combine a reply with a second completion.", fields: completion_fields },
 };

@@ -6,6 +6,7 @@ import { market_study_args, market_study_receipt, personal_study_source, study_l
 import type { can_delegate_study } from "../context/personal.js";
 import { http_session_input_owner } from "../runtime/session-stop.js";
 import { define_operation } from "../store/db-operation.js";
+import { regular_conversation } from "../store/side-chat-access.js";
 
 const principal = JSON.stringify(api_principal);
 const key = z.strictObject({ task_ref: z.uuid(), revision: z.int().positive() });
@@ -209,6 +210,10 @@ export function study_access_operations(can_delegate: typeof can_delegate_study)
 }
 
 export const study_operations = {
+  list_personal_studies: define_operation("read", z.uuid(), (db, ref) => {
+    if (!db.prepare(`SELECT 1 FROM conversation_scopes c WHERE c.id=? AND c.kind='general' AND ${regular_conversation}`).get(ref)) return null;
+    return list_personal_studies(db);
+  }),
   list_market_studies: define_operation("read", session.extend({ before: z.int().positive().optional() }), (db, input) => {
     const rows = list_current_studies(db, input.session_ref, 51, input.before);
     return { studies: rows.slice(0, 50).map(row => ({ ...row.study, highlights: row.highlights })), ...(rows[50] && rows[49] && { next_before: rows[49].position }) };

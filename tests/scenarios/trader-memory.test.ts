@@ -36,6 +36,7 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   const { promise: release_response, resolve: release } = Promise.withResolvers<void>();
   const correction = "请更正 AZUREBTC 记忆。那次等收盘才考虑追单，只针对当次判断，不是长期偏好。";
   const entry_question = "我常提前入场吗？";
+  const compound_question = "过去 48 小时，我有几次没等收盘就开仓？也请给我仍可读的反例原话。";
   const preference_text = "AZUREBTC 我长期偏好在回顾里用 UTC 显示时间。";
   const support_text = "AZUREBTC 蓝枫样本中，我在收盘前十分钟抢跑，之后被扫掉。这是当日复盘事实，只讨论。";
   const general_before_id = randomUUID();
@@ -59,7 +60,7 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
           edit: { action: "replace", record_ref: original.record_ref, expected_revision: original.revision, kind: "judgment", text: revised_note },
           reply: { content: "已更正为当次判断。" } },
       } });
-    } else if ((text?.endsWith("read") || text === entry_question) && request.messages.length === 1) {
+    } else if ((text?.endsWith("read") || text === entry_question || text === compound_question) && request.messages.length === 1) {
       content.push({ type: "tool_use", name: "build_session_context", id: randomUUID(), input: {} });
     } else if (text === "AZUREBTC before read" && request.messages.length === 3) {
       // Force a copied inference through the real Session Memory writer to exercise its stored provenance.
@@ -333,6 +334,21 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
     assert.deepEqual(view.personal_memory?.memories.map(item => item.record_ref), [preference.record_ref]);
     assert.equal(view.personal_memory?.memories[0]?.kind, "preference");
   }
+  const compound_session = await create_session_for_tests("new trader session after revocation");
+  const compound_id = randomUUID();
+  const compound = await send_for_tests(`session:${compound_session}`, compound_question, compound_id);
+  await finish_for_tests(compound);
+  const compound_views = views_for_tests(compound);
+  for (const view of [compound_views.initial_body, compound_views.tool_body]) {
+    const memory = view.personal_memory;
+    assert.ok(memory?.entry_timing);
+    assert.equal(memory.entry_timing.through_ms - memory.entry_timing.from_ms, 48 * 60 * 60 * 1000);
+    assert.equal(memory.entry_timing.evaluated, 0);
+    assert.partialDeepStrictEqual(memory.records.find(record => record.event_ref === retained.event_ref),
+      { ...retained, partial: false });
+  }
+  assert.deepEqual(compound_views.initial_body.personal_memory, compound_views.tool_body.personal_memory);
+  assert.match(await (await app.api(`/v1/results/${compound_id}?scope=session:${compound_session}`)).text(), /fixture answer/);
   const literal_recall = await recall_for_tests("收盘");
   assert.equal(literal_recall.retrieval, "literal");
   assert.deepEqual(literal_recall.memories, []);
@@ -353,7 +369,7 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
     JOIN model_calls m ON m.id=t.model_call_id WHERE t.input_id=? AND t.tool_name='record_general_input_processing'`).get(after_general);
   assert.equal(general_completion?.status, "succeeded");
   assert.deepEqual(sent_request.parse(JSON.parse(String(general_completion.request_json))), general_request);
-  for (const output of [JSON.stringify(requests_for_tests(revoked)), JSON.stringify(general_request),
+  for (const output of [JSON.stringify(requests_for_tests(revoked)), JSON.stringify(requests_for_tests(compound)), JSON.stringify(general_request),
     JSON.stringify(recall_after_revoke), JSON.stringify(literal_recall)]) {
     assert.doesNotMatch(output, stale_texts);
     for (const unavailable of [revised_note, "蓝枫", support.event_ref, first.record_ref, original.record_ref, revised.record_ref,

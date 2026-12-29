@@ -19,6 +19,7 @@ import { define_operation } from "../store/db-operation.js";
 import { can_accept_telegram } from "../store/telegram-config.js";
 
 import { get_personal_main } from "../store/personal-conversations.js";
+import { regular_conversation } from "../store/side-chat-access.js";
 
 export const binding_epoch = randomUUID();
 const name = "个人助手";
@@ -44,18 +45,18 @@ const forum_reply = `o.status='sent' AND o.target_snapshot_json=e.payload_json->
   AND e.processing_json->>'$.outcome.kind'='reply' AND e.semantic_status='processed'`;
 const text_input = `e.kind='user_message' AND json_type(e.payload_json,'$.text')='text'`;
 const from_general = `FROM conversation_scopes c JOIN inbox_events e ON e.scope_id=c.id`;
-export const http_personal_input_owner = `${from_general} WHERE c.kind='general' AND ${text_input}
+export const http_personal_input_owner = `${from_general} WHERE c.kind='general' AND ${regular_conversation} AND ${text_input}
   AND e.source='http' AND e.principal_json=? AND json_type(e.payload_json,'$.target') IS NULL`;
 export function get_personal_access(db: DatabaseSync, binding?: PersonalBinding) {
   const grant = authorized(db, binding);
-  return { filter: `c.kind='general' AND ${text_input} AND ${grant ? `(${desktop} OR ${forum})` : desktop}`,
+  return { filter: `c.kind='general' AND ${regular_conversation} AND ${text_input} AND ${grant ? `(${desktop} OR ${forum})` : desktop}`,
     params: { principal, ...(grant && { source: grant.source, sender: JSON.stringify({ kind: "user", id: grant.user_id }), chat: grant.chat_id }) },
     grant };
 }
 
 export function personal_navigation(db: DatabaseSync, binding?: PersonalBinding, ref = get_personal_main(db)) {
   if (!ref) return;
-  const scope = db.prepare("SELECT id, created_at FROM conversation_scopes WHERE kind='general' AND id=?").get(ref);
+  const scope = db.prepare(`SELECT c.id,c.created_at FROM conversation_scopes c WHERE c.kind='general' AND c.id=? AND ${regular_conversation}`).get(ref);
   if (!scope) return;
   const { filter, params } = get_personal_access(db, binding);
   const row = db.prepare(`SELECT max(e.received_at) latest, max(e.seq) latest_message_seq, max(e.semantic_status='pending' AND r.status='running' AND r.lease_expires_at>:now) busy
@@ -77,7 +78,7 @@ const page_request = session_messages_request.pick({ before: true, limit: true }
   .extend({ personal: personal_binding.optional(), session_ref: z.uuid().optional() });
 const message_row = z.object({ event_ref: z.uuid(), seq: z.int().positive(), request_id: z.string(), received_at_ms: z.int(), text: z.string() });
 export const get_personal_messages = define_operation("read", page_request, (db, args): SessionMessagesPage | "item_too_large" | null => {
-  const scope = db.prepare("SELECT id FROM conversation_scopes WHERE kind='general' AND id=?")
+  const scope = db.prepare(`SELECT c.id FROM conversation_scopes c WHERE c.kind='general' AND c.id=? AND ${regular_conversation}`)
     .get(args.session_ref ?? get_personal_main(db) ?? null);
   if (!scope) return null;
   const session_ref = z.uuid().parse(scope.id);

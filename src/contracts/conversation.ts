@@ -7,6 +7,7 @@ import { evidence } from "./evidence.js";
 import { session_facts } from "./facts.js";
 import { assistant_blocks, build_tool_batch, standard_completion as completion, general_access_request, general_work, parse_complete_message, response } from "./general.js";
 import { candle_interval, is_market_tool, market_catalog, public_market_result } from "./market.js";
+import { workspace_action } from "./workspace-action.js";
 import { market_study_args, market_study_receipt, market_studies_result, read_study_analysis_args, study_analysis_read_result } from "./study.js";
 export { market_study_args, market_study_receipt, market_studies_result } from "./study.js";
 import { session_draft } from "./session.js";
@@ -46,12 +47,16 @@ const target = z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("p
   z.strictObject({ kind: z.literal("item"), item_ref: z.uuid() })]);
 const targets = z.array(target).min(1).max(16);
 const done = completion.extend({ kind: z.literal("done") });
+const [reply, no_reply] = done.shape.outcome.options;
+const workspace_reply = reply.extend({ workflow: z.strictObject({ workspace_action }).optional() });
+const workspace_done = done.extend({ outcome: z.discriminatedUnion("kind", [workspace_reply, no_reply]) });
 export const blocking_clarification = z.strictObject({ kind: z.literal("blocking_clarification"), targets,
   question: z.strictObject({ content: completion.shape.basis }) });
 const model_processing = z.discriminatedUnion("kind", [done, blocking_clarification]);
 // Persisted model batches must still parse with exactly their original arguments.
-const processing = z.discriminatedUnion("kind", [done.extend({ memory_failure_acknowledged: z.literal(true).optional() }),
+const processing = z.discriminatedUnion("kind", [workspace_done.extend({ memory_failure_acknowledged: z.literal(true).optional() }),
   blocking_clarification]);
+const workspace_model_processing = z.discriminatedUnion("kind", [workspace_done, blocking_clarification]);
 const resolution = z.strictObject({ clarification_refs: z.array(z.uuid()).min(1).max(16),
   resolution: z.strictObject({ kind: z.enum(["clarified_without_change", "abandoned_request"]), explanation: note }) });
 const current_input_source = z.strictObject({ kind: z.literal("current_input") });
@@ -211,6 +216,13 @@ export const session_tools = Object.entries(catalog).map(([name, [schema, descri
   });
   return { name, description: z.string().parse(description), input_schema: { ...fields, type: "object" as const } };
 });
+
+const { $schema: _workspace_schema, ...workspace_completion_fields } = z.toJSONSchema(workspace_model_processing, { target: "draft-7" });
+export const workspace_completion_tool = {
+  name: "record_input_processing",
+  description: catalog.record_input_processing[1],
+  input_schema: { ...workspace_completion_fields, type: "object" as const },
+};
 
 export function is_market_watch_tool(name: string, allow_draw_chart = false) {
   return name === "build_session_context" || name === "get_proposal_view" || name === "record_input_processing"

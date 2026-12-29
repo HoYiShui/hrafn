@@ -584,7 +584,8 @@ test("Session parses a selected order from active text and blocks approval if la
   const replayable = () => app.api(`/v1/messages?scope=session:${session}`, { method: "POST", id: "explicit-again", body: { text: first } });
   const next = await replayable();
   assert.equal(next.status, 201);
-  const original_receipt: unknown = await next.json();
+  const { workspace_epoch, ...original_receipt } = z.looseObject({ workspace_epoch: z.uuidv4() }).parse(await next.json());
+  assert.ok(workspace_epoch);
   await wait_for_for_tests(() => app.state("explicit-again") === "processed");
   const replay = await replayable();
   assert.equal(replay.status, 201);

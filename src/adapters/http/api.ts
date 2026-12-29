@@ -2,6 +2,8 @@ import { skill, skill_edit } from "../../contracts/research.js";
 import { entry_window } from "../../contracts/entry-review.js";
 import { memory_edit, memory_query, personal_recall_path, personal_source_path, recall_query } from "../../contracts/personal-memory.js";
 import { resolve_personal_binding } from "../../context/personal.js";
+import { side_chat_message } from "../../context/side-chat.js";
+import { side_chat_parent } from "../../contracts/side-chat.js";
 import { rank_recall_candidates } from "../../context/personal-ranking.js";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
@@ -78,9 +80,42 @@ async function get_session_history_page(sessions: SessionRuntime, request: ApiRe
 export async function route_api_request(
   db: Database, request: ApiRequest, poll: TelegramPollStatus, sessions: SessionRuntime, cursor_key: string, telegram?: TelegramAccess,
   previews?: SessionPreviews, generations?: SessionGenerations, binding?: [string, string, string], embedding_socket?: string,
+  workspace_epoch?: string,
 ): Promise<ApiResponse> {
   const { method, pathname, has_query, search_params, signal } = request;
   const personal = resolve_personal_binding(binding, telegram);
+  const side_chat = /^\/v1\/(sessions|personal)\/([^/]+)\/side-chat$/.exec(pathname);
+  if (side_chat) {
+    const parent = side_chat_parent.safeParse({ kind: side_chat[1] === "sessions" ? "session" : "personal", ref: side_chat[2] }).data;
+    if (!parent) reject_http(404, "NOT_FOUND");
+    if (method === "GET") {
+      const before = search_params.get("before");
+      const query = session_messages_query.safeParse({ limit: "30", before: before ?? undefined });
+      if (!query.success || search_params.size !== Number(before !== null)) reject_http(400, "INVALID_QUERY");
+      const body = await db.execute("list_side_chat_messages", { parent, personal, before: query.data.before }, signal);
+      if (!body) reject_http(404, "NOT_FOUND");
+      return { status: 200, body };
+    }
+    if (method === "POST" && !has_query) {
+      const message = side_chat_message.safeParse(await request.read_json()).data;
+      if (!message) reject_http(400, "INVALID_MESSAGE");
+      const outcome = await db.execute("record_side_chat_message", { parent, personal, message,
+        request_id: get_request_id(request), now: Date.now() }, signal);
+      if (outcome.kind === "not_found") reject_http(404, "NOT_FOUND");
+      if (outcome.kind === "conflict") reject_http(409, "IDEMPOTENCY_CONFLICT");
+      if (outcome.kind !== "accepted") reject_http(400, "INVALID_MESSAGE");
+      return { status: 201, body: outcome };
+    }
+    reject_http(404, "NOT_FOUND");
+  }
+  const personal_agents = /^\/v1\/personal\/([^/]+)\/agents$/.exec(pathname);
+  if (personal_agents && method === "GET" && !has_query) {
+    const ref = z.uuid().safeParse(personal_agents[1]).data;
+    if (!ref) reject_http(404, "NOT_FOUND");
+    const body = await db.execute("list_personal_studies", ref, signal);
+    if (!body) reject_http(404, "NOT_FOUND");
+    return { status: 200, body };
+  }
   if (pathname === "/v1/research-skills") {
     if (method === "GET" && !has_query) {
       return { status: 200, body: { skills: await db.execute("list_research_skills", undefined, signal) } };
@@ -363,7 +398,8 @@ export async function route_api_request(
     const event = { source_event_id: id, kind: "user_message" as const, payload_json: JSON.stringify(message) };
     const outcome = scope.kind === "general"
       ? await db.execute("record_personal_http_text", { authorization: grant, event, received_at: Date.now() }, signal)
-      : await record_inbound_event(db, grant, event, { signal });
+      : await record_inbound_event(db, grant, event, { signal,
+        ...(workspace_epoch && !shared && !is_discussion_input(message.text) && { workspace_epoch }) });
     if (outcome.kind === "archived") reject_http(409, "PERSONAL_MAIN_CHANGED");
     if (outcome.kind === "conflict") reject_http(409, "IDEMPOTENCY_CONFLICT");
     if (outcome.kind !== "accepted") reject_http(400, "INVALID_MESSAGE");
@@ -379,7 +415,7 @@ export async function route_api_request(
     if (progress === "1") {
       const active = previews?.get(outcome.event_ref);
       const snapshot = await db.execute("get_session_progress", { ...args, preview_binding: active?.binding,
-        ...(scope.kind === "general" && { general: true }),
+        ...(scope.kind === "general" ? { general: true } : { workspace_epoch }),
         telegram: active && telegram ? { source: telegram.source, users: [...telegram.users], chats: [...telegram.chats] } : null,
       }, signal);
       if (active && !snapshot?.preview_allowed) previews?.remove(outcome.event_ref, active);

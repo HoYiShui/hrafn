@@ -7,7 +7,8 @@ import { enqueue_message } from "../delivery/outbox-store.js";
 import { define_operation } from "./db-operation.js";
 import { can_accept_telegram } from "./telegram-config.js";
 
-export const general_root_query = "SELECT id FROM conversation_scopes WHERE kind='general' ORDER BY rowid LIMIT 1";
+import { regular_conversation } from "./side-chat-access.js";
+export const general_root_query = `SELECT c.id FROM conversation_scopes c WHERE c.kind='general' AND ${regular_conversation} ORDER BY c.rowid LIMIT 1`;
 
 export function get_general_root(db: DatabaseSync) {
   return db.prepare(general_root_query).get()?.id as string | undefined;
@@ -26,7 +27,7 @@ function change_personal_main(db: DatabaseSync, { archive, restore }: z.infer<ty
   if (restore === archive) return { kind: "selected", session_ref: archive } as const;
   const next = restore ?? randomUUID();
   if (restore) {
-    if (!db.prepare("SELECT 1 FROM conversation_scopes WHERE kind='general' AND id=?").get(next)) {
+    if (!db.prepare(`SELECT 1 FROM conversation_scopes c WHERE c.kind='general' AND c.id=? AND ${regular_conversation}`).get(next)) {
       return { kind: "not_found" } as const;
     }
   } else {

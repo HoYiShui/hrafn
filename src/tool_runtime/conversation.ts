@@ -24,6 +24,7 @@ import { can_access_analysis_input, get_study_analysis_input } from "../research
 import { verify_run_claim } from "../runtime/run_lifecycle.js";
 import { get_session_active, is_session_batch_revoked, list_session_candidates } from "../runtime/session-queue.js";
 import { define_operation } from "../store/db-operation.js";
+import { get_effective_model_config } from "../store/model-config.js";
 import { is_fact_attribution_input } from "../trading/fact-attribution.js";
 import { market_watch_source } from "../contracts/watch.js";
 import { is_watch_chart_result_current } from "../watch/chart-evidence.js";
@@ -81,10 +82,11 @@ function get_origin(db: DatabaseSync, { api_enabled, telegram }: SessionChannels
     kind: SessionOrigin["kind"]; event?: unknown;
   };
   if (watch ? owner_source === "http" : source === "http") {
+    const message = !watch ? session_user_message.safeParse(payload).data : undefined;
     if (!api_enabled || (watch ? owner_id !== api_principal.id || JSON.parse(route_json).channel !== "http"
-      : user.data?.id !== api_principal.id || !session_user_message.safeParse(payload).success
-        || !can_access_analysis_input(db, input_ref, scope.session_ref, true))) return null;
-    return { ...input_origin, input: { ...common, channel: "http" }, target: { channel: "http" } };
+      : user.data?.id !== api_principal.id || !message || !can_access_analysis_input(db, input_ref, scope.session_ref, true))) return null;
+    return { ...input_origin, input: { ...common, channel: "http" }, target: { channel: "http" },
+      ...(message && "workspace_epoch" in message && { workspace_epoch: message.workspace_epoch }) };
   }
   const id = watch ? owner_id : user.data?.id;
   if (!telegram || (watch ? owner_source : source) !== telegram.source || !id || !telegram.users.includes(id)) return null;
@@ -337,6 +339,12 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
     const account_stale = tool_name === "get_account_facts" && args.account_result !== undefined && "source" in args.account_result.account
       && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, { session_data: { account: args.account_result.account } });
     const applicable = !completion_blocked && !stale && !account_stale && !effect_blocked && row?.semantic_status === "pending";
+    const workspace_allowed = applicable && request.tool_name === "record_input_processing" && request.args.kind === "done"
+      && request.args.outcome.kind === "reply" && request.args.outcome.workflow !== undefined
+      && origin.workspace_epoch === host.core_instance && get_effective_model_config(db).kind !== "disabled"
+      && visible_input_refs.every(ref => get_origin(db, args, host, ref, host.run_ref, now))
+      && !!db.prepare(`SELECT 1 FROM json_each(?,'$.tools') tool, json_tree(tool.value,'$.input_schema') field
+        WHERE tool.value->>'$.name'='record_input_processing' AND field.key='workspace_action'`).get(z.string().parse(row?.request_json));
     const observation = args.research_result;
     const first_page = applicable && request.tool_name === "web_fetch" && observation?.research_tool === "web_fetch" && "text" in observation
       && observation.item.url === request.args.url && observation.known_at_ms === (request.args.known_at_ms ?? null)
@@ -357,7 +365,8 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
         : request.tool_name === "tool_search" ? search_research_tools(z.string().parse(row.request_json), request.args,
           () => list_research_skills(db))
         : is_market_tool(tool_name) ? parse_market_result(market_tool.parse(request), args.market_result)
-          : apply_session_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true },
+          : apply_session_tool(db, { ...origin, workspace_epoch: workspace_allowed ? origin.workspace_epoch : undefined,
+            input: { ...origin.input, simulate: args.simulate === true },
             ...(http_text && tool_name === "record_input_processing" && snapshot.context?.personal_memory?.entry_timing && {
               entry_answer: build_entry_frequency_answer(restore_user_message(http_text).text ?? "", snapshot.context.personal_memory),
             }) }, request, args.market_result, args.personal)
