@@ -1,4 +1,5 @@
 use super::{
+    layout::studio::chart_menus,
     layout::{button, row},
     *,
 };
@@ -6,7 +7,8 @@ use crate::api::Interval;
 use ely_core::primitives::Tooltip;
 use gpui::prelude::FluentBuilder;
 
-const INTERVALS: [Interval; 4] = [Interval::M15, Interval::H1, Interval::H4, Interval::D1];
+// A 24px retry button plus 4px padding on either side. Reserve the same row in both plots.
+pub(super) const WARMUP_ROW_HEIGHT: f32 = 32.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(try_from = "[i64; 2]", into = "[i64; 2]")]
@@ -84,6 +86,7 @@ impl Session {
 
 impl Desktop {
     fn toggle_chart_pair(&mut self, cx: &mut Context<Self>) {
+        self.take_over_workspace(cx);
         let index = self.current;
         self.clear_pair_pointer(cx);
         let session = &mut self.sessions[index];
@@ -107,6 +110,7 @@ impl Desktop {
     }
 
     fn switch_pair_interval(&mut self, previous: Interval, next: Interval, cx: &mut Context<Self>) {
+        self.take_over_workspace(cx);
         let index = self.current;
         let session = &self.sessions[index];
         let Some(active) = session
@@ -148,6 +152,7 @@ impl Desktop {
     }
 
     pub(super) fn activate_pair_chart(&mut self, chart: &Entity<Chart>, cx: &mut Context<Self>) {
+        self.take_over_workspace(cx);
         let index = self.current;
         let session = &self.sessions[index];
         if self.trade_replay.is_some()
@@ -255,16 +260,17 @@ impl Desktop {
         let p = Palette::get(cx);
         Some(if active.read(cx).located_time_ms.is_some() {
             button(p, "clear-pair-location", false)
-                .h(px(24.))
-                .px(px(5.))
+                .px(px(4.))
                 .child("清除定位")
                 .on_click(cx.listener(|app, _, _, cx| app.clear_pair_pointer(cx)))
                 .into_any_element()
         } else {
             div()
-                .text_size(px(11.))
+                .text_size(px(14.))
                 .text_color(rgb(p.muted))
                 .whitespace_nowrap()
+                .opacity(0.)
+                .group_hover("chart-header", |s| s.opacity(1.))
                 .child("⇧ 点选定位")
                 .into_any_element()
         })
@@ -273,8 +279,7 @@ impl Desktop {
     pub(super) fn chart_pair_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         let active = self.sessions[self.current].market.pair.is_some();
         button(Palette::get(cx), "chart-pair", active)
-            .h(px(28.))
-            .px(px(6.))
+            .px(px(4.))
             .child(if active { "单图" } else { "双图" })
             .tooltip(Tooltip::text("双图按 UTC 联动，按住 Shift 点选可固定时刻"))
             .on_click(cx.listener(|app, _, _, cx| app.toggle_chart_pair(cx)))
@@ -305,12 +310,12 @@ impl Desktop {
         for (slot, interval) in pair.0.into_iter().enumerate() {
             let operating = interval == active_interval;
             let entity = if operating { Some(active) } else { companion };
-            let mut head = row().h(px(30.)).px(px(4.)).gap(px(3.)).flex_shrink_0();
+            let mut head = row().h(px(30.)).px(px(4.)).gap(px(4.)).flex_shrink_0();
             let select = entity.cloned();
             head = head.child(
                 button(p, format!("chart-pair-focus-{slot}"), operating)
                     .h(px(24.))
-                    .px(px(5.))
+                    .px(px(4.))
                     .child(if operating { "操作中" } else { "激活" })
                     .when_some(select, |button, entity| {
                         button.on_click(
@@ -318,26 +323,13 @@ impl Desktop {
                         )
                     }),
             );
-            for iv in INTERVALS {
-                let occupied = iv == if operating { other } else { active_interval };
-                let mut choice = button(
-                    p,
-                    format!("chart-pair-{slot}-{}", iv.label()),
-                    iv == interval,
-                )
-                .h(px(24.))
-                .px(px(5.))
-                .child(iv.label());
-                if occupied {
-                    choice = choice.opacity(0.4).cursor_default();
-                } else {
-                    choice =
-                        choice.on_click(cx.listener(move |app, _, _, cx| {
-                            app.switch_pair_interval(interval, iv, cx)
-                        }));
-                }
-                head = head.child(choice);
-            }
+            head = head.child(chart_menus::intervals(
+                Some(slot),
+                interval,
+                Some(if operating { other } else { active_interval }),
+                cx,
+                move |app, next, cx| app.switch_pair_interval(interval, next, cx),
+            ));
             if let Some(entity) = entity {
                 let chart = entity.read(cx);
                 let (live, older) = session.market_chart_labels(chart);
@@ -353,7 +345,7 @@ impl Desktop {
                     div()
                         .truncate()
                         .min_w_0()
-                        .text_size(px(11.))
+                        .text_size(px(14.))
                         .text_color(rgb(p.muted))
                         .child(text)
                 }));
@@ -384,7 +376,7 @@ impl Desktop {
                     )
                     .children(has_warmup_notice.then(|| {
                         self.candle_warmup_notice(entity, cx)
-                            .unwrap_or_else(|| div().h(px(30.)).flex_shrink_0())
+                            .unwrap_or_else(|| div().h(px(WARMUP_ROW_HEIGHT)).flex_shrink_0())
                     }));
             } else {
                 let status = session

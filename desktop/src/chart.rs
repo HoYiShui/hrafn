@@ -41,6 +41,7 @@ pub(crate) fn adjustment_changes(original: Annotation, adjusted: Annotation) -> 
         .collect()
 }
 pub use viewport::Settings;
+pub(crate) use viewport::TimeRange;
 use viewport::{Axes, View};
 
 #[derive(Clone, Copy)]
@@ -853,10 +854,13 @@ impl Render for Chart {
                 left,
                 cx.listener(|chart, e: &MouseUpEvent, window, cx| {
                     let has_text_tool = chart.tool == Some(Tool::Text);
-                    chart.finish(chart.local(e.position));
+                    let pos = chart.local(e.position);
+                    chart.finish(pos);
+                    chart.hover = Some(pos);
                     if has_text_tool && chart.tool.is_none() {
                         chart.open_drawing_properties(true, window, cx);
                     }
+                    cx.emit(ChartPointer(chart.pointer_time()));
                     cx.notify();
                 }),
             )
@@ -868,6 +872,7 @@ impl Render for Chart {
                     if chart.drag.is_some() {
                         chart.finish(chart.local(e.position));
                         chart.clear_pointer();
+                        cx.emit(ChartPointer(None));
                         cx.notify();
                     }
                 }),
@@ -881,22 +886,25 @@ impl Render for Chart {
             }))
             .on_scroll(cx.listener(|chart, event: &ScrollEvent, _, cx| {
                 cx.emit(ChartActivated);
+                let pos = chart.local(event.position);
                 let d = event.delta.pixel_delta(px(24.));
                 if d.x.abs() > d.y.abs() && chart.drag.is_none() {
                     let axis = chart.axes().time;
                     let delta = axis.value(0.) - axis.value(d.x.into());
                     chart.shift_time((axis.domain.0 + delta, axis.domain.1 + delta));
                 } else {
-                    chart.zoom(
-                        chart.local(event.position),
-                        (-f64::from(f32::from(d.y)) * 0.004).exp(),
-                    );
+                    chart.zoom(pos, (-f64::from(f32::from(d.y)) * 0.004).exp());
                 }
+                chart.hover = Some(pos);
+                cx.emit(ChartPointer(chart.pointer_time()));
                 cx.notify();
             }))
             .on_pinch(cx.listener(|chart, e: &PinchEvent, _, cx| {
                 cx.emit(ChartActivated);
-                chart.zoom(chart.local(e.position), (-f64::from(e.delta)).exp());
+                let pos = chart.local(e.position);
+                chart.zoom(pos, (-f64::from(e.delta)).exp());
+                chart.hover = Some(pos);
+                cx.emit(ChartPointer(chart.pointer_time()));
                 cx.notify();
             }))
     }
@@ -1476,7 +1484,9 @@ mod tests {
             chart.settings.magnet = false;
             let axes = chart.axes();
             let (from, to) = if tool == Tool::Position(Direction::Short) {
-                ((140., 140.), (360., 270.))
+                // A short stop starts half the target span above entry. Leave room to drag it up.
+                let entry = axes.price.range.1 + 100.;
+                ((140., entry), (360., entry + 130.))
             } else {
                 ((140., 270.), (360., 140.))
             };
@@ -1497,9 +1507,29 @@ mod tests {
                     price: true,
                 }
             };
-            let from = super::drawing::grip_point(axes, original, grip);
+            let from = super::drawing::grip_point(chart.axes(), original, grip);
+            assert!(
+                chart.axes().contains(from),
+                "grip {grip:?} at {from:?} outside price pane for {original:?}"
+            );
             chart.begin(from);
-            chart.finish((from.0 + 24., from.1 - 20.));
+            assert!(
+                matches!(chart.drag, Some((super::Drag::Adjust(_), _, _))),
+                "missed grip {grip:?} on {original:?}"
+            );
+            let destination = (from.0 + 24., from.1 - 20.);
+            assert!(axes.contains(destination));
+            if matches!(tool, Tool::Position(_)) {
+                chart.finish((destination.0, axes.price.range.1 - 1.));
+                assert!(chart.drawings.marks.is_empty());
+                chart.begin(from);
+            }
+            chart.finish(destination);
+            assert_eq!(
+                chart.drawings.marks.len(),
+                1,
+                "failed to adjust {original:?} with {grip:?} at {from:?}"
+            );
             let adjusted = chart.drawings.marks[0];
             assert_ne!(adjusted, original);
             assert_eq!(chart.agent_marks[0].annotation, original);

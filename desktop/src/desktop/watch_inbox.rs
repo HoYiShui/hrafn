@@ -265,7 +265,7 @@ impl Desktop {
                     .min_w_0()
                     .flex_1()
                     .truncate()
-                    .text_size(px(13.))
+                    .text_size(px(14.))
                     .line_height(px(20.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(if unread { p.accent } else { p.muted }))
@@ -274,9 +274,6 @@ impl Desktop {
             .children(panel.close_chart_button(item, index, desktop, p))
             .child(
                 button(p, format!("watch-open-{message}"), false)
-                    .h(px(24.))
-                    .px(px(5.))
-                    .text_size(px(12.))
                     .child(if total > 1 {
                         format!("查看 {total} 条")
                     } else {
@@ -289,9 +286,6 @@ impl Desktop {
             )
             .child(
                 button(p, format!("watch-toggle-{message}"), false)
-                    .h(px(24.))
-                    .px(px(5.))
-                    .text_size(px(12.))
                     .aria_expanded(expanded)
                     .child(if expanded { "收起" } else { "展开" })
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -314,10 +308,10 @@ impl Desktop {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .rounded(px(9.))
-            .bg(rgb(if unread { p.accent_fill } else { p.subtle }))
-            .px(px(10.))
-            .py(px(5.))
+            .rounded(px(8.))
+            .when(unread, |card| card.bg(rgb(p.accent_fill)))
+            .px(px(12.))
+            .py(px(8.))
             .child(header);
         if expanded {
             card = card.child(
@@ -327,8 +321,8 @@ impl Desktop {
                     .line_clamp(2)
                     .whitespace_normal()
                     .text_color(rgb(p.text))
-                    .text_size(px(13.))
-                    .line_height(px(19.))
+                    .text_size(px(14.))
+                    .line_height(px(20.))
                     .child(summary),
             );
             let mut links = self
@@ -340,8 +334,8 @@ impl Desktop {
                         .id(format!("watch-drawings-{message}"))
                         .min_w_0()
                         .w_full()
-                        .mt(px(3.))
-                        .max_h(px(66.))
+                        .mt(px(4.))
+                        .max_h(px(64.))
                         .overflow_y_scroll()
                         .children(links),
                 );

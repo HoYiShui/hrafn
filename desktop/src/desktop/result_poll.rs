@@ -54,6 +54,7 @@ impl ResultPoll {
 
 impl Session {
     pub(super) fn revoke_conversation_access(&mut self) {
+        self.workspace_authority.revoke();
         self.result_poll.cancel();
         self.result_poll.access_generation += 1;
         self.result_poll.disconnected = false;
@@ -70,7 +71,9 @@ impl Session {
         self.message_actions = Default::default();
         self.agent_layer.clear_source();
         self.watch.revoke_access();
+        self.companions.revoke_access();
         self.studies = Default::default();
+        self.resource_exports.clear();
         self.overview = None;
         self.memory = None;
         self.today = Default::default();
@@ -128,7 +131,8 @@ impl Desktop {
             return;
         }
         let messages = &s.conversation.messages;
-        let mut requests = Vec::new();
+        let workspace_target = s.workspace_authority.get_result_target(session);
+        let mut requests: Vec<_> = workspace_target.iter().cloned().collect();
         'batch: for pending in [true, false] {
             for offset in 0..messages.len() {
                 let row = (poll.from + offset) % messages.len();
@@ -136,6 +140,9 @@ impl Desktop {
                 if message.state.is_pending() == pending
                     && (pending || !message.result_checked)
                     && let Some(id) = message.http_identity()
+                    && !workspace_target.as_ref().is_some_and(|(request, event)| {
+                        *request == id.request_id && *event == id.event_ref
+                    })
                 {
                     requests.push((id.request_id.clone(), id.event_ref));
                     if requests.len() == RESULT_BATCH {
@@ -160,12 +167,18 @@ impl Desktop {
             let mut reads = Vec::new();
             let mut disconnected = false;
             for (request, event) in requests {
+                let workspace_read = workspace_target
+                    .as_ref()
+                    .is_some_and(|target| target.0 == request && target.1 == event);
+                if workspace_read && protocol == ResultProtocol::Legacy {
+                    protocol = ResultProtocol::Unknown;
+                }
                 let Ok(read) = client.get_session_result(session, &request, &mut protocol) else {
                     disconnected = true;
                     break;
                 };
                 let inaccessible = matches!(read, ResultRead::Inaccessible);
-                reads.push((request, event, read));
+                reads.push((request, event, workspace_read, read));
                 if inaccessible {
                     break;
                 }
@@ -188,13 +201,25 @@ impl Desktop {
                     s.conversation.recheck_visible_results();
                 }
                 poll.disconnected = disconnected;
-                for (request, event, read) in reads {
+                if disconnected || connection_changed {
+                    s.workspace_authority.revoke();
+                }
+                let mut workspace_action = None;
+                for (request, event, workspace_read, read) in reads {
                     if matches!(read, ResultRead::Inaccessible) {
                         s.revoke_conversation_access();
                         s.history_error = Some("当前无权读取会话".into());
                         app.invalidate_timeline(index, cx);
                         cx.notify();
                         return;
+                    }
+                    if workspace_read
+                        && s.conversation
+                            .is_workspace_result_current(&request, event, observation)
+                    {
+                        workspace_action = s
+                            .workspace_authority
+                            .claim_action_if_current(session, &request, event, &read);
                     }
                     content_changed |=
                         s.conversation
@@ -218,6 +243,9 @@ impl Desktop {
                     cx.notify();
                 } else if connection_changed {
                     app.invalidate_timeline(index, cx);
+                }
+                if let Some((binding, action)) = workspace_action {
+                    app.schedule_workspace_action(index, binding, action, cx);
                 }
             });
         })

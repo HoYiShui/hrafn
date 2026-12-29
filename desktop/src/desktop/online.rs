@@ -4,6 +4,7 @@ use std::{collections::HashMap, time::Duration};
 
 #[path = "market_refresh.rs"]
 mod market_refresh;
+mod workspace_interval;
 use super::chart_pair::ChartPair;
 use market_refresh::{MarketReads, MarketStream};
 
@@ -24,6 +25,12 @@ struct MarketRequest {
     key: ChartKey,
     id: Uuid,
     access_generation: u64,
+}
+
+#[derive(Clone, Copy)]
+enum ChartActivation {
+    RestoreLayout,
+    PreserveLayout,
 }
 
 struct CachedChart {
@@ -216,6 +223,7 @@ const SWITCH_WITH_ATTACHMENTS: &str = "请先发送含标注的草稿或移除�
 
 impl Session {
     pub(super) fn invalidate_history_sources_for_reconnect(&mut self) {
+        self.workspace_authority.revoke();
         // Restore the open panel on reconnect using a fresh projection.
         let today_open = self.today.open;
         self.invalidate_history_sources();
@@ -269,20 +277,25 @@ impl Session {
 }
 
 impl Desktop {
-    pub(super) fn refresh_navigation_sessions(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let discovers = self.discovery.is_some();
-        let client = self.discovery.clone().or_else(|| {
+    pub(super) fn session_directory_client(&self) -> Option<&Client> {
+        self.discovery.as_ref().or_else(|| {
             self.sessions
                 .iter()
-                .find_map(|s| s.remote.as_ref().map(|(client, _)| client.clone()))
-        });
-        let Some(client) = client else {
+                .filter_map(|session| session.remote.as_ref().map(|(client, _)| client))
+                .find(|client| !client.personal)
+        })
+    }
+
+    pub(super) fn refresh_navigation_sessions(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let discovers = self.discovery.is_some();
+        let Some(client) = self.session_directory_client().cloned() else {
             return;
         };
         if self.discovery_loading {
             return;
         }
         self.discovery_loading = true;
+        let created = self.get_pending_created_session();
         let reader = client.clone();
         let task = cx.background_spawn(async move { reader.list_sessions() });
         cx.spawn_in(window, async move |this, cx| {
@@ -327,6 +340,7 @@ impl Desktop {
                                 session.navigation_activity.awaiting_confirmation = false;
                             }
                         }
+                        app.finish_session_creation(created, None, window, cx);
                         cx.notify();
                         return;
                     }
@@ -368,7 +382,7 @@ impl Desktop {
                 for item in sessions.sessions {
                     let index = if let Some(&index) = attached.get(&item.session_ref) {
                         index
-                    } else if discovers {
+                    } else if discovers || created == Some(item.session_ref) {
                         let index = app.sessions.len();
                         app.add_session(
                             item.name.clone(),
@@ -406,6 +420,7 @@ impl Desktop {
                 app.poll_today(window, cx);
                 let current = &app.sessions[app.current];
                 if discovers
+                    && !app.is_session_creation_pending()
                     && app.current == 0
                     && first == 2
                     && !app.is_session_navigation_open()
@@ -418,8 +433,12 @@ impl Desktop {
                         .is_some_and(|c| c.read(cx).drawings.marks.is_empty())
                     && let Some(index) = app.get_startup_session(client.port)
                 {
-                    app.select_session(index, window, cx);
+                    app.activate_session(index, window, cx);
                 }
+                let visible = created
+                    .filter(|session| app.overview_sessions.contains(session))
+                    .and_then(|session| attached.get(&session).copied());
+                app.finish_session_creation(created, visible, window, cx);
                 cx.notify();
             });
         })
@@ -511,6 +530,7 @@ impl Desktop {
                         }
                         app.check_memory_source(window, cx);
                         app.poll_recall_source(window, cx);
+                        app.poll_accounts(cx);
                         app.poll_watch(cx);
                         for index in 0..app.sessions.len() {
                             if !app.is_navigation_revoked(index) {
@@ -586,6 +606,7 @@ impl Desktop {
     }
 
     pub(super) fn switch_market_chart(&mut self, key: ChartKey, cx: &mut Context<Self>) -> bool {
+        self.take_over_workspace(cx);
         let index = self.current;
         let s = &mut self.sessions[index];
         if s.has_attachments_for_other_chart(key, cx) {
@@ -607,6 +628,7 @@ impl Desktop {
         &mut self,
         index: usize,
         key: ChartKey,
+        activation: ChartActivation,
         cx: &mut Context<Self>,
     ) {
         if self.current == index {
@@ -615,7 +637,11 @@ impl Desktop {
         self.sync_draft(index, cx);
         let s = &mut self.sessions[index];
         if s.activate_market_chart(key, cx) {
-            if self.current == index && s.history_chart.is_none() && s.market.pair.is_none() {
+            if matches!(activation, ChartActivation::RestoreLayout)
+                && self.current == index
+                && s.history_chart.is_none()
+                && s.market.pair.is_none()
+            {
                 self.restore_market_workspace(index, key);
             }
             self.sync_draft(index, cx);
@@ -663,7 +689,7 @@ impl Desktop {
                 stream: MarketStream::new(0, 0),
                 reads: MarketReads::default(),
             });
-            self.activate_cached_market_chart(index, key, cx);
+            self.activate_cached_market_chart(index, key, ChartActivation::RestoreLayout, cx);
             return;
         };
         if s.is_loading_market_draft() {
@@ -676,7 +702,7 @@ impl Desktop {
         }
         if s.market.charts.contains_key(&key) {
             s.market.request = None;
-            self.activate_cached_market_chart(index, key, cx);
+            self.activate_cached_market_chart(index, key, ChartActivation::RestoreLayout, cx);
             return;
         }
         let access_generation = s.result_poll.access_generation;
@@ -706,23 +732,18 @@ impl Desktop {
                 }
                 s.market_loading = false;
                 match response {
-                    Ok((history, older_before_ms)) => {
-                        let mut chart = Chart::from_candle_history(key, history);
-                        chart.can_edit_drawings = false;
-                        let stream = MarketStream::new(older_before_ms, chart.last_closed_ms());
-                        let entity = Self::create_chart(chart, Some(index), cx);
-                        s.market.charts.insert(
-                            key,
-                            CachedChart {
-                                entity,
-                                restored: false,
-                                stream,
-                                reads: MarketReads::default(),
-                            },
-                        );
+                    Ok(history) => {
+                        s.market
+                            .charts
+                            .insert(key, CachedChart::from_history(index, key, history, cx));
                         // Attachments may have been added to the still-visible chart during the read.
                         if !s.is_loading_market_draft() {
-                            app.activate_cached_market_chart(index, key, cx);
+                            app.activate_cached_market_chart(
+                                index,
+                                key,
+                                ChartActivation::RestoreLayout,
+                                cx,
+                            );
                         }
                     }
                     Err(error) => {

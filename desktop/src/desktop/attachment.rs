@@ -57,8 +57,16 @@ fn validate_text(path: &std::path::Path, bytes: Vec<u8>) -> Result<String, Strin
     Ok(body)
 }
 
-fn build_full_request(name: &str, body: &str, draft: &str) -> Result<String, String> {
+fn build_full_request(
+    name: &str,
+    body: &str,
+    draft: &str,
+    reply_to: Option<crate::api::DialogueReference>,
+) -> Result<String, String> {
     let mut value = build_request(draft.trim(), None, None)?;
+    if let Some(target) = reply_to {
+        value["reply_to"] = json!(target);
+    }
     value["attachment"] = json!({"name": name, "body": body});
     let encoded = value.to_string();
     if encoded.len() > MAX_MESSAGE_BYTES {
@@ -160,7 +168,11 @@ impl Attachment {
         )
     }
 
-    pub(super) fn full_request(&self, draft: &str) -> Result<String, String> {
+    pub(super) fn full_request(
+        &self,
+        draft: &str,
+        reply_to: Option<crate::api::DialogueReference>,
+    ) -> Result<String, String> {
         if self.can_send(draft)
             && let Self::Preview {
                 name,
@@ -169,7 +181,7 @@ impl Attachment {
                 ..
             } = self
         {
-            return build_full_request(name, body, draft);
+            return build_full_request(name, body, draft, reply_to);
         }
         Err("请先确认全文和问题".into())
     }
@@ -193,6 +205,37 @@ impl Attachment {
 }
 
 impl Desktop {
+    pub(super) fn drop_attachment(
+        &mut self,
+        files: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self.current;
+        let session = &self.sessions[index];
+        if !session.continuity.can_edit()
+            || self.is_shared_personal_archive(index)
+            || !matches!(
+                session.attachment,
+                Attachment::Empty | Attachment::Failed(_)
+            )
+        {
+            return;
+        }
+        match files.paths() {
+            [path] => {
+                self.focus_composer(window, cx);
+                self.start_attachment(index, path.clone(), cx);
+            }
+            [] => (),
+            _ => {
+                self.sessions[index].attachment =
+                    Attachment::Failed("每次请拖入一个附件，预览后再选择引用内容".into());
+                cx.notify();
+            }
+        }
+    }
+
     fn start_attachment(&mut self, index: usize, path: PathBuf, cx: &mut Context<Self>) {
         let token = Arc::new(());
         let active = Arc::downgrade(&token);
@@ -236,7 +279,14 @@ impl Desktop {
             "attachment",
             !matches!(self.sessions[index].attachment, Attachment::Empty),
         )
-        .child("附件")
+        .aria_label("添加附件")
+        .tooltip(ely_core::primitives::Tooltip::text("添加附件"))
+        .size(px(29.))
+        .px_0()
+        .child(super::layout::icon(
+            Palette::get(cx),
+            include_bytes!("../../assets/paperclip.svg"),
+        ))
         .on_click(cx.listener(move |app, _, window, cx| {
             if !matches!(app.sessions[index].attachment, Attachment::Empty) {
                 return;
@@ -256,8 +306,8 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .text_size(px(13.))
-            .line_height(px(19.))
+            .text_size(px(14.))
+            .line_height(px(20.))
             .text_color(rgb(p.text));
         let mut controls = row().gap(px(4.)).w_full();
         match &s.attachment {
@@ -338,7 +388,7 @@ impl Desktop {
                     let active = *show_full;
                     panel = panel.child(
                         row()
-                            .gap(px(6.))
+                            .gap(px(8.))
                             .child(
                                 button(p, "attachment-mode", false)
                                     .child(if active {
@@ -378,7 +428,8 @@ impl Desktop {
                                     self::lines(body).count(),
                                     body.len()
                                 ));
-                                let request = build_full_request(name, body, draft);
+                                let request =
+                                    build_full_request(name, body, draft, s.draft_reference());
                                 if let Ok(value) = &request {
                                     panel = panel.child(format!(
                                         "请求 {} / {MAX_MESSAGE_BYTES} B",

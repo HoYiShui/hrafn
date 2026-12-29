@@ -1,6 +1,7 @@
 use super::{layout::button, *};
 use crate::api::{DialogueAudience, DialoguePart, DialogueReference, MessageState, SessionPage};
 
+pub(super) const QUOTE_CONFLICT: &str = "私下追问不支持图表标注，请移除标注或取消引用";
 pub(super) const REFERENCE_ACCESS_LOST: &str = "引用所在会话不存在或当前无权访问";
 pub(super) const REFERENCE_READ_FAILED: &str = "暂时无法读取引用，请重试";
 
@@ -83,14 +84,94 @@ pub(super) fn render_forum_audience(
             "问题正文曾授权绑定的 Telegram Topic 引用"
         };
         window_button_probe!(div(), format!("forum-audience-{}", message.id()))
-            .text_size(px(12.))
-            .line_height(px(18.))
+            .text_size(px(14.))
+            .line_height(px(20.))
             .text_color(rgb(p.muted))
             .child(label)
     })
 }
 
+pub(super) fn get_quote_text(message: &Message, part: DialoguePart) -> Option<&str> {
+    if !message.is_telegram()
+        || !matches!(message.state, MessageState::Reply { sent: true, .. })
+        || !has_original_part(part, message.text.as_deref(), &message.state)
+    {
+        return None;
+    }
+    match (part, &message.state) {
+        (DialoguePart::Question, _) => message.text.as_deref(),
+        (DialoguePart::Reply, MessageState::Reply { text, .. }) => Some(text),
+        _ => None,
+    }
+}
+
+impl Session {
+    pub(super) fn draft_reference(&self) -> Option<DialogueReference> {
+        self.continuity.online()?.data.draft.reply_to
+    }
+
+    fn get_reference_text(&self, target: DialogueReference) -> Option<&str> {
+        let message = self
+            .conversation
+            .messages
+            .iter()
+            .find(|m| m.id() == target.event_ref)?;
+        get_quote_text(message, target.part)
+    }
+}
+
 impl Desktop {
+    pub(super) fn render_draft_reference(
+        &self,
+        target: DialogueReference,
+        p: &'static Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let index = self.current;
+        let part = match target.part {
+            DialoguePart::Question => "原问题",
+            DialoguePart::Reply => "原回答",
+        };
+        let preview = self.sessions[index]
+            .get_reference_text(target)
+            .unwrap_or("原文未加载，发送时将核验权限");
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_color(rgb(p.accent))
+                            .child(format!("仅在本机追问 · 不发送到 Telegram · {part}")),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(rgb(p.muted))
+                            .child(preview.chars().take(100).collect::<String>()),
+                    ),
+            )
+            .child(
+                button(p, "cancel-quote", false)
+                    .aria_label("取消引用")
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .child("取消引用")
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if app.current == index
+                            && app.sessions[index].draft_reference() == Some(target)
+                        {
+                            app.set_draft_reference(index, None, cx);
+                            app.focus_composer(window, cx);
+                        }
+                    })),
+            )
+    }
+
     pub(super) fn render_dialogue_reference(
         &self,
         index: usize,
@@ -109,7 +190,7 @@ impl Desktop {
         Some(
             button(p, id, false)
                 .h(px(28.))
-                .text_size(px(12.))
+                .text_size(px(14.))
                 .text_color(rgb(p.accent))
                 .bg(rgb(p.surface))
                 .child(label)
@@ -223,8 +304,8 @@ impl Desktop {
         };
         let marker = div()
             .relative()
-            .text_size(px(12.))
-            .line_height(px(18.))
+            .text_size(px(14.))
+            .line_height(px(20.))
             .text_color(rgb(p.accent));
         let marker =
             window_button_probe!(marker, format!("reference-target-{kind}-{}", message.id()));

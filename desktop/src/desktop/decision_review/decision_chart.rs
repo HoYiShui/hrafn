@@ -246,7 +246,7 @@ impl DecisionChart {
                 div()
                     .id("decision-chart-evidence")
                     .px(px(24.))
-                    .py(px(10.))
+                    .py(px(12.))
                     .max_h(px(200.))
                     .overflow_y_scroll()
                     .child(div().text_color(rgb(p.muted)).child(market))

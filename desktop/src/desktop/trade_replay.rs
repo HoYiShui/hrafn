@@ -288,8 +288,10 @@ impl Desktop {
     pub(super) fn trade_replay_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         let p = Palette::get(cx);
         button(p, "trade-replay", false)
-            .child("逐根回放")
-            .tooltip(Tooltip::text("从当前视口左侧第一根已收盘 K 线开始"))
+            .aria_label("逐根回放")
+            .tooltip(Tooltip::text(
+                "逐根回放 · 从当前视口左侧第一根已收盘 K 线开始",
+            ))
             .on_click(cx.listener(|app, _, window, cx| app.start_trade_replay(None, window, cx)))
     }
 
@@ -346,21 +348,26 @@ impl Desktop {
                         .text_color(rgb(p.text))
                         .child(
                             row()
-                                .h(px(49.))
+                                .h(px(56.))
                                 .flex_shrink_0()
                                 .px(px(16.))
-                                .pl(px(94.))
+                                .pl(px(92.))
                                 .gap(px(12.))
-                                .border_b_1()
-                                .border_color(rgb(p.border))
-                                .child(div().font_weight(FontWeight::BOLD).child("交易复盘"))
                                 .child(
                                     div()
+                                        .text_size(px(18.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("交易复盘"),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
                                         .text_color(rgb(p.muted))
                                         .text_sm()
                                         .child(self.sessions[self.current].name.clone()),
                                 )
-                                .child(div().flex_1())
                                 .child(Self::replay_indicators(&replay.chart, cx))
                                 .child(button(p, "replay-exit", false).child("退出回放").on_click(
                                     cx.listener(|app, _, window, cx| {
@@ -370,7 +377,9 @@ impl Desktop {
                         )
                         .child(
                             row()
-                                .h(px(44.))
+                                .min_h(px(44.))
+                                .py(px(4.))
+                                .flex_wrap()
                                 .flex_shrink_0()
                                 .px(px(16.))
                                 .gap(px(8.))
@@ -407,7 +416,7 @@ impl Desktop {
                                     r.child(
                                         div()
                                             .text_sm()
-                                            .text_color(rgb(p.muted))
+                                            .text_color(rgb(p.warning))
                                             .child("行情有缺口"),
                                     )
                                 }),
@@ -443,7 +452,8 @@ impl Desktop {
                 .child(
                     row()
                         .px(px(8.))
-                        .h(px(26.))
+                        .min_h(px(32.))
+                        .flex_wrap()
                         .flex_shrink_0()
                         .gap(px(8.))
                         .child(interval.label())
@@ -453,7 +463,7 @@ impl Desktop {
                                 .and_then(|chart| chart.read(cx).linked_time_notice())
                                 .map(|notice| {
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(14.))
                                         .text_color(rgb(p.muted))
                                         .child(notice)
                                 }),
@@ -518,7 +528,8 @@ impl Desktop {
         }
         let mut panel = row()
             .flex_shrink_0()
-            .min_h(px(36.))
+            .min_h(px(40.))
+            .py(px(4.))
             .flex_wrap()
             .gap_x(px(8.))
             .px(px(8.))
@@ -537,7 +548,6 @@ impl Desktop {
         panel = panel
             .child(
                 button(p, "fill-previous", false)
-                    .px(px(5.))
                     .child("‹")
                     .aria_label("上一笔成交")
                     .on_click(move |_, _, cx| {
@@ -554,7 +564,6 @@ impl Desktop {
             )))
             .child(
                 button(p, "fill-next", false)
-                    .px(px(5.))
                     .child("›")
                     .aria_label("下一笔成交")
                     .on_click(move |_, _, cx| {
@@ -589,7 +598,6 @@ impl Desktop {
                 .child(div().child(format!("手续费 {} {}", fill.fee, fill.fee_asset)))
                 .child(
                     button(p, "fill-source", false)
-                        .px(px(5.))
                         .child("来源")
                         .tooltip(Tooltip::text(source)),
                 );

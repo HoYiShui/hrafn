@@ -416,6 +416,51 @@ impl Desktop {
         }
     }
 
+    pub(super) fn record_offline_input(
+        &mut self,
+        index: usize,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) {
+        let session = &mut self.sessions[index];
+        let Some(state) = session.continuity.draft_mut() else {
+            return;
+        };
+        let history = &mut state.data.offline_input_history;
+        if history.last() != Some(&prompt) {
+            history.push(prompt);
+            let overflow = history.len().saturating_sub(layout::INPUT_HISTORY_LIMIT);
+            history.drain(..overflow);
+            state.generation += 1;
+        }
+        session.capture_draft(cx);
+        self.save_draft(index, cx);
+    }
+
+    pub(super) fn persist_stash_draft(
+        &mut self,
+        index: usize,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        let s = &mut self.sessions[index];
+        let discussion = s.continuity.online().and_then(|_| s.draft_discussion(cx));
+        let state = s
+            .continuity
+            .draft_mut()
+            .ok_or_else(|| std::io::Error::other("本地草稿尚未就绪"))?;
+        let mut data = state.data.clone();
+        data.draft.replace(text.clone(), discussion);
+        let generation = state.generation + 1;
+        state.store.save(generation, &data)?;
+        state.data = data;
+        state.generation = generation;
+        state.saving_error = None;
+        s.field.update(cx, |field, cx| field.set_text(text, cx));
+        s.input_history = None;
+        Ok(())
+    }
+
     fn save_draft(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(state) = self.sessions[index].continuity.draft_mut() else {
             return;
@@ -457,6 +502,24 @@ impl Desktop {
         }
     }
 
+    pub(super) fn set_draft_reference(
+        &mut self,
+        index: usize,
+        target: Option<crate::api::DialogueReference>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current != index {
+            return;
+        }
+        let Some(state) = self.sessions[index].continuity.online_mut() else {
+            return;
+        };
+        state.data.draft.set_reply_to(target);
+        state.generation += 1;
+        self.save_draft(index, cx);
+        cx.notify();
+    }
+
     pub(super) fn queue_submission(&mut self, index: usize, body: String, cx: &mut Context<Self>) {
         self.sync_draft(index, cx);
         let s = &mut self.sessions[index];
@@ -467,6 +530,7 @@ impl Desktop {
             return;
         };
         state.generation += 1;
+        s.composer_size.reset();
         s.attachment = Default::default();
         s.error = None;
         s.conversation.scroll.set_follow_mode(FollowMode::Tail);
@@ -519,6 +583,8 @@ impl Desktop {
         submission: Submission,
         cx: &mut Context<Self>,
     ) {
+        let new_submission = matches!(submission, Submission::New);
+        let can_follow = new_submission && self.can_start_workspace_submission(index);
         let s = &mut self.sessions[index];
         let Some((client, session)) = s.remote.clone() else {
             return;
@@ -530,6 +596,12 @@ impl Desktop {
         let access_generation = s.result_poll.access_generation;
         if !state.sending.insert(request) {
             return;
+        }
+        if new_submission {
+            s.workspace_authority.revoke();
+            if can_follow {
+                s.workspace_authority.start_submission(session, request);
+            }
         }
         state.send_errors.remove(&request);
         // A retry can become ambiguous if the process closes after posting it.
@@ -559,9 +631,23 @@ impl Desktop {
                     cx.notify();
                     return;
                 }
+                if !matches!(&response, Ok(SendOutcome::Accepted(_))) {
+                    s.workspace_authority.revoke_submission_if_current(request);
+                }
                 match response {
-                    Ok(SendOutcome::Accepted(receipt)) => {
+                    Ok(SendOutcome::Accepted(mut receipt)) => {
+                        if new_submission {
+                            s.workspace_authority.bind_receipt_if_current(
+                                session,
+                                request,
+                                &mut receipt,
+                            );
+                        }
                         app.record_receipt(index, request, receipt, cx);
+                        // History can reconcile the draft before the POST returns.
+                        if new_submission {
+                            app.poll_results(index, cx);
+                        }
                     }
                     Ok(SendOutcome::Rejected(error)) => {
                         if state.data.set_rejection(request, Some(error)) {
@@ -730,6 +816,7 @@ impl Desktop {
             message.discussion,
             message.discussion_only,
         );
+        row.reply_to = message.reply_to;
         row.attachment = message.attachment;
         self.sessions[index].conversation.merge(row);
         self.invalidate_timeline(index, cx);

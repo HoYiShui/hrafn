@@ -7,6 +7,8 @@ use super::{
     *,
 };
 use crate::api::MessageState;
+use gpui::prelude::FluentBuilder;
+mod turns;
 
 pub(super) struct Timeline {
     desktop: WeakEntity<Desktop>,
@@ -73,6 +75,7 @@ impl Render for Timeline {
                 });
             }
         });
+        let turn_rail = self.turn_rail(&desktop, cx);
         body = body.child(
             list(scroll.clone(), move |row, _, cx| {
                 desktop
@@ -85,15 +88,18 @@ impl Render for Timeline {
             .min_w_0()
             .px(px(4.)),
         );
+        body = body.children(turn_rail);
         if disconnected || !following {
             body = body.child(
                 row()
                     .absolute()
                     .left_0()
                     .right_0()
-                    .bottom(px(8.))
+                    .bottom(px(18.))
                     .px(px(8.))
-                    .justify_between()
+                    .flex_col()
+                    .gap(px(5.))
+                    .justify_center()
                     .child(if disconnected {
                         let notice = div()
                             .relative()
@@ -117,15 +123,29 @@ impl Render for Timeline {
                         } else {
                             "回到底部"
                         };
-                        let follow = button(p, "follow-reply", true)
+                        let follow = button(p, "follow-reply", false)
                             .relative()
+                            .h(px(40.))
+                            .min_w(px(40.))
+                            .text_size(px(12.))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.prevent_default()
+                            })
                             .bg(rgb(p.surface))
                             .border_1()
                             .border_color(rgb(p.border))
                             .rounded_full()
                             .shadow_xs()
-                            .child("↓")
-                            .child(label);
+                            .aria_label(label)
+                            .tooltip(ely_core::primitives::Tooltip::text(label))
+                            .child(row().size(px(24.)).justify_center().child(
+                                super::layout::glyph(
+                                    include_bytes!("../../assets/arrow-down.svg"),
+                                    17.,
+                                    p.text,
+                                ),
+                            ))
+                            .when(self.unseen_updates, |b| b.child("有新内容"));
                         progress_replay!({
                             let follow = follow.child(paint_probe(PaintedKind::Follow, label));
                         });
@@ -175,25 +195,19 @@ impl Desktop {
             .flex_col()
             .gap(px(8.));
         result = result.child(
-            row()
-                .w_full()
+            window_button_probe!(row(), format!("reply-{}", id.event_ref))
                 .min_w_0()
-                .h(px(25.))
-                .justify_between()
-                .child(
-                    window_button_probe!(row(), format!("reply-{}", id.event_ref))
-                        .gap(px(6.))
-                        .text_color(rgb(p.text))
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(raven(p, 21.))
-                        .child(if message.is_telegram() {
-                            "Hrafn · Telegram"
-                        } else {
-                            "Hrafn"
-                        }),
-                )
-                .child(self.message_actions(index, message, find::Part::Reply, desktop, p)),
+                .min_h(px(24.))
+                .gap(px(8.))
+                .text_color(rgb(p.text))
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(raven(p, 20.))
+                .child(if message.is_telegram() {
+                    "Hrafn · Telegram"
+                } else {
+                    "Hrafn"
+                }),
         );
         result = result.children(self.render_reference_target(
             index,
@@ -215,8 +229,8 @@ impl Desktop {
         if let Some(status) = status {
             result = result.child(
                 div()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
+                    .text_size(px(12.))
+                    .line_height(px(18.))
                     .text_color(rgb(match message.state {
                         MessageState::Failed { .. } | MessageState::Unavailable => p.negative,
                         MessageState::Pending | MessageState::Received => p.accent,
@@ -234,7 +248,7 @@ impl Desktop {
                 .watch
                 .active_observation_count(id.event_ref, id.seq);
             if count > 0 {
-                return result.child(div().text_size(px(13.)).text_color(rgb(p.muted))
+                return result.child(div().text_size(px(14.)).text_color(rgb(p.muted))
                     .child(format!("这条消息关联的观察有 {count} 项仍在跟进。原回复已隐藏，最新状态见「跟进」。")));
             }
         }
@@ -247,8 +261,8 @@ impl Desktop {
                     .find
                     .marks(message.id(), find::Part::Reply, row_index),
                 reply: true,
-                personal: (self.personal == Some(index))
-                    .then(|| (desktop.downgrade(), message.id())),
+                origin: (desktop.downgrade(), message.id()),
+                watch: false,
             });
         }
         result

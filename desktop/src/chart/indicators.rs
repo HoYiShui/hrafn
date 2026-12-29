@@ -357,15 +357,15 @@ impl Chart {
     }
 
     pub(super) fn time_axis_y(&self) -> f32 {
-        (f32::from(self.bounds.size.height) - 32.).max(0.)
+        (f32::from(self.bounds.size.height) - 29.).max(0.)
     }
 
     pub(super) fn overlay_top(&self) -> f32 {
         match (self.settings.ohlc, self.show_ema) {
-            (true, true) => 48.,
-            (true, false) => 26.,
-            (false, true) => 26.,
-            (false, false) => 4.,
+            (true, true) => 64.,
+            (true, false) => 43.,
+            (false, true) => 46.,
+            (false, false) => 25.,
         }
     }
 
@@ -373,13 +373,7 @@ impl Chart {
         let rows = usize::from(self.indicators.sma || self.indicators.boll)
             + usize::from(self.indicators.vwap || self.indicators.ema)
             + usize::from(self.show_volume);
-        let top = if rows > 0 {
-            self.overlay_top() + 21. * rows as f32
-        } else if self.settings.ohlc {
-            48.
-        } else {
-            self.overlay_top()
-        };
+        let top = self.overlay_top() + 21. * rows as f32;
         let height = (self.time_axis_y() - top).max(4.);
         let panes = self.indicators.pane_count() as f32;
         let each = (height * 0.22)

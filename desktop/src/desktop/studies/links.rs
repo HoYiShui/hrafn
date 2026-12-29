@@ -78,7 +78,7 @@ impl Desktop {
             return None;
         }
         let event = message.id();
-        let mut links = div().flex().flex_col().gap(px(5.)).mt(px(6.)).w_full();
+        let mut links = div().flex().flex_col().gap(px(12.)).mt(px(8.)).w_full();
         for (n, link) in message.study_links.iter().enumerate() {
             let desktop = desktop.clone();
             let link = link.clone();
@@ -104,69 +104,69 @@ impl Desktop {
             let controller = desktop.clone();
             let controlled = link.clone();
             links = links.child(
-                row()
-                    .gap(px(8.))
-                    .flex_wrap()
-                    .text_size(px(12.))
-                    .text_color(rgb(p.muted))
+                div()
+                    .child(div().text_size(px(14.)).line_height(px(20.)).child(label))
                     .child(
-                        button(p, format!("study-open-{event}-{n}"), true)
-                            .h(px(28.))
-                            .child("回到原研究")
-                            .on_click(move |_, window, cx| {
-                                desktop.update(cx, |app, cx| {
-                                    app.open_study_link(
-                                        index,
-                                        Some(event),
-                                        link.clone(),
-                                        false,
-                                        window,
-                                        cx,
-                                    )
-                                })
-                            }),
-                    )
-                    .child(
-                        button(p, format!("study-delegate-{event}-{n}"), false)
-                            .h(px(28.))
-                            .child(format!("追加 / 查看分析 · 第 {} 版", cited.revision))
-                            .on_click(move |_, window, cx| {
-                                delegate.update(cx, |app, cx| {
-                                    app.open_personal_analysis(
-                                        index,
-                                        PersonalStudy::Citation {
-                                            event,
-                                            link: cited.clone(),
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                })
-                            }),
-                    )
-                    .child(
-                        button(p, format!("study-control-{event}-{n}"), false)
-                            .h(px(28.))
-                            .child("管理研究")
-                            .on_click(move |_, window, cx| {
-                                controller.update(cx, |app, cx| {
-                                    app.open_personal_study(
-                                        index,
-                                        event,
-                                        controlled.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })
-                            }),
-                    )
-                    .child(label),
+                        row()
+                            .gap(px(4.))
+                            .flex_wrap()
+                            .text_size(px(14.))
+                            .text_color(rgb(p.muted))
+                            .child(
+                                button(p, format!("study-open-{event}-{n}"), true)
+                                    .child("回到原研究")
+                                    .on_click(move |_, window, cx| {
+                                        desktop.update(cx, |app, cx| {
+                                            app.open_study_link(
+                                                index,
+                                                Some(event),
+                                                link.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                    }),
+                            )
+                            .child(
+                                button(p, format!("study-delegate-{event}-{n}"), false)
+                                    .child(format!("追加 / 查看分析 · 第 {} 版", cited.revision))
+                                    .on_click(move |_, window, cx| {
+                                        delegate.update(cx, |app, cx| {
+                                            app.open_personal_analysis(
+                                                index,
+                                                PersonalStudy::Citation {
+                                                    event,
+                                                    link: cited.clone(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                    }),
+                            )
+                            .child(
+                                button(p, format!("study-control-{event}-{n}"), false)
+                                    .child("管理研究")
+                                    .on_click(move |_, window, cx| {
+                                        controller.update(cx, |app, cx| {
+                                            app.open_personal_study(
+                                                index,
+                                                event,
+                                                controlled.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                    }),
+                            ),
+                    ),
             );
         }
         Some(links)
     }
 
-    pub(super) fn personal_study_target(
+    pub(in crate::desktop) fn personal_study_target(
         &self,
         index: usize,
         session: Uuid,
@@ -206,7 +206,7 @@ impl Desktop {
         Ok(target)
     }
 
-    pub(super) fn open_study_link(
+    pub(in crate::desktop) fn open_study_link(
         &mut self,
         index: usize,
         event: Option<Uuid>,
@@ -332,7 +332,14 @@ impl Desktop {
                         cx.notify();
                         return;
                     };
-                    Some(snapshot)
+                    // The citation stays pinned to the requested report. The original rectangle
+                    // is shared by revisions. Invalidate it on changes after this authorized read.
+                    let Some(current) = items.iter().find(|study| study.task_ref == id) else {
+                        app.sessions[index].studies.link_notice = Some(MISSING);
+                        cx.notify();
+                        return;
+                    };
+                    Some((snapshot, current.revision))
                 } else {
                     None
                 };
@@ -349,12 +356,12 @@ impl Desktop {
                 app.workspace.return_to_chat(window.viewport_size().width);
                 app.refresh_study_rows(target, cx);
                 app.reveal_study(target, cx);
-                if let Some((row, discussion, mark)) = snapshot {
+                if let Some(((row, discussion, mark), current_revision)) = snapshot {
                     app.open_sourced_snapshot(
                         target,
                         crate::desktop::SnapshotOrigin::Linked(
                             row,
-                            crate::desktop::HistoryLink::Study(id, link.revision),
+                            crate::desktop::HistoryLink::Study(id, current_revision),
                         ),
                         discussion,
                         mark,

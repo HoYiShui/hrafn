@@ -1,4 +1,4 @@
-use super::markdown::{BlockKind, Document, Line};
+use super::markdown::{Block, BlockKind, Document, Line};
 use crate::palette::Palette;
 use gpui::{prelude::FluentBuilder, *};
 use pulldown_cmark::Alignment;
@@ -7,6 +7,39 @@ use std::{
     ops::Range,
     rc::Rc,
 };
+
+// An isolated numbered section in a plain-text answer has no Markdown tag.
+// Keep the source and all UTF-8 positions intact for copy, links and find.
+fn is_section_title(block: &Block, text: &str) -> bool {
+    match &block.kind {
+        BlockKind::Heading(..) => true,
+        BlockKind::Paragraph(line) if block.indent == 0 && block.quote == 0 => {
+            let value = &text[line.bytes.clone()];
+            value.len() <= 96
+                && value.split_once('、').is_some_and(|(number, title)| {
+                    !number.is_empty()
+                        && number.chars().count() <= 3
+                        && number.chars().all(|c| "一二三四五六七八九十".contains(c))
+                        && !title.trim().is_empty()
+                        && !title.contains(['。', '，', '；', '！', '？', '、', '\n'])
+                })
+        }
+        _ => false,
+    }
+}
+
+fn block_spacing(previous: Option<&Block>, block: &Block, text: &str) -> f32 {
+    let Some(previous) = previous else { return 0. };
+    if is_section_title(block, text) {
+        20.
+    } else if is_section_title(previous, text) {
+        6.
+    } else if block.indent > 0 && previous.indent > 0 && block.quote == previous.quote {
+        3.5
+    } else {
+        10.5
+    }
+}
 
 struct Selection {
     text: SharedString,
@@ -92,7 +125,8 @@ pub(super) struct MarkdownText {
     pub scroll: ListState,
     pub find: FindMarks,
     pub reply: bool,
-    pub personal: Option<(WeakEntity<super::Desktop>, uuid::Uuid)>,
+    pub origin: (WeakEntity<super::Desktop>, uuid::Uuid),
+    pub watch: bool,
 }
 
 impl RenderOnce for MarkdownText {
@@ -136,24 +170,37 @@ impl RenderOnce for MarkdownText {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(9.))
+            .text_size(px(14.))
+            .line_height(px(22.5))
+            .text_color(rgb(p.prose))
             .role(Role::Paragraph)
             .aria_label(self.document.text.clone())
             .cursor(CursorStyle::IBeam)
             .track_focus(&selection.focus)
             .children(self.document.blocks.iter().enumerate().map(|(i, block)| {
+                let previous = i.checked_sub(1).map(|j| &self.document.blocks[j]);
+                let gap = block_spacing(previous, block, &self.document.text);
                 let inner = match &block.kind {
-                    BlockKind::Paragraph(line) => renderer.line(line),
+                    BlockKind::Paragraph(line) => renderer.paragraph(line).when(
+                        is_section_title(block, &self.document.text),
+                        |title| {
+                            title
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(15.))
+                                .line_height(px(22.))
+                                .text_color(rgb(p.text))
+                        },
+                    ),
                     BlockKind::Formula(line, fraction) => {
                         let panel = div()
                             .w_full()
                             .min_w_0()
-                            .rounded(px(6.))
+                            .rounded(px(8.))
                             .bg(rgb(p.subtle))
-                            .px(px(10.))
-                            .py(px(5.))
-                            .text_size(px(17.))
-                            .line_height(px(23.));
+                            .px(px(12.))
+                            .py(px(8.))
+                            .text_size(px(16.))
+                            .line_height(px(24.));
                         if let Some(fraction) = fraction {
                             // Keep the same byte coordinates for selection and search as in the linear form.
                             let start = line.spans[0].bytes.start;
@@ -191,12 +238,16 @@ impl RenderOnce for MarkdownText {
                     BlockKind::Heading(level, line) => renderer
                         .line(line)
                         .text_size(px(match level {
-                            1 => 24.,
-                            2 => 21.,
-                            3 => 18.,
-                            _ => 16.,
+                            1 => 19.,
+                            2 => 17.,
+                            _ => 15.,
                         }))
-                        .line_height(px(if *level < 3 { 30. } else { 25. }))
+                        .line_height(px(match level {
+                            1 => 26.,
+                            2 => 24.,
+                            _ => 22.,
+                        }))
+                        .text_color(rgb(p.text))
                         .font_weight(FontWeight::SEMIBOLD),
                     BlockKind::Code(language, line) => div()
                         .w_full()
@@ -205,7 +256,7 @@ impl RenderOnce for MarkdownText {
                         .bg(rgb(p.subtle))
                         .border_1()
                         .border_color(rgb(p.border))
-                        .px(px(11.))
+                        .px(px(12.))
                         .py(px(8.))
                         .child({
                             let text = self.document.text.clone();
@@ -213,10 +264,16 @@ impl RenderOnce for MarkdownText {
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
+                                .gap(px(8.))
                                 .text_color(rgb(p.muted))
-                                .text_size(px(11.))
-                                .child(language.clone())
+                                .text_size(px(12.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .max_w(px(144.))
+                                        .truncate()
+                                        .child(language.clone()),
+                                )
                                 .child(
                                     super::conversation_actions::compact_button(
                                         p,
@@ -241,7 +298,7 @@ impl RenderOnce for MarkdownText {
                             renderer
                                 .line(line)
                                 .font_family("Menlo")
-                                .text_size(px(13.))
+                                .text_size(px(12.5))
                                 .line_height(px(20.)),
                         ),
                     BlockKind::Rule => div().h(px(1.)).w_full().bg(rgb(p.border)),
@@ -250,9 +307,6 @@ impl RenderOnce for MarkdownText {
                             .id(("markdown-table", i))
                             .w_full()
                             .overflow_x_scroll()
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(rgb(p.border))
                             .child(
                                 div()
                                     .w_full()
@@ -265,7 +319,8 @@ impl RenderOnce for MarkdownText {
                                             row.border_t_1().border_color(rgb(p.border))
                                         })
                                         .when(index == 0, |row| {
-                                            row.bg(rgb(p.subtle)).font_weight(FontWeight::SEMIBOLD)
+                                            row.text_color(rgb(p.muted))
+                                                .font_weight(FontWeight::MEDIUM)
                                         })
                                         .children(cells.iter().enumerate().map(|(column, line)| {
                                             let cell = div().relative();
@@ -276,28 +331,23 @@ impl RenderOnce for MarkdownText {
                                                         .to_owned(),
                                                 ));
                                             });
-                                            cell.flex_1()
-                                                .min_w_0()
-                                                .px(px(7.))
-                                                .py(px(3.))
-                                                .when(column > 0, |cell| {
-                                                    cell.border_l_1().border_color(rgb(p.border))
-                                                })
-                                                .child(
-                                                    renderer
-                                                        .line(line)
-                                                        .text_size(px(13.))
-                                                        .line_height(px(20.))
-                                                        .text_align(match alignment.get(column) {
-                                                            Some(Alignment::Right) => {
-                                                                TextAlign::Right
-                                                            }
-                                                            Some(Alignment::Center) => {
-                                                                TextAlign::Center
-                                                            }
-                                                            _ => TextAlign::Left,
-                                                        }),
-                                                )
+                                            cell.flex_1().min_w_0().px(px(8.)).py(px(5.)).child(
+                                                renderer
+                                                    .line(line)
+                                                    .text_size(px(if index == 0 {
+                                                        12.
+                                                    } else {
+                                                        13.
+                                                    }))
+                                                    .line_height(px(19.))
+                                                    .text_align(match alignment.get(column) {
+                                                        Some(Alignment::Right) => TextAlign::Right,
+                                                        Some(Alignment::Center) => {
+                                                            TextAlign::Center
+                                                        }
+                                                        _ => TextAlign::Left,
+                                                    }),
+                                            )
                                         }))
                                     })),
                             ),
@@ -306,12 +356,17 @@ impl RenderOnce for MarkdownText {
                 div()
                     .w_full()
                     .min_w_0()
+                    .mt(px(gap))
+                    .when(
+                        matches!(block.kind, BlockKind::Paragraph(_) | BlockKind::Heading(..)),
+                        |b| b.max_w(px(704.)),
+                    )
                     .pl(px(block.indent as f32 * 12.))
                     .when(block.quote > 0, |outer| {
                         outer
                             .border_l(px((block.quote.min(3) + 1) as f32))
                             .border_color(rgb(p.border_strong))
-                            .pl(px(11. + block.indent as f32 * 12.))
+                            .pl(px(12. + block.indent as f32 * 12.))
                             .text_color(rgb(p.muted))
                     })
                     .child(inner)
@@ -409,48 +464,57 @@ impl RenderOnce for MarkdownText {
                                 .flatten()
                                 .and_then(|index| link_at(&links, index));
                             state.update(cx, |selection, _| selection.pressed = None);
-                            match url.and_then(destination) {
-                                Some(Destination::Web(url)) => cx.open_url(url),
-                                Some(Destination::Review(link)) => {
-                                    if let Some((desktop, message)) = &self.personal {
-                                        let _ = desktop.update(cx, |app, cx| {
-                                            if self.reply
-                                                && app.sessions[app.current]
-                                                    .conversation
-                                                    .messages
-                                                    .iter()
-                                                    .any(|m| {
-                                                        m.id() == *message
-                                                            && m.reply_document().is_some_and(
-                                                                |doc| {
-                                                                    std::rc::Rc::ptr_eq(
-                                                                        &doc, &links,
-                                                                    )
-                                                                },
-                                                            )
-                                                    })
-                                            {
-                                                app.open_review_link(link, window, cx);
+                            let Some(target) = url.and_then(destination) else {
+                                return;
+                            };
+                            let (desktop, message) = &self.origin;
+                            let _ = desktop.update(cx, |app, cx| {
+                                let session = &app.sessions[app.current];
+                                if app.is_navigation_revoked(app.current) {
+                                    return;
+                                }
+                                let visible = if self.watch {
+                                    session.watch.shows_published_reply(*message, &links.text)
+                                } else {
+                                    session
+                                        .conversation
+                                        .messages
+                                        .iter()
+                                        .find(|m| m.id() == *message)
+                                        .and_then(|m| {
+                                            if self.reply {
+                                                m.reply_document()
+                                            } else {
+                                                m.question_document()
                                             }
-                                        });
-                                    }
+                                        })
+                                        .is_some_and(|doc| Rc::ptr_eq(&doc, &links))
+                                };
+                                if !visible {
+                                    return;
                                 }
-                                Some(Destination::Source(event)) => {
-                                    if let Some((desktop, message)) = &self.personal {
-                                        let _ = desktop.update(cx, |app, cx| {
-                                            app.open_memory_source(
-                                                event,
-                                                *message,
-                                                links.clone(),
-                                                self.reply,
-                                                window,
-                                                cx,
-                                            )
-                                        });
+                                let personal = !self.watch && app.personal == Some(app.current);
+                                match target {
+                                    Destination::Web(url) => {
+                                        app.open_dock(super::dock::Tab::Browser, window, cx);
+                                        app.open_browser_url(url.to_owned(), window, cx);
                                     }
+                                    Destination::Review(link) if personal && self.reply => {
+                                        app.open_review_link(link, window, cx)
+                                    }
+                                    Destination::Source(event) if personal => {
+                                        app.open_memory_source(
+                                            event,
+                                            *message,
+                                            links.clone(),
+                                            self.reply,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    _ => {}
                                 }
-                                None => {}
-                            }
+                            });
                         });
                     },
                 )
@@ -534,13 +598,17 @@ struct Lines<'a> {
 
 impl Lines<'_> {
     fn line(&self, line: &Line) -> Div {
-        self.line_range(line, line.bytes.clone())
+        self.line_range(line, line.bytes.clone(), false)
+    }
+
+    fn paragraph(&self, line: &Line) -> Div {
+        self.line_range(line, line.bytes.clone(), true)
     }
 
     // Unicode lacks many script glyphs (notably the f in the risk-free rate).
     // Set the remaining simple scripts on a smaller, shifted baseline.
     fn formula_part(&self, line: &Line, bytes: Range<usize>) -> Div {
-        let part = |range| self.line_range(line, range).w_auto();
+        let part = |range| self.line_range(line, range, false).w_auto();
         let mut row = div().flex().items_center().justify_center().min_w_0();
         let mut cursor = bytes.start;
         for (offset, op) in self.text[bytes.clone()].match_indices(['_', '^']) {
@@ -568,8 +636,8 @@ impl Lines<'_> {
             }
             row = row.child(
                 part(script)
-                    .text_size(px(12.))
-                    .line_height(px(15.))
+                    .text_size(px(14.))
+                    .line_height(px(20.))
                     .top(px(if op == "_" { 4. } else { -4. })),
             );
             cursor = end;
@@ -583,7 +651,7 @@ impl Lines<'_> {
         row
     }
 
-    fn line_range(&self, line: &Line, bytes: Range<usize>) -> Div {
+    fn line_range(&self, line: &Line, bytes: Range<usize>, inline_labels: bool) -> Div {
         let p = self.palette;
         let mut edges = vec![bytes.start, bytes.end];
         let matches = self.find.ranges.as_slice();
@@ -608,6 +676,7 @@ impl Lines<'_> {
         edges.dedup();
         let mut highlights = Vec::new();
         let mut fonts = Vec::new();
+        let mut labels = Vec::new();
         let mut spans = line.spans.iter().peekable();
         let mut found = relevant.iter().peekable();
         for edge in edges.windows(2) {
@@ -625,7 +694,7 @@ impl Lines<'_> {
             let range = start - bytes.start..edge[1] - bytes.start;
             let code = style.is_some_and(|s| s.code);
             let link = style.is_some_and(|s| s.link.is_some());
-            let background = if self.selected.contains(&start) {
+            let mut background = if self.selected.contains(&start) {
                 Some(p.selection)
             } else if self
                 .find
@@ -637,7 +706,7 @@ impl Lines<'_> {
             } else if found.peek().is_some_and(|r| r.contains(&start)) {
                 Some(p.search_match)
             } else {
-                code.then_some(p.subtle)
+                code.then_some(p.inline_fill)
             };
             if code {
                 fonts.push((range.clone(), "Menlo".into()));
@@ -645,17 +714,36 @@ impl Lines<'_> {
                 fonts.push((range.clone(), "Times New Roman".into()));
             }
             if style.is_some() || background.is_some() {
+                let color = if link && background.is_none() {
+                    Some(rgb(p.accent).into())
+                } else if code && background == Some(p.inline_fill) {
+                    let token = &self.text[start..edge[1]];
+                    if inline_labels
+                        && !link
+                        && token.len() <= 32
+                        && token.bytes().all(|b| b.is_ascii_graphic())
+                        && style.is_some_and(|s| s.strong + s.italic + s.strike == 0)
+                        && spans
+                            .peek()
+                            .is_some_and(|span| span.bytes == (start..edge[1]))
+                    {
+                        labels.push((range.start, SharedString::from(token.to_owned())));
+                        background = None;
+                        Some(transparent_black())
+                    } else {
+                        Some(rgb(p.inline_code).into())
+                    }
+                } else {
+                    (background.is_some() || style.is_some_and(|s| s.strong > 0))
+                        .then_some(rgb(p.text).into())
+                };
                 highlights.push((
                     range,
                     HighlightStyle {
-                        color: if link && background.is_none() {
-                            Some(rgb(p.accent).into())
-                        } else {
-                            (code || background.is_some()).then_some(rgb(p.text).into())
-                        },
+                        color,
                         font_weight: style
                             .is_some_and(|s| s.strong > 0)
-                            .then_some(FontWeight::BOLD),
+                            .then_some(FontWeight::SEMIBOLD),
                         font_style: style
                             .is_some_and(|s| s.italic > 0)
                             .then_some(FontStyle::Italic),
@@ -694,29 +782,40 @@ impl Lines<'_> {
                     .map(|(row, pending)| (*row, active.start - bytes.start, pending.clone()))
             });
         progress_replay!({
-            let review_link = line.spans.iter().find_map(|span| {
-                (bytes.contains(&span.bytes.start)
-                    && span.style.link.as_deref().is_some_and(|url| {
-                        matches!(destination(url), Some(Destination::Review(_)))
-                    }))
-                .then(|| span.bytes.start - bytes.start)
-            });
+            let visible_links: Vec<_> = line
+                .spans
+                .iter()
+                .filter_map(|span| {
+                    if !bytes.contains(&span.bytes.start) {
+                        return None;
+                    }
+                    let name = match destination(span.style.link.as_deref()?)? {
+                        Destination::Review(_) => "personal-review-link",
+                        Destination::Web(_) => "markdown-web-link",
+                        Destination::Source(_) => return None,
+                    };
+                    Some((name, span.bytes.start - bytes.start))
+                })
+                .collect();
         });
         div().relative().w_full().min_w_0().child(text).child(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, cx| {
                     progress_replay!({
-                        if let Some(byte) = review_link
-                            && let Some(position) = layout.position_for_index(byte)
-                        {
-                            crate::window_replay::record_button(
-                                "personal-review-link",
-                                &[Bounds::new(position, size(px(6.), px(18.)))],
-                                window,
-                            );
+                        for (name, byte) in visible_links {
+                            if let Some(position) = layout.position_for_index(byte) {
+                                crate::window_replay::record_button(
+                                    name,
+                                    &[Bounds::new(position, size(px(6.), px(18.)))],
+                                    window,
+                                );
+                            }
                         }
                     });
+                    for (start, label) in labels {
+                        paint_inline_code(&layout, start, &label, p, window, cx);
+                    }
                     if let Some((row, byte, pending)) =
                         reveal.filter(|(_, _, pending)| pending.get())
                         && let Some(position) = layout.position_for_index(byte)
@@ -748,6 +847,79 @@ impl Lines<'_> {
             .top_0()
             .left_0(),
         )
+    }
+}
+
+// GPUI uses one size per StyledText. Keep its original advances for hit testing
+// and wrapping, then use the saved width for inset mono text. Only simple ASCII
+// code spans take this path, so every byte is a valid break position.
+fn paint_inline_code(
+    layout: &TextLayout,
+    start: usize,
+    label: &str,
+    p: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let height = layout.line_height();
+    let mut from = 0;
+    while from < label.len() {
+        let Some(origin) = layout.position_for_index(start + from) else {
+            break;
+        };
+        let to = (from + 1..label.len())
+            .find(|&i| {
+                layout
+                    .position_for_index(start + i)
+                    .is_some_and(|pos| pos.y != origin.y)
+            })
+            .unwrap_or(label.len());
+        let run = TextRun {
+            len: to - from,
+            font: font("Menlo"),
+            color: rgb(p.inline_code).into(),
+            ..Default::default()
+        };
+        let line = window.text_system().shape_line(
+            label[from..to].to_owned().into(),
+            px(12.5),
+            &[run],
+            None,
+        );
+        let width = layout
+            .position_for_index(start + to)
+            .filter(|end| end.y == origin.y)
+            .map_or(line.width, |end| end.x - origin.x);
+        let inset = ((width - line.width) / 2.).max(px(0.));
+        let pos = origin + point(inset, px(0.));
+        let pad = inset.min(px(4.));
+        let bounds = Bounds::new(
+            pos + point(-pad, (height - px(18.)) / 2.),
+            size(line.width + pad * 2., px(18.)),
+        );
+        window.paint_quad(fill(bounds, rgb(p.inline_fill)).corner_radii(px(4.)));
+        let _ = line.paint(pos, height, TextAlign::Left, None, window, cx);
+        from = to;
+    }
+}
+
+#[cfg(test)]
+mod typography_tests {
+    use super::{Document, block_spacing};
+
+    #[test]
+    fn sections_and_lists_keep_their_reading_rhythm() {
+        let doc = Document::parse(
+            "引言\n\n五、研究假说\n\n记录 **BTC** `risk.limit`\n\n- 成本\n- 滑点\n\n## 结论\n\n一、二、三。\n\n> 二、原文",
+        );
+        let gaps: Vec<_> = doc
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| block_spacing(i.checked_sub(1).map(|j| &doc.blocks[j]), b, &doc.text))
+            .collect();
+        assert_eq!(gaps, [0., 20., 6., 10.5, 3.5, 20., 6., 10.5]);
+        assert!(doc.text.contains("记录 BTC risk.limit"));
     }
 }
 

@@ -214,9 +214,9 @@ pub(super) fn watch_control_button(
             super::row()
                 .id(format!("watch-pending-{}", watch.watch_ref))
                 .role(Role::Status)
-                .h(px(27.))
-                .px(px(9.))
-                .text_size(px(12.))
+                .h(px(32.))
+                .px(px(8.))
+                .text_size(px(14.))
                 .text_color(rgb(p.muted))
                 .child(waiting)
                 .into_any_element(),
@@ -230,8 +230,6 @@ pub(super) fn watch_control_button(
     let desktop = desktop.clone();
     Some(
         button(p, format!("{id}-{}", watch.watch_ref), false)
-            .h(px(27.))
-            .text_size(px(12.))
             .text_color(rgb(p.accent))
             .aria_label(label)
             .child(label)

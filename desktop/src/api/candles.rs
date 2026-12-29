@@ -19,6 +19,15 @@ pub enum Interval {
 }
 
 impl Interval {
+    pub(crate) const ALL: [Self; 4] = [Self::M15, Self::H1, Self::H4, Self::D1];
+
+    pub(crate) const fn chart_label(self) -> &'static str {
+        match self {
+            Self::D1 => "1D",
+            _ => self.label(),
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::M15 => "15m",
@@ -38,13 +47,11 @@ impl Interval {
     }
 
     pub fn from_ms(ms: i64) -> Option<Self> {
-        [Self::M15, Self::H1, Self::H4, Self::D1]
-            .into_iter()
-            .find(|interval| interval.ms() == ms)
+        Self::ALL.into_iter().find(|interval| interval.ms() == ms)
     }
 
     pub(crate) fn from_label(label: &str) -> Option<Self> {
-        [Self::M15, Self::H1, Self::H4, Self::D1]
+        Self::ALL
             .into_iter()
             .find(|interval| interval.label() == label)
     }

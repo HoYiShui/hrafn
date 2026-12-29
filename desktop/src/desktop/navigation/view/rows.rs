@@ -1,0 +1,341 @@
+use super::sections::RowDepth;
+use super::*;
+
+pub(super) struct SessionDrag {
+    pub(super) id: String,
+    pub(super) group: Option<String>,
+}
+
+struct DragLabel;
+
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::get(cx);
+        row()
+            .px(px(10.))
+            .h(px(26.))
+            .rounded(px(6.))
+            .bg(rgb(p.selection))
+            .text_color(rgb(p.text))
+            .text_size(px(12.5))
+            .child("移动会话")
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RowStatus {
+    pub(super) running: bool,
+    draft: bool,
+    pub(super) unread: usize,
+    pub(super) awaiting: bool,
+    favorite: bool,
+    error: bool,
+}
+
+impl RowStatus {
+    pub(super) fn merge(&mut self, other: Self) {
+        self.running |= other.running;
+        self.draft |= other.draft;
+        self.unread = self.unread.saturating_add(other.unread);
+        self.awaiting |= other.awaiting;
+        self.favorite |= other.favorite;
+        self.error |= other.error;
+    }
+
+    pub(super) fn append_labels(&self, label: &mut String) {
+        for (present, detail) in [
+            (self.running, "运行中"),
+            (self.draft, "有草稿"),
+            (self.awaiting, "待确认"),
+            (self.favorite, "已收藏"),
+            (self.error, "会话出错"),
+        ] {
+            if present {
+                label.push_str(" · ");
+                label.push_str(detail);
+            }
+        }
+        if self.unread > 0 {
+            label.push_str(&format!(" · {} 条未读", self.unread));
+        }
+    }
+
+    pub(super) fn marks(&self, p: &Palette, collapsed: bool) -> Div {
+        row()
+            .flex_shrink_0()
+            .gap(px(4.))
+            .when(self.favorite, |r| {
+                r.child(small_icon(IconName::Star, p.warning))
+            })
+            .when(self.draft, |r| {
+                r.child(small_icon(IconName::Pencil, p.muted))
+            })
+            .when(self.running, |r| {
+                r.child(small_icon(IconName::Clock, p.positive))
+            })
+            .when(self.awaiting, |r| {
+                r.child(small_icon(IconName::TriangleAlert, p.warning))
+            })
+            .when(self.error, |r| {
+                r.child(small_icon(IconName::CircleAlert, p.negative))
+            })
+            .when(self.unread > 0, |r| {
+                let count = match self.unread {
+                    1 if collapsed => String::new(),
+                    1..=99 => self.unread.to_string(),
+                    _ => "99+".to_owned(),
+                };
+                r.child(
+                    tabular(status(count, p.accent))
+                        .text_size(px(11.))
+                        .line_height(px(15.5)),
+                )
+            })
+    }
+}
+
+impl Desktop {
+    pub(super) fn navigation_row_status(&self, index: usize, cx: &App) -> RowStatus {
+        let session = &self.sessions[index];
+        let stored = session.continuity.draft();
+        RowStatus {
+            running: session.navigation_activity.running,
+            draft: !session.field.read(cx).text().trim().is_empty()
+                || stored.is_some_and(|draft| {
+                    !draft.data.draft.text.trim().is_empty()
+                        || draft.data.draft.discussion.is_some()
+                }),
+            unread: self.get_navigation_unread_count(index),
+            awaiting: session.navigation_activity.awaiting_confirmation,
+            favorite: self
+                .navigation_metadata(index)
+                .is_some_and(|entry| entry.favorite),
+            error: session.error.is_some()
+                || session.history_error.is_some()
+                || session.market_error.is_some()
+                || matches!(session.continuity, continuity::Continuity::Unavailable(_))
+                || stored.is_some_and(|draft| {
+                    draft.saving_error.is_some()
+                        || !draft.send_errors.is_empty()
+                        || draft
+                            .data
+                            .pending
+                            .iter()
+                            .any(|send| send.rejection.is_some())
+                }),
+        }
+    }
+
+    pub(super) fn navigation_age(&self, index: usize, now: i64) -> Option<String> {
+        let session = &self.sessions[index];
+        let metadata = self.navigation_metadata(index);
+        let activity = session
+            .navigation_activity
+            .latest_activity_ms
+            .max(session.watch.latest_activity_ms())
+            .max(metadata.and_then(|entry| entry.latest_activity_ms));
+        activity.map(|then| format_navigation_age(now, then))
+    }
+
+    pub(super) fn navigation_row(
+        &self,
+        index: usize,
+        depth: RowDepth,
+        groups: &std::collections::BTreeSet<String>,
+        now: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = Palette::get(cx);
+        let metadata = self.navigation_metadata(index);
+        let pinned = metadata.is_some_and(|entry| entry.pinned);
+        let archived = self.is_session_archived(index);
+        let current = self.current == index;
+        let cursor = !self.navigation.searching && self.navigation.cursor == Some(index);
+        let name = self.navigation_title(index).to_owned();
+        let state = self.navigation_row_status(index, cx);
+        let age = self.navigation_age(index, now);
+        let mut label = name.clone();
+        state.append_labels(&mut label);
+        if pinned {
+            label.push_str(" · 已置顶");
+        }
+        let category = metadata.and_then(|entry| entry.group.as_ref());
+        if let Some(category) = category {
+            label.push_str(" · ");
+            label.push_str(category);
+        }
+        if let Some(age) = &age {
+            label.push_str(" · 活动于");
+            label.push_str(age);
+        }
+
+        let group = SharedString::from(format!(
+            "session-row-{}",
+            self.sessions[index].navigation_id
+        ));
+        let row_focus = window.use_keyed_state(("session-row-focus", index), cx, |_, cx| {
+            cx.focus_handle().tab_stop(true)
+        });
+        let more_focus = window.use_keyed_state(("session-more-focus", index), cx, |_, cx| {
+            cx.focus_handle().tab_stop(true)
+        });
+        let reveal_actions = cursor
+            || row_focus.read(cx).is_focused(window)
+            || more_focus.read(cx).is_focused(window);
+        let menu = self.session_menu(index, pinned, archived, groups, cx);
+        let trigger = button(p, ("session-more", index), false)
+            .size(px(22.))
+            .px_0()
+            .rounded(px(5.))
+            .track_focus(more_focus.read(cx))
+            .aria_label(format!("{name}的操作"))
+            .focus_ring(cx)
+            .tooltip(Tooltip::text("更多操作"))
+            .when(!reveal_actions, |b| {
+                b.opacity(0.)
+                    .group_hover(group.clone(), |s| s.opacity(1.))
+                    .focus(|s| s.opacity(1.))
+            })
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_mouse_down(MouseButton::Right, |_, window, _| window.prevent_default())
+            .child(small_icon(IconName::Ellipsis, p.muted));
+        let dots = menu_under(
+            ("session-actions", index).into(),
+            &menu,
+            move |toggle| {
+                trigger
+                    .on_click(move |event, window, cx| toggle(event, window, cx))
+                    .into_any_element()
+            },
+            window,
+            cx,
+        );
+        let tail = row()
+            .relative()
+            .flex_shrink_0()
+            .min_w(px(22.))
+            .h(px(22.))
+            .justify_end()
+            .when_some(age, |r, age| {
+                r.child(
+                    auxiliary_text(p.muted)
+                        .pr(px(1.))
+                        .child(age)
+                        .id(("session-time", index))
+                        .when(reveal_actions, |d| d.opacity(0.))
+                        .group_hover(group.clone(), |s| s.opacity(0.)),
+                )
+            })
+            .child(div().absolute().right_0().top_0().child(dots));
+        let show_category = category.filter(|_| pinned || matches!(depth, RowDepth::Plain));
+        let open = window_button_probe!(row(), format!("session-open-{index}"))
+            .id(("session-open", index));
+        let body = row()
+            .id(("session-row", index))
+            .group(group)
+            .h(px(if show_category.is_some() { 36. } else { 26. }))
+            .pr(px(5.))
+            .gap(px(4.))
+            .rounded(px(6.))
+            .when(current, |r| r.bg(rgb(p.selection)))
+            .when(cursor, |r| {
+                r.bg(rgb(p.accent_fill))
+                    .border_1()
+                    .border_color(rgb(p.focus))
+            })
+            .when(!current && !cursor, |r| r.hover(|s| s.bg(rgb(p.hover))))
+            .child(
+                open.min_w_0()
+                    .flex_1()
+                    .h_full()
+                    .gap(px(5.))
+                    .px_0()
+                    .pl(px(7.))
+                    .track_focus(row_focus.read(cx))
+                    .rounded(px(6.))
+                    .role(Role::ListItem)
+                    .aria_label(label.clone())
+                    .aria_selected(current)
+                    .tab_index(0)
+                    .focus_visible(move |s| {
+                        s.shadow(vec![
+                            BoxShadow::new(px(0.), px(0.), rgb(p.focus).into())
+                                .spread_radius(px(1.)),
+                        ])
+                    })
+                    .cursor_pointer()
+                    .tooltip(Tooltip::text(label))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_mouse_down(MouseButton::Right, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.open_navigation_session(index, window, cx)
+                    }))
+                    .when(matches!(depth, RowDepth::Child { .. }) && !archived, |r| {
+                        let drag = SessionDrag {
+                            id: self.sessions[index].navigation_id.clone(),
+                            group: category.cloned(),
+                        };
+                        r.on_drag(drag, |_, _, _, cx| cx.new(|_| DragLabel))
+                    })
+                    .when(pinned && matches!(depth, RowDepth::Plain), |r| {
+                        r.child(small_icon(IconName::Pin, p.muted))
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .line_height(px(16.25))
+                                    .text_color(rgb(p.text))
+                                    .font_weight(if current {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .child(name),
+                            )
+                            .when_some(show_category, |d, category| {
+                                d.child(auxiliary_text(p.muted).truncate().child(category.clone()))
+                            }),
+                    )
+                    .child(state.marks(p, false)),
+            )
+            .child(tail);
+        div()
+            .relative()
+            .flex_shrink_0()
+            .when_some(
+                match depth {
+                    RowDepth::Child { last } => Some(last),
+                    RowDepth::Plain => None,
+                },
+                |r, last| {
+                    r.pl(px(17.)).when(last, |r| r.pb(px(3.))).child(
+                        div()
+                            .absolute()
+                            .left(px(10.))
+                            .top_0()
+                            .bottom(px(if last { 6. } else { 0. }))
+                            .w(px(1.))
+                            .bg(rgb(p.border)),
+                    )
+                },
+            )
+            .child(ContextMenu::new(("session-context", index), menu).child(body))
+    }
+}
+
+fn format_navigation_age(now: i64, activity: i64) -> String {
+    let minutes = now.saturating_sub(activity) / 60_000;
+    match minutes {
+        ..=0 => "刚刚".to_owned(),
+        1..=59 => format!("{minutes}分"),
+        60..=1_439 => format!("{}时", minutes / 60),
+        1_440..=525_599 => format!("{}天", minutes / 1_440),
+        _ => format!("{}年", minutes / 525_600),
+    }
+}

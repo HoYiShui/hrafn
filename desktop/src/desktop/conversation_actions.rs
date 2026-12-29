@@ -1,9 +1,13 @@
 use super::{
+    dialogue_reference::get_quote_text,
     find::Part,
-    layout::{button, row},
+    layout::{button, glyph, row},
     *,
 };
-use crate::api::MessageState;
+use crate::api::{DialoguePart, DialogueReference, MessageState};
+use ely_core::primitives::Tooltip;
+use gpui::prelude::FluentBuilder;
+use std::time::{Duration, Instant};
 
 pub(super) const QUESTION_HOVER: &str = "question-actions";
 pub(super) const REPLY_HOVER: &str = "reply-actions";
@@ -19,17 +23,29 @@ pub(super) struct ConversationActions {
     pub resume_draft_focus: bool,
     panel: Option<DiscussionPanel>,
     notice: Option<&'static str>,
+    copied: Option<(Uuid, Part, Instant)>,
 }
 
 enum DiscussionPanel {
     Confirm {
-        source: Uuid,
+        source: (Uuid, Part),
         previous: Option<DiscussionDraft>,
+        cancel_focus: FocusHandle,
     },
     Draft(DiscussionDraft),
 }
 
+impl DiscussionPanel {
+    fn source(&self) -> (Uuid, Part) {
+        match self {
+            Self::Confirm { source, .. } => *source,
+            Self::Draft(draft) => draft.source,
+        }
+    }
+}
+
 struct DiscussionDraft {
+    source: (Uuid, Part),
     field: Entity<TextInput>,
     attachment: Option<Discussion>,
     request: Option<Uuid>,
@@ -65,6 +81,15 @@ impl ConversationActions {
     }
 }
 
+impl From<Part> for DialoguePart {
+    fn from(part: Part) -> Self {
+        match part {
+            Part::Question => Self::Question,
+            Part::Reply => Self::Reply,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum MessageAction {
     Copy,
@@ -73,60 +98,157 @@ enum MessageAction {
 }
 
 impl Desktop {
-    pub(super) fn message_actions(
+    pub(super) fn render_message_actions(
         &self,
         index: usize,
         message: &Message,
         part: Part,
         desktop: &Entity<Self>,
         p: &'static Palette,
-    ) -> Stateful<Div> {
+    ) -> Option<Stateful<Div>> {
         let group = match part {
             Part::Question => QUESTION_HOVER,
             Part::Reply => REPLY_HOVER,
         };
         let id = message.id();
-        let has_text = match part {
-            Part::Question => message.question_document().is_some(),
-            Part::Reply => message.reply_document().is_some(),
-        };
-        let regenerate = !self.sessions[index].is_personal()
-            && !message.is_telegram()
-            && part == Part::Reply
-            && !message.state.is_pending()
-            && (message.question_document().is_some() || message.discussion.is_some());
+        let session = &self.sessions[index];
+        let has_text = get_message_action_document(message, part).is_some();
+        let telegram = message.is_telegram();
+        let can_quote = has_text
+            && session.continuity.can_edit()
+            && self.workspace.is_composer_visible()
+            && (!telegram
+                || (session.ready
+                    && !self.is_shared_personal_archive(index)
+                    && get_quote_text(message, part.into()).is_some()));
+        let can_regenerate =
+            session.can_prepare_discussion_draft(message) && self.workspace.is_composer_visible();
+        if !has_text && !can_regenerate {
+            return None;
+        }
+        let copied = session
+            .message_actions
+            .copied
+            .is_some_and(|(source, side, until)| {
+                source == id && side == part && Instant::now() < until
+            });
+        let selected = session
+            .message_actions
+            .panel
+            .as_ref()
+            .is_some_and(|panel| panel.source() == (id, part));
         let mut actions = row()
             .id((ElementId::from(group), SharedString::from(id.to_string())))
-            .gap(px(2.))
-            .flex_shrink_0();
-        actions.style().visibility = Some(Visibility::Hidden);
-        actions = actions.group_hover(group, |mut style| {
-            style.visibility = Some(Visibility::Visible);
-            style
-        });
-        for (action, key, label) in [
-            (MessageAction::Copy, "copy", "复制原文"),
-            (MessageAction::Quote, "quote", "引用"),
-            (MessageAction::Regenerate, "regenerate", "再生成"),
-        ] {
-            let enabled = match action {
-                MessageAction::Copy => has_text,
-                MessageAction::Quote => has_text && self.sessions[index].continuity.can_edit(),
-                MessageAction::Regenerate => regenerate,
-            };
-            if enabled {
-                let desktop = desktop.clone();
-                let control = compact_button(p, format!("{group}-{key}-{id}"), label).on_click(
-                    move |_, window, cx| {
-                        desktop.update(cx, |app, cx| {
-                            app.apply_message_action(index, id, part, action, window, cx)
-                        });
-                    },
-                );
-                actions = actions.child(control);
-            }
+            .focusable()
+            .tab_stop(false)
+            .when(part == Part::Reply, |bar| bar.self_start())
+            .gap(px(3.))
+            .mx(px(4.))
+            .opacity(if copied || selected { 1. } else { 0. })
+            .group_hover(group, |s| s.opacity(1.))
+            .in_focus(|s| s.opacity(1.));
+        if part == Part::Question
+            && let Some(time) = message.received_at
+        {
+            actions = actions.child(
+                div()
+                    .id("question-received-at")
+                    .text_size(px(12.))
+                    .text_color(rgb(p.muted))
+                    .child(format!("{} UTC", time.strftime("%H:%M")))
+                    .tooltip(Tooltip::text(format!(
+                        "接收时间 {} UTC",
+                        time.strftime("%Y-%m-%d %H:%M:%S")
+                    ))),
+            );
         }
-        actions
+        let (retry_key, retry_label, retry_icon) = match part {
+            Part::Question => (
+                "edit",
+                "编辑后重答",
+                include_bytes!("../../assets/message-edit.svg").as_slice(),
+            ),
+            Part::Reply => (
+                "regenerate",
+                "再生成",
+                include_bytes!("../../assets/message-retry.svg").as_slice(),
+            ),
+        };
+        let copy_icon = if copied {
+            include_bytes!("../../assets/message-copied.svg").as_slice()
+        } else {
+            include_bytes!("../../assets/message-copy.svg").as_slice()
+        };
+        for (action, key, label, icon, enabled) in [
+            (MessageAction::Copy, "copy", "复制原文", copy_icon, has_text),
+            (
+                MessageAction::Quote,
+                "quote",
+                if telegram { "私下追问" } else { "引用" },
+                include_bytes!("../../assets/message-quote.svg").as_slice(),
+                can_quote,
+            ),
+            (
+                MessageAction::Regenerate,
+                retry_key,
+                retry_label,
+                retry_icon,
+                can_regenerate,
+            ),
+        ] {
+            if !enabled {
+                continue;
+            }
+            let desktop = desktop.clone();
+            let is_copied = copied && matches!(action, MessageAction::Copy);
+            let is_selected = selected && matches!(action, MessageAction::Regenerate);
+            let tooltip = match action {
+                MessageAction::Copy if is_copied => "已复制原文",
+                MessageAction::Quote if telegram => "私下追问此 Telegram 原文",
+                MessageAction::Quote => "引用到当前草稿",
+                MessageAction::Regenerate => "生成仅讨论草稿",
+                _ => label,
+            };
+            let control = button(p, format!("{group}-{key}-{id}"), is_selected)
+                .relative()
+                .size(px(24.))
+                .px_0()
+                .aria_label(if is_copied { tooltip } else { label })
+                .when(matches!(action, MessageAction::Regenerate), |button| {
+                    button.aria_expanded(is_selected)
+                })
+                .tooltip(Tooltip::text(tooltip))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .child(glyph(
+                    icon,
+                    13.,
+                    if is_copied {
+                        p.positive
+                    } else if is_selected {
+                        p.accent
+                    } else {
+                        p.muted
+                    },
+                ))
+                .on_click(move |_, window, cx| {
+                    desktop.update(cx, |app, cx| {
+                        app.apply_message_action(index, id, part, action, window, cx)
+                    });
+                });
+            progress_replay!({
+                let control = control
+                    .child(super::replay::paint_probe(
+                        super::replay::PaintedKind::ChatControl,
+                        if is_copied { tooltip } else { label },
+                    ))
+                    .child(super::replay::paint_probe(
+                        super::replay::PaintedKind::ChatControl,
+                        format!("{group}-{key}-{id}"),
+                    ));
+            });
+            actions = actions.child(control);
+        }
+        Some(actions)
     }
 
     fn apply_message_action(
@@ -141,6 +263,7 @@ impl Desktop {
         if index != self.current {
             return;
         }
+        let shared_archive = self.is_shared_personal_archive(index);
         let session = &mut self.sessions[index];
         let Some(message) = session
             .conversation
@@ -150,35 +273,71 @@ impl Desktop {
         else {
             return;
         };
+        if matches!(action, MessageAction::Quote) && message.is_telegram() {
+            let part = part.into();
+            if self.workspace.is_composer_visible()
+                && session.continuity.can_edit()
+                && !session.field.read(cx).edits().1
+                && session.ready
+                && !shared_archive
+                && get_quote_text(message, part).is_some()
+            {
+                self.set_draft_reference(
+                    index,
+                    Some(DialogueReference {
+                        event_ref: id,
+                        part,
+                    }),
+                    cx,
+                );
+                self.focus_composer(window, cx);
+            }
+            return;
+        }
         if matches!(action, MessageAction::Regenerate) {
-            if session.is_personal()
-                || message.is_telegram()
-                || message.state.is_pending()
-                || (message.text.is_none() && message.discussion.is_none())
+            if !session.can_prepare_discussion_draft(message)
+                || !self.workspace.is_composer_visible()
             {
                 return;
             }
             let previous = match session.message_actions.panel.take() {
-                Some(DiscussionPanel::Draft(field)) => Some(field),
+                Some(DiscussionPanel::Draft(draft)) => Some(draft),
                 Some(DiscussionPanel::Confirm { previous, .. }) => previous,
                 None => None,
             };
+            let cancel_focus = cx.focus_handle().tab_stop(true);
+            window.focus(&cancel_focus, cx);
             session.message_actions.panel = Some(DiscussionPanel::Confirm {
-                source: id,
+                source: (id, part),
                 previous,
+                cancel_focus,
             });
+            self.invalidate_timeline(index, cx);
             cx.notify();
             return;
         }
-        let document = match part {
-            Part::Question => message.question_document(),
-            Part::Reply => message.reply_document(),
-        };
-        let Some(document) = document else {
+        let Some(document) = get_message_action_document(message, part) else {
             return;
         };
         if matches!(action, MessageAction::Copy) {
             copy_text(cx, document.source.to_string());
+            let duration = Duration::from_millis(1500);
+            let copied = (id, part, Instant::now() + duration);
+            session.message_actions.copied = Some(copied);
+            self.invalidate_timeline(index, cx);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(duration).await;
+                let _ = this.update(cx, |app, cx| {
+                    let Some(session) = app.sessions.get_mut(index) else {
+                        return;
+                    };
+                    if session.message_actions.copied == Some(copied) {
+                        session.message_actions.copied = None;
+                        app.invalidate_timeline(index, cx);
+                    }
+                });
+            })
+            .detach();
             return;
         }
         if !session.continuity.can_edit() || !self.workspace.is_composer_visible() {
@@ -191,8 +350,6 @@ impl Desktop {
         let draft = field.committed();
         let remaining = 4096usize.saturating_sub(draft.encode_utf16().count());
         let author = match part {
-            Part::Question if message.is_telegram() => "你在 Telegram 的问题",
-            Part::Reply if message.is_telegram() => "Hrafn 在 Telegram 的回答",
             Part::Question => "你的历史问题",
             Part::Reply => "Hrafn 的历史回答",
         };
@@ -228,14 +385,16 @@ impl Desktop {
     }
 
     fn confirm_discussion_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let session = &mut self.sessions[self.current];
+        let index = self.current;
+        let session = &mut self.sessions[index];
         let Some(DiscussionPanel::Confirm { source, .. }) = &session.message_actions.panel else {
             return;
         };
+        let source = *source;
         let Some(message) = session.conversation.messages.iter().find(|message| {
-            message.id() == *source && !message.is_telegram() && !message.state.is_pending()
+            message.id() == source.0 && session.can_prepare_discussion_draft(message)
         }) else {
-            self.cancel_discussion_draft(cx);
+            self.cancel_discussion_draft(window, cx);
             return;
         };
         let text = build_discussion_draft(message);
@@ -249,6 +408,7 @@ impl Desktop {
         window.focus(&field.read(cx).focus().clone(), cx);
         cx.observe(&field, |_, _, cx| cx.notify()).detach();
         session.message_actions.panel = Some(DiscussionPanel::Draft(DiscussionDraft {
+            source,
             field,
             attachment: message.discussion.clone(),
             request: None,
@@ -293,11 +453,20 @@ impl Desktop {
         cx.notify();
     }
 
-    fn cancel_discussion_draft(&mut self, cx: &mut Context<Self>) {
-        let panel = &mut self.sessions[self.current].message_actions.panel;
-        if let Some(DiscussionPanel::Confirm { previous, .. }) = panel.take() {
-            *panel = previous.map(DiscussionPanel::Draft);
+    fn cancel_discussion_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.current;
+        let actions = &mut self.sessions[index].message_actions;
+        let Some(DiscussionPanel::Confirm { previous, .. }) = actions.panel.take() else {
+            return;
+        };
+        actions.panel = previous.map(DiscussionPanel::Draft);
+        if let Some(field) = actions.draft_field() {
+            let focus = field.read(cx).focus().clone();
+            window.focus(&focus, cx);
+        } else {
+            self.focus_composer(window, cx);
         }
+        self.invalidate_timeline(index, cx);
         cx.notify();
     }
 
@@ -314,44 +483,56 @@ impl Desktop {
             .border_1()
             .border_color(rgb(p.border))
             .px(px(12.))
-            .py(px(9.))
+            .py(px(8.))
             .flex()
             .flex_col()
-            .gap(px(5.))
-            .text_size(px(12.))
+            .gap(px(4.))
+            .text_size(px(14.))
             .text_color(rgb(p.muted));
         Some(match panel {
-            DiscussionPanel::Confirm { previous, .. } => {
-                section
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.text))
-                            .child("从原问题生成仅讨论草稿？"),
-                    )
-                    .child(div().child(if previous.is_some() {
-                        "确认后替换当前仅讨论草稿。普通输入框中的草稿保留。"
-                    } else {
-                        "草稿保留可读取的原始语境，供编辑和复制。此操作不会发送消息。"
-                    }))
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .gap(px(5.))
-                            .justify_end()
-                            .child(compact_button(p, "cancel-regenerate", "取消").on_click(
-                                cx.listener(|app, _, _, cx| app.cancel_discussion_draft(cx)),
-                            ))
-                            .child(
-                                compact_button(p, "confirm-regenerate", "生成讨论草稿")
-                                    .text_color(rgb(p.accent))
-                                    .on_click(cx.listener(|app, _, window, cx| {
-                                        app.confirm_discussion_draft(window, cx)
-                                    })),
-                            ),
-                    )
-            }
+            DiscussionPanel::Confirm {
+                previous,
+                cancel_focus,
+                ..
+            } => section
+                .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                        app.cancel_discussion_draft(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text))
+                        .child("从原问题生成仅讨论草稿？"),
+                )
+                .child(div().child(if previous.is_some() {
+                    "确认后替换当前仅讨论草稿。普通输入框中的草稿保留。"
+                } else {
+                    "草稿保留可读取的原始语境，供编辑和复制。此操作不会发送消息。"
+                }))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .justify_end()
+                        .child(
+                            compact_button(p, "cancel-regenerate", "取消")
+                                .track_focus(cancel_focus)
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.cancel_discussion_draft(window, cx)
+                                })),
+                        )
+                        .child(
+                            compact_button(p, "confirm-regenerate", "生成讨论草稿")
+                                .text_color(rgb(p.accent))
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.confirm_discussion_draft(window, cx)
+                                })),
+                        ),
+                ),
             DiscussionPanel::Draft(draft) => {
                 let field = &draft.field;
                 let copy = field.clone();
@@ -381,7 +562,7 @@ impl Desktop {
                 section
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.text))
                             .child("仅讨论草稿"),
@@ -391,21 +572,22 @@ impl Desktop {
                         div()
                             .w_full()
                             .min_w_0()
-                            .rounded(px(6.))
+                            .rounded(px(8.))
                             .bg(rgb(p.surface))
-                            .px(px(6.))
+                            .px(px(8.))
                             .child(field.clone()),
                     )
                     .child(
                         row()
                             .flex_wrap()
-                            .gap(px(5.))
+                            .gap(px(4.))
                             .justify_end()
                             .child(
                                 compact_button(p, "close-discussion-draft", "关闭").on_click(
                                     cx.listener(|app, _, window, cx| {
                                         app.sessions[app.current].message_actions.panel = None;
                                         app.focus_composer(window, cx);
+                                        app.invalidate_timeline(app.current, cx);
                                         cx.notify();
                                     }),
                                 ),
@@ -425,6 +607,9 @@ impl Desktop {
                                     )
                             } else {
                                 compact_button(p, "send-discussion-draft", "重新回答")
+                                    .aria_label("重新回答（当前不可发送）")
+                                    .tooltip(Tooltip::text(notice.to_owned()))
+                                    .tab_stop(false)
                                     .opacity(0.5)
                                     .cursor_default()
                             }),
@@ -439,12 +624,31 @@ impl Desktop {
 }
 
 impl Session {
+    fn can_prepare_discussion_draft(&self, message: &Message) -> bool {
+        !self.is_personal()
+            && !message.is_telegram()
+            && !message.state.is_pending()
+            && (message.question_document().is_some() || message.discussion.is_some())
+    }
+
     fn can_send_discussion(&self) -> bool {
         !self.is_personal()
             && self.remote.is_some()
             && self.ready
             && self.continuity.online().is_some()
     }
+}
+
+fn get_message_action_document(
+    message: &Message,
+    part: Part,
+) -> Option<std::rc::Rc<super::markdown::Document>> {
+    match part {
+        Part::Question => message.question_document(),
+        Part::Reply if message.has_hidden_reply() => None,
+        Part::Reply => message.reply_document(),
+    }
+    .filter(|document| !document.text.trim().is_empty())
 }
 
 pub(super) fn compact_button(
@@ -454,9 +658,9 @@ pub(super) fn compact_button(
 ) -> Stateful<Div> {
     let control = button(p, id, false)
         .relative()
-        .h(px(25.))
-        .px(px(6.))
-        .text_size(px(11.))
+        .h(px(28.))
+        .px(px(8.))
+        .text_size(px(12.5))
         .role(Role::Button)
         .aria_label(label)
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -470,7 +674,12 @@ pub(super) fn compact_button(
     control
 }
 
-fn build_quote(text: &str, author: &str, append: bool, available: usize) -> Option<String> {
+pub(super) fn build_quote(
+    text: &str,
+    author: &str,
+    append: bool,
+    available: usize,
+) -> Option<String> {
     let mut quote = format!(
         "{}> 引用{author}（仅作上下文）\n",
         if append { "\n\n" } else { "" }

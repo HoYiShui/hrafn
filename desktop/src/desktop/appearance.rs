@@ -127,12 +127,11 @@ impl Desktop {
                     cx.notify();
                 });
             })
-            .detail("应用于整个工作区")
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(px(12.))
                     .child(
                         row()
                             .gap(px(8.))
@@ -148,7 +147,7 @@ impl Desktop {
                     )
                     .children(preference.error.as_ref().map(|error| {
                         div()
-                            .px(px(10.))
+                            .px(px(12.))
                             .py(px(8.))
                             .rounded_md()
                             .bg(rgb(p.error_fill))
@@ -157,7 +156,7 @@ impl Desktop {
                     })),
             )
             .action(|close| {
-                Button::new("appearance-done", "完成 · Esc")
+                Button::new("appearance-done", "完成")
                     .variant(ButtonVariant::Ghost)
                     .on_click(move |_, window, cx| close(window, cx))
             }),

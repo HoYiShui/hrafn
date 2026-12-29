@@ -1,7 +1,12 @@
 use gpui::{Pixels, px};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
-pub(super) const SIDEBAR: Pixels = px(216.);
+mod sidebar_motion;
+
+use sidebar_motion::SidebarTransition;
+
+pub(super) const SIDEBAR: Pixels = px(256.);
 pub(super) const DIVIDER: Pixels = px(8.);
 const CHAT_MIN: Pixels = px(368.);
 const CHART_MIN: Pixels = px(416.);
@@ -20,7 +25,11 @@ pub(super) enum Layout {
 }
 
 pub(super) struct Workspace {
+    sidebar_width: Pixels,
     sidebar_hidden: bool,
+    sidebar_transition: Option<SidebarTransition>,
+    sidebar_cramped: bool,
+    sidebar_auto_hidden: bool,
     chat_hidden: bool,
     chart_focused: bool,
     narrow_pane: Pane,
@@ -49,7 +58,11 @@ impl Default for WorkspaceLayout {
 impl Default for Workspace {
     fn default() -> Self {
         Self {
+            sidebar_width: SIDEBAR,
             sidebar_hidden: false,
+            sidebar_cramped: false,
+            sidebar_auto_hidden: false,
+            sidebar_transition: None,
             chat_hidden: false,
             chart_focused: false,
             narrow_pane: Pane::Chat,
@@ -74,7 +87,11 @@ impl Workspace {
 
     pub(super) fn restore_preferences(&mut self, layout: WorkspaceLayout) {
         *self = Self {
+            sidebar_width: self.sidebar_width,
             sidebar_hidden: layout.sidebar_hidden,
+            sidebar_cramped: self.sidebar_cramped,
+            sidebar_auto_hidden: self.sidebar_auto_hidden,
+            sidebar_transition: None,
             chat_hidden: layout.chat_hidden,
             chart_focused: layout.chart_focused,
             narrow_pane: layout.narrow_pane,
@@ -88,8 +105,16 @@ impl Workspace {
         };
     }
 
+    pub(super) fn set_sidebar_width(&mut self, width: Pixels) {
+        self.sidebar_width = width.clamp(px(240.), px(500.));
+    }
+
+    pub(super) fn sidebar_width(&self) -> Pixels {
+        self.sidebar_width
+    }
+
     pub(super) fn sidebar_visible(&self) -> bool {
-        !self.sidebar_hidden && !self.chart_focused
+        !self.sidebar_hidden && !self.sidebar_auto_hidden && !self.chart_focused
     }
 
     pub(super) fn is_chart_focused(&self) -> bool {
@@ -107,6 +132,7 @@ impl Workspace {
 
     pub(super) fn focus_chart(&mut self) {
         self.chart_focused = true;
+        self.sidebar_transition = None;
         self.end_resize();
     }
 
@@ -124,15 +150,88 @@ impl Workspace {
 
     pub(super) fn toggle_sidebar(&mut self) {
         self.end_resize();
-        self.sidebar_hidden = !self.sidebar_hidden;
+        self.sidebar_transition = None;
+        self.sidebar_hidden = self.sidebar_visible();
+        self.sidebar_auto_hidden = false;
+    }
+
+    // Only a change in available space may override the current presentation.
+    // Dragging the sidebar itself is an explicit request to keep it visible.
+    pub(super) fn fit_sidebar(
+        &mut self,
+        width: Pixels,
+        personal: bool,
+        dragging: bool,
+        now: Instant,
+    ) {
+        if width <= px(0.) || self.chart_focused {
+            return;
+        }
+        let minimum = if personal || !self.chart_open {
+            CHAT_MIN
+        } else if self.chat_hidden {
+            CHART_MIN
+        } else {
+            CHAT_MIN + DIVIDER + CHART_MIN
+        };
+        let cramped = width - self.sidebar_width < minimum;
+        if cramped == self.sidebar_cramped {
+            return;
+        }
+        self.sidebar_cramped = cramped;
+        let from = self.sidebar_reveal();
+        let was_visible = self.sidebar_visible();
+        self.sidebar_auto_hidden = cramped && !dragging && !self.sidebar_hidden;
+        if was_visible != self.sidebar_visible() {
+            self.end_resize();
+            self.sidebar_transition = Some(SidebarTransition::new(from, now));
+        }
+    }
+
+    pub(super) fn toggle_sidebar_with_motion(&mut self, now: Instant, reduce_motion: bool) {
+        let from = self.sidebar_reveal();
+        let show = !self.sidebar_visible();
+        self.restore_layout();
+        if show != self.sidebar_visible() {
+            self.toggle_sidebar();
+        }
+        let target = u8::from(show) as f32;
+        self.sidebar_transition =
+            (!reduce_motion && from != target).then(|| SidebarTransition::new(from, now));
+    }
+
+    // A single sample drives layout, clipping, opacity and title-bar chrome.
+    // Retarget from the last frame so a reversal has no position jump.
+    pub(super) fn update_sidebar_transition(&mut self, now: Instant, reduce_motion: bool) -> bool {
+        let target = u8::from(self.sidebar_visible()) as f32;
+        if !reduce_motion
+            && let Some(transition) = &mut self.sidebar_transition
+            && let Some(reveal) = transition.sample(target, now)
+        {
+            transition.reveal = reveal;
+            return true;
+        }
+        self.sidebar_transition = None;
+        false
+    }
+
+    pub(super) fn sidebar_reveal(&self) -> f32 {
+        self.sidebar_transition.as_ref().map_or_else(
+            || u8::from(self.sidebar_visible()) as f32,
+            |motion| motion.reveal,
+        )
+    }
+
+    pub(super) fn is_sidebar_settled_open(&self) -> bool {
+        self.sidebar_visible() && self.sidebar_transition.is_none()
+    }
+
+    pub(super) fn sidebar_extent(&self) -> Pixels {
+        self.sidebar_width * self.sidebar_reveal()
     }
 
     pub(super) fn content_width(&self, width: Pixels) -> Pixels {
-        if self.sidebar_visible() {
-            width - SIDEBAR
-        } else {
-            width
-        }
+        width - self.sidebar_extent()
     }
 
     pub(super) fn is_wide(&self, width: Pixels) -> bool {
@@ -166,6 +265,14 @@ impl Workspace {
         Layout::Split {
             chart_width: self.clamp_chart_width(width, self.chart_width),
         }
+    }
+
+    pub(super) fn close_dock(&mut self) {
+        if self.chart_open {
+            self.toggle_chart();
+        }
+        self.narrow_pane = Pane::Chat;
+        self.end_resize();
     }
 
     pub(super) fn toggle_chart(&mut self) {
@@ -221,6 +328,57 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_tracks_space_without_persisting_an_automatic_collapse() {
+        let now = Instant::now();
+        let mut w = Workspace::default();
+        let wide = px(1048.);
+        let narrow = px(1047.);
+        w.fit_sidebar(wide, false, false, now);
+        assert!(w.sidebar_visible());
+        w.fit_sidebar(narrow, false, false, now);
+        assert!(!w.sidebar_visible());
+        assert!(!w.preferences().sidebar_hidden);
+        w.fit_sidebar(wide, false, false, now);
+        assert!(w.sidebar_visible());
+        w.fit_sidebar(narrow, false, false, now);
+        w.toggle_sidebar_with_motion(now, true);
+        w.fit_sidebar(px(912.), false, false, now);
+        assert!(w.sidebar_visible());
+        w.toggle_sidebar_with_motion(now, true);
+        w.fit_sidebar(wide, false, false, now);
+        assert!(!w.sidebar_visible());
+        assert!(w.preferences().sidebar_hidden);
+        w.toggle_sidebar();
+        w.fit_sidebar(narrow, false, true, now);
+        assert!(w.is_sidebar_settled_open());
+        w.fit_sidebar(px(912.), true, false, now);
+        assert!(w.sidebar_visible());
+    }
+
+    #[test]
+    fn reversing_the_sidebar_uses_the_last_painted_width() {
+        use std::time::Duration;
+        let start = Instant::now();
+        let half = Duration::from_millis(160);
+        let mut w = Workspace::default();
+        w.toggle_sidebar_with_motion(start, false);
+        assert!(w.update_sidebar_transition(start + half, false));
+        let extent = w.sidebar_extent();
+        assert!((f32::from(extent) - 128.).abs() < 0.01);
+        w.toggle_sidebar_with_motion(start + half, false);
+        assert_eq!(w.sidebar_extent(), extent);
+        assert!(w.update_sidebar_transition(start + half * 2, false));
+        assert!((f32::from(w.sidebar_extent()) - 192.).abs() < 0.01);
+        assert!(!w.update_sidebar_transition(start + half * 3, false));
+        assert!(w.is_sidebar_settled_open());
+        w.toggle_sidebar_with_motion(start, false);
+        assert!(!w.update_sidebar_transition(start + half, true));
+        assert_eq!(w.sidebar_extent(), px(0.));
+        w.toggle_sidebar_with_motion(start, true);
+        assert!(w.is_sidebar_settled_open());
+    }
 
     #[test]
     fn collapsing_the_sidebar_reclaims_its_width_and_ends_dragging() {
@@ -334,7 +492,7 @@ mod tests {
     #[test]
     fn returning_to_chat_reveals_it_at_the_restored_sidebar_boundary() {
         let mut workspace = Workspace::default();
-        let narrow = px(1007.);
+        let narrow = px(1047.);
         workspace.select_pane(Pane::Chart);
         workspace.focus_chart();
         assert!(workspace.is_wide(narrow));
@@ -343,7 +501,7 @@ mod tests {
         assert!(!workspace.is_chart_focused());
         assert_eq!(workspace.layout(narrow), Layout::Single(Pane::Chat));
         assert_eq!(
-            workspace.layout(px(1008.)),
+            workspace.layout(px(1048.)),
             Layout::Split {
                 chart_width: CHART_MIN
             }
@@ -463,22 +621,22 @@ mod tests {
         assert_eq!(
             workspace.layout(wide),
             Layout::Split {
-                chart_width: px(592.)
+                chart_width: px(552.)
             }
         );
         workspace.end_resize();
         assert!(!workspace.resize_chart(wide, px(900.)));
         assert_eq!(
-            workspace.layout(px(1008.)),
+            workspace.layout(px(1048.)),
             Layout::Split {
                 chart_width: CHART_MIN
             }
         );
-        assert_eq!(workspace.layout(px(1007.)), Layout::Single(Pane::Chat));
+        assert_eq!(workspace.layout(px(1047.)), Layout::Single(Pane::Chat));
         assert_eq!(
             workspace.layout(wide),
             Layout::Split {
-                chart_width: px(592.)
+                chart_width: px(552.)
             }
         );
         workspace.start_resize(wide, px(588.));

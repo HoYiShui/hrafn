@@ -1,10 +1,52 @@
 use super::*;
 
 #[derive(Deserialize)]
-struct ResponseBody {
+pub(crate) struct PersonalOverview {
     schema_version: u64,
-    account_risk: Vec<AccountRisk>,
-    portfolio: Option<Portfolio>,
+    pub account_risk: Vec<AccountRisk>,
+    pub portfolio: Option<Portfolio>,
+    #[serde(default)]
+    pub account_details: Vec<AccountDetail>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AccountDetail {
+    pub session_ref: Uuid,
+    #[serde(flatten)]
+    pub observation: Observation,
+    pub balances: AccountField<Vec<Balance>>,
+    pub positions: AccountField<Vec<Position>>,
+    pub margin: AccountField<Margin>,
+    pub withdrawable: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "lowercase")]
+pub(crate) enum AccountField<T> {
+    Known(T),
+    Partial(T),
+    Unknown,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Balance {
+    pub asset: String,
+    pub total: String,
+    pub available: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Position {
+    pub market: String,
+    pub side: Side,
+    pub quantity: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Margin {
+    pub asset: String,
+    pub available: String,
+    pub used: String,
 }
 
 #[derive(Deserialize)]
@@ -114,7 +156,7 @@ pub(crate) enum Side {
 
 impl Observation {
     // Mirror get_freshness in contracts/facts.ts, including the exact microsecond boundary.
-    fn is_current(&self, now_ms: i64) -> Option<bool> {
+    pub fn is_current(&self, now_ms: i64) -> Option<bool> {
         is_current(&self.source_time_us, self.observed_at_ms, now_ms)
     }
 }
@@ -173,31 +215,50 @@ pub(crate) enum OverviewError {
 }
 
 impl Client {
-    pub(crate) fn get_personal_overview(
-        &self,
-    ) -> Result<(Vec<AccountRisk>, Option<Portfolio>), OverviewError> {
-        use OverviewError::*;
-        let response = self.get("/v1/personal/overview").map_err(|_| Unavailable)?;
-        match response.status() {
-            StatusCode::NOT_FOUND => return Err(Unsupported),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(Denied),
-            status if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT => {
-                return Err(Unavailable);
-            }
-            _ => {}
-        }
-        let body: ResponseBody = read_json(response, StatusCode::OK).map_err(|_| Invalid)?;
-        let mut ids = std::collections::HashSet::new();
-        if body.schema_version != 1
-            || body
-                .account_risk
-                .iter()
-                .any(|r| r.session_ref.is_nil() || !ids.insert(r.session_ref))
-        {
-            return Err(Invalid);
-        }
-        Ok((body.account_risk, body.portfolio))
+    pub(crate) fn get_personal_overview(&self) -> Result<PersonalOverview, OverviewError> {
+        read_overview(
+            self.get("/v1/personal/overview")
+                .map_err(|_| OverviewError::Unavailable)?,
+        )
     }
+
+    pub(crate) fn get_personal_accounts(&self) -> Result<PersonalOverview, OverviewError> {
+        let response = self
+            .get("/v1/personal/overview?account_details=1")
+            .map_err(|_| OverviewError::Unavailable)?;
+        if response.status() == StatusCode::BAD_REQUEST {
+            return self.get_personal_overview();
+        }
+        read_overview(response)
+    }
+}
+
+fn read_overview(response: Response<ureq::Body>) -> Result<PersonalOverview, OverviewError> {
+    use OverviewError::*;
+    match response.status() {
+        StatusCode::NOT_FOUND => return Err(Unsupported),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(Denied),
+        status if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT => {
+            return Err(Unavailable);
+        }
+        _ => {}
+    }
+    let body: PersonalOverview = read_json(response, StatusCode::OK).map_err(|_| Invalid)?;
+    let mut ids = std::collections::HashSet::new();
+    let mut details = std::collections::HashSet::new();
+    if body.schema_version != 1
+        || body
+            .account_risk
+            .iter()
+            .any(|r| r.session_ref.is_nil() || !ids.insert(r.session_ref))
+        || body
+            .account_details
+            .iter()
+            .any(|row| !ids.contains(&row.session_ref) || !details.insert(row.session_ref))
+    {
+        return Err(Invalid);
+    }
+    Ok(body)
 }
 
 #[cfg(test)]

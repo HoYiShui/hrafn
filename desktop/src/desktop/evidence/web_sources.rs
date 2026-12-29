@@ -81,7 +81,7 @@ impl Desktop {
         let tabs = row()
             .min_w_0()
             .flex_wrap()
-            .gap(px(5.))
+            .gap(px(4.))
             .children(calls.iter().enumerate().map(|(i, call)| {
                 let name = match &call.receipt {
                     WebSourceReceipt::Search { .. } => "检索",
@@ -110,8 +110,8 @@ impl Desktop {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(7.))
-                    .p(px(10.))
+                    .gap(px(8.))
+                    .p(px(12.))
                     .rounded(px(8.))
                     .bg(rgb(p.surface))
                     .border_1()
@@ -123,6 +123,7 @@ impl Desktop {
                             .max_h(px(300.))
                             .overflow_y_scroll()
                             .child(render_web_receipt(
+                                desktop,
                                 p,
                                 selected.tool.tool_call_ref,
                                 &selected.receipt,
@@ -152,8 +153,8 @@ pub(in crate::desktop) fn web_source_button(
         SourceControl::Toggle(id) | SourceControl::Tab(id) => Some(id),
     };
     button(p, id, open)
-        .h(px(25.))
-        .text_size(px(12.))
+        .h(px(28.))
+        .text_size(px(14.))
         .text_color(rgb(p.accent))
         .map(|button| match control {
             SourceControl::Tab(_) => button.aria_selected(open),
@@ -192,8 +193,13 @@ pub(in crate::desktop) fn web_source_button(
         })
 }
 
-fn render_web_receipt(p: &'static Palette, call: Uuid, receipt: &WebSourceReceipt) -> Div {
-    let panel = div().w_full().min_w_0().flex().flex_col().gap(px(5.));
+fn render_web_receipt(
+    desktop: &Entity<Desktop>,
+    p: &'static Palette,
+    call: Uuid,
+    receipt: &WebSourceReceipt,
+) -> Div {
+    let panel = div().w_full().min_w_0().flex().flex_col().gap(px(4.));
     match receipt {
         WebSourceReceipt::Failed {
             error,
@@ -231,7 +237,9 @@ fn render_web_receipt(p: &'static Palette, call: Uuid, receipt: &WebSourceReceip
                     ),
                 ))
                 .child(render_web_link(
+                    desktop,
                     p,
+                    call,
                     format!("source-feed-{call}"),
                     &observation.feed_url,
                 ))
@@ -239,7 +247,7 @@ fn render_web_receipt(p: &'static Palette, call: Uuid, receipt: &WebSourceReceip
                     items
                         .iter()
                         .enumerate()
-                        .map(|(i, item)| render_web_item(p, call, i, item)),
+                        .map(|(i, item)| render_web_item(desktop, p, call, i, item)),
                 )
         }
         WebSourceReceipt::Fetch {
@@ -253,7 +261,7 @@ fn render_web_receipt(p: &'static Palette, call: Uuid, receipt: &WebSourceReceip
                 .filter(|value| value.unit == "utf16_code_units");
             panel
                 .child(render_observation(p, observation))
-                .child(render_web_item(p, call, 0, item))
+                .child(render_web_item(desktop, p, call, 0, item))
                 .child(render_body_coverage(p, *characters_read, body))
         }
     }
@@ -289,7 +297,13 @@ fn render_observation(p: &'static Palette, observation: &WebObservation) -> Div 
     )
 }
 
-fn render_web_item(p: &'static Palette, call: Uuid, i: usize, item: &WebItem) -> Div {
+fn render_web_item(
+    desktop: &Entity<Desktop>,
+    p: &'static Palette,
+    call: Uuid,
+    i: usize,
+    item: &WebItem,
+) -> Div {
     let freshness = item.freshness.as_ref();
     let claims = freshness
         .map(|facts| {
@@ -335,13 +349,15 @@ fn render_web_item(p: &'static Palette, call: Uuid, i: usize, item: &WebItem) ->
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(3.))
+        .gap(px(4.))
         .border_t_1()
         .border_color(rgb(p.border))
-        .pt(px(5.))
+        .pt(px(4.))
         .child(evidence_text(p, item.title.clone()))
         .child(render_web_link(
+            desktop,
             p,
+            call,
             format!("source-copy-{call}-{i}"),
             &item.url,
         ))
@@ -382,12 +398,43 @@ fn render_web_item(p: &'static Palette, call: Uuid, i: usize, item: &WebItem) ->
         )
 }
 
-fn render_web_link(p: &'static Palette, id: String, url: &str) -> Div {
+fn shows_web_source(app: &Desktop, call: Uuid, url: &str) -> bool {
+    if app.is_navigation_revoked(app.current) {
+        return false;
+    }
+    app.sessions[app.current]
+        .conversation
+        .messages
+        .iter()
+        .filter(|message| message.web_source_open == Some(call))
+        .flat_map(Message::web_sources)
+        .any(|source| {
+            source.tool.tool_call_ref == call
+                && match &source.receipt {
+                    WebSourceReceipt::Search {
+                        observation, items, ..
+                    } => observation.feed_url == url || items.iter().any(|item| item.url == url),
+                    WebSourceReceipt::Fetch { item, .. } => item.url == url,
+                    WebSourceReceipt::Failed { .. } => false,
+                }
+        })
+}
+
+fn render_web_link(
+    desktop: &Entity<Desktop>,
+    p: &'static Palette,
+    call: Uuid,
+    id: String,
+    url: &str,
+) -> Div {
     let value = url.to_owned();
+    let source = value.clone();
+    let owner = desktop.downgrade();
+    let copy_owner = owner.clone();
     row()
         .w_full()
         .min_w_0()
-        .gap(px(5.))
+        .gap(px(4.))
         .child(
             evidence_meta(p, value.clone())
                 .flex_1()
@@ -395,14 +442,32 @@ fn render_web_link(p: &'static Palette, id: String, url: &str) -> Div {
                 .text_color(rgb(p.accent)),
         )
         .child(
+            button(p, format!("open-{id}"), false)
+                .h(px(28.))
+                .child("打开原文")
+                .on_click(move |_, window, cx| {
+                    let _ = owner.update(cx, |app, cx| {
+                        if !shows_web_source(app, call, &source) {
+                            return;
+                        }
+                        app.open_dock(dock::Tab::Browser, window, cx);
+                        app.open_browser_url(source.clone(), window, cx);
+                    });
+                }),
+        )
+        .child(
             button(p, id, false)
-                .h(px(25.))
-                .text_size(px(12.))
+                .h(px(28.))
+                .text_size(px(14.))
                 .child("复制链接")
                 .tooltip(Tooltip::text(value.clone()))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(move |_, _, cx| {
-                    super::super::conversation_actions::copy_text(cx, value.clone())
+                    let _ = copy_owner.update(cx, |app, cx| {
+                        if shows_web_source(app, call, &value) {
+                            super::super::conversation_actions::copy_text(cx, value.clone());
+                        }
+                    });
                 }),
         )
 }
@@ -433,7 +498,7 @@ fn render_body_coverage(
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(3.))
+        .gap(px(4.))
         .child(evidence_meta(
             p,
             format!("{status} · 总计 {} UTF-16 单元", coverage.total),

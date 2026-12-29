@@ -139,15 +139,11 @@ fn item_card(p: &Palette, item: &OrderItemReview) -> Div {
     ];
     div()
         .min_w_0()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgb(p.border))
-        .bg(rgb(p.surface))
-        .p(px(10.))
+        .pt(px(12.))
         .flex()
         .flex_col()
-        .gap(px(4.))
-        .child(heading(plan_heading(&item.plan, &item.mode)))
+        .gap(px(8.))
+        .child(heading(plan_heading(&item.plan, &item.mode)).text_size(px(16.)))
         .child(heading(
             [
                 Some(decision_label(item)),
@@ -163,7 +159,7 @@ fn item_card(p: &Palette, item: &OrderItemReview) -> Div {
             row()
                 .min_w_0()
                 .flex_wrap()
-                .gap_x(px(18.))
+                .gap_x(px(20.))
                 .gap_y(px(4.))
                 .children(metrics.map(|(label, value)| metric(p, label, value.or(Some("—")), ""))),
         )
@@ -191,7 +187,10 @@ fn submission_label(item: &OrderItemReview) -> &'static str {
         "not_sent" => "未发送",
         "stopped_before_send" => "发送前已停止",
         "send_started" => "已开始发送，受理待确认",
-        "accepted" => "模拟器已受理",
+        "accepted" if item.mode == "simulated" => "模拟器已受理",
+        "accepted" => "已核实受理",
+        "unavailable" if item.account_access.as_deref() == Some("revoked") => "读取授权已撤销",
+        "unavailable" => "无账户读取授权",
         "rejected" => "模拟器拒单",
         _ => "提交状态未知",
     }
@@ -210,7 +209,7 @@ fn execution_label(item: &OrderItemReview) -> Option<&'static str> {
         "confirmed" => "最终成交已核对",
         "observed" => "已有可见成交，最终待确认",
         "unknown" => "未见可核对成交",
-        "not_sent" => return None,
+        "not_sent" | "unavailable" => return None,
         _ => "成交状态未知",
     })
 }
@@ -431,6 +430,10 @@ fn render_item(
                 .children(item.executions.iter().enumerate().map(|(i, fill)| {
                     orders::render_fill(page, query, market, i, fill, cx)
                         .child(reference(p, "成交", Some(fill.refs.fill_ref)))
+                        .when_some(fill.source.as_ref(), |d, source| d.child(source.clone()))
+                        .when_some(fill.refs.record_ref, |d, id| {
+                            d.child(reference(p, "成交观测", Some(id)))
+                        })
                         .when_some(fill.refs.order_ref, |d, id| {
                             d.child(reference(p, "成交所属订单", Some(id)))
                         })
@@ -449,11 +452,9 @@ fn section(p: &Palette, title: &'static str) -> Div {
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(5.))
-        .border_t_1()
-        .border_color(rgb(p.border))
-        .pt(px(9.))
-        .child(heading(title))
+        .gap(px(8.))
+        .pt(px(12.))
+        .child(heading(title).text_size(px(16.)).text_color(rgb(p.text)))
 }
 
 fn reference(p: &Palette, label: &str, id: Option<Uuid>) -> Div {

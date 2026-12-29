@@ -297,9 +297,9 @@ impl Desktop {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(4.))
                 .child(div().text_color(rgb(p.muted)).child(label))
-                .child(div().line_height(px(23.)).child(text))
+                .child(div().text_size(px(16.)).line_height(px(24.)).child(text))
         };
         let mut content = div()
             .id("skill-content")
@@ -313,15 +313,14 @@ impl Desktop {
             .max_w(px(720.))
             .flex()
             .flex_col()
-            .gap(px(16.));
+            .gap(px(24.));
         let mut footer = row()
             .justify_between()
             .flex_wrap()
             .gap(px(8.))
             .px(px(24.))
-            .py(px(12.))
-            .border_t_1()
-            .border_color(rgb(p.border));
+            .py(px(16.))
+            .flex_shrink_0();
         let (status, action) = match &panel.state {
             State::Preview => (
                 "确认后可在这个 Core 的交易会话中复用。保存只登记研究方法。".into(),
@@ -369,7 +368,7 @@ impl Desktop {
                 .max_w(px(720.))
                 .flex()
                 .flex_col()
-                .gap(px(16.))
+                .gap(px(24.))
                 .child(section(
                     "来源 · 本机会话".into(),
                     self.navigation_title(panel.index).to_owned(),
@@ -437,14 +436,15 @@ impl Desktop {
                             .bg(rgb(p.background))
                             .text_color(rgb(p.text))
                             .font_family("Geist")
-                            .text_sm()
+                            .text_size(px(14.))
+                            .line_height(px(20.))
                             .child(
                                 row()
                                     .h(px(56.))
                                     .flex_shrink_0()
-                                    .pl(px(92.))
-                                    .border_b_1()
-                                    .border_color(rgb(p.border))
+                                    .pl(px(96.))
+                                    .text_size(px(18.))
+                                    .line_height(px(24.))
                                     .child(
                                         div()
                                             .font_weight(FontWeight::SEMIBOLD)

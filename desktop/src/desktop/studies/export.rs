@@ -99,7 +99,7 @@ impl Desktop {
             return div();
         };
         let desktop = desktop.clone();
-        let mut panel = div().flex().flex_col().gap(px(5.)).w_full().min_w_0();
+        let mut panel = div().flex().flex_col().gap(px(8.)).w_full().min_w_0();
         let save = self.sessions[index].studies.export.as_ref();
         let Some(save) = save.filter(|s| s.target == target) else {
             let label = if run.is_some() {
@@ -168,7 +168,7 @@ impl Desktop {
             .child(
                 row()
                     .flex_wrap()
-                    .gap(px(5.))
+                    .gap(px(4.))
                     .child(
                         button(p, "study-save-pick", false)
                             .child("选择目录…")
@@ -247,7 +247,7 @@ impl Desktop {
                     ),
             );
         panel.children(save.notice).child(
-            div().text_size(px(12.)).text_color(rgb(p.muted)).child(
+            div().text_size(px(14.)).text_color(rgb(p.muted)).child(
                 save.saved
                     .as_ref()
                     .map_or_else(|| folder(target), |path| path.display().to_string()),
@@ -306,6 +306,7 @@ impl Desktop {
                     app.discard_personal_analysis(index, cx);
                 } else {
                     save.busy = false;
+                    let mut published = false;
                     // Recheck the live view immediately before the exclusive atomic publish.
                     save.notice = Some(match result {
                         Err(Failure::Denied) => "来源或运行不可读，未保存",
@@ -322,12 +323,16 @@ impl Desktop {
                             Ok(()) => {
                                 let _ = temp.keep();
                                 save.saved = Some(destination);
+                                published = true;
                                 "已保存"
                             }
                             Err(rustix::io::Errno::EXIST) => "同名目录已存在，未覆盖",
                             Err(_) => "无法保存，请检查目录与权限",
                         },
                     });
+                    if published {
+                        app.record_resource_export(index, target, &study, folder(target));
+                    }
                 }
                 app.refresh_study_rows(index, cx);
             });

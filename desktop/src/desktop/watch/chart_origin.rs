@@ -25,8 +25,6 @@ pub(super) fn line_button(
     let desktop = desktop.clone();
     Some(
         button(p, id, false)
-            .h(px(27.))
-            .text_size(px(12.))
             .text_color(rgb(p.accent))
             .child(format!(
                 "回看原图 · {} {} 买一{arrow}{}",

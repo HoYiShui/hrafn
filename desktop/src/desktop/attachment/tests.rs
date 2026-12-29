@@ -110,7 +110,7 @@ fn full_text_preserves_physical_lines_and_checks_the_entire_file() {
 
 #[test]
 fn full_text_budget_counts_json_escaping_and_question_bytes() {
-    let request = |body: &str| super::build_full_request("表.csv", body, "问题📈");
+    let request = |body: &str| super::build_full_request("表.csv", body, "问题📈", None);
     let mut body = "\"\\\r\n".repeat(4080);
     body.push_str(&"x".repeat(32768 - request(&body).unwrap().len()));
     let encoded = request(&body).unwrap();
@@ -119,6 +119,16 @@ fn full_text_budget_counts_json_escaping_and_question_bytes() {
         serde_json::from_str::<serde_json::Value>(&encoded).unwrap(),
         json!({"text":"问题📈","attachment":{"name":"表.csv","body":body}})
     );
+    let reference = crate::api::DialogueReference {
+        event_ref: Uuid::new_v4(),
+        part: crate::api::DialoguePart::Reply,
+    };
+    let quoted = super::build_full_request("表.csv", "42", "问题📈", Some(reference)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&quoted).unwrap(),
+        json!({"text":"问题📈","attachment":{"name":"表.csv","body":"42"},"reply_to":reference})
+    );
+    assert!(super::build_full_request("表.csv", &body, "问题📈", Some(reference)).is_err());
     body.push('x');
     assert!(request(&body).is_err());
 }

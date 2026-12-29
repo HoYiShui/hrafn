@@ -1,0 +1,320 @@
+use super::{dock::Tab, *};
+use crate::api::{
+    MessageState, ProgressStage, Receipt, ResultRead,
+    workspace_action::{WorkspaceAction, WorkspaceIndicator, WorkspaceTab},
+};
+
+#[cfg(test)]
+mod tests;
+
+pub(super) struct WorkspaceFollow {
+    window: AnyWindowHandle,
+    active: bool,
+    pub(super) enabled: bool,
+    applying_dock: bool,
+}
+
+impl WorkspaceFollow {
+    pub(super) fn new(window: &Window) -> Self {
+        Self {
+            window: window.window_handle(),
+            active: window.is_window_active(),
+            enabled: true,
+            applying_dock: false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) enum WorkspaceAuthority {
+    #[default]
+    Idle,
+    Submitting {
+        session: Uuid,
+        request: Uuid,
+    },
+    Waiting(WorkspaceBinding),
+    Applying(WorkspaceBinding),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WorkspaceBinding {
+    session: Uuid,
+    request: Uuid,
+    event: Uuid,
+    epoch: String,
+}
+
+impl WorkspaceAuthority {
+    pub(super) fn revoke(&mut self) -> bool {
+        !matches!(std::mem::take(self), Self::Idle)
+    }
+
+    pub(super) fn start_submission(&mut self, session: Uuid, request: Uuid) {
+        *self = Self::Submitting { session, request };
+    }
+
+    pub(super) fn bind_receipt_if_current(
+        &mut self,
+        session: Uuid,
+        request: Uuid,
+        receipt: &mut Receipt,
+    ) {
+        let epoch = receipt.workspace_epoch.take();
+        if matches!(self, Self::Submitting { session: current, request: expected }
+            if *current == session && *expected == request)
+        {
+            *self = match epoch {
+                Some(epoch) => Self::Waiting(WorkspaceBinding {
+                    session,
+                    request,
+                    event: receipt.event_ref,
+                    epoch,
+                }),
+                None => Self::Idle,
+            };
+        }
+    }
+
+    pub(super) fn revoke_submission_if_current(&mut self, request: Uuid) {
+        if matches!(self, Self::Submitting { request: expected, .. } if *expected == request) {
+            self.revoke();
+        }
+    }
+
+    pub(super) fn get_result_target(&self, session: Uuid) -> Option<(String, Uuid)> {
+        match self {
+            Self::Waiting(binding) if binding.session == session => {
+                Some((binding.request.to_string(), binding.event))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn claim_action_if_current(
+        &mut self,
+        session: Uuid,
+        request: &str,
+        event: Uuid,
+        read: &ResultRead,
+    ) -> Option<(WorkspaceBinding, WorkspaceAction)> {
+        let Self::Waiting(binding) = self else {
+            return None;
+        };
+        if binding.session != session
+            || binding.event != event
+            || binding.request.to_string() != request
+        {
+            return None;
+        }
+        let ResultRead::Found(result) = read else {
+            self.revoke();
+            return None;
+        };
+        if result.event_ref != event {
+            self.revoke();
+            return None;
+        }
+        let stage = result.progress.as_ref().map(|progress| progress.stage);
+        if result.state.is_pending()
+            && matches!(
+                stage,
+                None | Some(ProgressStage::Received | ProgressStage::Processing)
+            )
+        {
+            return None;
+        }
+        let action = result.workspace_action.filter(|_| {
+            stage == Some(ProgressStage::Completed)
+                && matches!(result.state, MessageState::Reply { .. })
+                && !result.state.is_hidden_reply()
+                && result.workspace_epoch.as_ref() == Some(&binding.epoch)
+        });
+        let Some(action) = action else {
+            self.revoke();
+            return None;
+        };
+        let binding = binding.clone();
+        *self = Self::Applying(binding.clone());
+        Some((binding, action))
+    }
+
+    fn is_applying(&self, binding: &WorkspaceBinding) -> bool {
+        matches!(self, Self::Applying(current) if current == binding)
+    }
+
+    fn consume_action_if_current(&mut self, binding: &WorkspaceBinding) -> bool {
+        self.is_applying(binding) && self.revoke()
+    }
+}
+
+impl Desktop {
+    pub(super) fn observe_workspace_activation(&self, window: &mut Window, cx: &Context<Self>) {
+        cx.observe_window_activation(window, |app, window, cx| {
+            app.workspace_follow.active = window.is_window_active();
+            if !app.workspace_follow.active {
+                app.take_over_workspace(cx);
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn take_over_workspace(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.sessions.get_mut(self.current)
+            && session.workspace_authority.revoke()
+        {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_workspace_follow(&mut self, cx: &mut Context<Self>) {
+        self.workspace_follow.enabled = !self.workspace_follow.enabled;
+        self.save_dock_preferences();
+        self.take_over_workspace(cx);
+        cx.notify();
+    }
+
+    pub(super) fn workspace_following(&self) -> bool {
+        self.workspace_follow.enabled
+    }
+
+    pub(super) fn can_start_workspace_submission(&self, index: usize) -> bool {
+        self.current == index
+            && self.workspace_follow.active
+            && self.workspace_following()
+            && !self.sessions[index].result_poll.disconnected
+    }
+
+    pub(super) fn is_opening_workspace_dock(&self) -> bool {
+        self.workspace_follow.applying_dock
+    }
+
+    pub(super) fn schedule_workspace_action(
+        &self,
+        index: usize,
+        binding: WorkspaceBinding,
+        action: WorkspaceAction,
+        cx: &mut Context<Self>,
+    ) {
+        let window = self.workspace_follow.window;
+        let desktop = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = desktop.update(cx, |app, cx| {
+                    app.apply_workspace_action_if_current(index, binding, action, window, cx);
+                });
+            });
+        });
+    }
+
+    fn can_apply_workspace_action(
+        &self,
+        index: usize,
+        binding: &WorkspaceBinding,
+        window: &Window,
+    ) -> bool {
+        self.current == index
+            && self.workspace_following()
+            && window.is_window_active()
+            && self.sessions[index].ready
+            && !self.sessions[index].result_poll.disconnected
+            && self.sessions[index]
+                .remote
+                .as_ref()
+                .is_some_and(|(_, session)| *session == binding.session)
+            && self.sessions[index]
+                .workspace_authority
+                .is_applying(binding)
+            && self.sessions[index]
+                .conversation
+                .has_workspace_reply(binding.request, binding.event)
+    }
+
+    pub(super) fn consume_workspace_action_if_current(
+        &mut self,
+        index: usize,
+        binding: &WorkspaceBinding,
+        window: &Window,
+    ) -> bool {
+        let can_apply = self.can_apply_workspace_action(index, binding, window);
+        self.sessions[index]
+            .workspace_authority
+            .consume_action_if_current(binding)
+            && can_apply
+    }
+
+    fn apply_workspace_action_if_current(
+        &mut self,
+        index: usize,
+        binding: WorkspaceBinding,
+        action: WorkspaceAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let WorkspaceAction::SetChartInterval { interval } = action {
+            if self.can_apply_workspace_action(index, &binding, window) {
+                self.load_workspace_interval(index, binding, interval, window, cx);
+            } else {
+                self.sessions[index]
+                    .workspace_authority
+                    .consume_action_if_current(&binding);
+            }
+            return;
+        }
+        if !self.consume_workspace_action_if_current(index, &binding, window) {
+            return;
+        }
+        if let WorkspaceAction::OpenWorkspace { tab } = action {
+            self.open_workspace_dock(tab.into(), window, cx);
+            return;
+        }
+        if self.trade_replay.is_some() || self.sessions[index].history_chart.is_some() {
+            return;
+        }
+        let Some(chart) = self.sessions[index].chart.clone() else {
+            return;
+        };
+        chart.update(cx, |chart, cx| {
+            match action {
+                WorkspaceAction::SetChartViewport { start_ms, end_ms } => {
+                    chart.restore_review_viewport(start_ms, end_ms);
+                }
+                WorkspaceAction::SetIndicator { indicator, enabled } => match indicator {
+                    WorkspaceIndicator::Ema => chart.show_ema = enabled,
+                    WorkspaceIndicator::Volume => chart.show_volume = enabled,
+                },
+                _ => unreachable!("chart action"),
+            }
+            cx.notify();
+        });
+        self.open_workspace_dock(Tab::Chart, window, cx);
+    }
+
+    pub(super) fn open_workspace_dock(
+        &mut self,
+        tab: Tab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace_follow.applying_dock = true;
+        self.open_dock(tab, window, cx);
+        self.workspace_follow.applying_dock = false;
+    }
+}
+
+impl From<WorkspaceTab> for Tab {
+    fn from(tab: WorkspaceTab) -> Self {
+        match tab {
+            WorkspaceTab::Chart => Self::Chart,
+            WorkspaceTab::Research => Self::Research,
+            WorkspaceTab::Watch => Self::Watch,
+            WorkspaceTab::Plans => Self::Plans,
+            WorkspaceTab::Review => Self::Review,
+            WorkspaceTab::Accounts => Self::Accounts,
+            WorkspaceTab::Outputs => Self::Outputs,
+            WorkspaceTab::Agents => Self::Agents,
+            WorkspaceTab::SideChat => Self::SideChat,
+            WorkspaceTab::Browser => Self::Browser,
+        }
+    }
+}

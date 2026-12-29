@@ -16,7 +16,7 @@ impl ParameterEditor {
             .w(px(320.))
             .flex()
             .flex_col()
-            .gap(px(5.))
+            .gap(px(4.))
             .child(heading(p, "自定义指标 · 多个周期用 / 分隔"));
         for (index, label) in [
             "EMA 四线",
@@ -34,14 +34,14 @@ impl ParameterEditor {
         {
             form = form.child(
                 row()
-                    .child(div().w(px(148.)).text_size(px(12.)).child(label))
+                    .child(div().w(px(148.)).text_size(px(14.)).child(label))
                     .child(
                         window_button_probe!(div(), format!("indicator-field-{index}"))
                             .flex_1()
                             .min_w_0()
                             .bg(rgb(p.subtle))
-                            .rounded(px(4.))
-                            .px(px(6.))
+                            .rounded(px(8.))
+                            .px(px(8.))
                             .py(px(4.))
                             .child(self.fields[index].clone()),
                     ),
@@ -95,10 +95,85 @@ impl ParameterEditor {
 
 fn heading(p: &'static Palette, text: &'static str) -> Div {
     div()
-        .h(px(22.))
-        .text_size(px(11.))
+        .h(px(24.))
+        .text_size(px(14.))
         .text_color(rgb(p.muted))
         .child(text)
+}
+
+pub(in crate::desktop) fn intervals(
+    slot: Option<usize>,
+    current: Interval,
+    occupied: Option<Interval>,
+    cx: &Context<Desktop>,
+    select: impl Fn(&mut Desktop, Interval, &mut Context<Desktop>) + 'static,
+) -> Popover {
+    let p = Palette::get(cx);
+    let desktop = cx.weak_entity();
+    let prefix = slot.map_or_else(
+        || "chart-interval".into(),
+        |slot| format!("chart-pair-{slot}"),
+    );
+    let trigger = button(p, format!("{prefix}-trigger"), false)
+        .h(px(30.))
+        .px(px(7.))
+        .rounded(px(5.))
+        .text_color(rgb(p.text))
+        .aria_label(format!("图表周期 {}", current.chart_label()))
+        .child(current.chart_label())
+        .child(glyph(CHEVRON, 14., p.muted));
+    Popover::with_opener(
+        ("chart-intervals", slot.unwrap_or(2)),
+        move |toggle| trigger.on_click(move |_, window, cx| toggle(window, cx)),
+        move |close, _, cx| {
+            let p = Palette::get(cx);
+            let select = std::rc::Rc::new(select);
+            let mut content = div().w(px(208.)).flex().flex_col().gap(px(5.)).child(
+                heading(p, "图表周期")
+                    .text_color(rgb(p.text))
+                    .font_weight(FontWeight::SEMIBOLD),
+            );
+            for (label, intervals) in [
+                ("分钟", &Interval::ALL[..1]),
+                ("小时", &Interval::ALL[1..3]),
+                ("日", &Interval::ALL[3..]),
+            ] {
+                let mut choices = row().gap(px(6.));
+                for &interval in intervals {
+                    let active = interval == current;
+                    let disabled = occupied == Some(interval);
+                    let desktop = desktop.clone();
+                    let close = close.clone();
+                    let select = select.clone();
+                    let choice = button(p, format!("{prefix}-{}", interval.label()), false)
+                        .w(px(62.))
+                        .h(px(28.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(if active { p.chart.tag } else { p.border }))
+                        .text_color(rgb(if active { p.chart.tag_text } else { p.text }))
+                        .when(active, |b| b.bg(rgb(p.chart.tag)))
+                        .child(interval.chart_label());
+                    choices = choices.child(if disabled {
+                        choice
+                            .opacity(0.38)
+                            .tab_stop(false)
+                            .cursor_default()
+                            .tooltip(Tooltip::text("已在另一图使用"))
+                    } else {
+                        choice.on_click(move |_, window, cx| {
+                            close(window, cx);
+                            let _ = desktop.update(cx, |app, cx| select(app, interval, cx));
+                        })
+                    });
+                }
+                content = content
+                    .child(heading(p, label).h(px(18.)).text_size(px(11.)).mt(px(3.)))
+                    .child(choices);
+            }
+            content
+        },
+    )
 }
 
 pub(super) fn instruments(current: Instrument, compact: bool, cx: &Context<Desktop>) -> Popover {
@@ -110,14 +185,16 @@ pub(super) fn instruments(current: Instrument, compact: bool, cx: &Context<Deskt
         .tooltip(Tooltip::text("切换交易对"))
         .tab_index(0)
         .focus_ring(cx)
+        .w(px(if compact { 62. } else { 76. }))
         .h(px(28.))
-        .w(px(if compact { 48. } else { 62. }))
+        .rounded(px(15.))
+        .bg(rgb(p.subtle))
         .px_0()
-        .gap(px(3.))
+        .gap(px(4.))
         .text_color(rgb(p.text))
         .font_weight(FontWeight::BOLD)
         .child(current.label())
-        .child("⌄");
+        .child(glyph(CHEVRON, 16., p.muted));
     Popover::with_opener(
         "chart-markets",
         move |toggle| trigger.on_click(move |_, window, cx| toggle(window, cx)),
@@ -127,7 +204,7 @@ pub(super) fn instruments(current: Instrument, compact: bool, cx: &Context<Deskt
                 .w(px(168.))
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(px(4.))
                 .child(heading(p, "永续合约"));
             for instrument in Instrument::ALL {
                 let desktop = desktop.clone();
@@ -141,7 +218,7 @@ pub(super) fn instruments(current: Instrument, compact: bool, cx: &Context<Deskt
                 content = content.child(
                     button(p, instrument.label(), active)
                         .w_full()
-                        .h(px(34.))
+                        .h(px(32.))
                         .justify_start()
                         .gap(px(8.))
                         .child(
@@ -150,7 +227,7 @@ pub(super) fn instruments(current: Instrument, compact: bool, cx: &Context<Deskt
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(instrument.label()),
                         )
-                        .child(div().text_size(px(12.)).child(name))
+                        .child(div().text_size(px(14.)).child(name))
                         .when(active, |b| b.child(div().flex_1()).child("✓"))
                         .on_click(move |_, window, cx| {
                             close(window, cx);
@@ -177,16 +254,17 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
     .aria_label("技术指标")
     .tab_index(0)
     .focus_ring(cx)
-    .h(px(28.))
-    .rounded(px(5.))
-    .px(px(if compact { 5. } else { 9. }))
-    .child("指标")
+    .px(px(if compact { 4. } else { 8. }))
+    .child(glyph(INDICATORS, 21., p.text))
+    .when(!compact, |b| b.child("指标"))
+    .child(glyph(CHEVRON, 14., p.muted))
     .tooltip(Tooltip::text("技术指标 · 按已收盘 K 线计算"));
     Popover::with_opener(
         ("chart-indicators", entity.entity_id()),
         move |toggle| {
             trigger.on_click(move |_, window, cx| {
                 opening.update(cx, |chart, cx| {
+                    cx.emit(crate::chart::ChartActivated);
                     chart.cancel();
                     cx.notify();
                 });
@@ -208,7 +286,7 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                     .flex_1()
                     .h(px(32.))
                     .justify_start()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(div().w(px(14.)).child(if on { "✓" } else { "" }))
                     .child(title)
                     .on_click(move |_, _, cx| {
@@ -223,8 +301,8 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                     let target = chart.clone();
                     button(p, id, false)
                         .h(px(28.))
-                        .px(px(5.))
-                        .text_size(px(11.))
+                        .px(px(4.))
+                        .text_size(px(14.))
                         .bg(rgb(p.subtle))
                         .tooltip(Tooltip::text(hint))
                         .child(format!("{value}  ›"))
@@ -250,7 +328,7 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                 .w(px(280.))
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(px(4.))
                 .child(heading(p, "主图 · 已收盘 K 线"))
                 .child(
                     option("study-ema", "EMA  均线组", c.show_ema, |c, v| {
@@ -259,7 +337,7 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                     .child(div().flex_1())
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(14.))
                             .child(i.group().map(|n| n.to_string()).join(" / ")),
                     ),
                 )
@@ -330,7 +408,7 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                             |c| c.indicators.volume_period.next(),
                         )),
                 )
-                .child(div().h(px(1.)).bg(rgb(p.border)).my(px(5.)))
+                .child(div().h(px(1.)).bg(rgb(p.border)).my(px(4.)))
                 .child(heading(p, "副图 · 共用时间轴"))
                 .child(
                     row()

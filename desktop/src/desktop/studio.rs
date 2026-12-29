@@ -1,8 +1,9 @@
 use super::*;
 use crate::annotation::{Direction, Instrument, Tool};
 #[path = "chart_menus.rs"]
-mod chart_menus;
+pub(in crate::desktop) mod chart_menus;
 use crate::api::Interval;
+use crate::chart::TimeRange;
 
 impl Desktop {
     pub(in crate::desktop) fn replay_indicators(chart: &Entity<Chart>, cx: &App) -> Popover {
@@ -12,9 +13,11 @@ impl Desktop {
 
 macro_rules! symbol {
     ($path:literal) => {
-        concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.45"><path d=""#,$path,r#""/></svg>"#).as_bytes()
+        concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d=""#,$path,r#""/></svg>"#).as_bytes()
     };
 }
+const CHEVRON: &[u8] = symbol!("M7 10l5 5 5-5");
+const STEP: &[u8] = symbol!("M5 4l12 8-12 8ZM20 4v16");
 const CROSS: &[u8] = symbol!("M12 2v7m0 6v7M2 12h7m6 0h7");
 const LEVEL: &[u8] = symbol!("M2 12h8m4 0h8M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z");
 const TREND: &[u8] =
@@ -33,6 +36,7 @@ const FIBONACCI: &[u8] = symbol!("M3 4h18M3 9h18M3 15h18M3 20h18M5 20 18 4");
 const CHANNEL: &[u8] = symbol!("M3 14 18 3M6 21 21 10");
 const LAYERS: &[u8] = symbol!("m3 8 9-5 9 5-9 5-9-5Zm0 5 9 5 9-5M3 18l9 5 9-5");
 const VOLUME: &[u8] = symbol!("M4 19v-6m5 6V7m6 12V4m5 15V9");
+const INDICATORS: &[u8] = symbol!("M3 11 8 6l4 3 8-6M4 21v-6h4v6m2 0v-5h4v5m2 0V11h4v10M3 21h18");
 
 fn action(
     p: &'static Palette,
@@ -48,15 +52,17 @@ fn action(
         .role(Role::Button)
         .aria_label(name)
         .tooltip(Tooltip::text(name))
+        .size(px(34.))
         .rounded(px(5.))
-        .size(px(32.))
         .px_0()
-        .child(glyph(data, 20., if active { p.accent } else { p.text }));
+        .when(active, |b| b.bg(rgb(p.hover)))
+        .child(glyph(data, 22., p.text));
     if !enabled {
-        return b.tab_stop(false).opacity(0.42).cursor_default();
+        return b.tab_stop(false).cursor_default().opacity(0.35);
     }
     b.on_click(move |_, _, cx| {
         target.update(cx, |c, cx| {
+            cx.emit(crate::chart::ChartActivated);
             change(c);
             cx.notify();
         })
@@ -65,32 +71,41 @@ fn action(
 
 fn separator(p: &'static Palette) -> Div {
     div()
-        .w(px(22.))
+        .w(px(32.))
         .h(px(1.))
-        .my(px(5.))
+        .my(px(3.))
         .bg(rgb(p.border))
         .flex_shrink_0()
 }
 
-fn tools(p: &'static Palette, entity: &Entity<Chart>, c: &Chart) -> Stateful<Div> {
+fn tools(p: &'static Palette, entity: &Entity<Chart>, c: &Chart, narrow: bool) -> Stateful<Div> {
     let mut rail = div()
         .id("drawing-tools")
-        .w(px(40.))
+        .w(px(46.))
         .flex_shrink_0()
         .h_full()
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(3.))
-        .py(px(6.))
+        .gap(px(4.))
+        .py(px(4.))
         .border_r_1()
         .border_color(rgb(p.border))
         .overflow_y_scroll();
     for (title, data, tool) in [
         ("十字光标 · 选择与移动", CROSS, None),
-        ("水平线 · 单击标出支撑或阻力", LEVEL, Some(Tool::Horizontal)),
         ("趋势线 · 拖动两个端点", TREND, Some(Tool::Trend)),
-        ("矩形 · 拖动标记区间", ZONE, Some(Tool::Rectangle)),
+        ("水平线 · 单击标出支撑或阻力", LEVEL, Some(Tool::Horizontal)),
+        (
+            "斐波那契回撤 · 点选两个锚点 · F",
+            FIBONACCI,
+            Some(Tool::Fibonacci),
+        ),
+        (
+            "平行通道 · 拖出基准边后单击另一侧 · P",
+            CHANNEL,
+            Some(Tool::Channel),
+        ),
         (
             "多头风险收益 · 从入场向上拖到目标",
             LONG,
@@ -101,19 +116,11 @@ fn tools(p: &'static Palette, entity: &Entity<Chart>, c: &Chart) -> Stateful<Div
             SHORT,
             Some(Tool::Position(Direction::Short)),
         ),
-        (
-            "斐波那契回撤 · 点选两个锚点 · F",
-            FIBONACCI,
-            Some(Tool::Fibonacci),
-        ),
+        ("矩形 · 拖动标记区间", ZONE, Some(Tool::Rectangle)),
+        ("文字标注 · T", TEXT, Some(Tool::Text)),
         ("测量 · 拖动查看幅度与跨度", MEASURE, Some(Tool::Measure)),
-        (
-            "平行通道 · 拖出基准边后单击另一侧 · P",
-            CHANNEL,
-            Some(Tool::Channel),
-        ),
     ] {
-        if matches!(tool, Some(Tool::Position(Direction::Long) | Tool::Measure)) {
+        if tool == Some(Tool::Measure) {
             rail = rail.child(separator(p));
         }
         rail = rail.child(action(
@@ -123,7 +130,9 @@ fn tools(p: &'static Palette, entity: &Entity<Chart>, c: &Chart) -> Stateful<Div
             data,
             c.tool == tool,
             true,
-            move |c| c.select_tool(if c.tool == tool { None } else { tool }),
+            move |c| {
+                c.select_tool(if c.tool == tool { None } else { tool });
+            },
         ));
     }
     rail.child(action(
@@ -139,47 +148,57 @@ fn tools(p: &'static Palette, entity: &Entity<Chart>, c: &Chart) -> Stateful<Div
             c.apply_settings(s)
         },
     ))
-    .child(separator(p))
-    .child(action(
-        p,
-        entity,
-        "撤销",
-        UNDO,
-        false,
-        c.can_undo(),
-        |c| {
-            c.undo();
-        },
-    ))
-    .child(action(
-        p,
-        entity,
-        "重做",
-        REDO,
-        false,
-        c.can_redo(),
-        |c| {
-            c.redo();
-        },
-    ))
-    .child(action(
-        p,
-        entity,
-        "文字标注 · T",
-        TEXT,
-        c.tool == Some(Tool::Text),
-        true,
-        |c| c.select_tool(Some(Tool::Text)),
-    ))
-    .child(action(
-        p,
-        entity,
-        "图形管理 · L",
-        LAYERS,
-        false,
-        true,
-        Chart::toggle_drawing_layers,
-    ))
+    .when(narrow, |rail| {
+        rail.child(separator(p))
+            .child(action(
+                p,
+                entity,
+                "撤销",
+                UNDO,
+                false,
+                c.can_undo(),
+                Chart::undo,
+            ))
+            .child(action(
+                p,
+                entity,
+                "重做",
+                REDO,
+                false,
+                c.can_redo(),
+                Chart::redo,
+            ))
+    })
+}
+
+fn toolbar_divider(p: &Palette) -> Div {
+    div().w(px(1.)).h(px(22.)).flex_shrink_0().bg(rgb(p.border))
+}
+
+fn time_ranges(p: &'static Palette, entity: &Entity<Chart>, chart: &Chart) -> Div {
+    row()
+        .gap(px(1.))
+        .children(TimeRange::CHOICES.into_iter().filter_map(|(label, range)| {
+            chart.get_time_range(range)?;
+            let chart = entity.clone();
+            Some(
+                button(p, format!("chart-range-{label}"), false)
+                    .h(px(26.))
+                    .px(px(5.))
+                    .text_size(px(13.))
+                    .text_color(rgb(p.text))
+                    .when(label == "All", |b| {
+                        b.tooltip(Tooltip::text("显示全部已加载 K 线"))
+                    })
+                    .child(label)
+                    .on_click(move |_, _, cx| {
+                        chart.update(cx, |chart, cx| {
+                            chart.show_time_range(range);
+                            cx.notify();
+                        });
+                    }),
+            )
+        }))
 }
 
 fn candle_warning(c: &Chart, close: i64, window_cutoff_ms: i64) -> Option<&'static str> {
@@ -210,13 +229,13 @@ impl Desktop {
             warmup.label()
         };
         let mut notice = row()
-            .min_h(px(30.))
+            .min_h(px(super::super::chart_pair::WARMUP_ROW_HEIGHT))
             .flex_shrink_0()
-            .gap(px(6.))
-            .px(px(6.))
-            .py(px(3.))
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(4.))
             .bg(rgb(p.warning_fill))
-            .text_size(px(12.))
+            .text_size(px(14.))
             .text_color(rgb(p.warning))
             .child(div().min_w_0().flex_1().child(message));
         if warmup.retry.is_some() && !chart.warmup_loading {
@@ -226,7 +245,7 @@ impl Desktop {
                 button(p, format!("retry-warmup-{}", interval.label()), true)
                     .flex_shrink_0()
                     .h(px(24.))
-                    .px(px(6.))
+                    .px(px(8.))
                     .child("重试预热")
                     .on_click(
                         cx.listener(move |app, _, _, cx| app.retry_candle_warmup(&entity, cx)),
@@ -318,6 +337,7 @@ impl Desktop {
         let editable = !history && s.continuity.can_edit();
         let paired = !history && s.market.pair.is_some() && s.chart.is_some();
         let compact = width < px(600.);
+        let tight = width < px(544.);
         let close = c.last_closed_ms();
         let (live, older) = s.market_chart_labels(c);
         let interval = Interval::from_ms(c.interval_ms).expect("known chart interval");
@@ -343,11 +363,14 @@ impl Desktop {
             s.market_error.as_deref()
         };
         let mut head = row()
-            .h(px(42.))
+            .group("chart-header")
+            .h(px(40.))
+            .px(px(6.))
             .flex_shrink_0()
-            .gap(px(3.))
-            .border_y_1()
+            .gap(px(if tight { 2. } else { 5. }))
+            .border_b_1()
             .border_color(rgb(p.border))
+            .bg(rgb(p.chart.background))
             .whitespace_nowrap();
         if history {
             head = head.child(
@@ -360,92 +383,45 @@ impl Desktop {
             head = head.child(chart_menus::instruments(c.instrument, compact, cx));
         }
         if !history && !paired {
-            for iv in [Interval::M15, Interval::H1, Interval::H4, Interval::D1] {
-                let active = iv == interval;
-                head = head.child(
-                    button(p, iv.label(), active)
-                        .px(px(if compact { 5. } else { 8. }))
-                        .rounded(px(5.))
-                        .h(px(28.))
-                        .child(iv.label())
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            // The visible chart stays active during a read. Selecting it again
-                            // must supersede the pending interval before its response arrives.
-                            if !active || app.sessions[app.current].market_loading {
-                                app.switch_interval(iv, cx)
-                            }
-                        })),
-                );
-            }
+            head = head.child(toolbar_divider(p)).child(chart_menus::intervals(
+                None,
+                interval,
+                None,
+                cx,
+                move |app, next, cx| {
+                    app.take_over_workspace(cx);
+                    // Reselecting the visible interval supersedes an in-flight read.
+                    if next != interval || app.sessions[app.current].market_loading {
+                        app.switch_interval(next, cx);
+                    }
+                },
+            ));
         } else if history {
-            head = head.child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(interval.label()),
-            );
-        }
-        let cutoff_below = online && !history && width < px(432.);
-        if online && !history && !cutoff_below {
-            let cutoff = jiff::Timestamp::from_millisecond(c.as_of_ms).unwrap();
-            let stamp = if compact {
-                cutoff.strftime("%m/%d %H:%M").to_string()
-            } else {
-                let title = if live.is_some() { "截止" } else { "快照" };
-                format!("{title} {} UTC", cutoff.strftime("%Y-%m-%d %H:%M"))
-            };
-            let detail = if live.is_some() {
-                "形成中的 K 线单独显示，指标使用已收盘 K 线"
-            } else {
-                "已收盘快照，不自动刷新"
-            };
-            head = head.child(
-                div()
-                    .id("snapshot-cutoff")
-                    .text_size(px(11.))
-                    .text_color(rgb(p.muted))
-                    .child(stamp)
-                    .tooltip(Tooltip::text(format!(
-                        "{} · {detail}",
-                        cutoff_label(c.as_of_ms)
-                    ))),
-            );
-        }
-        if width >= px(768.) || (!online && width >= px(500.)) {
-            head = head.child(
-                div()
-                    .ml(px(6.))
-                    .text_size(px(12.))
-                    .text_color(rgb(p.muted))
-                    .child(source),
-            );
+            head = head.child(div().text_size(px(14.)).child(interval.chart_label()));
         }
         head = head
-            .child(div().flex_1())
-            .when(editable && s.chart.is_some(), |head| {
-                head.children(self.pair_location_control(cx))
-                    .child(self.chart_pair_button(cx))
-            })
+            .child(toolbar_divider(p))
             .child(chart_menus::indicators(entity, c, compact, cx));
         if history {
-            head = head.child(restore_button(cx));
+            head = head.child(div().flex_1()).child(restore_button(cx));
         } else {
             let chart = entity.clone();
             head = head
-                .child(
-                    button(p, "ema-toggle", c.show_ema)
-                        .h(px(28.))
-                        .rounded(px(5.))
-                        .px(px(if compact { 4. } else { 7. }))
-                        .child("EMA")
-                        .tooltip(Tooltip::text("指数移动平均线 · 在指标中自定义四线周期"))
-                        .on_click(move |_, _, cx| {
-                            chart.update(cx, |c, cx| {
-                                c.show_ema = !c.show_ema;
-                                cx.notify();
-                            })
-                        }),
-                )
+                .when(width >= px(410.), |head| {
+                    head.child(
+                        button(p, "ema-toggle", c.show_ema)
+                            .px(px(if compact { 4. } else { 8. }))
+                            .child("EMA")
+                            .tooltip(Tooltip::text("指数移动平均线 · 在指标中自定义四线周期"))
+                            .on_click(move |_, _, cx| {
+                                chart.update(cx, |c, cx| {
+                                    cx.emit(crate::chart::ChartActivated);
+                                    c.show_ema = !c.show_ema;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                })
                 .child(action(
                     p,
                     entity,
@@ -453,8 +429,47 @@ impl Desktop {
                     VOLUME,
                     c.show_volume,
                     true,
-                    |c| c.show_volume = !c.show_volume,
+                    |c| {
+                        c.show_volume = !c.show_volume;
+                    },
                 ))
+                .when(editable && width >= px(470.), |head| {
+                    head.child(toolbar_divider(p))
+                        .child(action(
+                            p,
+                            entity,
+                            "撤销",
+                            UNDO,
+                            false,
+                            c.can_undo(),
+                            Chart::undo,
+                        ))
+                        .child(action(
+                            p,
+                            entity,
+                            "重做",
+                            REDO,
+                            false,
+                            c.can_redo(),
+                            Chart::redo,
+                        ))
+                })
+                .child(div().min_w_0().flex_1())
+                .when(editable && s.chart.is_some(), |head| {
+                    head.children(self.pair_location_control(cx))
+                        .child(self.chart_pair_button(cx))
+                })
+                .when(editable, |head| {
+                    head.child(action(
+                        p,
+                        entity,
+                        "图形管理 · L",
+                        LAYERS,
+                        false,
+                        true,
+                        Chart::toggle_drawing_layers,
+                    ))
+                })
                 .child(action(
                     p,
                     entity,
@@ -485,13 +500,14 @@ impl Desktop {
             .children(self.drawing_versions(cx));
         let d = &c.drawings;
         let mut foot = row()
-            .min_h(px(38.))
-            .gap(px(8.))
-            .px(px(6.))
+            .min_h(px(34.))
+            .bg(rgb(p.chart.background))
+            .gap(px(6.))
+            .px(px(8.))
             .flex_shrink_0()
             .border_t_1()
             .border_color(rgb(p.border))
-            .text_size(px(12.))
+            .text_size(px(14.))
             .text_color(rgb(p.muted));
         let chosen = c.history.or_else(|| c.selected_preview(cx));
         if history {
@@ -521,57 +537,75 @@ impl Desktop {
                 Some(Tool::Measure) => "拖动测量 · 不附到对话",
                 None => "",
             };
-            if s.market_loading {
-                foot = foot.child(format!(
+            let status = if s.market_loading {
+                Some(div().child(format!(
                     "正在加载 {} {}…",
                     s.selected_instrument().label(),
                     s.selected_interval().label()
-                ));
+                )))
             } else if let Some(error) = c.drawing_error {
-                foot = foot.child(div().text_color(rgb(p.negative)).child(error));
+                Some(div().text_color(rgb(p.negative)).child(error))
             } else if c.drawings.attachments_blocked && paired {
-                foot = foot.child("图形留在本图 · 草稿附件属于另一周期");
+                Some(div().child("图形留在本图 · 草稿附件属于另一周期"))
             } else if !label.is_empty() {
-                foot = foot.child(div().text_color(rgb(p.accent)).child(label));
+                Some(div().text_color(rgb(p.accent)).child(label))
             } else if d.selected.is_some_and(|i| d.is_text(i)) {
-                foot = foot.child("图上文字");
+                Some(div().child("图上文字"))
             } else if let Some(mark) = chosen {
-                foot = foot.child(levels(p, mark));
-            } else if let Some(older) = older {
-                foot = foot.child(older);
+                Some(levels(p, mark))
             } else {
-                let ts = jiff::Timestamp::from_millisecond(close).unwrap();
-                if online && compact && live.is_none() {
-                    foot = foot.child(div().text_color(rgb(p.muted)).child(source));
-                }
-                if !compact || d.attached.is_empty() {
-                    foot = foot.child(format!(
-                        "收盘 {} UTC",
-                        ts.strftime(if compact {
-                            "%m/%d %H:%M"
-                        } else {
-                            "%Y-%m-%d %H:%M"
-                        })
-                    ));
-                }
-            }
-            foot = foot.child(div().flex_1());
+                older.map(|message| div().child(message))
+            };
+            foot = foot.child(div().flex_1().min_w_0().overflow_hidden().child(
+                status.map_or_else(
+                    || time_ranges(p, entity, c),
+                    |status| status.whitespace_nowrap(),
+                ),
+            ));
             if s.can_start_trade_replay() {
-                foot = foot.child(self.trade_replay_button(cx));
+                foot = foot.child(
+                    self.trade_replay_button(cx).size(px(32.)).px_0().child(
+                        row()
+                            .size(px(24.))
+                            .justify_center()
+                            .child(glyph(STEP, 18., p.muted)),
+                    ),
+                );
             }
-            if let Some(live) = live {
-                foot = foot.child(div().flex_shrink_0().child(live));
-            } else if !online && width < px(500.) && chosen.is_none() {
-                foot = foot.child(source);
-            }
+            let cutoff = jiff::Timestamp::from_millisecond(c.as_of_ms).unwrap();
+            let closed = jiff::Timestamp::from_millisecond(close).unwrap();
+            let detail = live.unwrap_or(if online {
+                "已收盘快照"
+            } else {
+                "模拟行情"
+            });
+            foot = foot.child(
+                div()
+                    .id("snapshot-cutoff")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(13.))
+                    .child(if compact && online {
+                        cutoff.strftime("%H:%M UTC").to_string()
+                    } else {
+                        format!("{detail} · {}", cutoff.strftime("%H:%M UTC"))
+                    })
+                    .tooltip(Tooltip::text(format!(
+                        "{source} · {detail} · {} · 收盘 {} UTC",
+                        cutoff_label(c.as_of_ms),
+                        closed.strftime("%Y-%m-%d %H:%M"),
+                    ))),
+            );
             if let Some(draft) = s.draft_discussion(cx) {
                 let count = draft.annotations.len();
                 let interval = draft.supported_key().map_or("", |key| key.interval.label());
                 foot = foot.child(
                     button(p, "discuss-drawings", true)
-                        .h(px(28.))
-                        .px(px(8.))
-                        .child(if paired {
+                        .child(if tight && paired {
+                            format!("回对话 · {interval} · {count}")
+                        } else if tight {
+                            format!("回对话 · {count}")
+                        } else if paired {
                             format!("回对话 · {interval} · {count} 个标注")
                         } else {
                             format!("回对话 · {count} 个标注")
@@ -579,8 +613,6 @@ impl Desktop {
                         .tooltip(Tooltip::text("回到输入框核对草稿，不会自动发送"))
                         .on_click(cx.listener(|app, _, window, cx| app.return_to_chat(window, cx))),
                 );
-            } else if online && !compact && live.is_none() {
-                foot = foot.child("已收盘快照");
             }
         }
         div()
@@ -590,17 +622,6 @@ impl Desktop {
             .flex()
             .flex_col()
             .child(head)
-            .when(cutoff_below, |container| {
-                container.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(6.))
-                        .line_height(px(20.))
-                        .text_size(px(11.))
-                        .text_color(rgb(p.muted))
-                        .child(cutoff_label(c.as_of_ms)),
-                )
-            })
             .child(
                 row()
                     .flex_1()
@@ -614,7 +635,7 @@ impl Desktop {
                             }),
                         )
                     })
-                    .when(editable, |r| r.child(tools(p, entity, c)))
+                    .when(editable, |r| r.child(tools(p, entity, c, width < px(470.))))
                     .child(area),
             )
             // A late market warning must not move the drawing tools under the pointer.
@@ -623,14 +644,14 @@ impl Desktop {
                     row()
                         .flex_shrink_0()
                         .gap(px(8.))
-                        .px(px(6.))
+                        .px(px(8.))
                         .py(px(4.))
                         .bg(rgb(if issue.is_some() {
                             p.error_fill
                         } else {
                             p.warning_fill
                         }))
-                        .text_size(px(12.))
+                        .text_size(px(14.))
                         .text_color(rgb(if issue.is_some() {
                             p.negative
                         } else {

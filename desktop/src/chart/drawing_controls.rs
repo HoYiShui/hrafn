@@ -103,8 +103,8 @@ fn surface(p: &Palette) -> Div {
     div()
         .bg(rgb(p.overlay))
         .text_color(rgb(p.text))
-        .text_size(px(12.))
-        .rounded(px(7.))
+        .text_size(px(14.))
+        .rounded(px(8.))
         .border_1()
         .border_color(rgb(p.border))
         .shadow_sm()
@@ -143,16 +143,16 @@ fn control(
     cx: &Context<Chart>,
 ) -> Stateful<Div> {
     let title = title.into();
-    div()
+    window_button_probe!(div(), format!("drawing-control-{title}"))
         .id(id)
         .role(Role::Button)
         .aria_label(title.clone())
-        .h(px(27.))
-        .px(px(6.))
+        .h(px(28.))
+        .px(px(8.))
         .flex()
         .items_center()
         .gap(px(4.))
-        .rounded(px(4.))
+        .rounded(px(8.))
         .whitespace_nowrap()
         .text_color(rgb(if active { p.accent } else { p.text }))
         .when(active, |b| b.bg(rgb(p.accent_fill)))
@@ -599,18 +599,18 @@ impl Chart {
         } else {
             50.
         };
-        let available = right - 12.;
-        let toolbar_right = f32::from(self.bounds.size.width) - right + 6.;
+        let available = right - 16.;
+        let toolbar_right = f32::from(self.bounds.size.width) - right + 8.;
         if selected.is_some() && self.drag.is_none() && self.controls.properties.is_none() {
             let mut bar = surface(p)
                 .absolute()
                 .top(px(top))
                 .right(px(toolbar_right))
                 .max_w(px(available))
-                .p(px(3.))
+                .p(px(4.))
                 .flex()
                 .flex_wrap()
-                .gap(px(2.));
+                .gap(px(4.));
             for (name, panel, enabled) in [
                 ("颜色", Panel::Color, true),
                 ("线宽", Panel::Width, !text_only),
@@ -756,29 +756,29 @@ impl Chart {
             None
         };
         let width = (if panel == Panel::Layers {
-            278_f32
+            280_f32
         } else {
             248.
         })
         .min(available);
-        let y = contextual.map_or(top + if available < 280. { 66. } else { 35. }, |(_, y)| {
+        let y = contextual.map_or(top + if available < 352. { 76. } else { 44. }, |(_, y)| {
             y.min((bottom - 245.).max(4.))
         });
-        let x = contextual.map_or(right - width - 6., |(x, _)| x.clamp(6., right - width - 6.));
+        let x = contextual.map_or(right - width - 8., |(x, _)| x.clamp(8., right - width - 8.));
         let menu = surface(p)
             .absolute()
             .left(px(x))
             .top(px(y))
             .w(px(width))
-            .max_h(px((bottom - y - 6.).max(0.)))
-            .p(px(5.));
+            .max_h(px((bottom - y - 8.).max(0.)))
+            .p(px(4.));
         let mut options = div()
             .id("drawing-options")
             .max_h_full()
             .overflow_y_scroll()
             .flex()
             .flex_wrap()
-            .gap(px(3.));
+            .gap(px(4.));
         match panel {
             Panel::Color => {
                 options = options.child(control(
@@ -914,7 +914,7 @@ impl Chart {
                         )),
                 );
                 if self.drawings.marks.is_empty() {
-                    options = options.child(div().px(px(6.)).child("暂无图形"));
+                    options = options.child(div().px(px(8.)).child("暂无图形"));
                 }
                 for (i, &mark) in self.drawings.marks.iter().enumerate().rev() {
                     let Some(id) = self.drawings.drawing_id(i) else {
@@ -936,7 +936,7 @@ impl Chart {
                             .flex()
                             .items_center()
                             .min_w_0()
-                            .gap(px(2.))
+                            .gap(px(4.))
                             .child(
                                 control(
                                     p,
@@ -986,25 +986,25 @@ impl Chart {
         cx: &Context<Self>,
     ) -> Div {
         let p = Palette::get(cx);
-        let width = (right - 12.).min(338.);
-        let height = (bottom - 20.).max(0.);
-        let mut fields = div().flex().flex_col().gap(px(7.));
+        let width = (right - 16.).min(336.);
+        let height = (bottom - 16.).max(0.);
+        let mut fields = div().flex().flex_col().gap(px(8.));
         for (label, input) in &properties.fields {
             fields = fields.child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(4.))
                     .min_w_0()
                     .child(*label)
                     .child(
                         div()
                             .min_w_0()
-                            .px(px(6.))
+                            .px(px(8.))
                             .py(px(4.))
-                            .text_size(px(13.))
-                            .line_height(px(18.))
-                            .rounded(px(4.))
+                            .text_size(px(14.))
+                            .line_height(px(20.))
+                            .rounded(px(8.))
                             .border_1()
                             .border_color(rgb(p.border))
                             .child(input.clone()),
@@ -1013,11 +1013,11 @@ impl Chart {
         }
         surface(p)
             .absolute()
-            .top(px(10.))
+            .top(px(8.))
             .left(px((right - width) / 2.))
             .w(px(width))
             .max_h(px(height))
-            .p(px(9.))
+            .p(px(8.))
             .child(
                 FocusScope::new(&properties.focus).trap().child(
                     div()
@@ -1027,15 +1027,18 @@ impl Chart {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(
-                            if properties.is_text {
-                                "图上文字"
-                            } else if properties.direction.is_some() {
-                                "头寸风险收益"
-                            } else {
-                                "精确坐标 · UTC"
-                            },
-                        ))
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if properties.is_text {
+                                    "图上文字"
+                                } else if properties.direction.is_some() {
+                                    "头寸风险收益"
+                                } else {
+                                    "精确坐标 · UTC"
+                                }),
+                        )
                         .when_some(properties.direction, |panel, chosen| {
                             let summary = match self.selected_preview(cx) {
                                 Some(Annotation::Position(pos)) => format!(

@@ -66,7 +66,7 @@ impl Study {
         matches!(self.status, Status::Failed | Status::Cancelled)
     }
 
-    fn progress(&self) -> String {
+    pub(super) fn progress(&self) -> String {
         let label = match self.status {
             Status::Queued => "排队中",
             Status::Running => "研究中",
@@ -186,7 +186,7 @@ impl Desktop {
         .detach();
     }
 
-    fn refresh_study_rows(&self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn refresh_study_rows(&self, index: usize, cx: &mut Context<Self>) {
         let conversation = &self.sessions[index].conversation;
         conversation
             .scroll
@@ -302,12 +302,13 @@ impl Desktop {
         }
         let p = Palette::get(cx);
         let mut bar = row()
-            .mx(px(8.))
-            .my(px(3.))
+            .mx(px(16.))
+            .my(px(4.))
+            .flex_wrap()
             .min_w_0()
             .flex_shrink_0()
-            .gap(px(5.))
-            .text_size(px(12.))
+            .gap(px(4.))
+            .text_size(px(14.))
             .text_color(rgb(p.muted));
         if let Some(notice) = state.link_notice {
             return Some(bar.child(notice));
@@ -324,12 +325,11 @@ impl Desktop {
         let id = study.task_ref;
         let count = state.items.len();
         let label = format!("{} · {}", study.instruments.join("/"), study.progress());
-        bar = bar.child(div().flex_1().min_w_0().truncate().child(label));
+        bar = bar.child(div().flex_1().min_w(px(120.)).truncate().child(label));
         if count > 1 {
             let next = state.items[(pos + 1) % count].task_ref;
             bar = bar.child(
                 button(p, "study-next", false)
-                    .h(px(26.))
                     .aria_label("下一项研究")
                     .child(format!("{}/{count} ›", pos + 1))
                     .on_click(cx.listener(move |app, _, _, cx| {
@@ -357,8 +357,7 @@ impl Desktop {
         let missing = state.notice == Some((id, "暂时找不到原问题"));
         Some(
             bar.child(
-                button(p, format!("study-locate-{id}"), true)
-                    .h(px(26.))
+                button(p, format!("study-locate-{id}"), false)
                     .child(if missing {
                         "重找原问题"
                     } else if state.target.is_some() {
@@ -400,12 +399,10 @@ impl Desktop {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .px(px(12.))
-            .py(px(10.))
-            .rounded(px(10.))
-            .bg(rgb(p.subtle))
-            .text_size(px(13.))
+            .group("study-report")
+            .gap(px(8.))
+            .py(px(12.))
+            .text_size(px(14.))
             .line_height(px(20.))
             .text_color(rgb(p.muted));
         let title = if state.offline {
@@ -413,24 +410,25 @@ impl Desktop {
         } else {
             format!("选区 · {}", study.progress())
         };
-        let mut header = row().justify_between().flex_wrap().child(
+        let mut header = row().justify_between().gap(px(8.)).flex_wrap().child(
             div()
                 .text_color(rgb(if study.status == Status::Failed {
                     p.negative
                 } else {
-                    p.accent
+                    p.text
                 }))
+                .text_size(px(18.))
+                .line_height(px(24.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         );
         let foldable = study.can_fold_report();
         let expanded = state.expanded.contains(&id);
-        let mut controls = row().flex_wrap();
+        let mut controls = row().flex_wrap().gap(px(4.));
         if foldable {
             let desktop = desktop.clone();
             controls = controls.child(
                 button(p, format!("study-toggle-{id}"), false)
-                    .h(px(24.))
                     .text_color(rgb(p.accent))
                     .child(if expanded {
                         "收起完整报告"
@@ -460,7 +458,9 @@ impl Desktop {
             let desktop = desktop.clone();
             controls = controls.child(
                 button(p, format!("study-copy-{id}"), false)
-                    .h(px(24.))
+                    .opacity(0.)
+                    .group_hover("study-report", |s| s.opacity(1.))
+                    .focus(|s| s.opacity(1.))
                     .child(if foldable {
                         "复制报告"
                     } else {
@@ -499,7 +499,7 @@ impl Desktop {
             card = card.child(
                 div()
                     .w_full()
-                    .h(px(3.))
+                    .h(px(4.))
                     .rounded_full()
                     .bg(rgb(p.border))
                     .child(
@@ -522,15 +522,8 @@ impl Desktop {
         if let Some((_, notice)) = state.notice.filter(|(task, _)| *task == id) {
             card = card.child(notice);
         }
-        if !state.offline {
-            if state.pending.contains_key(&id) {
-                card = card.child("正在提交…");
-            } else {
-                card = card.child(Self::study_actions(index, study, desktop, p));
-                if study.status == Status::Completed {
-                    card = card.child(self.study_export_controls(index, study, None, desktop, p));
-                }
-            }
+        if !state.offline && state.pending.contains_key(&id) {
+            card = card.child("正在提交…");
         }
         if study.status == Status::Completed && !study.highlights.is_empty() {
             let metrics = |instrument: &str, samples: String, day: String, week: String| {
@@ -563,7 +556,7 @@ impl Desktop {
             let report = div()
                 .w_full()
                 .text_color(rgb(p.text))
-                .text_size(px(15.))
+                .text_size(px(16.))
                 .line_height(px(24.))
                 .flex()
                 .flex_col()
@@ -595,6 +588,12 @@ impl Desktop {
                 card.child(report)
             };
         }
+        if !state.offline && !state.pending.contains_key(&id) {
+            card = card.child(Self::study_actions(index, study, desktop, p));
+            if study.status == Status::Completed {
+                card = card.child(self.study_export_controls(index, study, None, desktop, p));
+            }
+        }
         Some(card)
     }
 
@@ -609,8 +608,6 @@ impl Desktop {
         let control = |action: &'static str, label: String| {
             let desktop = desktop.clone();
             button(p, format!("study-{action}-{id}"), false)
-                .bg(rgb(p.surface))
-                .h(px(27.))
                 .child(label)
                 .on_click(move |_, _, cx| {
                     desktop.update(cx, |app, cx| {
@@ -618,7 +615,7 @@ impl Desktop {
                     });
                 })
         };
-        let mut actions = row().flex_wrap().gap(px(5.));
+        let mut actions = row().flex_wrap().gap(px(4.));
         if study.status == Status::Completed {
             actions = actions.child(Self::analysis_button(
                 index,
@@ -629,8 +626,7 @@ impl Desktop {
             ));
             let desktop = desktop.clone();
             actions = actions.child(
-                button(p, format!("study-replay-{id}"), true)
-                    .h(px(27.))
+                button(p, format!("study-replay-{id}"), false)
                     .child("样本回放")
                     .on_click(move |_, window, cx| {
                         desktop.update(cx, |app, cx| {

@@ -1,5 +1,29 @@
 use super::*;
 
+pub(super) const PRICE_GUTTER: f32 = 76.;
+
+#[derive(Clone, Copy)]
+pub(crate) enum TimeRange {
+    Days(i32),
+    Months(i32),
+    YearToDate,
+    All,
+}
+
+impl TimeRange {
+    pub(crate) const CHOICES: [(&'static str, Self); 9] = [
+        ("1D", Self::Days(1)),
+        ("5D", Self::Days(5)),
+        ("1M", Self::Months(1)),
+        ("3M", Self::Months(3)),
+        ("6M", Self::Months(6)),
+        ("YTD", Self::YearToDate),
+        ("1Y", Self::Months(12)),
+        ("5Y", Self::Months(60)),
+        ("All", Self::All),
+    ];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct Settings {
@@ -15,12 +39,12 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            grid: false,
+            grid: true,
             last_price: true,
             ohlc: true,
             magnet: true,
-            hollow_up: true,
-            monochrome: true,
+            hollow_up: false,
+            monochrome: false,
             auto_scale: true,
         }
     }
@@ -84,6 +108,7 @@ impl Chart {
                 "price": [axes.price.domain.0, axes.price.domain.1],
                 "x": [x + axes.time.range.0, x + axes.time.range.1],
                 "y": [y + axes.price.range.0, y + axes.price.range.1],
+                "time_y": y + self.time_axis_y(),
             })
         }
     );
@@ -107,7 +132,7 @@ impl Chart {
         if let Some((Drag::Edit(_) | Drag::Draw(_) | Drag::Adjust(_), _, axes)) = self.drag {
             return axes;
         }
-        let width = (f32::from(self.bounds.size.width) - 80.).max(16.);
+        let width = (f32::from(self.bounds.size.width) - PRICE_GUTTER).max(16.);
         let (bottom, top) = self.price_panel();
         let interval_ms = self.interval_ms.max(1) as f64;
         let domain = self.view.time.unwrap_or_else(|| {
@@ -281,12 +306,58 @@ impl Chart {
         self.view.time = Some((start, start + width));
     }
 
+    pub(crate) fn get_time_range(&self, range: TimeRange) -> Option<(f64, f64)> {
+        let first = self.bars.first()?.time;
+        let latest = self.displayed_last_candle().time;
+        let interval = self.interval_ms as f64;
+        let end_ms = (latest.as_millisecond() + self.interval_ms).min(self.as_of_ms);
+        let end = Timestamp::from_millisecond(end_ms).ok()?;
+        let utc = end.to_zoned(jiff::tz::TimeZone::UTC);
+        let start = match range {
+            TimeRange::Days(n) => utc.checked_sub(jiff::Span::new().days(n)).ok()?.timestamp(),
+            TimeRange::Months(n) => utc
+                .checked_sub(jiff::Span::new().months(n))
+                .ok()?
+                .timestamp(),
+            TimeRange::YearToDate => utc.first_of_year().ok()?.start_of_day().ok()?.timestamp(),
+            TimeRange::All => first,
+        };
+        // A preset only claims a span when the loaded history reaches its UTC boundary.
+        if start < first || start >= end {
+            return None;
+        }
+        let right = if self.replaying {
+            end_ms as f64
+        } else {
+            latest.as_millisecond() as f64 + 2. * interval
+        };
+        Some((start.as_millisecond() as f64 - interval / 2., right))
+    }
+
+    pub(crate) fn show_time_range(&mut self, range: TimeRange) {
+        if let Some(time) = self.get_time_range(range) {
+            self.clear_pointer();
+            self.view.time = Some(time);
+        }
+    }
+
+    pub(crate) fn zoom_time(&mut self, factor: f64) {
+        let axes = self.axes();
+        self.scale_time(axes, axes.time.range.1 / 2., factor);
+    }
+
+    pub(crate) fn pan_time(&mut self, fraction: f64) {
+        let (start, end) = self.axes().time.domain;
+        let shift = (end - start) * fraction;
+        self.shift_time((start + shift, end + shift));
+    }
+
     pub(super) fn scale_time(&mut self, a: Axes, x: f32, factor: f64) {
         self.shift_time(scaled(
             a.time,
             x,
             factor,
-            8. * a.interval_ms,
+            (8. * a.interval_ms).min(a.time.domain.1 - a.time.domain.0),
             240. * a.interval_ms,
         ));
     }
@@ -315,5 +386,29 @@ impl Chart {
                 self.scale_price(a, y, factor);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Chart, HOUR, TimeRange};
+
+    #[test]
+    fn historical_ranges_respect_loaded_bounds_and_keep_the_cutoff() {
+        let mut chart = Chart::example();
+        let cutoff = chart.as_of_ms as f64;
+        let first = chart.bars[0].time.as_millisecond() as f64;
+        let (start, end) = chart.get_time_range(TimeRange::Days(5)).unwrap();
+        assert_eq!(start, cutoff - (5 * 24 * HOUR + HOUR / 2) as f64);
+        assert_eq!(end, cutoff + HOUR as f64);
+        assert!(chart.get_time_range(TimeRange::Months(1)).is_none());
+        assert_eq!(
+            chart.get_time_range(TimeRange::All).unwrap().0,
+            first - HOUR as f64 / 2.
+        );
+
+        chart.replaying = true;
+        chart.show_time_range(TimeRange::Days(5));
+        assert_eq!(chart.axes().time.domain, (start, cutoff));
     }
 }

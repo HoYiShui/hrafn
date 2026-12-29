@@ -12,6 +12,8 @@ use std::{
 pub(super) struct SessionMetadata {
     pub name: Option<String>,
     pub pinned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_dock: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub favorite: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -32,6 +34,14 @@ pub(super) struct NavigationState {
     pub configured_open: BTreeMap<u16, uuid::Uuid>,
     #[serde(default)]
     pub offline_open: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<u16>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dock_auto_hide: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_follow_disabled: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub collapsed: std::collections::BTreeSet<String>,
 }
 
 impl Default for NavigationState {
@@ -42,6 +52,10 @@ impl Default for NavigationState {
             last_open: BTreeMap::new(),
             configured_open: BTreeMap::new(),
             offline_open: None,
+            sidebar_width: None,
+            dock_auto_hide: false,
+            workspace_follow_disabled: false,
+            collapsed: Default::default(),
         }
     }
 }

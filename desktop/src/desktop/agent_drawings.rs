@@ -389,6 +389,7 @@ impl Desktop {
         {
             return;
         }
+        s.dock.tab = super::dock::Tab::Chart;
         self.workspace.show_history(width);
         if s.agent_layer.hidden.remove(&key.chart) {
             self.sync_draft(index, cx);
@@ -598,10 +599,10 @@ impl Desktop {
             .max_w_full()
             .flex_wrap()
             .occlude()
-            .rounded(px(6.))
+            .rounded(px(8.))
             .bg(rgb(p.surface))
-            .p(px(3.))
-            .gap(px(3.));
+            .p(px(4.))
+            .gap(px(4.));
         if has_versions {
             for (id, label, original, shown) in [
                 ("version-agent", "Agent 原版", true, !chart.hide_original),
@@ -711,7 +712,7 @@ impl Desktop {
                         .top(px(44.))
                         .right(px(6.))
                         .h(px(24.))
-                        .px(px(7.))
+                        .px(px(8.))
                         .border_1()
                         .border_color(rgb(p.border))
                         .bg(rgb(if visible { p.accent_fill } else { p.surface }))
@@ -754,7 +755,7 @@ impl Desktop {
                                 div()
                                     .w(bounds.size.width)
                                     .occlude()
-                                    .p(px(9.))
+                                    .p(px(8.))
                                     .rounded(px(8.))
                                     .border_1()
                                     .border_color(rgb(p.border))
@@ -762,8 +763,8 @@ impl Desktop {
                                     .shadow_sm()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(5.))
-                                    .child(div().text_size(px(12.)).text_color(rgb(p.muted)).child(
+                                    .gap(px(4.))
+                                    .child(div().text_size(px(14.)).text_color(rgb(p.muted)).child(
                                         format!(
                                             "{} · {} {} · 消息 #{}",
                                             key.source.label(),
@@ -784,8 +785,8 @@ impl Desktop {
                                             )
                                             .overflow_y_scroll()
                                             .whitespace_normal()
-                                            .text_size(px(13.))
-                                            .line_height(px(19.))
+                                            .text_size(px(14.))
+                                            .line_height(px(20.))
                                             .child(StyledText::new(draw.snapshot.label.clone())),
                                     )
                                     .child(

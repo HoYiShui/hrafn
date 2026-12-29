@@ -11,6 +11,7 @@ pub(crate) struct OrderItemReview {
     pub plan: OrderPlan,
     pub position_basis: Option<PositionBasis>,
     pub decision_state: String,
+    pub account_access: Option<String>,
     pub decisions: Vec<ItemDecision>,
     pub submission: ItemSubmission,
     pub execution_state: String,

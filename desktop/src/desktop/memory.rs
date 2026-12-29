@@ -160,9 +160,8 @@ impl Panel {
 impl Desktop {
     pub(super) fn memory_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         let index = self.current;
-        button(Palette::get(cx), "personal-memory", true)
-            .h(px(28.))
-            .child("记忆  ›")
+        button(Palette::get(cx), "personal-memory", false)
+            .child("记忆")
             .on_click(cx.listener(move |app, _, window, cx| {
                 if app.current != index || app.personal != Some(index) {
                     return;

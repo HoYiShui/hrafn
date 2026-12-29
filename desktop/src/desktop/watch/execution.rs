@@ -25,18 +25,16 @@ pub(super) fn render_notification(
     div()
         .w_full()
         .px(px(16.))
-        .pt(px(if first { 10. } else { 8. }))
+        .pt(px(if first { 16. } else { 8. }))
         .pb(px(8.))
-        .border_b_1()
-        .border_color(rgb(p.border))
         .flex()
         .flex_col()
-        .gap(px(2.))
+        .gap(px(4.))
         .when(first, |entry| {
             entry.child(
                 metadata(p, "执行进度")
                     .font_weight(FontWeight::SEMIBOLD)
-                    .mb(px(3.)),
+                    .mb(px(4.)),
             )
         })
         .child(record_heading(p, source.into(), status, warning))

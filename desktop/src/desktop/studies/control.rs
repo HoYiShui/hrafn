@@ -387,22 +387,26 @@ impl Desktop {
                 }
             }));
         let mut body = div()
-            .mx(px(8.))
-            .my(px(4.))
-            .px(px(9.))
-            .py(px(6.))
+            .mx(px(16.))
+            .my(px(8.))
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .gap(px(5.))
-            .rounded(px(8.))
-            .bg(rgb(p.subtle))
-            .text_size(px(13.))
+            .gap(px(8.))
+            .text_size(px(14.))
+            .line_height(px(20.))
             .text_color(rgb(p.text))
             .child(
                 row()
-                    .gap(px(6.))
-                    .child(div().flex_1().child("管理原研究"))
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(18.))
+                            .line_height(px(24.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("管理原研究"),
+                    )
                     .child(close),
             );
         if c.unavailable {
@@ -433,13 +437,12 @@ impl Desktop {
         let revision = study.revision;
         let control = |key: &'static str, label, selected, action| {
             button(p, format!("study-control-{key}"), selected)
-                .h(px(27.))
                 .child(label)
                 .on_click(cx.listener(move |app, _, window, cx| {
                     app.personal_study_action(index, id, revision, action, window, cx);
                 }))
         };
-        let mut actions = row().flex_wrap().gap(px(5.));
+        let mut actions = row().flex_wrap().gap(px(4.));
         if let Some(draft) = &c.draft {
             for instrument in Instrument::ALL {
                 let name = instrument.label();
@@ -473,7 +476,6 @@ impl Desktop {
             }
             actions = actions.child(
                 button(p, "study-control-chart", false)
-                    .h(px(27.))
                     .child("回到原图选区")
                     .on_click(cx.listener(move |app, _, window, cx| {
                         let Some(c) = app.sessions[index]

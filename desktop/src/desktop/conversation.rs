@@ -23,6 +23,7 @@ pub(super) struct MessageIdentity {
 
 pub(super) struct Message {
     pub identity: Option<MessageIdentity>,
+    pub received_at: Option<jiff::Timestamp>,
     local_id: Uuid,
     question_document: DocumentCache,
     reply_document: DocumentCache,
@@ -114,6 +115,7 @@ impl Message {
     pub fn local(text: String, discussion: Option<Discussion>) -> Self {
         Self {
             identity: None,
+            received_at: None,
             local_id: Uuid::new_v4(),
             question_document: DocumentCache::default(),
             reply_document: DocumentCache::default(),
@@ -197,6 +199,10 @@ impl Message {
                 seq: message.seq,
                 request_id: message.request_id,
             }),
+            received_at: message
+                .received_at_ms
+                .filter(|ms| *ms > 0)
+                .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok()),
             local_id: Uuid::nil(),
             question_document: DocumentCache::default(),
             reply_document: DocumentCache::default(),
@@ -365,6 +371,7 @@ impl Conversation {
         let sent = pending.message();
         !row.attachment_unavailable
             && row.text.as_ref() == Some(&sent.text)
+            && row.reply_to == sent.reply_to
             && row.discussion == sent.discussion
             && row.attachment == sent.attachment
             && row.discussion_only == sent.discussion_only
@@ -426,11 +433,16 @@ impl Conversation {
                 self.scroll.splice(row..row + 1, 0);
                 self.content_revision += 1;
                 removed.insert(event);
-            } else if !message.study_links.is_empty()
+            } else if message.reply_to.is_some()
+                || !message.study_links.is_empty()
                 || !message.evidence.memories.is_empty()
                 || !message.evidence.web_sources.is_empty()
                 || message.evidence_open
             {
+                // A private follow-up can survive after its shared source disappears.
+                // Only refreshed history can restore the link to that source.
+                message.reply_to = None;
+                self.content_revision += 1;
                 message.study_links.clear();
                 message.select_web_source(None);
                 message.evidence = DialogueEvidence::default();
@@ -489,7 +501,8 @@ impl Conversation {
                 incoming.study_links.clear();
                 incoming.clear_web_sources();
             }
-            let content_changed = message.text != incoming.text
+            let content_changed = message.received_at != incoming.received_at
+                || message.text != incoming.text
                 || message.reply_to != incoming.reply_to
                 || message.audience != incoming.audience
                 || message.discussion != incoming.discussion
@@ -499,6 +512,7 @@ impl Conversation {
                 || message.study_links != incoming.study_links
                 || message.evidence != incoming.evidence;
             if content_changed {
+                message.received_at = incoming.received_at;
                 message.text = incoming.text;
                 message.reply_to = incoming.reply_to;
                 message.audience = incoming.audience;
@@ -669,6 +683,36 @@ impl Conversation {
         changed
     }
 
+    pub(super) fn is_workspace_result_current(
+        &self,
+        request: &str,
+        event: Uuid,
+        observation: u64,
+    ) -> bool {
+        self.messages.iter().any(|message| {
+            message
+                .http_identity()
+                .is_some_and(|id| id.request_id == request && id.event_ref == event)
+                && observation > message.observation
+                && observation >= message.drawing_observation
+                && !matches!(
+                    message.state,
+                    MessageState::Withdrawn | MessageState::Stopped { .. }
+                )
+        })
+    }
+
+    pub(super) fn has_workspace_reply(&self, request: Uuid, event: Uuid) -> bool {
+        let request = request.to_string();
+        self.messages.iter().any(|message| {
+            message
+                .http_identity()
+                .is_some_and(|id| id.request_id == request && id.event_ref == event)
+                && matches!(message.state, MessageState::Reply { .. })
+                && !message.state.is_hidden_reply()
+        })
+    }
+
     pub fn update_result(
         &mut self,
         request_id: &str,
@@ -691,7 +735,7 @@ impl Conversation {
         let changed = match read {
             ResultRead::Found(mut result) if result.event_ref == event_ref => {
                 drawings = std::mem::take(&mut result.chart_drawings);
-                message.apply_result(result, observation)
+                message.apply_result(*result, observation)
             }
             read if matches!(read, ResultRead::Inaccessible)
                 || (matches!(read, ResultRead::Missing)
@@ -784,6 +828,23 @@ mod tests {
     }
 
     #[test]
+    fn history_supplies_the_input_time_without_changing_receipt_identity() {
+        let mut conversation = Conversation::default();
+        let mut original = message_for_tests(1, json!({"state":"pending"}), 0);
+        original.received_at = None;
+        conversation.merge(original);
+        conversation.merge(message_for_tests(1, json!({"state":"pending"}), 1));
+        assert_eq!(conversation.messages.len(), 1);
+        assert_eq!(
+            conversation.messages[0]
+                .received_at
+                .unwrap()
+                .as_millisecond(),
+            1798192805000
+        );
+    }
+
+    #[test]
     fn telegram_deduplicates_by_origin_and_never_accepts_http_results() {
         let mut conversation = Conversation::default();
         let event = Uuid::from_u128(1);
@@ -820,6 +881,22 @@ mod tests {
         assert_eq!(conversation.messages.len(), 1);
         assert_eq!(conversation.scroll.item_count(), 1);
         assert!(conversation.messages[0].http_identity().is_some());
+    }
+
+    #[test]
+    fn unverified_quotes_lose_the_jump_but_keep_the_private_question() {
+        let mut conversation = Conversation::default();
+        let mut question = message_for_tests(2, json!({"state":"received"}), 1);
+        question.reply_to = Some(DialogueReference {
+            event_ref: Uuid::from_u128(1),
+            part: crate::api::DialoguePart::Reply,
+        });
+        conversation.merge(question);
+        conversation.remove_unverified_sources(1);
+        assert!(conversation.messages[0].reply_to.is_some());
+        conversation.remove_unverified_sources(2);
+        assert_eq!(conversation.messages[0].reply_to, None);
+        assert_eq!(conversation.messages[0].text.as_deref(), Some("同一句话"));
     }
 
     #[test]
@@ -1106,6 +1183,7 @@ mod tests {
             c.messages[0].state,
             MessageState::Reply {
                 text: "断线后查回的完整正式正文".into(),
+                sent: false,
                 order_view_ref: None,
             }
         );
@@ -1223,6 +1301,7 @@ mod tests {
             c.messages[1].state,
             MessageState::Reply {
                 text: "first".into(),
+                sent: false,
                 order_view_ref: None,
             }
         );
@@ -1237,6 +1316,7 @@ mod tests {
             c.messages[1].state,
             MessageState::Reply {
                 text: "rechecked".into(),
+                sent: false,
                 order_view_ref: None,
             }
         );

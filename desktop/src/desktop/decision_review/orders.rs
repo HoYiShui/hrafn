@@ -4,8 +4,8 @@ use crate::{
     desktop::Palette,
 };
 use gpui::{
-    Context, Div, FontWeight, ParentElement, StatefulInteractiveElement, Styled, div,
-    prelude::FluentBuilder, px, rgb,
+    Context, Div, FontWeight, InteractiveElement, ParentElement, StatefulInteractiveElement,
+    Styled, div, prelude::FluentBuilder, px, rgb,
 };
 
 pub(super) fn render_orders(
@@ -104,7 +104,7 @@ fn render_order(page: &Snapshot, query: Query, order: &OrderReview, cx: &Context
     let summary = row()
         .flex_wrap()
         .gap_x(px(20.))
-        .gap_y(px(6.))
+        .gap_y(px(8.))
         .child(metric(
             p,
             "批准目标",
@@ -135,7 +135,7 @@ fn render_order(page: &Snapshot, query: Query, order: &OrderReview, cx: &Context
         .border_t_1()
         .border_color(rgb(p.border))
         .pt(px(12.))
-        .child(heading(plan_heading(&order.plan, &order.mode)))
+        .child(heading(plan_heading(&order.plan, &order.mode)).text_size(px(16.)))
         .child(div().child(objective.to_owned()))
         .child(approved_at)
         .child(render_prices(order, cx))
@@ -148,11 +148,7 @@ fn render_order(page: &Snapshot, query: Query, order: &OrderReview, cx: &Context
             };
             d.child(
                 div()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .px(px(10.))
-                    .py(px(6.))
+                    .py(px(8.))
                     .child(
                         row()
                             .flex_wrap()
@@ -163,7 +159,7 @@ fn render_order(page: &Snapshot, query: Query, order: &OrderReview, cx: &Context
                                     .text_color(rgb(if report.fills_match_report {
                                         p.muted
                                     } else {
-                                        p.accent
+                                        p.warning
                                     }))
                                     .child(status),
                             )
@@ -179,7 +175,7 @@ fn render_order(page: &Snapshot, query: Query, order: &OrderReview, cx: &Context
                         row()
                             .flex_wrap()
                             .gap_x(px(20.))
-                            .gap_y(px(6.))
+                            .gap_y(px(8.))
                             .child(metric(
                                 p,
                                 "实际提交",
@@ -272,12 +268,12 @@ pub(super) fn render_fill(
     div()
         .border_t_1()
         .border_color(rgb(p.border))
-        .pt(px(6.))
+        .pt(px(12.))
         .child(
             row()
                 .flex_wrap()
                 .gap_x(px(20.))
-                .gap_y(px(6.))
+                .gap_y(px(8.))
                 .child(heading(format!("第 {} 笔", i + 1)))
                 .child(metric(p, "成交量", Some(&fill.quantity), market))
                 .child(metric(p, "成交价", Some(&fill.price), ""))
@@ -328,7 +324,7 @@ pub(super) fn render_prices(order: &OrderReview, cx: &Context<Desktop>) -> Div {
     row()
         .flex_wrap()
         .gap_x(px(20.))
-        .gap_y(px(6.))
+        .gap_y(px(8.))
         .child(metric(p, "计划限价", limit, ""))
         .child(render_visible_average(p, average))
         .child(metric(p, "每单位偏差", deviation.as_deref(), ""))
@@ -340,10 +336,8 @@ fn render_approval_evidence(order: &OrderReview, cx: &Context<Desktop>) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
-        .border_t_1()
-        .border_color(rgb(p.border))
-        .pt(px(8.))
+        .gap(px(8.))
+        .pt(px(16.))
         .child(heading("批准时已知的依据"))
         .when_some(order.position_basis.as_ref(), |d, basis| {
             d.child(render_position_basis(p, &order.plan.market, basis))
@@ -360,7 +354,7 @@ pub(super) fn render_position_basis(p: &Palette, market: &str, basis: &PositionB
     row()
         .flex_wrap()
         .gap_x(px(16.))
-        .gap_y(px(6.))
+        .gap_y(px(8.))
         .child(heading("持仓观测"))
         .children(basis.positions.iter().map(|position| {
             let label = if position.side == "short" {
@@ -449,15 +443,18 @@ fn render_visible_average(p: &'static Palette, value: Option<&str>) -> Div {
         return metric(p, label, None, "");
     };
     let exact = raw.to_owned();
-    metric(p, label, Some(&format_visible_average(raw)), "").child(
-        button(p, "review-copy-average", false)
-            .h(px(24.))
-            .text_size(px(12.))
-            .child("复制均价")
-            .on_click(move |_, _, cx| {
-                super::super::conversation_actions::copy_text(cx, exact.clone())
-            }),
-    )
+    metric(p, label, Some(&format_visible_average(raw)), "")
+        .group("review-average")
+        .child(
+            button(p, "review-copy-average", false)
+                .opacity(0.)
+                .group_hover("review-average", |s| s.opacity(1.))
+                .focus(|s| s.opacity(1.))
+                .child("复制均价")
+                .on_click(move |_, _, cx| {
+                    super::super::conversation_actions::copy_text(cx, exact.clone())
+                }),
+        )
 }
 
 pub(super) fn metric(p: &Palette, label: &str, value: Option<&str>, unit: &str) -> Div {
@@ -469,7 +466,7 @@ pub(super) fn metric(p: &Palette, label: &str, value: Option<&str>, unit: &str) 
     row()
         .min_w_0()
         .flex_wrap()
-        .gap_x(px(6.))
+        .gap_x(px(8.))
         .child(div().text_color(rgb(p.muted)).child(label.to_owned()))
         .child(heading(quantity).min_w_0())
 }

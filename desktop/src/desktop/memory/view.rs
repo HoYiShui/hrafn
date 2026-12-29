@@ -57,17 +57,17 @@ fn memory_basis(item: &Memory) -> String {
 fn memory_input(field: &Entity<TextInput>, cx: &App) -> Div {
     let p = Palette::get(cx);
     div()
-        .rounded(px(6.))
+        .rounded(px(8.))
         .border_1()
         .border_color(rgb(p.border))
         .bg(rgb(p.surface))
-        .px(px(7.))
+        .px(px(8.))
         .py(px(4.))
         .child(field.clone())
 }
 
 fn memory_matches(matches: &[Match], p: &Palette) -> Div {
-    let mut marks = row().flex_wrap().gap(px(4.));
+    let mut marks = row().flex_wrap().gap(px(8.));
     for reason in matches {
         let (label, color) = match reason {
             Match::Literal => ("字面命中", p.accent),
@@ -75,16 +75,7 @@ fn memory_matches(matches: &[Match], p: &Palette) -> Div {
             Match::Source => ("来源命中", p.muted),
             Match::Counterexample => ("反例命中", p.warning),
         };
-        marks = marks.child(
-            div()
-                .px(px(5.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(rgb(color))
-                .text_size(px(11.))
-                .text_color(rgb(color))
-                .child(label),
-        );
+        marks = marks.child(div().text_size(px(14.)).text_color(rgb(color)).child(label));
     }
     marks
 }
@@ -100,7 +91,6 @@ impl Desktop {
     ) -> Stateful<Div> {
         let index = self.current;
         button(Palette::get(cx), id, chosen)
-            .h(px(26.))
             .child(text.into())
             .on_click(cx.listener(move |app, _, window, cx| {
                 if app.current == index && app.personal == Some(index) {
@@ -125,7 +115,7 @@ impl Desktop {
         let time = local_time(Some(record.received_at_ms));
         let partial = if record.partial { " · 节选" } else { "" };
         div()
-            .mt(px(4.))
+            .mt(px(8.))
             .pl(px(8.))
             .border_l_2()
             .border_color(rgb(if role == "反例" {
@@ -136,7 +126,7 @@ impl Desktop {
             .child(
                 div()
                     .text_color(rgb(p.muted))
-                    .text_size(px(12.))
+                    .text_size(px(14.))
                     .child(format!("{role} · {scope} · {origin} · {time}{partial}")),
             )
             .when(!record.matches.is_empty(), |d| {
@@ -150,7 +140,7 @@ impl Desktop {
     }
 
     fn memory_editor(&self, d: &Draft, cx: &Context<Self>) -> Div {
-        let mut bar = row().flex_wrap().gap(px(2.));
+        let mut bar = row().flex_wrap().gap(px(4.));
         for (i, kind) in [Kind::Preference, Kind::Judgment, Kind::Inference]
             .into_iter()
             .enumerate()
@@ -177,7 +167,7 @@ impl Desktop {
                 Action::Save,
                 cx,
             ));
-        let mut refs = row().flex_wrap().gap(px(2.));
+        let mut refs = row().flex_wrap().gap(px(4.));
         for (counter, items, role) in [(false, &d.sources, "来源"), (true, &d.counters, "反例")]
         {
             for id in items {
@@ -191,16 +181,21 @@ impl Desktop {
             }
         }
         div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
             .child(bar)
             .child(memory_input(&d.field, cx))
-            .child(refs)
+            .when(!d.sources.is_empty() || !d.counters.is_empty(), |v| {
+                v.child(refs)
+            })
     }
 
     pub(in crate::desktop) fn memory_panel(&self, body: Div, m: &Panel, cx: &Context<Self>) -> Div {
         let p = Palette::get(cx);
         let mut header = row().gap(px(4.));
         if m.writing {
-            return body.p(px(10.)).child("正在保存记忆…");
+            return body.py(px(8.)).child("正在保存记忆…");
         }
         if let Some(source) = &m.source {
             header = header.child(self.memory_control(
@@ -243,7 +238,12 @@ impl Desktop {
                 ))
                 .child(self.memory_control("memory-new", "＋ 添加", false, Action::New, cx));
         } else {
-            header = header.child("编辑记忆 · 可从搜索结果引用原文");
+            header = header.child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("编辑记忆"),
+            );
         }
         header = header.child(
             self.memory_control("memory-close", "关闭", false, Action::Close, cx)
@@ -253,13 +253,7 @@ impl Desktop {
             .gap(px(4.))
             .child(memory_input(&m.search, cx).flex_1().min_w(px(60.)))
             .child(self.memory_control("memory-search", "搜索", true, Action::Search, cx));
-        let mut body = body
-            .bg(rgb(p.subtle))
-            .px(px(9.))
-            .py(px(6.))
-            .gap(px(4.))
-            .child(header)
-            .child(search);
+        let mut body = body.child(header).child(search);
         if let Some(msg) = m.notice {
             body = body.child(div().text_color(rgb(p.accent)).child(msg));
         }
@@ -267,11 +261,8 @@ impl Desktop {
             return body.child(if let Some(original) = &source.original {
                 div()
                     .id("memory-source-text")
-                    .max_h(px(310.))
+                    .max_h(px(312.))
                     .overflow_y_scroll()
-                    .rounded(px(6.))
-                    .bg(rgb(p.surface))
-                    .p(px(8.))
                     .child(self.memory_record(original, "完整原话", cx))
             } else {
                 div().id("memory-source-loading").child("正在核对原话…")
@@ -291,7 +282,7 @@ impl Desktop {
             let retrieval = page.retrieval_summary();
             body = body.child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(14.))
                     .text_color(rgb(p.muted))
                     .child(retrieval),
             );
@@ -303,13 +294,7 @@ impl Desktop {
                 "memory-items"
             })
             .when(!m.records, |list| list.track_scroll(&m.memory_scroll))
-            .max_h(px(if m.draft.is_some() {
-                146.
-            } else if m.records {
-                240.
-            } else {
-                300.
-            }))
+            .max_h(px(if m.records { 240. } else { 300. }))
             .overflow_y_scroll();
         if m.records {
             if page.records.is_empty() {
@@ -345,7 +330,7 @@ impl Desktop {
                 }
                 list = list.child(
                     div()
-                        .pb(px(6.))
+                        .pb(px(12.))
                         .child(self.memory_record(record, "原文", cx))
                         .child(actions),
                 );
@@ -356,13 +341,20 @@ impl Desktop {
             }
             for item in &page.memories {
                 let id = item.record_ref;
+                let group: SharedString = format!("memory-row-{id}").into();
                 let mut bar = row()
-                    .gap(px(3.))
-                    .child(div().text_color(rgb(p.accent)).child(format!(
-                        "{} · v{}",
-                        label(item.kind),
-                        item.revision
-                    )))
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(if item.kind == Kind::Inference {
+                                p.warning
+                            } else {
+                                p.muted
+                            }))
+                            .child(format!("{} · v{}", label(item.kind), item.revision)),
+                    )
                     .child(div().flex_1());
                 if m.deleting == Some(id) {
                     bar = bar
@@ -382,37 +374,50 @@ impl Desktop {
                         ));
                 } else {
                     bar = bar
-                        .child(self.memory_control(
-                            format!("memory-edit-{id}"),
-                            "编辑",
-                            false,
-                            Action::Edit(id),
-                            cx,
-                        ))
-                        .child(self.memory_control(
-                            format!("memory-delete-{id}"),
-                            "删除",
-                            false,
-                            Action::Delete(id),
-                            cx,
-                        ));
+                        .child(
+                            self.memory_control(
+                                format!("memory-edit-{id}"),
+                                "编辑",
+                                false,
+                                Action::Edit(id),
+                                cx,
+                            )
+                            .opacity(0.)
+                            .group_hover(group.clone(), |s| s.opacity(1.))
+                            .focus(|s| s.opacity(1.)),
+                        )
+                        .child(
+                            self.memory_control(
+                                format!("memory-delete-{id}"),
+                                "删除",
+                                false,
+                                Action::Delete(id),
+                                cx,
+                            )
+                            .opacity(0.)
+                            .group_hover(group.clone(), |s| s.opacity(1.))
+                            .focus(|s| s.opacity(1.)),
+                        );
                 }
                 let mut card = div()
-                    .mb(px(6.))
-                    .bg(rgb(p.surface))
-                    .rounded(px(6.))
-                    .p(px(8.))
+                    .group(group)
+                    .py(px(8.))
                     .when(m.return_to == Some(id), |d| {
-                        d.border_1().border_color(rgb(p.accent))
+                        d.border_l_2().border_color(rgb(p.accent)).pl(px(8.))
                     })
                     .child(bar)
                     .when(!item.matches.is_empty(), |d| {
                         d.child(memory_matches(&item.matches, p))
                     })
-                    .child(item.text.clone())
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(16.))
+                            .line_height(px(24.))
+                            .child(item.text.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.))
                             .text_color(rgb(p.muted))
                             .child(memory_basis(item)),
                     );

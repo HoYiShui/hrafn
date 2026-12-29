@@ -281,6 +281,7 @@ impl Desktop {
         let id = panel.id;
         let uncertain = panel.needs_receipt_retry();
         let header = row()
+            .group("proposal-header")
             .h(px(56.))
             .flex_shrink_0()
             .pl(px(92.))
@@ -288,7 +289,12 @@ impl Desktop {
             .gap(px(12.))
             .border_b_1()
             .border_color(rgb(p.border))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("订单提案"))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("订单提案"),
+            )
             .child(
                 div()
                     .min_w_0()
@@ -300,6 +306,15 @@ impl Desktop {
             .when(!panel.busy && !uncertain, |bar| {
                 bar.child(
                     button(p, "order-refresh", false)
+                        .when(
+                            matches!(&panel.view, Some(Ok(view)) if view.current)
+                                && panel.receipt.is_none(),
+                            |b| {
+                                b.opacity(0.)
+                                    .group_hover("proposal-header", |s| s.opacity(1.))
+                                    .focus(|s| s.opacity(1.))
+                            },
+                        )
                         .child("刷新展示")
                         .on_click(
                             cx.listener(move |app, _, _, cx| app.refresh_order_proposal(id, cx)),
@@ -367,7 +382,7 @@ impl Desktop {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(12.))
             .p(px(16.))
             .border_r_1()
             .border_color(rgb(p.border))
@@ -380,7 +395,7 @@ impl Desktop {
             let ordinal = index + 1;
             let item_ref = item.item_ref;
             let selected = panel.selection.filter(|choice| choice.item == item_ref);
-            let mut actions = row().flex_wrap().gap(px(3.));
+            let mut actions = row().flex_wrap().gap(px(8.));
             for (key, decision) in [
                 ("approve", Decision::Approve),
                 ("reject", Decision::Reject),
@@ -407,20 +422,16 @@ impl Desktop {
             }
             choices = choices.child(
                 div()
+                    .flex_shrink_0()
                     .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(if selected.is_some() {
-                        p.accent
-                    } else {
-                        p.border
-                    }))
-                    .bg(rgb(p.surface))
-                    .p(px(8.))
+                    .when(selected.is_some(), |item| item.bg(rgb(p.subtle)))
+                    .p(px(12.))
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
+                    .gap(px(8.))
                     .child(
                         div()
+                            .text_size(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("{ordinal}. {}", item_title(&item.intent))),
                     )
@@ -539,7 +550,7 @@ impl Desktop {
                 .min_w_0()
                 .overflow_y_scroll()
                 .p(px(20.))
-                .line_height(px(23.))
+                .line_height(px(24.))
                 .child(
                     div()
                         .pb(px(8.))

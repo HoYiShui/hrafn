@@ -394,12 +394,11 @@ impl Desktop {
         let today = &self.sessions[index].today;
         let count = today.brief.as_ref().map_or(0, |b| b.unread());
         let label = if count == 0 {
-            "今日  ›".into()
+            "今日".into()
         } else {
             format!("今日 · {count} 未读")
         };
-        button(Palette::get(cx), "personal-today", true)
-            .h(px(28.))
+        button(Palette::get(cx), "personal-today", count > 0)
             .child(label)
             .on_click(cx.listener(move |app, _, window, cx| {
                 if app.current != index {
@@ -420,27 +419,29 @@ impl Desktop {
         let p = Palette::get(cx);
         let mut header = row()
             .gap(px(4.))
-            .child(div().font_weight(FontWeight::MEDIUM).child("今日"))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .line_height(px(24.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("今日"),
+            )
             .child(div().flex_1());
         if today.writing {
             header = header.child("正在保存…");
         } else if today.editor.is_none() {
-            header = header.child(
-                button(p, "today-refresh", false)
-                    .h(px(26.))
-                    .child("刷新")
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        if app.current == index {
-                            app.sessions[index].today.message = None;
-                            app.request_today(None, None, window, cx);
-                        }
-                    })),
-            );
+            header = header.child(button(p, "today-refresh", false).child("刷新").on_click(
+                cx.listener(move |app, _, window, cx| {
+                    if app.current == index {
+                        app.sessions[index].today.message = None;
+                        app.request_today(None, None, window, cx);
+                    }
+                }),
+            ));
         }
-        let mut body = body.bg(rgb(p.hover)).px(px(9.)).py(px(5.)).child(
+        let mut body = body.child(
             header.child(
                 button(p, "today-close", false)
-                    .h(px(26.))
                     .child("关闭")
                     .on_click(cx.listener(move |app, _, _, cx| {
                         let today = &mut app.sessions[index].today;
@@ -470,7 +471,13 @@ impl Desktop {
         if !today.writing
             && let Some(editor) = &today.editor
         {
-            return body.child(self.today_editor(editor, cx));
+            return body.child(
+                div()
+                    .id("today-settings")
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .child(self.today_editor(editor, cx)),
+            );
         }
         let s = &brief.settings;
         let schedule = if s.enabled {
@@ -517,30 +524,27 @@ impl Desktop {
             let mut settings = s.clone();
             settings.enabled = !s.enabled;
             let revision = brief.revision;
-            controls = controls
-                .child(
-                    button(p, "today-toggle", true)
-                        .h(px(26.))
-                        .child(if s.enabled { "停用" } else { "开启" })
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            if app.current == index {
-                                app.request_today(
-                                    Some(Change::Configure {
-                                        revision,
-                                        settings: settings.clone(),
-                                    }),
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        })),
-                )
-                .child(
-                    button(p, "today-edit", false)
-                        .h(px(26.))
-                        .child("时段与通知")
-                        .on_click(cx.listener(move |app, _, window, cx| {
+            controls =
+                controls
+                    .child(
+                        button(p, "today-toggle", false)
+                            .child(if s.enabled { "停用" } else { "开启" })
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if app.current == index {
+                                    app.request_today(
+                                        Some(Change::Configure {
+                                            revision,
+                                            settings: settings.clone(),
+                                        }),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                    .child(button(p, "today-edit", false).child("时段与通知").on_click(
+                        cx.listener(move |app, _, window, cx| {
                             let today = &mut app.sessions[index].today;
                             if let Some(brief) = &today.brief {
                                 today.pending = None;
@@ -548,14 +552,14 @@ impl Desktop {
                                 today.editor = Some(Editor::new(brief, window, cx));
                                 cx.notify();
                             }
-                        })),
-                );
+                        }),
+                    ));
         }
         body = body
             .child(controls)
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(14.))
                     .text_color(rgb(p.muted))
                     .child(format!(
                         "早 {} · 晚 {} · 周{} · 静默 {}–{}\n{zone} · {checked}",
@@ -566,12 +570,12 @@ impl Desktop {
         if !brief.notices.is_empty() {
             let through = brief.latest();
             let mut unread = row()
+                .flex_wrap()
                 .gap(px(8.))
                 .child(format!("{} 条未读", brief.unread()));
             if brief.unread() > 0 && !today.writing {
                 unread = unread.child(
                     button(p, "today-read", true)
-                        .h(px(26.))
                         .child("全部标为已读")
                         .on_click(cx.listener(move |app, _, window, cx| {
                             if app.current == index {
@@ -587,16 +591,13 @@ impl Desktop {
                 } else {
                     format!("查看最近 {count} 条")
                 };
-                unread = unread.child(
-                    button(p, "today-notices", false)
-                        .h(px(26.))
-                        .child(label)
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            let today = &mut app.sessions[index].today;
-                            today.expanded = !today.expanded;
-                            cx.notify();
-                        })),
-                );
+                unread = unread.child(button(p, "today-notices", false).child(label).on_click(
+                    cx.listener(move |app, _, _, cx| {
+                        let today = &mut app.sessions[index].today;
+                        today.expanded = !today.expanded;
+                        cx.notify();
+                    }),
+                ));
             }
             list = list.child(unread);
             for notice in brief
@@ -606,6 +607,8 @@ impl Desktop {
             {
                 list = list.child(
                     div()
+                        .mt(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(if notice.id > brief.through {
                             p.accent
                         } else {
@@ -623,9 +626,9 @@ impl Desktop {
                         )),
                 );
                 if let Some(summary) = &notice.summary {
-                    list = list.child(div().child(summary.clone()));
+                    list = list.child(div().py(px(4.)).child(summary.clone()));
                     let id = notice.id;
-                    let mut actions = row().flex_wrap().gap(px(6.));
+                    let mut actions = row().flex_wrap().gap(px(8.));
                     if !today.writing {
                         let grouped = notice.kind.as_deref() == Some("update")
                             && notice.source_indices.len() > 1;
@@ -758,17 +761,28 @@ impl Desktop {
                 }
             }
         }
-        list = list.child("当前来源");
+        list = list.child(
+            div()
+                .mt(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(18.))
+                .line_height(px(24.))
+                .child("当前来源"),
+        );
         if brief.items.is_empty() {
             list = list.child("今天暂无简报内容");
         }
         for (n, item) in brief.items.iter().enumerate() {
-            let mut title = row().gap(px(6.)).child(div().flex_1().min_w_0().child(
-                match &item.watch_purpose {
-                    Some(purpose) => format!("{} · {} · {purpose}", n + 1, item.title),
-                    None => format!("{} · {}", n + 1, item.title),
-                },
-            ));
+            let mut title = row().flex_wrap().gap(px(4.)).child(
+                div()
+                    .flex_1()
+                    .min_w(px(144.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(match &item.watch_purpose {
+                        Some(purpose) => format!("{} · {} · {purpose}", n + 1, item.title),
+                        None => format!("{} · {}", n + 1, item.title),
+                    }),
+            );
             if !today.writing
                 && self
                     .overview_source(item.session_ref)
@@ -797,8 +811,7 @@ impl Desktop {
                 }
                 let source = item.clone();
                 title = title.child(
-                    button(p, format!("today-source-{n}"), true)
-                        .h(px(26.))
+                    button(p, format!("today-source-{n}"), false)
                         .child("回到来源")
                         .on_click(cx.listener(move |app, _, window, cx| {
                             if app.current == index {
@@ -827,7 +840,7 @@ impl Desktop {
     fn today_editor(&self, editor: &Editor, cx: &Context<Self>) -> Div {
         let p = Palette::get(cx);
         let index = self.current;
-        let mut fields = div().flex().flex_col().gap(px(4.));
+        let mut fields = div().flex().flex_col().gap(px(8.));
         for (i, labels) in [
             ["早报", "晚报"],
             ["静默开始", "静默结束"],
@@ -836,19 +849,27 @@ impl Desktop {
         .iter()
         .enumerate()
         {
-            let mut pair = row().gap(px(6.)).flex_wrap();
+            let mut pair = row().gap(px(8.)).flex_wrap();
             for (j, label) in labels.iter().enumerate() {
                 pair = pair.child(
-                    row().gap(px(4.)).child(*label).child(
-                        window_button_probe!(div(), format!("today-field-{}", i * 2 + j))
-                            .w(px(84.))
-                            .child(editor.fields[i * 2 + j].clone()),
-                    ),
+                    row()
+                        .gap(px(4.))
+                        .child(div().w(px(76.)).child(*label))
+                        .child(
+                            window_button_probe!(div(), format!("today-field-{}", i * 2 + j))
+                                .w(px(84.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgb(p.border))
+                                .px(px(8.))
+                                .py(px(4.))
+                                .child(editor.fields[i * 2 + j].clone()),
+                        ),
                 );
             }
             fields = fields.child(pair);
         }
-        let mut preferences = row().gap(px(6.)).flex_wrap();
+        let mut preferences = row().gap(px(8.)).flex_wrap();
         type Toggle = fn(&mut Editor) -> &mut Option<bool>;
         let toggles: [(_, _, _, Toggle); 4] = [
             (
@@ -902,14 +923,14 @@ impl Desktop {
             .when(editor.proactive == Some(true), |fields| {
                 fields.child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(14.))
                         .text_color(rgb(p.muted))
                         .child("普通进展可单独关停或降频。审批和执行按重要变化提醒。"),
                 )
             })
             .child(
                 row()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(
                         button(p, "today-save", true)
                             .child("保存")

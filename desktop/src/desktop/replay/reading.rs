@@ -89,6 +89,14 @@ pub(crate) fn run_reading() {
             app
         })).unwrap();
         cx.spawn(async move |cx| {
+            // First layout may start the sidebar's 320 ms auto-collapse. Do not reuse
+            // a tool's pre-collapse hitbox after the timeline has reflowed.
+            if narrow {
+                draw(handle.into(), cx);
+                cx.background_executor().timer(Duration::from_millis(380)).await;
+                draw(handle.into(), cx);
+                draw(handle.into(), cx);
+            }
             if research {
                 replay_research(handle.into(), cx, &output, viewport).await;
             } else {
@@ -261,6 +269,27 @@ fn shot(
     save_frame(window, cx, &output.join(format!("{name}.png")));
 }
 
+// The answer toolbar follows the body, including paragraphs longer than the viewport.
+// Scroll the same timeline a reader would, and hover the painted action itself.
+fn reveal_reply_footer(window: AnyWindowHandle, cx: &mut AsyncApp, viewport: Size<Pixels>) {
+    let position = point(viewport.width * 0.36, px(208.));
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-8000.))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+    draw(window, cx);
+    hover(window, cx, position);
+    draw(window, cx);
+}
+
 async fn replay_research(
     window: AnyWindowHandle,
     cx: &mut AsyncApp,
@@ -273,9 +302,6 @@ async fn replay_research(
     for fragment in ["Pₜ₋₁", "σ²", "√(252)", "回撤", r"$\unknown{r_t}$"] {
         assert!(body.text.contains(fragment), "{}", body.text);
     }
-    let copy = wait_for_paint(window, cx, PaintedKind::ChatControl, "复制原文").await;
-    click(window, cx, copy.bounds.center());
-    cx.update(|cx| assert_eq!(cx.global::<ReplayClipboard>().0, RESEARCH));
     window
         .update(cx, |_, window, cx| {
             window.dispatch_event(
@@ -321,6 +347,16 @@ async fn replay_research(
             "r = price.pct_change()\nif ready:\n    print(r.mean())"
         )
     });
+    reveal_reply_footer(window, cx, viewport);
+    let copy = wait_for_paint(
+        window,
+        cx,
+        PaintedKind::ChatControl,
+        &format!("reply-actions-copy-{SOURCE}"),
+    )
+    .await;
+    click(window, cx, copy.bounds.center());
+    cx.update(|cx| assert_eq!(cx.global::<ReplayClipboard>().0, RESEARCH));
     println!(
         "research: raw Markdown, code indentation, math, fallback and horizontal scroll passed"
     );
@@ -342,6 +378,28 @@ async fn replay_reading(
     )
     .await;
     shot(window, cx, output, "01-markdown", viewport);
+    let edit = wait_for_paint(
+        window,
+        cx,
+        PaintedKind::ChatControl,
+        &format!("question-actions-edit-{SOURCE}"),
+    )
+    .await;
+    hover(window, cx, edit.bounds.center());
+    shot(window, cx, output, "01-question-actions", viewport);
+    click(window, cx, edit.bounds.center());
+    wait_for_paint(window, cx, PaintedKind::ChatControl, "生成讨论草稿").await;
+    key(window, cx, "escape");
+    draw(window, cx);
+    handle
+        .update(cx, |app, _, cx| {
+            let session = &app.sessions[0];
+            assert!(session.message_actions.draft_field().is_none());
+            assert!(session.field.read(cx).committed().is_empty());
+            assert_eq!(session.conversation.messages.len(), 2);
+        })
+        .unwrap();
+    let activity = wait_for_paint(window, cx, PaintedKind::Tool, &activity.text).await;
     click(window, cx, activity.bounds.center());
     wait_for_paint(window, cx, PaintedKind::Detail, "查询市场快照 · 失败").await;
     wait_for_paint(window, cx, PaintedKind::Detail, "查询 K 线 · 已完成").await;
@@ -374,9 +432,27 @@ async fn replay_reading(
     shot(window, cx, output, "03-selection", viewport);
 
     hover(window, cx, body.bounds.origin + point(px(10.), px(8.)));
-    let copy = wait_for_paint(window, cx, PaintedKind::ChatControl, "复制原文").await;
+    reveal_reply_footer(window, cx, viewport);
+    let copy = wait_for_paint(
+        window,
+        cx,
+        PaintedKind::ChatControl,
+        &format!("reply-actions-copy-{SOURCE}"),
+    )
+    .await;
     click(window, cx, copy.bounds.center());
     cx.update(|cx| assert!(cx.global::<ReplayClipboard>().0.starts_with(REPLY)));
+    wait_for_paint(window, cx, PaintedKind::ChatControl, "已复制原文").await;
+    shot(window, cx, output, "03-copied", viewport);
+    cx.background_executor()
+        .timer(Duration::from_millis(1650))
+        .await;
+    assert!(
+        !draw(window, cx)
+            .iter()
+            .any(|item| item.kind == PaintedKind::ChatControl && item.text.contains("已复制原文"))
+    );
+    shot(window, cx, output, "03-reset", viewport);
     key(window, cx, "cmd-l");
     draw(window, cx);
     handle
@@ -388,9 +464,14 @@ async fn replay_reading(
         })
         .unwrap();
     type_text(window, cx, "原草稿保留");
-    let body = wait_for_paint(window, cx, PaintedKind::Reply, "风险复盘").await;
-    hover(window, cx, body.bounds.origin + point(px(10.), px(8.)));
-    let quote = wait_for_paint(window, cx, PaintedKind::ChatControl, "引用").await;
+    reveal_reply_footer(window, cx, viewport);
+    let quote = wait_for_paint(
+        window,
+        cx,
+        PaintedKind::ChatControl,
+        &format!("reply-actions-quote-{SOURCE}"),
+    )
+    .await;
     click(window, cx, quote.bounds.center());
     draw(window, cx);
     let original = handle
@@ -403,8 +484,7 @@ async fn replay_reading(
         .unwrap();
     shot(window, cx, output, "04-quote", viewport);
     // The quote grows the composer, so locate the message controls again.
-    let body = wait_for_paint(window, cx, PaintedKind::Reply, "风险复盘").await;
-    hover(window, cx, body.bounds.origin + point(px(10.), px(8.)));
+    reveal_reply_footer(window, cx, viewport);
     let regenerate = wait_for_paint(window, cx, PaintedKind::ChatControl, "再生成").await;
     click(window, cx, regenerate.bounds.center());
     let confirm = wait_for_paint(window, cx, PaintedKind::ChatControl, "生成讨论草稿").await;
@@ -521,8 +601,17 @@ async fn replay_reading(
         .unwrap();
     draw(window, cx);
     key(window, cx, "escape");
-    let history = wait_for_paint(window, cx, PaintedKind::ChatControl, "跳到历史问题").await;
-    click(window, cx, history.bounds.center());
+    for id in ["workspace-more", "question-history"] {
+        draw(window, cx);
+        window
+            .update(cx, |_, window, cx| {
+                crate::window_replay::click_button(id, 1, window, cx)
+            })
+            .unwrap();
+        cx.background_executor()
+            .timer(Duration::from_millis(200))
+            .await;
+    }
     let latest = wait_for_paint(window, cx, PaintedKind::ChatControl, "跳到这条问题").await;
     click(window, cx, latest.bounds.center());
     draw(window, cx);
@@ -560,7 +649,8 @@ async fn replay_reading(
         .bounds
         .size
         .height;
-    assert!(multiline_height > one_line_height + px(48.));
+    // Two reserved lines, then one extra 17 pt row per line.
+    assert_eq!(multiline_height, one_line_height + px(34.));
     handle
         .update(cx, |app, _, cx| {
             assert_eq!(

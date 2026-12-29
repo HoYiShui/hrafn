@@ -1,5 +1,5 @@
 use super::chart_state::{ChartWorkspace, deserialize_or_default};
-use crate::api::Discussion;
+use crate::api::{DialogueReference, Discussion};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -15,10 +15,19 @@ use uuid::Uuid;
 pub(super) struct Draft {
     pub text: String,
     pub discussion: Option<Discussion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<DialogueReference>,
     revision: u64,
 }
 
 impl Draft {
+    pub fn set_reply_to(&mut self, target: Option<DialogueReference>) {
+        if self.reply_to != target {
+            self.reply_to = target;
+            self.revision += 1;
+        }
+    }
+
     pub fn replace(&mut self, text: String, discussion: Option<Discussion>) -> bool {
         if self.text == text && self.discussion == discussion {
             return false;
@@ -42,6 +51,7 @@ pub(super) struct PendingSend {
 
 #[derive(Deserialize)]
 pub(super) struct SubmittedMessage {
+    pub reply_to: Option<DialogueReference>,
     #[serde(default, deserialize_with = "super::attachment::deserialize_info")]
     pub attachment: Option<crate::api::AttachmentInfo>,
     pub text: String,
@@ -65,6 +75,8 @@ pub(super) struct SessionState {
     schema_version: u8,
     pub draft: Draft,
     pub pending: Vec<PendingSend>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline_input_history: Vec<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub read_follow_ups: std::collections::BTreeSet<Uuid>,
     #[serde(default, deserialize_with = "deserialize_or_default")]
@@ -77,6 +89,7 @@ impl Default for SessionState {
             schema_version: 1,
             draft: Draft::default(),
             pending: vec![],
+            offline_input_history: Vec::new(),
             read_follow_ups: Default::default(),
             chart_workspace: ChartWorkspace::default(),
         }
@@ -139,6 +152,7 @@ impl SessionState {
         let pending = self.remove_pending(request_id)?;
         let clear_draft = pending.draft_revision == Some(self.draft.revision) && !composing;
         if clear_draft {
+            self.draft.set_reply_to(None);
             self.draft.replace(String::new(), None);
         }
         Some((pending, clear_draft))
@@ -252,6 +266,53 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn private_reference_survives_restart_and_late_receipt_preserves_new_target() {
+        use crate::api::DialoguePart;
+        let root = TestDirectory(env::temp_dir().join(Uuid::new_v4().to_string()));
+        let session = Uuid::new_v4();
+        let (store, mut state) = StateStore::open(&root.0, 18000, session).unwrap();
+        let parent = DialogueReference {
+            event_ref: Uuid::new_v4(),
+            part: DialoguePart::Question,
+        };
+        state.draft.replace("继续".into(), None);
+        state.draft.set_reply_to(Some(parent));
+        let body = serde_json::json!({"text":"继续", "reply_to":parent}).to_string();
+        let request = state.queue_submission(body.clone()).unwrap().request_id;
+        store.save(1, &state).unwrap();
+        drop(store);
+        let (_, mut restored) = StateStore::open(&root.0, 18000, session).unwrap();
+        assert_eq!(restored.draft.reply_to, Some(parent));
+        assert_eq!(restored.pending[0].body, body);
+        assert_eq!(restored.pending[0].message().reply_to, Some(parent));
+        assert!(
+            StateStore::open(&root.0, 18000, Uuid::new_v4())
+                .unwrap()
+                .1
+                .draft
+                .reply_to
+                .is_none()
+        );
+        restored.draft.set_reply_to(None);
+        assert_eq!(restored.draft.text, "继续");
+        let reply = DialogueReference {
+            part: DialoguePart::Reply,
+            ..parent
+        };
+        restored.draft.set_reply_to(Some(reply));
+        assert!(!restored.reconcile_receipt(request, false).unwrap().1);
+        assert_eq!(restored.draft.reply_to, Some(reply));
+        assert!(state.reconcile_receipt(request, false).unwrap().1);
+        assert_eq!(
+            state.draft,
+            Draft {
+                revision: state.draft.revision,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]

@@ -202,9 +202,9 @@ impl Desktop {
                             // Recheck facts only. A delayed retry must never navigate on its own.
                             return matches!(reason, Unavailable);
                         }
-                        Ok((rows, portfolio)) => {
-                            panel.portfolio = portfolio;
-                            panel.rows = rows;
+                        Ok(overview) => {
+                            panel.portfolio = overview.portfolio;
+                            panel.rows = overview.account_risk;
                             panel.notice = None;
                             panel.expire();
                         }
@@ -252,11 +252,12 @@ impl Desktop {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .mx(px(8.))
-            .mb(px(5.))
-            .rounded(px(9.))
-            .text_size(px(13.))
-            .line_height(px(19.));
+            .mx(px(16.))
+            .mb(px(8.))
+            .gap(px(8.))
+            .text_color(rgb(p.text))
+            .text_size(px(14.))
+            .line_height(px(20.));
         if let Some(panel) = &s.memory {
             return Some(self.memory_panel(body, panel, cx));
         }
@@ -266,15 +267,14 @@ impl Desktop {
         let Some(panel) = &s.overview else {
             let controls = row()
                 .flex_wrap()
-                .gap(px(6.))
+                .gap(px(4.))
                 .child(self.today_button(cx))
                 .child(self.memory_button(cx));
             return Some(
                 body.child(
                     controls.child(
-                        button(p, "personal-overview", true)
-                            .h(px(28.))
-                            .child("账户概况  ›")
+                        button(p, "personal-overview", false)
+                            .child("账户概况")
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 if app.current == index {
                                     app.read_overview(None, false, window, cx);
@@ -284,34 +284,37 @@ impl Desktop {
                 ),
             );
         };
-        body = body.bg(rgb(p.hover)).px(px(9.)).py(px(5.)).child(
-            row()
-                .gap(px(4.))
-                .child(div().font_weight(FontWeight::MEDIUM).child("账户概况"))
-                .child(div().flex_1())
-                .child(
-                    button(p, "overview-refresh", true)
-                        .h(px(26.))
-                        .child("刷新")
-                        .on_click(cx.listener(move |app, _, window, cx| {
+        body =
+            body.child(
+                row()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .line_height(px(24.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("账户概况"),
+                    )
+                    .child(div().flex_1())
+                    .child(button(p, "overview-refresh", false).child("刷新").on_click(
+                        cx.listener(move |app, _, window, cx| {
                             if app.current == index {
                                 app.read_overview(None, false, window, cx);
                             }
-                        })),
-                )
-                .child(
-                    button(p, "overview-close", false)
-                        .h(px(26.))
-                        .child("关闭")
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.sessions[index].overview = None;
-                            cx.notify();
-                        })),
-                ),
-        );
+                        }),
+                    ))
+                    .child(
+                        button(p, "overview-close", false)
+                            .child("关闭")
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.sessions[index].overview = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
         let mut list = div()
             .id("overview-rows")
-            .max_h(px(214.))
+            .max_h(px(224.))
             .overflow_y_scroll();
         if !panel.rows.is_empty()
             && let Some(notice) = panel.notice
@@ -326,20 +329,21 @@ impl Desktop {
             list = list.child(
                 div()
                     .w_full()
-                    .pb(px(6.))
+                    .pb(px(8.))
                     .text_color(rgb(p.text))
                     .child(summary),
             );
         }
         for (i, line) in lines.into_iter().enumerate() {
-            let mut card = div().py(px(5.)).w_full();
+            let mut card = div().py(px(8.)).w_full();
             if let Some(item) = panel.rows.get(i) {
                 let id = item.session_ref;
-                let mut header = row().gap(px(5.)).text_color(rgb(p.muted));
+                let mut header = row().gap(px(8.)).font_weight(FontWeight::MEDIUM);
                 if let Some(target) = self.overview_source(id) {
                     header = header.child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .truncate()
                             .child(self.navigation_title(target).to_owned()),
                     );
@@ -348,9 +352,7 @@ impl Desktop {
                     } else {
                         header = header.child(
                             button(p, format!("overview-source-{id}"), false)
-                                .h(px(24.))
-                                .text_color(rgb(p.accent))
-                                .child("回到会话 ›")
+                                .child("回到会话")
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     if app.current == index
                                         && app.sessions[index].overview.as_ref().is_some_and(|p| {
@@ -385,7 +387,7 @@ impl Desktop {
                 .when_some(metadata, |card, text| {
                     card.child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(14.))
                             .text_color(rgb(p.muted))
                             .child(text.to_owned()),
                     )

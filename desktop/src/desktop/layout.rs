@@ -1,7 +1,8 @@
 use super::{workspace::DIVIDER, *};
+mod composer;
 #[path = "studio.rs"]
-mod studio;
-use ely_chat::SendButton;
+pub(super) mod studio;
+pub(super) use composer::{ComposerSize, INPUT_HISTORY_LIMIT, InputHistoryItem, PromptStash};
 use ely_core::{
     buttons::{Button, ButtonVariant},
     forms::{Enter, Submit, Switch},
@@ -47,11 +48,11 @@ pub(super) fn raven(p: &'static Palette, size: f32) -> Svg {
     glyph(include_bytes!("../../assets/raven.svg"), size, p.text)
 }
 
-fn icon(p: &'static Palette, data: &'static [u8]) -> Div {
+pub(super) fn icon(p: &'static Palette, data: &'static [u8]) -> Div {
     row()
         .justify_center()
-        .size(px(20.))
-        .child(glyph(data, 16., p.muted))
+        .size(px(24.))
+        .child(glyph(data, 18., p.muted))
 }
 
 fn base_button(id: impl Into<ElementId>) -> Stateful<Div> {
@@ -62,11 +63,11 @@ fn base_button(id: impl Into<ElementId>) -> Stateful<Div> {
         .justify_center()
         .flex_shrink_0()
         .h(px(32.))
-        .px(px(9.))
-        .gap(px(5.))
+        .px(px(8.))
+        .gap(px(4.))
         .rounded(px(8.))
-        .text_size(px(13.))
-        .line_height(px(18.))
+        .text_size(px(14.))
+        .line_height(px(20.))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
 }
@@ -76,7 +77,7 @@ pub(super) fn button(p: &'static Palette, id: impl Into<ElementId>, chosen: bool
         .role(Role::Button)
         .tab_index(0)
         .focus_visible(move |s| {
-            s.shadow(vec![
+            s.bg(rgb(p.accent_fill)).shadow(vec![
                 BoxShadow::new(px(0.), px(0.), rgb(p.focus).into()).spread_radius(px(1.)),
             ])
         })
@@ -102,7 +103,7 @@ fn adjustment_label(
     let changes = crate::chart::adjustment_changes(original, mark).join(" · ");
     let text = format!("{status}Agent → 我 · {changes}");
     div()
-        .text_size(px(12.))
+        .text_size(px(14.))
         .text_color(rgb(p.accent))
         .child(text)
         .when(
@@ -112,85 +113,93 @@ fn adjustment_label(
 }
 
 fn levels(p: &'static Palette, mark: Annotation) -> Div {
-    row().gap_x(px(10.)).flex_wrap().min_w_0().children(
-        match mark {
-            Annotation::Position(position) => vec![
-                (
-                    "入场",
-                    format!("{} {}", position.direction.label(), position.entry),
-                    p.text,
-                ),
-                ("止损", position.stop_loss.to_string(), p.negative),
-                ("目标", position.take_profit.to_string(), p.positive),
-                ("收益/风险", position.reward_risk_label(), p.text),
-            ],
-            Annotation::Fibonacci(fib) => {
-                let mut entries =
-                    vec![("斐波那契回撤", fib.direction_label().to_owned(), p.accent)];
-                entries.extend(
-                    fib.levels()
-                        .map(|(label, price, _)| (label, price, p.muted)),
-                );
-                entries
+    row()
+        .gap_x(px(12.))
+        .gap_y(px(4.))
+        .flex_wrap()
+        .min_w_0()
+        .max_w_full()
+        .children(
+            match mark {
+                Annotation::Position(position) => vec![
+                    (
+                        "入场",
+                        format!("{} {}", position.direction.label(), position.entry),
+                        p.text,
+                    ),
+                    ("止损", position.stop_loss.to_string(), p.negative),
+                    ("目标", position.take_profit.to_string(), p.positive),
+                    ("收益/风险", position.reward_risk_label(), p.text),
+                ],
+                Annotation::Fibonacci(fib) => {
+                    let mut entries =
+                        vec![("斐波那契回撤", fib.direction_label().to_owned(), p.accent)];
+                    entries.extend(
+                        fib.levels()
+                            .map(|(label, price, _)| (label, price, p.muted)),
+                    );
+                    entries
+                }
+                Annotation::Channel(c) => vec![
+                    (
+                        "平行通道 · 上沿",
+                        format!("{} → {}", c.upper_start_price, c.upper_end_price),
+                        p.accent,
+                    ),
+                    (
+                        "下沿",
+                        format!("{} → {}", c.lower_start_price, c.lower_end_price),
+                        p.accent,
+                    ),
+                ],
+                Annotation::Horizontal { price, .. } => {
+                    vec![("水平线", price.to_string(), p.accent)]
+                }
+                Annotation::Trend {
+                    start_price,
+                    end_price,
+                    ..
+                } => vec![
+                    ("趋势线", start_price.to_string(), p.accent),
+                    ("→", end_price.to_string(), p.muted),
+                ],
+                Annotation::Rectangle {
+                    start_price,
+                    end_price,
+                    ..
+                } => vec![
+                    ("区间", start_price.min(end_price).to_string(), p.accent),
+                    ("–", start_price.max(end_price).to_string(), p.muted),
+                ],
             }
-            Annotation::Channel(c) => vec![
-                (
-                    "平行通道 · 上沿",
-                    format!("{} → {}", c.upper_start_price, c.upper_end_price),
-                    p.accent,
-                ),
-                (
-                    "下沿",
-                    format!("{} → {}", c.lower_start_price, c.lower_end_price),
-                    p.accent,
-                ),
-            ],
-            Annotation::Horizontal { price, .. } => vec![("水平线", price.to_string(), p.accent)],
-            Annotation::Trend {
-                start_price,
-                end_price,
-                ..
-            } => vec![
-                ("趋势线", start_price.to_string(), p.accent),
-                ("→", end_price.to_string(), p.muted),
-            ],
-            Annotation::Rectangle {
-                start_price,
-                end_price,
-                ..
-            } => vec![
-                ("区间", start_price.min(end_price).to_string(), p.accent),
-                ("–", start_price.max(end_price).to_string(), p.muted),
-            ],
-        }
-        .into_iter()
-        .map(|(label, price, tone)| {
-            row()
-                .gap(px(4.))
-                .whitespace_nowrap()
-                .line_height(px(18.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(tone))
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(p.text))
-                        .child(price),
-                )
-        }),
-    )
+            .into_iter()
+            .map(|(label, price, tone)| {
+                row()
+                    .gap(px(4.))
+                    .whitespace_nowrap()
+                    .line_height(px(20.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(tone))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text))
+                            .child(price),
+                    )
+            }),
+        )
 }
 
 fn attachment_levels(p: &'static Palette, mark: Annotation) -> Div {
     match mark {
         Annotation::Fibonacci(fib) => row()
-            .gap(px(6.))
+            .gap(px(8.))
             .flex_wrap()
             .min_w_0()
             .child(div().text_color(rgb(p.accent)).child("斐波那契回撤"))
@@ -380,7 +389,7 @@ impl Desktop {
             .flex_shrink_0()
             .gap(px(8.))
             .mx(px(8.))
-            .mb(px(6.))
+            .mb(px(8.))
             .overflow_hidden();
         for (target, key, title, watch) in [
             (
@@ -403,7 +412,7 @@ impl Desktop {
                     .min_w_0()
                     .overflow_hidden()
                     .bg(rgb(p.hover))
-                    .text_size(px(12.))
+                    .text_size(px(14.))
                     .child(
                         div()
                             .text_color(rgb(if watch { p.accent } else { p.warning }))
@@ -419,7 +428,11 @@ impl Desktop {
                         }
                         app.select_session(index, window, cx);
                         app.workspace.return_to_chat(window.viewport_size().width);
-                        app.sessions[index].watch.open = watch;
+                        if watch {
+                            app.open_dock(dock::Tab::Watch, window, cx);
+                        } else {
+                            app.sessions[index].watch.open = false;
+                        }
                         cx.notify();
                     })),
             );
@@ -473,7 +486,7 @@ impl Desktop {
                     .px(px(8.))
                     .rounded(px(8.))
                     .bg(rgb(p.subtle))
-                    .text_size(px(13.))
+                    .text_size(px(14.))
                     .text_color(rgb(p.text))
                     .child(text)
             }));
@@ -505,16 +518,13 @@ impl Desktop {
             } else if !s.ready || s.history_error.is_some() {
                 ("暂无可读消息", "")
             } else if s.is_personal() {
-                (
-                    "个人助手",
-                    "问问最近的行情，或接着已绑定的 Telegram General 对话聊。",
-                )
+                ("个人助手", "")
             } else if s.draft_discussion(cx).is_some() {
                 ("标注已附上", "写下想核对的价位，或直接发送标注。")
             } else if s.remote.is_none() {
-                ("从图表开始复盘", "选中多头或空头，在图上拖出你的计划。")
+                ("从图表开始复盘", "")
             } else {
-                ("开始讨论", "直接提问，或附上图表里的标注。")
+                ("开始讨论", "")
             };
             return chat
                 .child(
@@ -542,13 +552,15 @@ impl Desktop {
                                 })
                                 .when(!s.history_loading, |slot| slot.child(title)),
                         )
-                        .child(
-                            div()
-                                .text_color(rgb(p.muted))
-                                .text_size(px(13.))
-                                .line_height(px(21.))
-                                .child(hint),
-                        ),
+                        .when(!hint.is_empty(), |view| {
+                            view.child(
+                                div()
+                                    .text_color(rgb(p.muted))
+                                    .text_size(px(14.))
+                                    .line_height(px(24.))
+                                    .child(hint),
+                            )
+                        }),
                 )
                 .into_any_element();
         }
@@ -564,6 +576,7 @@ impl Desktop {
     ) -> Div {
         let m = &self.sessions[index].conversation.messages[n];
         let author = div()
+            .min_w_0()
             .text_size(px(12.))
             .line_height(px(16.))
             .font_weight(FontWeight::MEDIUM)
@@ -586,30 +599,26 @@ impl Desktop {
         };
         let mut message = div()
             .min_w_0()
-            .max_w_full()
+            .max_w(relative(0.8))
             .flex()
             .flex_col()
             .items_start()
-            .rounded(px(14.))
-            .rounded_tr(px(5.))
+            .rounded(px(24.))
+            .rounded_tr(px(4.))
             .bg(rgb(p.subtle))
-            .px(px(14.))
-            .py(px(11.))
-            .gap(px(4.))
-            .group(conversation_actions::QUESTION_HOVER)
+            .px(px(16.))
+            .py(px(12.))
+            .gap(px(6.))
             .when(self.is_question_target(index, m.id()), |bubble| {
-                bubble.border_1().border_color(rgb(p.focus))
-            })
-            .child(
-                row()
-                    .min_w_0()
-                    .w_full()
-                    .justify_between()
-                    .gap(px(6.))
-                    .h(px(25.))
-                    .child(author)
-                    .child(self.message_actions(index, m, find::Part::Question, desktop, p)),
-            );
+                bubble.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), rgb(p.focus).into()).spread_radius(px(1.)),
+                ])
+            });
+        if m.identity.is_none() || m.attachment.is_some() || m.is_telegram() || m.discussion_only {
+            message = message.child(author);
+        } else {
+            message = window_button_probe!(message.relative(), format!("question-{}", m.id()));
+        }
         message = message
             .children(self.render_dialogue_reference(index, m, desktop, p))
             .children(dialogue_reference::render_forum_audience(
@@ -634,7 +643,8 @@ impl Desktop {
                     .find
                     .marks(m.id(), find::Part::Question, n),
                 reply: false,
-                personal: (self.personal == Some(index)).then(|| (desktop.downgrade(), m.id())),
+                origin: (desktop.downgrade(), m.id()),
+                watch: false,
             });
         } else if m.text.is_none() && m.discussion.is_none() {
             message = message.child(div().text_color(rgb(p.muted)).child("原问题暂不可恢复"));
@@ -647,20 +657,22 @@ impl Desktop {
                 message = message.child(
                     button(p, ("snapshot", n * 8 + k), false)
                         .justify_start()
-                        .max_w_full()
+                        .flex_col()
+                        .items_start()
+                        .w_full()
                         .min_w_0()
-                        .flex_wrap()
-                        .bg(rgb(p.surface))
+                        .flex_shrink_0()
+                        .whitespace_normal()
+                        .bg(rgb(p.subtle))
                         .h_auto()
                         .min_h(px(36.))
-                        .py(px(7.))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .gap_x(px(12.))
+                        .py(px(8.))
+                        .px_0()
+                        .gap(px(4.))
                         .tooltip(Tooltip::text("打开历史快照"))
                         .child(
                             row()
-                                .gap(px(5.))
+                                .gap(px(4.))
                                 .text_color(rgb(p.accent))
                                 .child(glyph(
                                     include_bytes!("../../assets/candles.svg"),
@@ -713,317 +725,48 @@ impl Desktop {
             .flex()
             .flex_col()
             .items_end()
-            .text_size(px(15.))
-            .line_height(px(24.))
+            .text_size(px(14.))
+            .line_height(px(22.))
             .pt(px(8.))
             .pb(px(16.))
-            .gap(px(14.))
+            .gap(px(16.))
             .children(self.watch_before_history(index, n, desktop, p))
             .when(
                 m.text.is_some()
                     || m.discussion.is_some()
                     || order_proposals::order_view_ref(m).is_none(),
-                |item| item.child(message),
+                |item| {
+                    item.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(4.))
+                            .group(conversation_actions::QUESTION_HOVER)
+                            .child(message)
+                            .children(self.render_message_actions(
+                                index,
+                                m,
+                                find::Part::Question,
+                                desktop,
+                                p,
+                            )),
+                    )
+                },
             )
             .when_some(m.identity.as_ref(), |item, id| {
                 let result = self
                     .render_result(index, n, m, desktop, p)
                     .children(self.watch_result_links(index, n, desktop, p))
                     .children(self.chart_drawing_links(index, id.event_ref, desktop, p))
-                    .children(self.study_links(index, m, desktop, p));
+                    .children(self.study_links(index, m, desktop, p))
+                    .children(self.render_message_actions(index, m, find::Part::Reply, desktop, p));
                 item.child(result)
             })
             .children(self.study_card(index, m, desktop, p))
             .children(self.watch_after_message(index, n, desktop, p))
-    }
-    fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
-        let p = Palette::get(cx);
-        let s = &self.sessions[self.current];
-        let field = s.field.read(cx);
-        let mut composer = div()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|app, _, window, cx| {
-                    if !window.default_prevented()
-                        && app.sessions[app.current].continuity.can_edit()
-                    {
-                        app.focus_composer(window, cx);
-                    }
-                }),
-            )
-            .relative()
-            .flex_shrink_0()
-            .w_full()
-            .border_1()
-            .rounded(px(17.))
-            .px(px(14.))
-            .pt(px(13.))
-            .pb(px(11.))
-            .bg(rgb(p.surface))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .border_color(rgb(if field.focus().is_focused(window) {
-                p.focus
-            } else {
-                p.border_strong
-            }));
-        let index = self.current;
-        let discussion = s.draft_discussion(cx);
-        if let Some(discussion) = &discussion {
-            let mut strip = row()
-                .id(("attachments", index))
-                .gap(px(6.))
-                .flex_wrap()
-                .max_h(px(148.))
-                .overflow_y_scroll()
-                .w_full();
-            for (i, &mark) in discussion.annotations.iter().enumerate() {
-                strip = strip.child(
-                    row()
-                        .gap(px(8.))
-                        .flex_shrink_0()
-                        .pl(px(12.))
-                        .rounded(px(8.))
-                        .bg(rgb(p.subtle))
-                        .whitespace_nowrap()
-                        .child(glyph(
-                            include_bytes!("../../assets/candles.svg"),
-                            16.,
-                            p.accent,
-                        ))
-                        .child(
-                            if discussion
-                                .adjustments
-                                .iter()
-                                .any(|a| a.annotation_index == i)
-                            {
-                                let original = s
-                                    .chart
-                                    .as_ref()
-                                    .and_then(|chart| {
-                                        let drawings = &chart.read(cx).drawings;
-                                        drawings
-                                            .agent_source(*drawings.attached.get(i)?)
-                                            .map(|source| source.original)
-                                    })
-                                    .or_else(|| s.conversation.original_annotation(discussion, i));
-                                adjustment_label(p, mark, original, true)
-                            } else {
-                                attachment_levels(p, mark)
-                            },
-                        )
-                        .child(
-                            button(p, ("detach", i), false)
-                                .tooltip(Tooltip::text("移除附件，保留图上标注"))
-                                .bg(rgb(p.subtle))
-                                .px(px(4.))
-                                .child(icon(p, include_bytes!("../../assets/x.svg")))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.detach_draft_mark(index, i, cx)
-                                })),
-                        ),
-                );
-            }
-            composer = composer.child(
-                row()
-                    .min_w_0()
-                    .items_start()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .mt(px(7.))
-                            .flex_shrink_0()
-                            .text_size(px(11.))
-                            .text_color(rgb(p.muted))
-                            .child(format!(
-                                "{} {} · {}",
-                                discussion.instrument,
-                                discussion.interval,
-                                discussion.annotations.len()
-                            )),
-                    )
-                    .child(strip.min_w_0().flex_1()),
-            );
-            if s.remote.is_some() {
-                composer = composer.child(
-                    div()
-                        .text_color(rgb(p.muted))
-                        .child(cutoff_label(discussion.as_of_ms)),
-                );
-            }
-        }
-        let state = s.continuity.online();
-        if let Some(state) = state.filter(|state| !state.data.pending.is_empty()) {
-            let mut pending_list = div()
-                .id("pending-submissions")
-                .max_h(px(100.))
-                .overflow_y_scroll();
-            for pending in &state.data.pending {
-                let request = pending.request_id;
-                let sending = state.sending.contains(&request);
-                let submitted = pending.message();
-                let send_error = pending
-                    .rejection
-                    .as_ref()
-                    .or_else(|| state.send_errors.get(&request));
-                let receipt_status = match send_error {
-                    Some(error) => format!("{error} · 请求 {request}"),
-                    None => format!("请求 {request}"),
-                };
-                let status = match (
-                    submitted.discussion_only && submitted.attachment.is_none(),
-                    sending,
-                    pending.rejection.is_some(),
-                ) {
-                    (true, true, _) => "正在提交重答",
-                    (true, false, true) => "重答请求被拒绝",
-                    (true, false, false) => "重答收件待核实",
-                    (false, true, _) => "发送中",
-                    (false, false, true) => "发送被拒绝",
-                    (false, false, false) => "收件待核实",
-                };
-                pending_list = pending_list.child(
-                    row()
-                        .gap(px(8.))
-                        .text_color(rgb(p.muted))
-                        .child(div().whitespace_nowrap().child(status))
-                        .child(div().flex_1().min_w_0().truncate().child(
-                            match (submitted.attachment, send_error) {
-                                (Some(file), _) => {
-                                    format!("全文 · {} · {} 行", file.name, file.line_count)
-                                }
-                                (_, Some(error)) if submitted.discussion_only => error.clone(),
-                                _ => submitted.text,
-                            },
-                        ))
-                        .when(!sending && s.ready, |r| {
-                            let retry = button(p, request, false);
-                            progress_replay!({
-                                let retry = retry.relative().child(super::replay::paint_probe(
-                                    super::replay::PaintedKind::ChatControl,
-                                    "重试原发送",
-                                ));
-                            });
-                            r.child(
-                                retry
-                                    .tooltip(Tooltip::text(receipt_status))
-                                    .child("重试原发送")
-                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                        window.prevent_default()
-                                    })
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        app.retry_submission(index, request, cx)
-                                    })),
-                            )
-                        }),
-                );
-            }
-            composer = composer.child(pending_list);
-        }
-        if let Continuity::Unavailable(error) = &s.continuity {
-            composer = composer.child(
-                row()
-                    .gap(px(8.))
-                    .text_color(rgb(p.muted))
-                    .child(div().flex_1().child(error.clone()))
-                    .child(
-                        button(p, "reload-draft", false)
-                            .child("重试读取")
-                            .on_click(cx.listener(move |app, _, _, cx| app.load_draft(index, cx))),
-                    ),
-            );
-        }
-        let over_limit = discussion
-            .as_ref()
-            .is_some_and(|d| d.annotations.len() > MAX_ATTACHED);
-        let ready = s.ready
-            && !over_limit
-            && s.continuity.can_edit()
-            && state.is_none_or(|state| !state.data.has_pending_draft())
-            && !field.edits().1
-            && (!s.attachment.is_full() || discussion.is_none())
-            && s.attachment.can_send(field.committed())
-            && (discussion.is_some()
-                || !field.committed().trim().is_empty()
-                || !matches!(s.attachment, attachment::Attachment::Empty));
-        let view = cx.entity().downgrade();
-        let send_button = SendButton::new("send", ready, move |window, cx| {
-            let _ = view.update(cx, |app, cx| app.send(window, cx));
-        });
-        let status = if over_limit {
-            ATTACHMENT_LIMIT
-        } else if s.remote.is_none() && !self.workspace.sidebar_visible() {
-            "离线示例 · 草稿存于本机"
-        } else if s.remote.is_none() {
-            "仅本地"
-        } else if matches!(s.continuity, Continuity::Loading) {
-            "正在恢复草稿"
-        } else if discussion.is_some() {
-            "仅讨论"
-        } else {
-            ""
-        };
-        progress_replay!({
-            use super::replay::{PaintedKind, paint_probe};
-            composer = composer.child(paint_probe(PaintedKind::Composer, ""));
-        });
-        let limit_error = over_limit.then(|| ATTACHMENT_LIMIT.to_string());
-        let error = s
-            .continuity
-            .draft()
-            .and_then(|state| state.saving_error.as_ref())
-            .or(limit_error.as_ref())
-            .or(s.error.as_ref().filter(|e| e.as_str() != ATTACHMENT_LIMIT));
-        composer
-            .children(self.attachment_preview(cx))
-            .children(self.message_action_notice().map(|notice| {
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(p.muted))
-                    .child(notice)
-            }))
-            .child(
-                div()
-                    .text_size(px(16.))
-                    .capture_action(cx.listener(|app, _: &Enter, window, cx| {
-                        // Let the platform finish its marked text. Ely would otherwise
-                        // turn a forwarded Enter into a committed line break.
-                        cx.stop_propagation();
-                        if !app.sessions[app.current].field.read(cx).edits().1 {
-                            app.send(window, cx);
-                        }
-                    }))
-                    .capture_action(cx.listener(|app, _: &Submit, window, cx| {
-                        cx.stop_propagation();
-                        app.send(window, cx);
-                    }))
-                    .child(s.field.clone()),
-            )
-            .child(
-                row()
-                    .gap(px(10.))
-                    .text_size(px(12.))
-                    .line_height(px(18.))
-                    .text_color(rgb(p.muted))
-                    .child(self.attachment_button(cx))
-                    .child(
-                        div()
-                            .id("draft-hint")
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .when_some(error, |slot, reason| {
-                                slot.text_color(rgb(p.negative))
-                                    .tooltip(Tooltip::text(reason.clone()))
-                                    .child(reason.clone())
-                            })
-                            .when(error.is_none(), |slot| slot.child("Shift + Enter 换行")),
-                    )
-                    .child(div().flex_shrink_0().child(status))
-                    .children(self.generation_stop_button(cx))
-                    .child(send_button),
-            )
     }
 }
 
@@ -1174,7 +917,7 @@ impl Render for Desktop {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(14.))
+                .gap(px(16.))
                 .child(raven(p, 32.))
                 .child(loading_label("session-startup", "正在连接会话…", p))
                 .into_any_element();
@@ -1185,19 +928,25 @@ impl Render for Desktop {
         if let Some(view) = self.render_order_proposal(cx) {
             return view;
         }
-        if let Some(view) = self.render_plans(cx) {
-            return view;
-        }
-        if let Some(view) = self.render_decision_review(cx) {
-            return view;
-        }
-
         if let Some(view) = self.render_sample_replay(cx) {
             return view;
         }
         self.sync_workspace(cx);
         self.update_find(false, cx);
         let width = window.viewport_size().width;
+        let now = std::time::Instant::now();
+        self.workspace.fit_sidebar(
+            width,
+            self.sessions[self.current].is_personal(),
+            self.navigation.resize_origin.is_some(),
+            now,
+        );
+        if self
+            .workspace
+            .update_sidebar_transition(now, cx.reduce_motion())
+        {
+            window.request_animation_frame();
+        }
         let research_width = self.workspace.research_width(width);
         let analysis = if let Some(view) = self.render_study_analysis(research_width.is_some(), cx)
         {
@@ -1211,7 +960,10 @@ impl Render for Desktop {
             None
         };
         let docked = analysis.is_some();
-        let layout = if docked || self.sessions[self.current].is_personal() {
+        let layout = if docked
+            || (self.sessions[self.current].is_personal()
+                && !self.sessions[self.current].dock.personal_open)
+        {
             Layout::Single(Pane::Chat)
         } else {
             self.workspace.layout(width)
@@ -1227,13 +979,51 @@ impl Render for Desktop {
         }
         let content_width = self.workspace.content_width(width);
         let gutter = match layout {
-            Layout::Single(Pane::Chat) if !docked => ((content_width - px(760.)) / 2.).max(px(24.)),
+            Layout::Single(Pane::Chat) if !docked => ((content_width - px(748.)) / 2.).max(px(24.)),
             Layout::Single(Pane::Chart) if !self.workspace.is_composer_visible() => px(16.),
             _ => px(24.),
         };
+        self.fit_composer(window, cx);
         self.refresh_agent_layer(cx);
+        let panel_view = if !matches!(layout, Layout::Single(Pane::Chat)) {
+            let scope_notice = |message: &'static str| {
+                div()
+                    .w_full()
+                    .p(px(16.))
+                    .text_size(px(13.))
+                    .text_color(rgb(p.muted))
+                    .child(message)
+                    .into_any_element()
+            };
+            match self.dock_tab() {
+                dock::Tab::Chart => None,
+                dock::Tab::Watch => self.watch_panel(cx),
+                dock::Tab::Plans => Some(
+                    self.render_plans(cx)
+                        .unwrap_or_else(|| scope_notice("请在已连接的交易会话中查看计划")),
+                ),
+                dock::Tab::Review => Some(
+                    self.render_decision_review(cx)
+                        .unwrap_or_else(|| scope_notice("请在已连接的交易会话中查看复盘")),
+                ),
+                dock::Tab::Research => Some(self.research_panel(cx).into_any_element()),
+                dock::Tab::Accounts => Some(self.accounts_panel(cx).into_any_element()),
+                dock::Tab::Outputs if self.sessions[self.current].dock.sources => {
+                    Some(self.resources_panel(cx).into_any_element())
+                }
+                dock::Tab::Outputs => Some(self.outputs_panel(cx).into_any_element()),
+                dock::Tab::Agents => Some(self.agents_panel(window, cx).into_any_element()),
+                dock::Tab::Browser => Some(self.browser_panel(window, cx).into_any_element()),
+                dock::Tab::SideChat => Some(self.side_chat_panel(window, cx).into_any_element()),
+            }
+        } else {
+            None
+        };
+        let mut panel_view = panel_view;
         let content = if layout == Layout::Single(Pane::Chart) {
-            self.chart(content_width - gutter * 2., cx)
+            panel_view
+                .take()
+                .unwrap_or_else(|| self.chart(content_width - gutter * 2., cx))
         } else {
             self.chat(cx)
         };
@@ -1246,7 +1036,11 @@ impl Render for Desktop {
                 .flex_col()
                 .gap(px(8.))
                 .px(gutter)
-                .pb(px(24.))
+                .pb(px(if layout == Layout::Single(Pane::Chart) {
+                    24.
+                } else {
+                    13.
+                }))
                 .child(content)
                 .when(docked || self.workspace.is_composer_visible(), |pane| {
                     pane.children(
@@ -1283,22 +1077,27 @@ impl Render for Desktop {
                     .flex_shrink_0()
                     .w(chart_width)
                     .h_full()
-                    .px(px(16.))
-                    .pb(px(24.))
-                    .child(self.chart(chart_width - px(32.), cx)),
+                    .overflow_hidden()
+                    .when(panel_view.is_none(), |p| p.px(px(16.)).pb(px(24.)))
+                    .child(panel_view.unwrap_or_else(|| self.chart(chart_width - px(32.), cx))),
             );
         } else {
             self.workspace.end_resize();
         }
         let workspace = row()
+            .relative()
             .size_full()
             .bg(rgb(p.background))
-            .font_family("Geist")
+            .font(Font {
+                fallbacks: Some(FontFallbacks::from_fonts(vec![
+                    "PingFang SC".into(),
+                    "Noto Sans CJK SC".into(),
+                ])),
+                ..font("Geist")
+            })
             .text_size(px(14.))
             .text_color(rgb(p.text))
-            .when(self.workspace.sidebar_visible(), |r| {
-                r.child(self.sidebar(window, cx))
-            })
+            .child(self.sidebar(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -1306,27 +1105,27 @@ impl Render for Desktop {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .pl(px(16.))
-                            .pr(px(24.))
-                            .child(self.header(width, layout, docked, window, cx)),
-                    )
+                    .child(self.header(width, layout, docked, window, cx))
                     .child(body),
             )
             .when(!self.workspace.is_chart_focused(), |r| {
-                r.children(self.watch_panel(cx))
+                r.child(self.sidebar_chrome(window, cx))
             })
             .children(self.navigation_overlay(window, cx))
             .children(self.appearance_dialog(cx));
         self.navigation_actions(div().size_full(), cx)
+            .on_action(cx.listener(|app, _: &dock::ToggleDockFill, window, cx| {
+                app.toggle_dock_fill(window, cx)
+            }))
             .on_action(
                 cx.listener(|app, _: &appearance::OpenAppearance, _, cx| app.open_appearance(cx)),
             )
             .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape"
-                    && !app.sessions[app.current].find.open
-                    && app.close_watch_if_open(cx)
+                if app.prompt_stash_shortcut(event, window, cx)
+                    || app.redirect_composer_input(event, window, cx)
+                    || (event.keystroke.key == "escape"
+                        && !app.sessions[app.current].find.open
+                        && app.close_watch_if_open(cx))
                 {
                     cx.stop_propagation();
                 } else {

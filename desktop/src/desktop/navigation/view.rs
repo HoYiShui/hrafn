@@ -1,26 +1,41 @@
 use super::*;
-use crate::desktop::{layout::*, workspace::SIDEBAR};
+use crate::desktop::layout::*;
 use ely_core::{
     forms::Input,
     menus::{ContextMenu, Menu, MenuItem, menu_under},
     primitives::{FocusRing, Icon, IconName, Tooltip},
     theme::{ControlSize, IconSize},
+    typography::tabular,
 };
 use gpui::prelude::FluentBuilder;
 
 fn icon(name: IconName, color: u32) -> Icon {
-    Icon::new(name).size(IconSize::Sm).color(rgb(color))
+    Icon::new(name)
+        .size(IconSize::Xl)
+        .scale(0.75)
+        .color(rgb(color))
+}
+
+fn shortcut_row(action: &'static str, keys: &'static str, p: &Palette) -> Div {
+    row()
+        .justify_between()
+        .text_size(px(12.))
+        .line_height(px(20.))
+        .child(action)
+        .child(div().text_color(rgb(p.muted)).child(keys))
 }
 
 fn status(label: impl Into<SharedString>, color: u32) -> Div {
     row()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .gap(px(4.))
-        .text_size(px(10.))
-        .line_height(px(13.))
+        .text_size(px(12.))
+        .line_height(px(16.))
         .text_color(rgb(color))
         .child(
             div()
-                .size(px(5.))
+                .size(px(8.))
                 .flex_shrink_0()
                 .rounded_full()
                 .bg(rgb(color)),
@@ -28,113 +43,228 @@ fn status(label: impl Into<SharedString>, color: u32) -> Div {
         .child(label.into())
 }
 
+// GPUI flips the tooltip above the pointer. Clear both the footer and
+// the adjacent local-mode notice or personal session action.
+struct FooterHint(AnyView);
+
+impl Render for FooterHint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().pb(px(68.)).child(self.0.clone())
+    }
+}
+
+fn footer_hint(
+    content: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |window, cx| {
+        let tip = content(window, cx);
+        cx.new(|_| FooterHint(tip)).into()
+    }
+}
+
 impl Desktop {
-    pub(in crate::desktop) fn sidebar(
+    pub(in crate::desktop) fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let sidebar = div()
+            .relative()
+            .w(self.workspace.sidebar_extent())
+            .h_full()
+            .flex_shrink_0();
+        let reveal = self.workspace.sidebar_reveal();
+        if reveal == 0. {
+            return sidebar;
+        }
+        let p = Palette::get(cx);
+        sidebar
+            .child(
+                div().size_full().overflow_hidden().child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(self.workspace.sidebar_width())
+                        .py(px(8.))
+                        .pl(px(8.))
+                        .opacity(reveal)
+                        .child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .rounded(px(14.))
+                                .bg(rgb(p.sidebar))
+                                .pt(px(44.))
+                                .child(self.navigation_contents(false, window, cx)),
+                        ),
+                ),
+            )
+            .when(!self.workspace.sidebar_visible(), |clip| {
+                clip.child(div().absolute().size_full().occlude())
+            })
+            .when(self.workspace.is_sidebar_settled_open(), |clip| {
+                clip.child(self.sidebar_divider(cx))
+            })
+    }
+
+    fn navigation_contents(
         &self,
+        picker: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
         let p = Palette::get(cx);
-        div()
-            .w(SIDEBAR)
-            .flex_shrink_0()
-            .h_full()
-            .py(px(8.))
-            .pl(px(8.))
-            .child(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .rounded(px(16.))
-                    .bg(rgb(p.sidebar))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .child(
-                        ely_core::shell::drag_region("sidebar-drag", window, cx)
-                            .flex()
-                            .items_center()
-                            .h(px(46.))
-                            .flex_shrink_0()
-                            .pl(px(91.))
-                            .gap(px(6.))
-                            .child(raven(p, 22.))
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("Hrafn"),
-                            ),
-                    )
-                    .child(self.navigation_contents(window, cx)),
-            )
-    }
-
-    pub(in crate::desktop) fn compact_session_button(
-        &self,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let p = Palette::get(cx);
-        let name = self.navigation_title(self.current).to_owned();
-        button(p, "compact-sessions", self.navigation.searching)
-            .flex_shrink(1.)
-            .min_w_0()
-            .max_w(px(208.))
-            .justify_start()
-            .gap(px(6.))
-            .role(Role::Button)
-            .aria_label(format!("切换会话，当前 {name}"))
-            .aria_expanded(self.navigation.searching)
-            .tab_index(0)
-            .focus_ring(cx)
-            .tooltip(Tooltip::text("切换会话 · ⌘K"))
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_click(cx.listener(|app, _, window, cx| {
-                if app.navigation.searching {
-                    app.close_session_search(window, cx);
-                } else {
-                    app.open_session_search(window, cx);
+        let sections = self.build_navigation_sections(picker, cx);
+        let interactive = picker == self.navigation.searching;
+        let scroll = if picker {
+            &self.navigation.results_scroll
+        } else {
+            &self.navigation.scroll
+        };
+        if interactive && self.navigation.reveal_current.get() {
+            let target = if picker {
+                self.navigation.cursor
+            } else {
+                Some(self.current)
+            };
+            if let Some(index) = target {
+                self.navigation.reveal_current.set(false);
+                if let Some(row) = sections.scroll_item(index) {
+                    sections.reveal_row(row, scroll);
+                    window.request_animation_frame();
                 }
-            }))
-            .child(icon(IconName::Search, p.muted))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(rgb(p.text))
-                    .max_w(px(158.))
-                    .child(name),
-            )
-    }
-
-    fn navigation_contents(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let p = Palette::get(cx);
-        let visible = self.visible_navigation_sessions(cx);
-        // Resolve the row after the query, ordering and workspace have settled.
-        if self.navigation.reveal_current.replace(false)
-            && let Some(row) = visible.iter().position(|&i| i == self.current)
-        {
-            self.navigation.scroll.scroll_to_item(row);
+            }
         }
         let archived = self.navigation.archived;
+        let groups = self.list_session_groups();
+        let now = jiff::Timestamp::now().as_millisecond();
+        let is_empty = sections.items.is_empty();
         let mut list = div()
-            .id("session-results")
+            .id(if picker {
+                "search-results"
+            } else {
+                "session-results"
+            })
             .role(Role::List)
             .flex()
             .flex_col()
             .min_h_0()
             .flex_1()
             .overflow_y_scroll()
-            .track_scroll(&self.navigation.scroll)
-            .gap(px(4.))
+            .track_scroll(scroll)
             .px(px(8.))
-            .pb(px(3.));
-        let groups = self.list_session_groups();
-        for index in visible.iter().copied() {
-            list = list.child(self.navigation_row(index, &groups, window, cx));
+            .pb(px(4.));
+        let selected_result = if picker {
+            self.navigation_target(cx)
+        } else {
+            None
+        };
+        let pinned = sections.sticky_header(scroll);
+        let mut sticky = None;
+        for (position, item) in sections.items.into_iter().enumerate() {
+            list = list.child(match item {
+                sections::NavigationItem::Header(header) => {
+                    let height = header.height();
+                    let slot = div().h(height).flex_shrink_0();
+                    let fold = header
+                        .recent_key()
+                        .map(|key| self.navigation_more_button(key, 0, cx));
+                    let button = div()
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .child(self.navigation_section_header(header, cx))
+                        .children(fold);
+                    if let Some((_, y, _)) = pinned.filter(|(index, _, _)| *index == position) {
+                        sticky = Some(
+                            div()
+                                .absolute()
+                                .left(px(8.))
+                                .right(px(8.))
+                                .top(y)
+                                .h(height)
+                                .bg(rgb(p.sidebar))
+                                .block_mouse_except_scroll()
+                                .child(button),
+                        );
+                        slot.into_any_element()
+                    } else {
+                        slot.child(button).into_any_element()
+                    }
+                }
+                sections::NavigationItem::More { key, hidden } => self
+                    .navigation_more_button(key, hidden, cx)
+                    .into_any_element(),
+                sections::NavigationItem::Session { index, .. } if picker => {
+                    let selected = selected_result == Some(index);
+                    row()
+                        .id(("palette-session", index))
+                        .h(px(29.))
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .gap(px(7.))
+                        .rounded(px(6.))
+                        .role(Role::ListItem)
+                        .aria_selected(selected)
+                        .cursor_pointer()
+                        .when(selected, |r| r.bg(rgb(p.selection)))
+                        .when(!selected, |r| r.hover(|s| s.bg(rgb(p.hover))))
+                        .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                        .on_click(cx.listener(move |app, _, w, cx| {
+                            app.open_navigation_session(index, w, cx)
+                        }))
+                        .child(
+                            div()
+                                .h(px(13.))
+                                .w(px(2.))
+                                .rounded_full()
+                                .when(selected, |d| d.bg(rgb(p.focus))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .line_height(px(16.25))
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .child(self.navigation_title(index).to_owned()),
+                        )
+                        .when_some(
+                            self.navigation_metadata(index)
+                                .and_then(|e| e.group.clone()),
+                            |r, group| {
+                                r.child(
+                                    auxiliary_text(p.muted)
+                                        .max_w(px(130.))
+                                        .truncate()
+                                        .child(group),
+                                )
+                            },
+                        )
+                        .child(self.navigation_row_status(index, cx).marks(p, false))
+                        .when_some(self.navigation_age(index, now), |r, age| {
+                            r.child(auxiliary_text(p.muted).child(age))
+                        })
+                        .into_any_element()
+                }
+                sections::NavigationItem::Personal(index) => self
+                    .personal_avatar(index, &groups, window, cx)
+                    .into_any_element(),
+                sections::NavigationItem::Session { index, .. } if self.personal == Some(index) => {
+                    self.personal_avatar(index, &groups, window, cx)
+                        .into_any_element()
+                }
+                sections::NavigationItem::Session { index, depth } => self
+                    .navigation_row(index, depth, &groups, now, window, cx)
+                    .into_any_element(),
+            });
         }
-        if visible.is_empty() {
-            let label = if !self.navigation.query.read(cx).text().trim().is_empty() {
+        if is_empty {
+            let label = if picker && !self.navigation.query.read(cx).text().trim().is_empty() {
                 "没有匹配的会话"
             } else if archived {
                 "没有已归档的会话"
@@ -143,12 +273,45 @@ impl Desktop {
             };
             list = list.child(
                 div()
-                    .px(px(9.))
-                    .py(px(13.))
+                    .px(px(8.))
+                    .py(px(12.))
                     .text_size(px(12.))
                     .text_color(rgb(p.muted))
                     .child(label),
             );
+        }
+        if picker {
+            return div()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .flex_1()
+                .child(self.search_field(cx))
+                .when(self.navigation.show_help, |body| {
+                    body.child(
+                        div()
+                            .id("navigation-shortcuts")
+                            .px(px(16.))
+                            .pb(px(4.))
+                            .max_h(relative(0.45))
+                            .flex_shrink_0()
+                            .overflow_y_scroll()
+                            .child(shortcut_row("侧边栏 / 新会话", "⌘B / ⌘N", p))
+                            .child(shortcut_row("后退 / 前进", "⌘[ / ⌘]", p))
+                            .child(shortcut_row("搜索 / 定位当前", "⌘K / ⌘J", p))
+                            .child(shortcut_row("上次会话", "⌃Tab", p))
+                            .child(shortcut_row("选择 / 首尾", "↑↓ / ⌘↑↓", p))
+                            .child(shortcut_row("翻页", "PgUp / PgDn", p))
+                            .child(shortcut_row("打开 / 退出", "↵ / Esc", p))
+                            .child(shortcut_row("收藏 / 置顶", "⌘D / ⇧⌘P", p))
+                            .child(shortcut_row("改名 / 输入框", "⇧⌘R / ⌘L", p))
+                            .child(shortcut_row("查找消息", "⌘F", p))
+                            .child(shortcut_row("发送 / 换行", "↵ / ⇧↵", p))
+                            .child(shortcut_row("展开发送 / 收起", "⌘↵ / Esc", p))
+                            .child(shortcut_row("快捷键", "⌘/", p)),
+                    )
+                })
+                .child(list);
         }
         let all = self.is_session_archived(self.current);
         let archive_count = self
@@ -157,54 +320,53 @@ impl Desktop {
             .enumerate()
             .filter(|(i, _)| !self.is_navigation_revoked(*i) && self.is_session_archived(*i))
             .count();
-        let archive_label = if archived {
-            "返回会话"
+        let archive = button(p, "session-archive-list", archived)
+            .h(px(26.))
+            .px(px(5.))
+            .gap(px(3.))
+            .rounded(px(6.))
+            .focus_ring(cx)
+            .aria_expanded(archived)
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(|app, _, _, cx| app.toggle_archive_list(cx)));
+        let archive = if archived {
+            archive
+                .aria_label("返回会话")
+                .tooltip(footer_hint(Tooltip::text("返回会话")))
+                .child(small_icon(IconName::ArrowLeft, p.accent))
+                .child(auxiliary_text(p.accent).child("归档"))
         } else {
-            "已归档"
+            archive
+                .aria_label(format!("已归档 {archive_count}"))
+                .tooltip(footer_hint(Tooltip::with_meta(
+                    "已归档",
+                    archive_count.to_string(),
+                )))
+                .child(small_icon(IconName::Archive, p.muted))
         };
         let mut footer = row()
             .gap(px(3.))
-            .justify_between()
+            .flex_shrink_0()
+            .mx(px(8.))
+            .py(px(5.))
             .border_t_1()
             .border_color(rgb(p.border))
-            .mx(px(8.))
-            .pt(px(5.))
-            .pb(px(6.))
-            .child(
-                button(p, "session-archive-list", archived)
-                    .justify_start()
-                    .h(px(27.))
-                    .role(Role::Button)
-                    .aria_label(archive_label)
-                    .tab_index(0)
-                    .focus_ring(cx)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(cx.listener(|app, _, _, cx| app.toggle_archive_list(cx)))
-                    .child(icon(
-                        if archived {
-                            IconName::ArrowLeft
-                        } else {
-                            IconName::Archive
-                        },
-                        p.muted,
-                    ))
-                    .child(archive_label)
-                    .when(!archived && archive_count > 0, |button| {
-                        button.child(archive_count.to_string())
-                    }),
-            );
+            .child(archive)
+            .child(self.session_filters(&groups, window, cx))
+            .child(div().flex_1().min_w_0());
         footer = footer.child(
             button(p, "navigation-help", self.navigation.show_help)
-                .h(px(27.))
-                .px(px(5.))
+                .size(px(26.))
+                .px_0()
+                .rounded(px(6.))
                 .role(Role::Button)
                 .aria_label("会话快捷键")
                 .tab_index(0)
                 .focus_ring(cx)
-                .tooltip(Tooltip::text("会话快捷键 · ⌘/"))
+                .tooltip(footer_hint(Tooltip::with_meta("会话快捷键", "⌘/")))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(|app, _, window, cx| app.toggle_navigation_help(window, cx)))
-                .child("⌘/"),
+                .child(icon(IconName::Keyboard, p.muted)),
         );
         if self.discovery.is_some() {
             let label = if self.discovery_loading {
@@ -215,13 +377,12 @@ impl Desktop {
             footer =
                 footer.child(
                     button(p, "refresh-navigation", false)
-                        .h(px(27.))
-                        .px(px(5.))
-                        .role(Role::Button)
+                        .size(px(26.))
+                        .px_0()
+                        .rounded(px(6.))
                         .aria_label(label)
-                        .tab_index(0)
                         .focus_ring(cx)
-                        .tooltip(Tooltip::text(label))
+                        .tooltip(footer_hint(Tooltip::text(label)))
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .on_click(cx.listener(|app, _, window, cx| {
                             app.refresh_navigation_sessions(window, cx)
@@ -234,33 +395,51 @@ impl Desktop {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(list)
+                    .children(sticky),
+            )
             .when_some(
-                self.personal.filter(|&i| {
-                    !self.is_navigation_revoked(i) && self.has_fixed_personal_row(cx)
-                }),
-                |body, index| {
+                self.session_creation_status()
+                    .filter(|_| self.session_directory_client().is_some() && interactive),
+                |body, label| {
                     body.child(
                         div()
-                            .mx(px(8.))
-                            .flex_shrink_0()
-                            .child(self.navigation_row(index, &groups, window, cx)),
+                            .id("session-creation-status")
+                            .px(px(12.))
+                            .pb(px(6.))
+                            .text_size(px(11.5))
+                            .text_color(rgb(if self.can_create_session() {
+                                p.negative
+                            } else {
+                                p.muted
+                            }))
+                            .when(self.can_create_session(), |d| {
+                                d.cursor_pointer()
+                                    .on_click(cx.listener(|app, _, w, cx| app.start_session(w, cx)))
+                            })
+                            .child(label),
                     )
                 },
             )
-            .child(self.search_field(cx))
-            .when(self.navigation.show_help, |body| {
-                body.child(div().px(px(12.)).pb(px(6.)).text_size(px(11.)).line_height(px(16.)).text_color(rgb(p.muted))
-                    .child("⌘J 定位当前 · ⌃Tab 上次会话\n⌘K 搜索 · ⌘L 回到输入框\n↑↓ 选项 · ⌘↑↓ 首尾 · PgUp/Dn 翻页\n↵ 打开 · Esc 退出 · ⌘/ 帮助\n⌘D 收藏 · ⇧⌘P 置顶 · ⇧⌘R 改名"))
-            })
-            .child(list)
             .when_some(
-                self.navigation.error.or(self.navigation.personal_change_error.as_deref()).or(self.discovery_error.as_deref()),
+                self.navigation
+                    .error
+                    .or(self.navigation.personal_change_error.as_deref())
+                    .or(self.discovery_error.as_deref()),
                 |body, error| {
                     body.child(
                         div()
                             .px(px(12.))
-                            .pb(px(5.))
-                            .text_size(px(11.))
+                            .pb(px(4.))
+                            .text_size(px(12.))
                             .text_color(rgb(p.negative))
                             .child(error.to_owned()),
                     )
@@ -279,34 +458,43 @@ impl Desktop {
                     body.child(
                         div()
                             .px(px(12.))
-                            .pb(px(6.))
-                            .text_size(px(10.))
+                            .pb(px(8.))
+                            .text_size(px(12.))
                             .text_color(rgb(p.muted))
                             .child(note),
                     )
                 },
             )
-            .when(self.sessions[self.current].remote.as_ref().is_some_and(|(client, _)| client.personal_conversations)
-                && !self.is_navigation_revoked(self.current) && self.personal.is_some(), |body| {
-                let label = if self.navigation.personal_change_pending {
-                    "正在更换主会话…"
-                } else if all {
-                    "恢复为主会话"
-                } else {
-                    "归档并新建主会话"
-                };
-                body.child(button(p, "personal-change-main", false)
-                    .mx(px(8.))
-                    .mb(px(5.))
-                    .h(px(28.))
-                    .role(Role::Button)
-                    .aria_label(label)
-                    .tab_index(0)
-                    .focus_ring(cx)
-                    .child(label)
-                    .on_click(cx.listener(|app, _, window, cx| app.change_personal_main(window, cx))))
-            })
-            .child(self.session_filters(&groups, window, cx))
+            .when(
+                self.sessions[self.current]
+                    .remote
+                    .as_ref()
+                    .is_some_and(|(client, _)| client.personal_conversations)
+                    && !self.is_navigation_revoked(self.current)
+                    && self.personal.is_some(),
+                |body| {
+                    let label = if self.navigation.personal_change_pending {
+                        "正在更换主会话…"
+                    } else if all {
+                        "恢复为主会话"
+                    } else {
+                        "归档并新建主会话"
+                    };
+                    body.child(
+                        button(p, "personal-change-main", false)
+                            .mx(px(8.))
+                            .mb(px(4.))
+                            .role(Role::Button)
+                            .aria_label(label)
+                            .tab_index(0)
+                            .focus_ring(cx)
+                            .child(label)
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.change_personal_main(window, cx)
+                            })),
+                    )
+                },
+            )
             .child(footer)
     }
 
@@ -345,15 +533,29 @@ impl Desktop {
             );
         }
         let trigger = button(p, "session-filter", *active != Filter::All)
+            .max_w(px(88.))
             .h(px(26.))
-            .max_w(px(112.))
-            .px(px(6.))
-            .tab_index(0)
-            .role(Role::Button)
+            .px(px(5.))
+            .gap(px(3.))
+            .rounded(px(6.))
             .focus_ring(cx)
-            .aria_label("筛选会话")
+            .aria_label(format!("筛选会话，当前{}", active.label()))
+            .tooltip(footer_hint(Tooltip::text(format!(
+                "筛选会话 · {}",
+                active.label()
+            ))))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .child(div().truncate().child(format!("{} ▾", active.label())));
+            .child(
+                auxiliary_text(if *active == Filter::All {
+                    p.muted
+                } else {
+                    p.accent
+                })
+                .min_w_0()
+                .truncate()
+                .child(active.label().to_owned()),
+            )
+            .child(small_icon(IconName::ChevronDown, p.muted));
         let picker = menu_under(
             "session-filter-menu".into(),
             &menu,
@@ -365,259 +567,63 @@ impl Desktop {
             window,
             cx,
         );
-        row()
-            .mx(px(8.))
-            .py(px(4.))
-            .flex_shrink_0()
-            .justify_between()
-            .child(picker)
-            .child(
-                button(p, "session-favorites", *active == Filter::Favorites)
-                    .h(px(26.))
-                    .px(px(5.))
-                    .tab_index(0)
-                    .role(Role::Button)
-                    .focus_ring(cx)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .tooltip(Tooltip::text("筛选收藏 · ⌘D 收藏会话"))
-                    .child("★ 收藏")
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        let filter = if app.navigation.filter == Filter::Favorites {
-                            Filter::All
-                        } else {
-                            Filter::Favorites
-                        };
-                        app.apply_session_filter(filter, cx);
-                    })),
-            )
+        row().gap(px(3.)).flex_shrink_0().child(picker).child(
+            button(p, "session-favorites", *active == Filter::Favorites)
+                .size(px(26.))
+                .px_0()
+                .rounded(px(6.))
+                .aria_label("筛选收藏")
+                .focus_ring(cx)
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .tooltip(footer_hint(Tooltip::with_meta(
+                    "筛选收藏",
+                    "⌘D 收藏当前会话",
+                )))
+                .child(small_icon(
+                    IconName::Star,
+                    if *active == Filter::Favorites {
+                        p.accent
+                    } else {
+                        p.muted
+                    },
+                ))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    let filter = if app.navigation.filter == Filter::Favorites {
+                        Filter::All
+                    } else {
+                        Filter::Favorites
+                    };
+                    app.apply_session_filter(filter, cx);
+                })),
+        )
     }
 
     fn search_field(&self, cx: &Context<Self>) -> Div {
-        let p = Palette::get(cx);
-        let field = div().h(px(40.)).flex_shrink_0().px(px(8.)).pb(px(8.));
-        if self.navigation.searching {
-            field
-                .key_context("SessionNavigation SessionSearch")
-                .on_action(cx.listener(|app, _: &CloseNavigation, window, cx| {
-                    app.dismiss_navigation(window, cx)
-                }))
-                .on_action(
-                    cx.listener(|app, _: &PreviousSession, _, cx| app.move_search_cursor(-1, cx)),
-                )
-                .on_action(cx.listener(|app, _: &NextSession, _, cx| app.move_search_cursor(1, cx)))
-                .on_action(
-                    cx.listener(|app, _: &FirstResult, _, cx| {
-                        app.move_search_cursor(isize::MIN, cx)
-                    }),
-                )
-                .on_action(
-                    cx.listener(|app, _: &LastResult, _, cx| {
-                        app.move_search_cursor(isize::MAX, cx)
-                    }),
-                )
-                .on_action(cx.listener(|app, _: &PreviousPage, _, cx| app.move_search_page(-1, cx)))
-                .on_action(cx.listener(|app, _: &NextPage, _, cx| app.move_search_page(1, cx)))
-                .child(
-                    Input::new(&self.navigation.query)
-                        .size(ControlSize::Sm)
-                        .clearable()
-                        .prefix(icon(IconName::Search, p.muted)),
-                )
-        } else {
-            field.child(
-                button(p, "search-sessions", false)
-                    .w_full()
-                    .h(px(29.))
-                    .justify_start()
-                    .bg(rgb(p.surface))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .px(px(7.))
-                    .tab_index(0)
-                    .focus_ring(cx)
-                    .role(Role::Button)
-                    .aria_label("搜索会话")
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(cx.listener(|app, _, window, cx| app.open_session_search(window, cx)))
-                    .child(icon(IconName::Search, p.muted))
-                    .child(div().flex_1().child("搜索会话"))
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(rgb(p.muted))
-                            .child("⌘K"),
-                    ),
-            )
-        }
-    }
-
-    fn navigation_row(
-        &self,
-        index: usize,
-        groups: &std::collections::BTreeSet<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let p = Palette::get(cx);
-        let session = &self.sessions[index];
-        let archived = self.is_session_archived(index);
-        let pinned = self
-            .navigation_metadata(index)
-            .is_some_and(|entry| entry.pinned);
-        let current = self.current == index;
-        let cursor = self.navigation.cursor == Some(index);
-        let name = self.navigation_title(index).to_owned();
-        let unread = self.get_navigation_unread_count(index);
-        let favorite = self.navigation_metadata(index).is_some_and(|e| e.favorite);
-        let category = self
-            .navigation_metadata(index)
-            .and_then(|e| e.group.as_ref());
-        let running = session.navigation_activity.running;
-        let awaiting = session.navigation_activity.awaiting_confirmation;
-        let group: SharedString = format!("session-row-{}", session.navigation_id).into();
-        let mut status_line = row().gap(px(6.)).overflow_hidden();
-        let mut detail = Vec::new();
-        if running {
-            status_line = status_line.child(status("运行中", p.positive));
-            detail.push("运行中".to_owned());
-        }
-        if awaiting {
-            status_line = status_line.child(status("待确认", p.warning));
-            detail.push("待确认".to_owned());
-        }
-        if unread > 0 {
-            status_line = status_line.child(status(format!("{} 未读", unread.min(99)), p.accent));
-            detail.push(if session.is_personal() {
-                "有未读消息".to_owned()
-            } else {
-                format!("{unread} 条 Watch 未读")
-            });
-        }
-        if let Some(category) = category {
-            status_line = status_line.child(
-                div()
-                    .truncate()
-                    .text_size(px(10.))
-                    .line_height(px(13.))
-                    .text_color(rgb(p.muted))
-                    .child(category.clone()),
-            );
-            detail.push(category.clone());
-        }
-        let label = if detail.is_empty() {
-            name.clone()
-        } else {
-            format!("{name} · {}", detail.join(" · "))
-        };
-        let menu = self.session_menu(index, pinned, archived, groups, cx);
-        let trigger = button(p, ("session-more", index), false)
-            .size(px(25.))
-            .px_0()
-            .role(Role::Button)
-            .aria_label(format!("{name}的操作"))
-            .tab_index(0)
-            .focus_ring(cx)
-            .when(!current, |button| {
-                button
-                    .opacity(0.)
-                    .group_hover(group.clone(), |s| s.opacity(1.))
-                    .focus(|s| s.opacity(1.))
-            })
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_mouse_down(MouseButton::Right, |_, window, _| window.prevent_default())
-            .child(icon(IconName::Ellipsis, p.muted));
-        let dots = menu_under(
-            ("session-actions", index).into(),
-            &menu,
-            move |toggle| {
-                trigger
-                    .on_click(move |event, window, cx| toggle(event, window, cx))
-                    .into_any_element()
-            },
-            window,
-            cx,
-        );
-        ContextMenu::new(("session-context", index), menu)
+        div()
+            .h(px(40.))
             .flex_shrink_0()
+            .px(px(8.))
+            .pb(px(8.))
+            .key_context("SessionNavigation SessionSearch")
+            .on_action(cx.listener(|app, _: &CloseNavigation, window, cx| {
+                app.dismiss_navigation(window, cx)
+            }))
+            .on_action(
+                cx.listener(|app, _: &PreviousSession, _, cx| app.move_search_cursor(-1, cx)),
+            )
+            .on_action(cx.listener(|app, _: &NextSession, _, cx| app.move_search_cursor(1, cx)))
+            .on_action(
+                cx.listener(|app, _: &FirstResult, _, cx| app.move_search_cursor(isize::MIN, cx)),
+            )
+            .on_action(
+                cx.listener(|app, _: &LastResult, _, cx| app.move_search_cursor(isize::MAX, cx)),
+            )
+            .on_action(cx.listener(|app, _: &PreviousPage, _, cx| app.move_search_page(-1, cx)))
+            .on_action(cx.listener(|app, _: &NextPage, _, cx| app.move_search_page(1, cx)))
             .child(
-                row()
-                    .id(("session-row", index))
-                    .group(group)
-                    .h(px(40.))
-                    .pr(px(4.))
-                    .gap(px(1.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(transparent_black())
-                    .when(current, |r| {
-                        r.bg(rgb(p.surface)).border_color(rgb(p.border))
-                    })
-                    .when(cursor, |r| {
-                        r.bg(rgb(p.accent_fill)).border_color(rgb(p.focus))
-                    })
-                    .when(!current && !cursor, |r| r.hover(|s| s.bg(rgb(p.hover))))
-                    .child(
-                        (if self.personal == Some(index) {
-                            button(p, "personal-session", false)
-                                .justify_start()
-                                .pr_0()
-                                .text_color(rgb(p.text))
-                        } else {
-                            window_button_probe!(row(), format!("session-open-{index}"))
-                                .id(("session-open", index))
-                        })
-                        .min_w_0()
-                        .flex_1()
-                        .h_full()
-                        .gap(px(8.))
-                        .pl(px(8.))
-                        .role(Role::ListItem)
-                        .aria_label(label.clone())
-                        .aria_selected(current)
-                        .tab_index(0)
-                        .focus_ring(cx)
-                        .cursor_pointer()
-                        .tooltip(Tooltip::text(label))
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                        // The context menu restores the focus it sees when it opens.
-                        .on_mouse_down(MouseButton::Right, |_, window, _| window.prevent_default())
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.open_navigation_session(index, window, cx)
-                        }))
-                        .when(session.is_personal(), |r| r.child(raven(p, 16.)))
-                        .when(!session.is_personal(), |r| {
-                            r.child(icon(
-                                if pinned {
-                                    IconName::Pin
-                                } else {
-                                    IconName::MessageSquare
-                                },
-                                if current || pinned { p.accent } else { p.muted },
-                            ))
-                        })
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(13.))
-                                        .line_height(px(17.))
-                                        .when(current || unread > 0, |name| {
-                                            name.font_weight(FontWeight::SEMIBOLD)
-                                        })
-                                        .child(name),
-                                )
-                                .when(!detail.is_empty(), |text| text.child(status_line)),
-                        ),
-                    )
-                    .when(favorite, |r| {
-                        r.child(div().text_color(rgb(p.warning)).child("★"))
-                    })
-                    .child(dots),
+                Input::new(&self.navigation.query)
+                    .size(ControlSize::Lg)
+                    .clearable(),
             )
     }
 
@@ -638,23 +644,21 @@ impl Desktop {
         let mut menu = Menu::new();
         if !personal {
             menu = menu.item(
-                MenuItem::new(if pinned {
-                    "取消置顶   ⇧⌘P"
-                } else {
-                    "置顶   ⇧⌘P"
-                })
-                .icon(if pinned {
-                    IconName::PinOff
-                } else {
-                    IconName::Pin
-                })
-                .on_click(move |_, cx| {
-                    let _ = pin.update(cx, |app, cx| app.toggle_pin(index, cx));
-                }),
+                MenuItem::new(if pinned { "取消置顶" } else { "置顶" })
+                    .keys("cmd-shift-p")
+                    .icon(if pinned {
+                        IconName::PinOff
+                    } else {
+                        IconName::Pin
+                    })
+                    .on_click(move |_, cx| {
+                        let _ = pin.update(cx, |app, cx| app.toggle_pin(index, cx));
+                    }),
             );
         }
         menu = menu.item(
-            MenuItem::new("在本机重命名   ⇧⌘R")
+            MenuItem::new("在本机重命名")
+                .keys("cmd-shift-r")
                 .icon(IconName::Pencil)
                 .on_click(move |window, cx| {
                     let _ = rename.update(cx, |app, cx| {
@@ -683,19 +687,17 @@ impl Desktop {
         }
         menu.separator()
             .item(
-                MenuItem::new(if starred {
-                    "取消收藏   ⌘D"
-                } else {
-                    "收藏   ⌘D"
-                })
-                .on_click(move |_, cx| {
-                    let _ = favorite.update(cx, |app, cx| app.toggle_favorite(index, cx));
-                }),
+                MenuItem::new(if starred { "取消收藏" } else { "收藏" })
+                    .keys("cmd-d")
+                    .icon(IconName::Star)
+                    .on_click(move |_, cx| {
+                        let _ = favorite.update(cx, |app, cx| app.toggle_favorite(index, cx));
+                    }),
             )
-            .item(MenuItem::submenu(
-                "移动到分组",
-                self.session_group_menu(index, groups, cx),
-            ))
+            .item(
+                MenuItem::submenu("移动到分组", self.session_group_menu(index, groups, cx))
+                    .icon(IconName::Folder),
+            )
     }
 
     fn session_group_menu(
@@ -773,22 +775,22 @@ impl Desktop {
                             app.close_session_rename(window, cx)
                         }))
                         .w(px(340.))
-                        .p(px(18.))
+                        .p(px(20.))
                         .flex()
                         .flex_col()
                         .gap(px(12.))
-                        .rounded(px(14.))
+                        .rounded(px(16.))
                         .bg(rgb(p.surface))
                         .border_1()
                         .border_color(rgb(p.border))
-                        .shadow_lg()
+                        .shadow_md()
                         .child(
                             div()
                                 .text_size(px(15.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(title),
                         )
-                        .child(Input::new(&self.navigation.rename_field))
+                        .child(Input::new(&self.navigation.rename_field).size(ControlSize::Lg))
                         .when_some(self.navigation.error, |d, text| {
                             d.child(
                                 div()
@@ -800,7 +802,7 @@ impl Desktop {
                         .child(
                             row()
                                 .justify_end()
-                                .gap(px(6.))
+                                .gap(px(4.))
                                 .child(
                                     button(p, "cancel-session-name", false)
                                         .tab_index(0)
@@ -823,14 +825,18 @@ impl Desktop {
                 );
             return Some(deferred(dialog).with_priority(3).into_any_element());
         }
-        if self.navigation.searching && !self.workspace.sidebar_visible() {
+        if self.navigation.searching {
             let picker = div()
                 .id("compact-session-picker")
                 .absolute()
-                .left(px(88.))
-                .top(px(54.))
-                .w(px(320.))
-                .h(px(340.))
+                .left((window.viewport_size().width - px(560.)) * 0.5)
+                .top(window.viewport_size().height * 0.15)
+                .w(px(560.))
+                .h(px(if self.navigation.show_help {
+                    508.
+                } else {
+                    (self.visible_navigation_sessions(cx).len().clamp(1, 9) as f32 * 29.) + 96.
+                }))
                 .max_h(relative(0.75))
                 .p(px(8.))
                 .flex()
@@ -840,8 +846,17 @@ impl Desktop {
                 .border_1()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.sidebar))
-                .shadow_lg()
-                .child(self.navigation_contents(window, cx));
+                .shadow_md()
+                .child(self.navigation_contents(true, window, cx))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(rgb(p.muted))
+                        .px(px(10.))
+                        .pt(px(6.))
+                        .child("↑ ↓ 选择       ↵ 打开       Esc 关闭"),
+                );
             let backdrop = div()
                 .id("compact-session-backdrop")
                 .absolute()
@@ -850,6 +865,7 @@ impl Desktop {
                 .child(
                     div()
                         .id("dismiss-compact-picker")
+                        .bg(rgba(0x0809125c))
                         .absolute()
                         .inset_0()
                         .size_full()
@@ -864,4 +880,20 @@ impl Desktop {
         }
         None
     }
+}
+
+mod personal;
+mod rows;
+mod sections;
+
+fn small_icon(name: IconName, color: u32) -> Icon {
+    Icon::new(name).size(IconSize::Sm).color(rgb(color))
+}
+
+fn auxiliary_text(color: u32) -> Div {
+    tabular(div())
+        .text_size(px(11.))
+        .line_height(px(15.5))
+        .text_color(rgb(color))
+        .whitespace_nowrap()
 }

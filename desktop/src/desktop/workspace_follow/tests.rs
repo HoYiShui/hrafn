@@ -1,0 +1,200 @@
+use super::{WorkspaceAction, WorkspaceAuthority, WorkspaceIndicator, WorkspaceTab};
+use crate::api::{Interval, MessageResult, MessageState, Receipt, ResultRead};
+use serde_json::json;
+use uuid::Uuid;
+
+const SESSION: Uuid = Uuid::from_u128(1);
+const REQUEST: Uuid = Uuid::from_u128(2);
+const EVENT: Uuid = Uuid::from_u128(3);
+const ACTION: WorkspaceAction = WorkspaceAction::SetChartInterval {
+    interval: Interval::H4,
+};
+
+fn build_receipt_for_tests(event: Uuid, epoch: serde_json::Value) -> Receipt {
+    serde_json::from_value(json!({
+        "schema_version": 1, "kind": "accepted", "scope_ref": SESSION,
+        "seq": 1, "event_ref": event, "workspace_epoch": epoch,
+    }))
+    .unwrap()
+}
+
+fn build_result_for_tests(
+    event: Uuid,
+    epoch: serde_json::Value,
+    action: serde_json::Value,
+) -> MessageResult {
+    serde_json::from_value(json!({
+        "schema_version": 1, "kind": "result", "event_ref": event, "state": "reply", "text": "回答",
+        "progress": {"stage": "completed", "tools": [], "preview": null},
+        "workspace_epoch": epoch, "workspace_action": action,
+    }))
+    .unwrap()
+}
+
+fn build_interval_result_for_tests(event: Uuid, epoch: &str) -> ResultRead {
+    ResultRead::Found(Box::new(build_result_for_tests(
+        event,
+        json!(epoch),
+        json!({"kind":"set_chart_interval", "interval":"4h"}),
+    )))
+}
+
+fn bind_workspace_for_tests(authority: &mut WorkspaceAuthority, request: Uuid, event: Uuid) {
+    let mut receipt = build_receipt_for_tests(event, json!("current epoch"));
+    authority.bind_receipt_if_current(SESSION, request, &mut receipt);
+    assert!(receipt.workspace_epoch.is_none());
+}
+
+#[test]
+fn only_the_new_request_accepts_the_matching_completed_progress_reply_once() {
+    let mut authority = WorkspaceAuthority::default();
+    let request = REQUEST.to_string();
+    let result = build_interval_result_for_tests(EVENT, "current epoch");
+    assert!(
+        authority
+            .claim_action_if_current(SESSION, &request, EVENT, &result)
+            .is_none()
+    );
+    authority.start_submission(SESSION, REQUEST);
+    assert!(authority.get_result_target(SESSION).is_none());
+    assert!(
+        authority
+            .claim_action_if_current(SESSION, &request, EVENT, &result)
+            .is_none()
+    );
+    bind_workspace_for_tests(&mut authority, REQUEST, EVENT);
+    assert_eq!(
+        authority.get_result_target(SESSION),
+        Some((request.clone(), EVENT))
+    );
+    assert!(authority.get_result_target(EVENT).is_none());
+
+    for (session, request, event) in [
+        (EVENT, request.clone(), EVENT),
+        (SESSION, EVENT.to_string(), EVENT),
+        (SESSION, request.clone(), SESSION),
+    ] {
+        assert!(
+            authority
+                .claim_action_if_current(session, &request, event, &result)
+                .is_none()
+        );
+    }
+    let old_result = build_interval_result_for_tests(SESSION, "current epoch");
+    assert!(
+        authority
+            .claim_action_if_current(SESSION, &request, EVENT, &old_result)
+            .is_none()
+    );
+    assert!(authority.get_result_target(SESSION).is_none());
+    authority.start_submission(SESSION, REQUEST);
+    bind_workspace_for_tests(&mut authority, REQUEST, EVENT);
+    let (binding, action) = authority
+        .claim_action_if_current(SESSION, &request, EVENT, &result)
+        .unwrap();
+    assert_eq!(action, ACTION);
+    assert!(
+        authority
+            .claim_action_if_current(SESSION, &request, EVENT, &result)
+            .is_none()
+    );
+    assert!(authority.consume_action_if_current(&binding));
+    assert!(!authority.consume_action_if_current(&binding));
+    bind_workspace_for_tests(&mut authority, REQUEST, EVENT);
+    assert!(authority.get_result_target(SESSION).is_none());
+}
+
+#[test]
+fn take_over_and_a_new_input_independently_invalidate_a_late_market_commit() {
+    for new_input in [false, true] {
+        let mut authority = WorkspaceAuthority::default();
+        authority.start_submission(SESSION, REQUEST);
+        bind_workspace_for_tests(&mut authority, REQUEST, EVENT);
+        let result = build_interval_result_for_tests(EVENT, "current epoch");
+        let (binding, _) = authority
+            .claim_action_if_current(SESSION, &REQUEST.to_string(), EVENT, &result)
+            .unwrap();
+        if new_input {
+            authority.start_submission(SESSION, EVENT);
+            bind_workspace_for_tests(&mut authority, EVENT, REQUEST);
+        } else {
+            assert!(authority.revoke());
+        }
+        assert!(!authority.consume_action_if_current(&binding));
+        assert!(authority.get_result_target(SESSION).is_some() == new_input);
+    }
+}
+
+#[test]
+fn a_nonmatching_or_revoked_epoch_cannot_be_replaced_by_an_old_result() {
+    let mut authority = WorkspaceAuthority::default();
+    let request = REQUEST.to_string();
+    authority.start_submission(SESSION, REQUEST);
+    bind_workspace_for_tests(&mut authority, REQUEST, EVENT);
+    let stale = build_interval_result_for_tests(EVENT, "old epoch");
+    assert!(
+        authority
+            .claim_action_if_current(SESSION, &request, EVENT, &stale)
+            .is_none()
+    );
+    let matching = build_interval_result_for_tests(EVENT, "current epoch");
+    assert!(
+        authority
+            .claim_action_if_current(SESSION, &request, EVENT, &matching)
+            .is_none()
+    );
+
+    authority.start_submission(SESSION, REQUEST);
+    assert!(authority.revoke());
+    bind_workspace_for_tests(&mut authority, REQUEST, EVENT);
+    assert!(
+        authority
+            .claim_action_if_current(SESSION, &request, EVENT, &matching)
+            .is_none()
+    );
+}
+
+#[test]
+fn valid_workspace_actions_parse_and_malformed_extensions_leave_the_reply_visible() {
+    let epoch = json!("current epoch");
+    for (wire, expected) in [
+        (
+            json!({"kind":"open_workspace", "tab":"side_chat"}),
+            WorkspaceAction::OpenWorkspace {
+                tab: WorkspaceTab::SideChat,
+            },
+        ),
+        (
+            json!({"kind":"set_chart_viewport", "start_ms":10, "end_ms":20}),
+            WorkspaceAction::SetChartViewport {
+                start_ms: 10,
+                end_ms: 20,
+            },
+        ),
+        (
+            json!({"kind":"set_indicator", "indicator":"volume", "enabled":false}),
+            WorkspaceAction::SetIndicator {
+                indicator: WorkspaceIndicator::Volume,
+                enabled: false,
+            },
+        ),
+    ] {
+        assert_eq!(
+            build_result_for_tests(EVENT, epoch.clone(), wire).workspace_action,
+            Some(expected)
+        );
+    }
+    for action in [
+        json!({"kind":"open_workspace", "tab":"orders"}),
+        json!({"kind":"set_chart_interval", "interval":"1m"}),
+        json!({"kind":"set_chart_viewport", "start_ms":20, "end_ms":10}),
+        json!({"kind":"set_chart_viewport", "start_ms":10, "end_ms":i64::MAX}),
+        json!({"kind":"set_indicator", "indicator":"ema", "enabled":"true"}),
+        json!({"kind":"unknown"}),
+    ] {
+        let result = build_result_for_tests(EVENT, json!(42), action);
+        assert_eq!(result.workspace_action, None);
+        assert_eq!(result.workspace_epoch, None);
+        assert!(matches!(result.state, MessageState::Reply { text, .. } if text == "回答"));
+    }
+}

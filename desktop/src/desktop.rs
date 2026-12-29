@@ -14,15 +14,18 @@ mod activity;
 mod agent_drawings;
 pub(crate) mod appearance;
 mod attachment;
+mod browser;
 mod chart_fills;
 mod chart_pair;
 mod chart_state;
 mod chrome;
+mod companions;
 mod continuity;
 mod conversation;
 mod conversation_actions;
 mod decision_review;
 mod dialogue_reference;
+mod dock;
 mod evidence;
 mod find;
 mod generation_stop;
@@ -44,6 +47,7 @@ progress_replay!({
     pub(crate) mod replay;
 });
 mod research_skills;
+mod resources;
 mod result_poll;
 mod selection;
 mod state;
@@ -55,6 +59,7 @@ mod today;
 mod trade_replay;
 mod watch;
 mod workspace;
+mod workspace_follow;
 
 use continuity::Continuity;
 use conversation::{Conversation, Message};
@@ -101,15 +106,21 @@ enum SessionOrigin {
 struct Session {
     name: String,
     navigation_id: String,
+    dock: dock::Dock,
     navigation_activity: crate::api::SessionActivity,
     remote: Option<(Client, Uuid)>,
     watch: watch::WatchPanel,
     studies: studies::Studies,
+    resource_exports: Vec<resources::StudyExport>,
+    companions: companions::Companions,
     overview: Option<overview::Overview>,
     memory: Option<memory::Panel>,
     memory_binding_epoch: Option<Uuid>,
     today: today::Today,
     field: Entity<TextInput>,
+    browser: browser::SessionBrowser,
+    composer_size: layout::ComposerSize,
+    input_history: Option<(layout::InputHistoryItem, u64)>,
     attachment: attachment::Attachment,
     find: find::ConversationFind,
     message_actions: conversation_actions::ConversationActions,
@@ -129,6 +140,7 @@ struct Session {
     market_error: Option<String>,
     continuity: Continuity,
     result_poll: result_poll::ResultPoll,
+    workspace_authority: workspace_follow::WorkspaceAuthority,
     generation_stop: generation_stop::GenerationStop,
     text_recovery: text_recovery::TextRecoveryUi,
     error: Option<String>,
@@ -139,10 +151,15 @@ pub struct Desktop {
     personal: Option<usize>,
     source: memory_source::Navigation,
     overview_sessions: std::collections::HashSet<Uuid>,
+    accounts: resources::Accounts,
+    resource_read: Option<Uuid>,
     current: usize,
     focus: FocusHandle,
+    prompt_stash: layout::PromptStash,
     appearance_open: bool,
     workspace: Workspace,
+    dock_auto_hide: bool,
+    workspace_follow: workspace_follow::WorkspaceFollow,
     decision_review: Option<decision_review::Review>,
     plans: Option<plans::Panel>,
     research_skill: Option<research_skills::Panel>,
@@ -189,10 +206,15 @@ impl Desktop {
             personal: None,
             source: Default::default(),
             overview_sessions: Default::default(),
+            accounts: Default::default(),
+            resource_read: None,
             current: 0,
             focus: cx.focus_handle(),
+            prompt_stash: Default::default(),
             appearance_open: false,
             workspace: Workspace::default(),
+            dock_auto_hide: false,
+            workspace_follow: workspace_follow::WorkspaceFollow::new(window),
             decision_review: None,
             plans: None,
             research_skill: None,
@@ -211,6 +233,10 @@ impl Desktop {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut app = Self::empty(window, cx);
+        app.prompt_stash = layout::PromptStash::load();
+        app.restore_sidebar_width();
+        app.restore_dock_preferences();
+        app.observe_workspace_activation(window, cx);
         cx.observe_window_appearance(window, |_, window, cx| {
             appearance::sync_system_appearance(window, cx);
         })
@@ -253,6 +279,7 @@ impl Desktop {
         }
         app.refresh_navigation_sessions(window, cx);
         app.load_session(app.current, cx);
+        app.show_pinned_dock(window, cx);
         app.start_refresh(window, cx);
         let desktop = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
@@ -290,7 +317,8 @@ impl Desktop {
         let local = remote.is_none();
         let field = cx.new(|cx| {
             let mut field = TextInput::new(window, cx)
-                .multi_line(1, 7)
+                .multi_line(2, 5)
+                .label("输入消息")
                 .placeholder(if local {
                     "写下讨论内容"
                 } else {
@@ -302,7 +330,9 @@ impl Desktop {
             }
             field
         });
-        cx.observe(&field, move |app, _, cx| {
+        cx.observe(&field, move |app, field, cx| {
+            app.prompt_stash
+                .close_if_edited(index, field.read(cx).edits().0);
             app.sync_draft(index, cx);
             cx.notify();
         })
@@ -315,18 +345,25 @@ impl Desktop {
         let index = self.sessions.len();
         let timeline = cx.new(|_| timeline::Timeline::new(desktop, index));
         let find = find::ConversationFind::new(index, window, cx);
+        let companions = companions::Companions::new(index, window, cx);
         self.sessions.push(Session {
             name,
             navigation_id,
+            dock: Default::default(),
             navigation_activity: Default::default(),
             remote,
             watch: watch::WatchPanel::default(),
             studies: Default::default(),
+            resource_exports: Vec::new(),
+            companions,
             overview: None,
             memory: None,
             memory_binding_epoch: None,
             today: Default::default(),
             field,
+            browser: Default::default(),
+            composer_size: Default::default(),
+            input_history: None,
             attachment: Default::default(),
             find,
             message_actions: conversation_actions::ConversationActions::default(),
@@ -345,11 +382,13 @@ impl Desktop {
             market_loading: false,
             market_error: None,
             result_poll: result_poll::ResultPoll::default(),
+            workspace_authority: Default::default(),
             generation_stop: generation_stop::GenerationStop::default(),
             text_recovery: Default::default(),
             continuity,
             error,
         });
+        self.restore_dock_pin(index);
         self.load_draft(index, cx);
     }
 
@@ -404,6 +443,15 @@ impl Desktop {
         if index == self.current || self.is_navigation_revoked(index) {
             return;
         }
+        if !self.is_navigation_revoked(self.current) {
+            self.navigation.record_session_switch(self.current);
+        }
+        self.activate_session(index, window, cx);
+    }
+
+    fn activate_session(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_over_workspace(cx);
+        self.cancel_session_creation_selection();
         self.source = Default::default();
         self.cancel_chart_interaction(cx);
         self.sync_workspace(cx);
@@ -439,11 +487,11 @@ impl Desktop {
         previous.text_recovery.clear_confirmation();
         previous.agent_layer.cancel_reveal();
         self.remeasure_text_recovery(self.current, cx);
-        self.navigation.record_session_switch(self.current);
         self.current = index;
         self.record_active_session();
         self.sessions[index].watch.activate();
         self.restore_workspace(index, cx);
+        self.show_pinned_dock(window, cx);
         self.sessions[index].conversation.recheck_visible_results();
         let session = &self.sessions[index];
         let chat_visible =
@@ -466,16 +514,10 @@ impl Desktop {
     }
 
     fn select_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
+        self.take_over_workspace(cx);
         self.cancel_chart_interaction(cx);
         self.clear_pair_pointer(cx);
         self.workspace.select_pane(pane);
-        cx.notify();
-    }
-
-    fn toggle_chart(&mut self, cx: &mut Context<Self>) {
-        self.cancel_chart_interaction(cx);
-        self.clear_pair_pointer(cx);
-        self.workspace.toggle_chart();
         cx.notify();
     }
 
@@ -510,6 +552,7 @@ impl Desktop {
         if self.current != index {
             return;
         }
+        self.take_over_workspace(cx);
         self.cancel_chart_interaction(cx);
         self.clear_pair_pointer(cx);
         self.close_watch_candles(cx);
@@ -596,6 +639,8 @@ impl Desktop {
                 });
             });
         }
+        session.dock.tab = dock::Tab::Chart;
+        session.watch.open = false;
         self.workspace.show_history(width);
         cx.notify();
         if session.remote.is_some() && key.is_some() {
@@ -676,6 +721,7 @@ impl Desktop {
     }
 
     fn restore_chart(&mut self, cx: &mut Context<Self>) {
+        self.take_over_workspace(cx);
         if self.close_watch_candles(cx) {
             return;
         }
@@ -702,12 +748,16 @@ impl Desktop {
             return;
         }
         let discussion = s.draft_discussion(cx);
+        let reply_to = s.draft_reference();
+        if reply_to.is_some() && discussion.is_some() {
+            return;
+        }
         let mut text = s.field.read(cx).committed().trim().to_owned();
         if s.attachment.is_full() {
             if s.remote.is_none() || s.is_personal() || discussion.is_some() {
                 return;
             }
-            match s.attachment.full_request(&text) {
+            match s.attachment.full_request(&text, reply_to) {
                 Ok(body) => self.queue_submission(index, body, cx),
                 Err(error) => {
                     s.error = Some(error);
@@ -734,6 +784,9 @@ impl Desktop {
                 return;
             }
         };
+        if let Some(target) = reply_to {
+            body["reply_to"] = json!(target);
+        }
         if chart_context.is_some()
             && s.draft_chart(cx)
                 .is_none_or(|chart| s.chart.as_ref() == Some(chart))
@@ -746,10 +799,18 @@ impl Desktop {
         if s.remote.is_some() {
             self.queue_submission(index, body.to_string(), cx);
         } else {
+            let input = (discussion.is_none()
+                && matches!(s.attachment, attachment::Attachment::Empty))
+            .then(|| text.clone());
             s.attachment = Default::default();
             s.clear_local_draft(cx);
+            s.composer_size.reset();
+            s.input_history = None;
             s.conversation
                 .insert_local(Message::local(text, discussion));
+            if let Some(input) = input {
+                self.record_offline_input(index, input, cx);
+            }
             self.invalidate_timeline(index, cx);
             self.workspace.select_pane(Pane::Chat);
             let now = jiff::Timestamp::now().as_millisecond();

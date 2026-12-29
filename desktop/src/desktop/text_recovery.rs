@@ -79,7 +79,7 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .text_size(px(13.))
+            .text_size(px(14.))
             .line_height(px(20.))
             .text_color(rgb(p.muted))
             .child("已停止生成");

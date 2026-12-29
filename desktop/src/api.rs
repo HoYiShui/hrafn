@@ -8,6 +8,7 @@ use ureq::http::{HeaderValue, Response, StatusCode, header};
 use uuid::Uuid;
 
 mod candles;
+pub(crate) mod companions;
 pub(crate) mod decision_review;
 mod dialogue;
 pub(crate) mod fills;
@@ -18,11 +19,13 @@ pub(crate) mod overview;
 pub(crate) mod plans;
 mod progress;
 pub(crate) mod research_skills;
+mod session_creation;
 pub(crate) mod studies;
 mod text_recovery;
 pub(crate) mod today;
 pub(crate) mod watch;
 pub(crate) mod web_sources;
+pub(crate) mod workspace_action;
 pub use candles::{CandleHistory, Interval};
 pub(crate) use candles::{
     CandlePage, CandleWarmup, ChartKey, LiveCandle, LiveCandleStatus, WarmupPages, WarmupRead,
@@ -39,6 +42,7 @@ pub use progress::{
     ProgressStage, ReplyPreview, ResultProtocol, ResultRead, SessionProgress, ToolProgress,
     ToolStatus,
 };
+pub(crate) use session_creation::SessionCreationError;
 pub(crate) use text_recovery::{TextRecovery, TextRecoveryKind, TextRecoveryOffer};
 
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;

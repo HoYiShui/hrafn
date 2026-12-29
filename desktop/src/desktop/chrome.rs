@@ -1,12 +1,22 @@
 use super::{layout::*, *};
-use ely_core::primitives::{FocusRing, Tooltip};
+use ely_core::{
+    overlays::Popover,
+    primitives::{FocusRing, Tooltip},
+};
 use gpui::prelude::FluentBuilder;
+
+pub(super) const SIDEBAR_TOOL_SIZE: Pixels = px(26.);
+pub(super) const SIDEBAR_TOOL_GAP: Pixels = px(3.25);
+const SIDEBAR_TOOLS_WIDTH: Pixels = px(143.); // Five buttons and four gaps.
+const TRAFFIC_LIGHT_INSET: Pixels = px(76.);
+const WORKSPACE_HEADER_INSET: Pixels = px(16.);
+const SIDEBAR_TOOLS_END_INSET: Pixels = px(4.);
 
 fn titlebar_button(id: &'static str, label: &'static str, chosen: bool, cx: &App) -> Stateful<Div> {
     let p = Palette::get(cx);
     button(p, id, chosen)
         .min_w(px(32.))
-        .px(px(7.))
+        .px(px(4.))
         .border_1()
         .border_color(transparent_black())
         .role(Role::Button)
@@ -17,7 +27,115 @@ fn titlebar_button(id: &'static str, label: &'static str, chosen: bool, cx: &App
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
 }
 
+fn secondary(control: Stateful<Div>) -> Stateful<Div> {
+    control
+        .opacity(0.)
+        .group_hover("workspace-header", |s| s.opacity(1.))
+        .focus(|s| s.opacity(1.))
+}
+
 impl Desktop {
+    fn workspace_menu(&self, research: bool, layout: Layout, cx: &Context<Self>) -> Popover {
+        let session = &self.sessions[self.current];
+        let trading = !research && !session.is_personal() && session.remote.is_some();
+        let chatting = layout != Layout::Single(Pane::Chart);
+        let follow = if self.workspace_following() {
+            "✓ 跟随 Agent"
+        } else {
+            "跟随 Agent"
+        };
+        let desktop = cx.weak_entity();
+        let trigger = titlebar_button("workspace-more", "更多操作", false, cx).child(icon(
+            Palette::get(cx),
+            include_bytes!("../../assets/more.svg"),
+        ));
+        Popover::with_opener(
+            "workspace-actions",
+            move |toggle| trigger.on_click(move |_, window, cx| toggle(window, cx)),
+            move |close, _, cx| {
+                let p = Palette::get(cx);
+                type Action = fn(&mut Desktop, &mut Window, &mut Context<Desktop>);
+                let item =
+                    |id: &'static str, label: &'static str, keys: &'static str, action: Action| {
+                        let close = close.clone();
+                        let desktop = desktop.clone();
+                        button(p, id, false)
+                            .aria_label(label)
+                            .w_full()
+                            .justify_between()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(rgb(p.text))
+                            .child(label)
+                            .when(!keys.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(p.muted))
+                                        .child(keys),
+                                )
+                            })
+                            .on_click(move |_, window, cx| {
+                                close(window, cx);
+                                let _ = desktop.update(cx, |app, cx| action(app, window, cx));
+                            })
+                    };
+                div()
+                    .w(px(184.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .when(chatting, |menu| {
+                        menu.child(item("find-open", "查找本会话", "⌘F", Desktop::open_find))
+                            .child(item(
+                                "question-history",
+                                "历史问题",
+                                "",
+                                Desktop::toggle_question_history,
+                            ))
+                    })
+                    .when(trading, |menu| {
+                        menu.child(item("session-plans", "交易计划", "", |app, w, cx| {
+                            app.open_dock(dock::Tab::Plans, w, cx)
+                        }))
+                        .child(item(
+                            "decision-review",
+                            "决策复盘",
+                            "",
+                            |app, w, cx| app.open_dock(dock::Tab::Review, w, cx),
+                        ))
+                    })
+                    .child(item("workspace-follow", follow, "", |app, _, cx| {
+                        app.toggle_workspace_follow(cx)
+                    }))
+                    .child(item("appearance", "外观", "⌘,", |app, _, cx| {
+                        app.open_appearance(cx)
+                    }))
+            },
+        )
+    }
+
+    fn sidebar_toolbar_left(&self) -> Pixels {
+        let open = (self.workspace.sidebar_width() - SIDEBAR_TOOLS_WIDTH - SIDEBAR_TOOLS_END_INSET)
+            .max(TRAFFIC_LIGHT_INSET);
+        TRAFFIC_LIGHT_INSET + (open - TRAFFIC_LIGHT_INSET) * self.workspace.sidebar_reveal()
+    }
+
+    pub(super) fn sidebar_chrome(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let left = self.sidebar_toolbar_left();
+        row()
+            .absolute()
+            .left_0()
+            .top_0()
+            .h(px(44.))
+            .child(
+                ely_core::shell::drag_region("sidebar-drag", window, cx)
+                    .w(left)
+                    .h_full(),
+            )
+            .child(self.sidebar_toolbar(cx))
+    }
+
     pub(super) fn header(
         &self,
         width: Pixels,
@@ -27,190 +145,103 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Div {
         let p = Palette::get(cx);
-        let focused = self.workspace.is_chart_focused();
-        let visible = self.workspace.sidebar_visible();
-        let sidebar_label = if visible {
-            "收起会话列表"
-        } else {
-            "展开会话列表"
+        let available = self.workspace.content_width(width);
+        let padding = (self.sidebar_toolbar_left() + SIDEBAR_TOOLS_WIDTH + px(8.)
+            - self.workspace.sidebar_extent())
+        .max(WORKSPACE_HEADER_INSET);
+        let panel = match layout {
+            Layout::Split { chart_width } => Some(chart_width),
+            Layout::Single(Pane::Chart) => Some(available),
+            Layout::Single(Pane::Chat) if research => self.workspace.research_width(width),
+            _ => None,
         };
-        row()
+        let only = layout == Layout::Single(Pane::Chart);
+        let mut bar = row()
+            .group("workspace-header")
             .flex_shrink_0()
-            .h(px(60.))
-            .gap(px(8.))
-            .when(!visible, |bar| bar.pl(px(72.)))
-            .when(!focused, |bar| {
-                bar.child(
-                    titlebar_button("toggle-sidebar", sidebar_label, false, cx)
-                        .aria_expanded(visible)
-                        .child(glyph(
-                            include_bytes!("../../assets/sidebar.svg"),
-                            17.,
-                            p.muted,
-                        ))
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.close_session_search(window, cx);
-                            app.workspace.toggle_sidebar();
-                            if app.workspace.layout(window.viewport_size().width)
-                                == Layout::Single(Pane::Chat)
-                            {
-                                app.cancel_chart_interaction(cx);
-                            } else if let Some(chart) = app.sessions[app.current].visible_chart() {
-                                chart.update(cx, |chart, cx| {
-                                    chart.clear_pointer();
-                                    cx.notify();
-                                });
-                            }
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(!visible && !focused, |bar| {
-                bar.child(self.compact_session_button(cx))
-            })
-            .child(
-                titlebar_button("appearance", "外观 · ⌘,", self.appearance_open, cx)
-                    .aria_keyshortcuts("Meta+Comma")
-                    .aria_expanded(self.appearance_open)
-                    .child(glyph(
-                        include_bytes!("../../assets/appearance.svg"),
-                        16.,
-                        p.muted,
-                    ))
-                    .on_click(cx.listener(|app, _, _, cx| app.open_appearance(cx))),
-            )
-            .child(
+            .h(px(44.))
+            .border_b_1()
+            .border_color(rgb(p.border));
+        if self.initial_discovery {
+            return bar.child(
                 ely_core::shell::drag_region("header-drag", window, cx)
                     .flex_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .min_w_0()
-                    .text_size(px(16.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(visible || focused, |drag| {
-                        drag.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .child(self.navigation_title(self.current).to_owned()),
-                        )
-                    }),
-            )
-            .when(research, |bar| {
-                bar.child(
-                    titlebar_button("study-analysis-close", "关闭研究", false, cx)
-                        .child("关闭研究")
-                        .on_click(
-                            cx.listener(|app, _, window, cx| app.close_study_analysis(window, cx)),
-                        ),
-                )
-            })
-            .when(
-                !research && !self.sessions[self.current].is_personal(),
-                |bar| {
-                    bar.when(self.sessions[self.current].remote.is_some(), |bar| {
-                        bar.child(
-                            titlebar_button("session-plans", "交易系统与计划", false, cx)
-                                .child("交易计划")
-                                .on_click(
-                                    cx.listener(|app, _, window, cx| app.open_plans(window, cx)),
-                                ),
-                        )
-                        .child(
-                            titlebar_button("decision-review", "决策时间线", false, cx)
-                                .child("决策复盘")
-                                .on_click(cx.listener(|app, _, window, cx| {
-                                    app.open_decision_review(window, cx)
-                                })),
-                        )
-                    })
-                    .child(self.layout_controls(width, layout, cx))
-                },
-            )
-    }
-
-    fn layout_controls(&self, width: Pixels, layout: Layout, cx: &Context<Self>) -> Div {
-        let p = Palette::get(cx);
-        let mut controls = row().gap(px(4.));
-        if self.workspace.is_chart_focused() {
-            return controls.child(
-                titlebar_button("restore-layout", "恢复布局", true, cx)
-                    .child(glyph(
-                        include_bytes!("../../assets/restore-layout.svg"),
-                        16.,
-                        p.accent,
-                    ))
-                    .child("恢复布局")
-                    .on_click(cx.listener(|app, _, window, cx| app.restore_layout(window, cx))),
+                    .h_full(),
             );
         }
-
-        if self.workspace.is_composer_visible() {
-            controls = controls.child(self.pane_controls(width, layout, cx)).child(
-                titlebar_button("hide-chat", "隐藏对话", false, cx)
-                    .aria_expanded(true)
-                    .child(glyph(include_bytes!("../../assets/chat.svg"), 16., p.muted))
+        if only {
+            let inset = if self.workspace.is_chart_focused() {
+                TRAFFIC_LIGHT_INSET
+            } else {
+                padding
+            };
+            let focused = self.workspace.is_chart_focused();
+            return bar
+                .pl(inset)
+                .when(!focused, |b| {
+                    b.child(
+                        titlebar_button("show-chat", "显示对话", false, cx)
+                            .child(glyph(include_bytes!("../../assets/chat.svg"), 14., p.muted))
+                            .on_click(
+                                cx.listener(|app, _, window, cx| app.return_to_chat(window, cx)),
+                            ),
+                    )
+                })
+                .child(
+                    ely_core::shell::drag_region("header-drag", window, cx)
+                        .flex_1()
+                        .h_full(),
+                )
+                .child(self.dock_header(
+                    (available - inset - px(if focused { 28. } else { 56. })).max(px(0.)),
+                    true,
+                    research,
+                    cx,
+                ));
+        }
+        bar = bar.pl(padding).gap(px(4.)).child(
+            ely_core::shell::drag_region("header-drag", window, cx)
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .text_size(px(13.))
+                .line_height(px(18.2))
+                .font_weight(FontWeight::MEDIUM)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(self.navigation_title(self.current).to_owned()),
+                ),
+        );
+        if panel.is_some() && !research && !self.sessions[self.current].is_personal() {
+            bar = bar.child(
+                secondary(titlebar_button("hide-chat", "隐藏对话", false, cx))
+                    .child(glyph(include_bytes!("../../assets/chat.svg"), 14., p.muted))
                     .on_click(cx.listener(|app, _, window, cx| app.hide_chat(window, cx))),
             );
+        }
+        bar = bar.child(self.workspace_menu(research, layout, cx));
+        if let Some(panel) = panel {
+            bar.child(self.dock_header(
+                if research {
+                    panel
+                } else {
+                    panel + workspace::DIVIDER / 2.
+                },
+                true,
+                research,
+                cx,
+            ))
         } else {
-            controls = controls.child(
-                titlebar_button("show-chat", "返回对话", true, cx)
-                    .aria_expanded(false)
-                    .child(glyph(
-                        include_bytes!("../../assets/chat.svg"),
-                        16.,
-                        p.accent,
-                    ))
-                    .child("返回对话")
-                    .on_click(cx.listener(|app, _, window, cx| app.return_to_chat(window, cx))),
-            );
+            bar.pr(px(10.)).child(self.dock_header(
+                (available - padding - px(174.)).max(px(70.)),
+                false,
+                false,
+                cx,
+            ))
         }
-        controls
-            .child(
-                titlebar_button("focus-chart", "专注图表", false, cx)
-                    .child(glyph(
-                        include_bytes!("../../assets/expand-chart.svg"),
-                        16.,
-                        p.muted,
-                    ))
-                    .child("专注图表")
-                    .on_click(cx.listener(|app, _, window, cx| app.focus_chart(window, cx))),
-            )
-            .child(self.watch_button(cx))
-    }
-
-    fn pane_controls(&self, width: Pixels, layout: Layout, cx: &Context<Self>) -> AnyElement {
-        let p = Palette::get(cx);
-        if self.workspace.is_wide(width) {
-            let open = matches!(layout, Layout::Split { .. });
-            let label = if open { "收起图表" } else { "展开图表" };
-            return titlebar_button("toggle-chart", label, open, cx)
-                .aria_expanded(open)
-                .child(glyph(
-                    include_bytes!("../../assets/panels.svg"),
-                    16.,
-                    if open { p.accent } else { p.muted },
-                ))
-                .on_click(cx.listener(|app, _, _, cx| app.toggle_chart(cx)))
-                .into_any_element();
-        }
-
-        let mut tabs = row().p(px(3.)).rounded(px(10.)).bg(rgb(p.subtle));
-        for (label, pane) in [("对话", Pane::Chat), ("图表", Pane::Chart)] {
-            let active = layout == Layout::Single(pane);
-            tabs = tabs.child(
-                titlebar_button(label, label, false, cx)
-                    .px(px(11.))
-                    .h(px(28.))
-                    .rounded(px(7.))
-                    .when(active, |b| {
-                        b.bg(rgb(p.surface)).text_color(rgb(p.text)).shadow_xs()
-                    })
-                    .child(label)
-                    .on_click(cx.listener(move |app, _, _, cx| app.select_pane(pane, cx))),
-            );
-        }
-        tabs.into_any_element()
     }
 }

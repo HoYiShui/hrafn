@@ -149,18 +149,20 @@ impl Desktop {
             .flex_col()
             .bg(rgb(p.background))
             .font_family("Geist")
-            .text_sm()
+            .text_size(px(14.))
+            .line_height(px(20.))
             .text_color(rgb(p.text))
             .child(
                 row()
-                    .h(px(49.))
-                    .pl(px(94.))
+                    .h(px(56.))
+                    .flex_shrink_0()
+                    .pl(px(96.))
                     .pr(px(16.))
-                    .border_b_1()
-                    .border_color(rgb(p.border))
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(18.))
+                            .line_height(px(24.))
                             .child("相似样本回放"),
                     )
                     .child(div().flex_1())
@@ -211,7 +213,6 @@ impl Desktop {
                 .gap(px(12.))
                 .px(px(16.))
                 .py(px(8.))
-                .bg(rgb(p.subtle))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
                     "{} · {} · 第 {} 名",
                     series.key.instrument.label(),

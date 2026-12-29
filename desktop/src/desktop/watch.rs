@@ -57,6 +57,17 @@ pub(super) struct WatchPanel {
     controls: control::Controls,
 }
 
+impl WatchPanel {
+    pub(super) fn shows_published_reply(&self, id: Uuid, text: &str) -> bool {
+        self.open
+            && self.last.as_ref().is_some_and(|(_, snapshot)| {
+                snapshot.follow_ups.iter().any(|item| {
+                    item.message_ref == id && item.is_published_market_reply() && item.text == text
+                })
+            })
+    }
+}
+
 struct TodaySource {
     watch_ref: Uuid,
     revision: u64,
@@ -426,32 +437,6 @@ impl WatchPanel {
 }
 
 impl Desktop {
-    pub(super) fn watch_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let p = Palette::get(cx);
-        let open = self.sessions[self.current].watch.open;
-        let unread = self.sessions[self.current].watch.unread_count();
-        button(p, "toggle-watch", open)
-            .role(Role::Button)
-            .aria_label("跟进")
-            .aria_expanded(open)
-            .when(open, |b| b.bg(rgb(p.accent_fill)).text_color(rgb(p.accent)))
-            .child(bell(if open { p.accent } else { p.muted }))
-            .child(if unread > 0 {
-                format!("跟进 · {unread}")
-            } else {
-                "跟进".into()
-            })
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_click(cx.listener(|app, _, _, cx| {
-                let panel = &mut app.sessions[app.current].watch;
-                panel.open = !panel.open;
-                if panel.open {
-                    app.refresh_watch(cx);
-                }
-                cx.notify();
-            }))
-    }
-
     pub(super) fn close_watch_if_open(&mut self, cx: &mut Context<Self>) -> bool {
         let panel = &mut self.sessions[self.current].watch;
         if !panel.open || self.workspace.is_chart_focused() {
@@ -467,7 +452,7 @@ impl Desktop {
         self.poll_background_watch(cx);
     }
 
-    fn refresh_watch(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_watch(&mut self, cx: &mut Context<Self>) {
         self.read_watch(self.current, true, cx);
     }
 
@@ -575,7 +560,7 @@ impl Desktop {
         }
     }
 
-    pub(super) fn watch_panel(&self, cx: &Context<Self>) -> Option<Deferred> {
+    pub(super) fn watch_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let p = Palette::get(cx);
         let index = self.current;
         let session = &self.sessions[index];
@@ -585,16 +570,15 @@ impl Desktop {
         }
         let loading = panel.reading;
         let mut head = row()
+            .group("watch-header")
             .flex_shrink_0()
             .px(px(16.))
             .py(px(8.))
             .gap(px(4.))
-            .border_b_1()
-            .border_color(rgb(p.border))
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(16.))
+                    .text_size(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("跟进"),
             );
@@ -610,6 +594,11 @@ impl Desktop {
         if session.remote.is_some() {
             head = head.child(
                 button(p, "refresh-watch", false)
+                    .when(!loading && matches!(panel.read, ReadState::Idle), |b| {
+                        b.opacity(0.)
+                            .group_hover("watch-header", |s| s.opacity(1.))
+                            .focus(|s| s.opacity(1.))
+                    })
                     .role(Role::Button)
                     .aria_label("刷新跟进")
                     .child(if loading { "刷新中…" } else { "刷新" })
@@ -659,8 +648,6 @@ impl Desktop {
                         let scroll = panel.scroll.clone();
                         Some(
                             button(p, id, false)
-                                .h(px(26.))
-                                .text_size(px(12.))
                                 .text_color(rgb(p.accent))
                                 .child(label)
                                 .on_click(cx.listener(move |_, _, _, cx| {
@@ -675,23 +662,11 @@ impl Desktop {
             });
         let mut body = div()
             .id("watch-panel")
-            .absolute()
-            .right(px(24.))
-            .top(px(60.))
-            .w(px(424.))
-            .max_w(relative(0.9))
-            .max_h(relative(0.78))
+            .size_full()
             .flex()
             .flex_col()
-            .occlude()
-            .border_1()
-            .border_color(rgb(p.border))
-            .rounded(px(12.))
             .overflow_hidden()
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(6.), rgba(p.shadow).into()).blur_radius(px(20.)),
-            ])
-            .bg(rgb(p.overlay))
+            .bg(rgb(p.background))
             .text_color(rgb(p.text))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .child(head)
@@ -703,18 +678,18 @@ impl Desktop {
                         div()
                             .id("watch-notice")
                             .role(if warning { Role::Alert } else { Role::Status })
-                            .text_size(px(12.))
+                            .text_size(px(14.))
                             .when(loading && !warning, |notice| {
                                 notice.child(loading_label("watch-loading", text.clone(), p))
                             })
                             .when(!loading || warning, |notice| notice.child(text))
                             .flex_shrink_0()
                             .mx(px(16.))
-                            .mt(px(10.))
-                            .mb(px(6.))
-                            .px(px(10.))
+                            .mt(px(12.))
+                            .mb(px(8.))
+                            .px(px(12.))
                             .py(px(8.))
-                            .rounded(px(6.))
+                            .rounded(px(8.))
                             .bg(rgb(if warning { p.warning_fill } else { p.subtle }))
                             .when(warning, |notice| notice.text_color(rgb(p.warning))),
                     )
@@ -727,11 +702,11 @@ impl Desktop {
                         .role(if warning { Role::Alert } else { Role::Status })
                         .mx(px(16.))
                         .mt(px(8.))
-                        .px(px(9.))
-                        .py(px(6.))
-                        .rounded(px(6.))
+                        .px(px(8.))
+                        .py(px(8.))
+                        .rounded(px(8.))
                         .flex_shrink_0()
-                        .text_size(px(12.))
+                        .text_size(px(14.))
                         .text_color(rgb(if warning { p.warning } else { p.accent }))
                         .bg(rgb(if warning {
                             p.warning_fill
@@ -746,14 +721,14 @@ impl Desktop {
                 body = body.child(
                     div()
                         .px(px(16.))
-                        .py(px(22.))
+                        .py(px(24.))
                         .text_size(px(14.))
                         .text_color(rgb(p.muted))
                         .child("暂无跟进记录"),
                 );
             } else {
                 let desktop = cx.entity();
-                body = body.h(px(464.)).child(
+                body = body.child(
                     list(panel.scroll.clone(), move |row, _, cx| {
                         let panel = &desktop.read(cx).sessions[index].watch;
                         render_record(panel, row, index, &desktop, cx).into_any_element()
@@ -764,17 +739,7 @@ impl Desktop {
                 );
             }
         }
-        let panel = if cx.reduce_motion() {
-            body.into_any_element()
-        } else {
-            body.with_animation(
-                ("watch-appear", index),
-                Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint()),
-                |body, progress| body.top(px(57. + 3. * progress)),
-            )
-            .into_any_element()
-        };
-        Some(deferred(panel))
+        Some(body.into_any_element())
     }
 }
 
@@ -905,19 +870,19 @@ fn build_watch_drawings(snapshot: &WatchSnapshot) -> Vec<SourcedDrawing> {
 }
 
 fn bell(color: u32) -> Svg {
-    svg().data(BELL).size(px(16.)).text_color(rgb(color))
+    svg().data(BELL).size(px(18.)).text_color(rgb(color))
 }
 
 fn metadata(p: &'static Palette, text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(12.))
-        .line_height(px(17.))
+        .text_size(px(14.))
+        .line_height(px(20.))
         .text_color(rgb(p.muted))
         .child(text.into())
 }
 
 fn record_text(text: String) -> Div {
-    div().text_size(px(14.)).line_height(px(21.)).child(text)
+    div().text_size(px(14.)).line_height(px(20.)).child(text)
 }
 
 fn render_record(
@@ -1005,8 +970,6 @@ fn render_record(
             )
             .children(unread.map(|id| {
                 button(p, format!("watch-read-{id}"), false)
-                    .h(px(24.))
-                    .text_size(px(12.))
                     .text_color(rgb(p.accent))
                     .child("标为已读")
                     .on_click(move |_, _, cx| {
@@ -1016,7 +979,7 @@ fn render_record(
             }));
         (
             id,
-            render_follow_up(p, item, snapshot, &panel.scroll, actions),
+            render_follow_up(p, item, snapshot, &panel.scroll, actions, desktop),
             panel
                 .expanded
                 .contains(&id)
@@ -1100,13 +1063,16 @@ fn render_record(
     };
     let expanded = details.is_some();
     let desktop = desktop.clone();
+    let group = SharedString::from(format!("watch-record-{row_index}"));
     let toggle = button(p, ("watch-details", row_index), false)
+        .when(!expanded, |b| {
+            b.opacity(0.)
+                .group_hover(group.clone(), |s| s.opacity(1.))
+                .focus(|s| s.opacity(1.))
+        })
         .role(Role::Button)
         .aria_expanded(expanded)
-        .h(px(24.))
         .pl(px(0.))
-        .pr(px(6.))
-        .text_size(px(12.))
         .child(if expanded { "▾" } else { "▸" })
         .child("技术标识")
         .on_click(move |_, _, cx| {
@@ -1117,15 +1083,16 @@ fn render_record(
                 cx.notify();
             });
         });
-    let rail = || div().absolute().left(px(19.)).w(px(1.)).bg(rgb(p.border));
+    let rail = || div().absolute().left(px(20.)).w(px(1.)).bg(rgb(p.border));
     let first = watch_row == 0 || watch_row == follow_ups;
     let last = watch_row + 1 == follow_ups || watch_row + 1 == follow_ups + snapshot.watches.len();
     let entry = div()
+        .group(group)
         .relative()
         .w_full()
         .pl(px(36.))
         .pr(px(16.))
-        .py(px(10.))
+        .py(px(12.))
         .when(!first, |entry| entry.child(rail().top(px(0.)).h(px(20.))))
         .when(!last, |entry| {
             entry.child(rail().top(px(20.)).bottom(px(0.)))
@@ -1134,21 +1101,17 @@ fn render_record(
             div()
                 .absolute()
                 .left(px(16.))
-                .top(px(17.))
-                .size(px(7.))
+                .top(px(16.))
+                .size(px(8.))
                 .rounded_full()
                 .bg(rgb(if unread.is_some() { p.accent } else { p.muted })),
         )
         .child(content)
-        .child(row().mt(px(3.)).child(toggle))
+        .child(row().mt(px(4.)).child(toggle))
         .when_some(details, |entry, ids| {
             entry.child(
                 div()
                     .mt(px(4.))
-                    .px(px(8.))
-                    .py(px(6.))
-                    .rounded(px(6.))
-                    .bg(rgb(p.subtle))
                     .children(ids.into_iter().map(|text| metadata(p, text))),
             )
         });
@@ -1158,11 +1121,10 @@ fn render_record(
             record.child(
                 metadata(p, "观察与复议")
                     .px(px(16.))
-                    .pt(px(10.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(follow_ups > 0, |heading| {
-                        heading.border_t_1().border_color(rgb(p.border))
-                    }),
+                    .pt(px(16.))
+                    .text_size(px(16.))
+                    .text_color(rgb(p.text))
+                    .font_weight(FontWeight::SEMIBOLD),
             )
         })
         .child(entry)
@@ -1176,17 +1138,16 @@ fn record_heading(p: &'static Palette, source: String, status: &str, warning: bo
         .child(
             div()
                 .min_w_0()
-                .text_size(px(15.))
-                .line_height(px(21.))
+                .text_size(px(16.))
+                .line_height(px(20.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(source),
         )
         .child(
             metadata(p, status.to_owned())
-                .px(px(6.))
-                .py(px(1.))
-                .rounded(px(4.))
-                .bg(rgb(if warning { p.warning_fill } else { p.subtle }))
+                .when(warning, |s| {
+                    s.px(px(8.)).rounded(px(8.)).bg(rgb(p.warning_fill))
+                })
                 .text_color(rgb(if warning { p.warning } else { p.muted })),
         )
 }
@@ -1336,6 +1297,7 @@ fn render_follow_up(
     snapshot: &WatchSnapshot,
     scroll: &ListState,
     actions: Div,
+    desktop: &Entity<Desktop>,
 ) -> Div {
     let event = &item.event;
     let watch = event
@@ -1363,7 +1325,7 @@ fn render_follow_up(
     div()
         .flex()
         .flex_col()
-        .gap(px(3.))
+        .gap(px(4.))
         .child(record_heading(p, source, delivery, warning))
         .child(actions)
         .child(
@@ -1406,9 +1368,9 @@ fn render_follow_up(
         ))
         .child(
             div()
-                .mt(px(3.))
+                .mt(px(4.))
                 .text_size(px(14.))
-                .line_height(px(21.))
+                .line_height(px(20.))
                 .min_w_0()
                 .child(if item.is_published_market_reply() {
                     super::markdown_view::MarkdownText {
@@ -1417,7 +1379,8 @@ fn render_follow_up(
                         scroll: scroll.clone(),
                         find: Default::default(),
                         reply: true,
-                        personal: None,
+                        origin: (desktop.downgrade(), item.message_ref),
+                        watch: true,
                     }
                     .into_any_element()
                 } else {
@@ -1545,7 +1508,7 @@ fn render_watch(p: &'static Palette, watch: &Watch, today_source: Option<&TodayS
     div()
         .flex()
         .flex_col()
-        .gap(px(3.))
+        .gap(px(4.))
         .child(record_heading(p, source, status, warning))
         .when_some(today_source, |entry, source| {
             let label = source.sample.as_ref().map_or_else(

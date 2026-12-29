@@ -273,7 +273,7 @@ impl Desktop {
     pub(super) fn prediction_row(&self, r: &Replay, revealed: bool, cx: &Context<Self>) -> Div {
         let p = Palette::get(cx);
         let state = &r.predictions;
-        let mut bar = row().flex_wrap().gap(px(10.)).px(px(16.)).py(px(7.));
+        let mut bar = row().flex_wrap().gap(px(8.)).px(px(16.)).py(px(8.));
         if state.error {
             return bar.child("本地预判记录读写失败，请返回后重试");
         }

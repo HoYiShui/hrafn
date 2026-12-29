@@ -34,9 +34,9 @@ impl Desktop {
         let toggle = button(p, format!("dialogue-evidence-{event}"), false)
             .role(Role::Button)
             .aria_expanded(open)
-            .h(px(25.))
-            .px(px(3.))
-            .text_size(px(12.))
+            .h(px(28.))
+            .px(px(4.))
+            .text_size(px(14.))
             .text_color(rgb(p.accent))
             .child(if open { "▾" } else { "▸" })
             .child(label)
@@ -70,7 +70,7 @@ impl Desktop {
             .bg(rgb(p.surface))
             .border_1()
             .border_color(rgb(p.border))
-            .p(px(10.))
+            .p(px(12.))
             .children(
                 message
                     .evidence
@@ -94,7 +94,7 @@ impl Desktop {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(5.))
+                            .gap(px(4.))
                             .when(n > 0, |body| {
                                 body.border_t_1().border_color(rgb(p.border)).pt(px(8.))
                             })
@@ -142,7 +142,7 @@ impl Desktop {
             .aria_expanded(open)
             .h(px(24.))
             .pl(px(0.))
-            .text_size(px(12.))
+            .text_size(px(14.))
             .child(if open { "▾" } else { "▸" })
             .child("技术标识")
             .on_click(move |_, _, cx| {
@@ -169,7 +169,7 @@ impl Desktop {
             .min_w_0()
             .border_t_1()
             .border_color(rgb(p.border))
-            .pt(px(5.))
+            .pt(px(4.))
             .child(
                 row()
                     .gap(px(8.))
@@ -181,12 +181,12 @@ impl Desktop {
                 panel.child(
                     div()
                         .min_w_0()
-                        .rounded(px(6.))
+                        .rounded(px(8.))
                         .bg(rgb(p.subtle))
-                        .p(px(7.))
+                        .p(px(8.))
                         .flex()
                         .flex_col()
-                        .gap(px(3.))
+                        .gap(px(4.))
                         .child(evidence_meta(p, format!("会话消息 {}", identity.seq)))
                         .child(evidence_meta(p, format!("输入 {event}")))
                         .child(evidence_meta(p, format!("请求 {}", identity.request_id)))
@@ -282,8 +282,8 @@ pub(super) fn source_button(
 ) -> impl IntoElement + use<> {
     let desktop = desktop.clone();
     button(p, id, false)
-        .h(px(27.))
-        .text_size(px(12.))
+        .h(px(28.))
+        .text_size(px(14.))
         .text_color(rgb(p.accent))
         .child(label)
         .on_click(move |_, window, cx| {
@@ -296,8 +296,8 @@ pub(super) fn source_button(
 fn evidence_meta(p: &'static Palette, text: impl Into<SharedString>) -> Div {
     div()
         .min_w_0()
-        .text_size(px(12.))
-        .line_height(px(18.))
+        .text_size(px(14.))
+        .line_height(px(20.))
         .text_color(rgb(p.muted))
         .child(text.into())
 }
@@ -307,7 +307,7 @@ fn evidence_text(p: &'static Palette, text: String) -> Div {
         .w_full()
         .min_w_0()
         .text_size(px(14.))
-        .line_height(px(21.))
+        .line_height(px(20.))
         .text_color(rgb(p.text))
         .child(text)
 }

@@ -14,8 +14,6 @@ pub(super) fn episode_link(
     let desktop = desktop.clone();
     let id = format!("watch-episode-{watch}");
     button(p, id, false)
-        .h(px(27.))
-        .text_size(px(12.))
         .text_color(rgb(p.accent))
         .child("查看关联轮次")
         .on_click(move |_, _, cx| {
@@ -80,9 +78,7 @@ pub(super) fn render_episode(
     );
     div()
         .w_full()
-        .p(px(14.))
-        .border_t_1()
-        .border_color(rgb(p.border))
+        .p(px(16.))
         .child(
             row()
                 .justify_between()
@@ -103,9 +99,9 @@ pub(super) fn render_episode(
             entry
                 .child(
                     div()
-                        .pt(px(7.))
+                        .pt(px(8.))
                         .text_size(px(14.))
-                        .line_height(px(21.))
+                        .line_height(px(20.))
                         .child(super::super::selection::MessageText {
                             id: format!("episode-body-{}", episode.episode_ref).into(),
                             text: episode.recap.text.clone().into(),

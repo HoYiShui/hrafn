@@ -52,12 +52,15 @@ macro_rules! window_replay_fixture {
                         assert_eq!(self.navigation_metadata(i).and_then(|entry| entry.group.as_deref()).unwrap_or(""), group);
                     }
                     "shown" | "offscreen" => {
-                        let i = self.visible_navigation_sessions(cx).into_iter().position(|i| self.navigation_title(i) == detail).unwrap();
-                        let scroll = &self.navigation.scroll;
+                        let id = self.visible_navigation_sessions(cx).into_iter().find(|&i| self.navigation_title(i) == detail).unwrap();
+                        let sections = self.build_navigation_sections(self.navigation.searching, cx);
+                        let i = sections.scroll_item(id).expect("session in rendered list");
+                        let scroll = if self.navigation.searching { &self.navigation.results_scroll } else { &self.navigation.scroll };
                         let row = scroll.bounds_for_item(i).expect("laid out navigation row");
                         let view = scroll.bounds();
                         let y = scroll.offset().y;
-                        let fully_visible = row.top() + y >= view.top() - px(1.) && row.bottom() + y <= view.bottom() + px(1.);
+                        let covered = sections.sticky_header(scroll).map_or(px(0.), |(_, top, height)| top + height);
+                        let fully_visible = row.top() + y >= view.top() + covered - px(1.) && row.bottom() + y <= view.bottom() + px(1.);
                         assert_eq!(fully_visible, kind == "shown", "row {detail}, {row:?}, {view:?}, {y:?}");
                     }
                     "sidebar" => assert_eq!(self.workspace.sidebar_visible(), detail == "visible"),
@@ -150,12 +153,17 @@ macro_rules! window_replay_fixture {
                     #[cfg(feature = "replay-gpu")]
                     {
                         state["axes"] = c.replay_axes();
+                        state["cursor"] = c.cursor_reading_for_tests();
                         state["warmup"] = serde_json::json!(c.warmup.map(|warmup| warmup.label()));
                         state["warmup_loading"] = serde_json::json!(c.warmup_loading);
                     }
                     state
                 });
                 let reference = serde_json::json!({
+                    "draft_reply_to": s.draft_reference(),
+                    "pending_quotes": s.continuity.online().into_iter().flat_map(|state| &state.data.pending)
+                        .filter(|pending| pending.message().reply_to.is_some())
+                        .map(|pending| (pending.request_id, pending.rejection.is_some())).collect::<Vec<_>>(),
                     "reference_notice": s.conversation.reference.notice(),
                     "reference_controls": crate::window_replay::visible_controls("dialogue-reference-"),
                     "reference_targets": crate::window_replay::visible_controls("reference-target-"),
@@ -201,12 +209,18 @@ macro_rules! window_replay_fixture {
                 });
                 state["dialogue_only"] = s.navigation_activity.dialogue_only.into();
                 state["reminder_controls"] = crate::window_replay::visible_controls("reminder-").into();
+                state["snapshot_controls"] = crate::window_replay::visible_controls("snapshot-").into();
+                state["review_controls"] = crate::window_replay::visible_controls("review-").into();
                 state["agent_badges"] = crate::window_replay::visible_controls("agent-badge-").into();
                 state["reference"] = reference;
                 state["decision_chart"] = serde_json::json!(decision.map(|(state, _)| state));
                 state["decision_controls"] = serde_json::json!(crate::window_replay::visible_controls("personal-review-link"));
                 state["window_id"] = serde_json::json!(window.window_handle().window_id().as_u64());
                 state["window_scale"] = serde_json::json!(window.scale_factor());
+                state["window_active"] = window.is_window_active().into();
+                state["workspace_follow"] = self.workspace_following().into();
+                state["workspace_eligible"] = self.can_start_workspace_submission(self.current).into();
+                state["dock_tab"] = format!("{:?}", self.dock_tab()).into();
                 state["personal_today_visible"] = serde_json::json!(
                     crate::window_replay::visible_controls("personal-today")
                         .iter().any(|id| id == "personal-today")
@@ -323,6 +337,30 @@ macro_rules! window_replay_fixture {
                             "drawings, attachments, messages, last sent attachments"
                         );
                     }
+                    "preview" => {
+                        let attachment::Attachment::Preview {name, confirmed, ..} = &session.attachment else {panic!("no attachment preview")};
+                        assert_eq!(name,arguments);
+                        assert!(confirmed.is_none());
+                    }
+                    "turn" => {
+                        let row: usize = arguments.parse().unwrap();
+                        let conversation = &session.conversation;
+                        assert!(self.is_question_target(self.current, conversation.messages[row].id()), "wrong target for {command}");
+                        let bounds = conversation.scroll.bounds_for_item(row).expect("target row laid out");
+                        let viewport = conversation.scroll.viewport_bounds();
+                        assert!(bounds.top() >= viewport.top() - px(1.) && bounds.top() < viewport.bottom(), "target question hidden {bounds:?} in {viewport:?}");
+                    }
+                    "editor" => {
+                        let (mode, range) = arguments.split_once(',').unwrap();
+                        let (min, max) = range.split_once(',').unwrap();
+                        assert_eq!(session.composer_size.expanded, mode == "expanded");
+                        let field = session.field.read(cx);
+                        let bounds = field.bounds().expect("editor laid out");
+                        let height = f32::from(bounds.size.height);
+                        assert!((min.parse::<f32>().unwrap()..=max.parse::<f32>().unwrap()).contains(&height), "editor height {height} for {command}");
+                        assert!(bounds.top() >= px(60.) && bounds.bottom() < window.viewport_size().height - px(26.), "editor outside conversation {bounds:?}");
+                        println!("editor actual height {height}");
+                    }
                     "draft" | "hidden-draft" => {
                         let (marked, text) = arguments.split_once(',').unwrap();
                         let field = session.field.read(cx);
@@ -352,7 +390,7 @@ macro_rules! window_replay_fixture {
                             assert_eq!(self.workspace.sidebar_visible(), !focused);
                             assert!(!self.workspace.is_composer_visible());
                             assert_eq!(self.workspace.layout(width), Layout::Single(Pane::Chart));
-                            let plot_left = if focused { px(56.) } else { px(272.) };
+                            let plot_left = if focused { px(62.) } else { px(318.) };
                             crate::window_replay::assert_plot_bounds(plot_left, width - px(16.));
                         } else {
                             let chart_width = px(arguments.parse::<f32>().unwrap());
@@ -361,7 +399,7 @@ macro_rules! window_replay_fixture {
                             assert!(self.workspace.is_composer_visible());
                             assert_eq!(self.workspace.layout(width), Layout::Split { chart_width });
                             crate::window_replay::assert_plot_bounds(
-                                width - chart_width + px(56.),
+                                width - chart_width + px(62.),
                                 width - px(16.),
                             );
                         }
@@ -699,6 +737,16 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
     } else {
         MouseButton::Left
     };
+    if action == "file-enter" || action == "file-drop" {
+        let event = if action == "file-enter" {
+            let paths = ExternalPaths(args.map(std::path::PathBuf::from).collect());
+            FileDropEvent::Entered { position, paths }
+        } else {
+            FileDropEvent::Submit { position }
+        };
+        window.dispatch_event(PlatformInput::FileDrop(event), cx);
+        return None;
+    }
     if action == "resize" {
         window.resize(size(position.x, position.y));
         return None;
@@ -867,6 +915,19 @@ fn main() {
                 }
                 if let Some(id) = command.strip_prefix("no-button,") {
                     window_replay::assert_button_absent_for_tests(id);
+                    continue;
+                }
+                if let Some(id) = command.strip_prefix("has-button,") {
+                    assert!(window_replay::visible_controls(id).iter().any(|control| control == id), "Missing visible button {id}");
+                    continue;
+                }
+                if let Some(mode) = command.strip_prefix("reduce-motion,") {
+                    let reduced = match mode {
+                        "on" => true,
+                        "off" => false,
+                        _ => panic!("{command}"),
+                    };
+                    cx.update(|cx| cx.set_reduce_motion(reduced));
                     continue;
                 }
                 if command == "inspect-chart" {

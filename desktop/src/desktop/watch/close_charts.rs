@@ -132,9 +132,6 @@ impl WatchPanel {
             None => "charts",
         };
         let mut control = button(p, format!("watch-close-{action}-{}", pair.message), false)
-            .h(px(24.))
-            .px(px(5.))
-            .text_size(px(12.))
             .text_color(rgb(p.accent));
         if let Some(read) = read {
             let Some(error) = &read.error else {
@@ -177,6 +174,7 @@ impl Desktop {
         ) else {
             return;
         };
+        self.take_over_workspace(cx);
         self.close_watch_candles(cx);
         let request = Uuid::new_v4();
         let width = window.viewport_size().width;
@@ -267,6 +265,7 @@ impl Desktop {
         });
         session.watch.close_read = None;
         session.watch.open = false;
+        session.dock.tab = crate::desktop::dock::Tab::Chart;
         self.workspace.show_history(width);
         self.mark_follow_up_read(self.current, Some(pair.message), cx);
     }
@@ -340,14 +339,12 @@ impl Desktop {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .border_1()
-                    .border_color(rgb(p.border))
                     .child(
                         row()
-                            .px(px(7.))
-                            .h(px(25.))
+                            .px(px(8.))
+                            .min_h(px(32.))
                             .flex_shrink_0()
-                            .text_size(px(12.))
+                            .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!(
                                 "{} {}",
@@ -373,31 +370,25 @@ impl Desktop {
             .gap(px(4.))
             .child(
                 row()
-                    .min_h(px(34.))
+                    .min_h(px(40.))
                     .flex_shrink_0()
                     .flex_wrap()
                     .gap(px(4.))
                     .px(px(4.))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(14.))
                             .text_color(rgb(p.accent))
                             .child(format!("触发收盘 {} UTC", time.strftime("%Y-%m-%d %H:%M"))),
                     )
                     .child(div().flex_1())
                     .child(
                         button(p, "watch-close-return-chart", false)
-                            .h(px(24.))
-                            .px(px(5.))
-                            .text_size(px(12.))
                             .child("返回图表")
                             .on_click(cx.listener(|app, _, _, cx| app.restore_chart(cx))),
                     )
                     .child(
                         button(p, "watch-close-return-source", false)
-                            .h(px(24.))
-                            .px(px(5.))
-                            .text_size(px(12.))
                             .child("返回原文")
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 app.open_dialogue_source(

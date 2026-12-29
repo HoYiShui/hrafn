@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    workspace_action::{WorkspaceAction, read_workspace_action, read_workspace_epoch},
+    *,
+};
 use crate::annotation::Annotation;
 use serde::Serialize;
 
@@ -255,14 +258,14 @@ pub(crate) enum MessageOrigin {
     Telegram,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum DialoguePart {
     Question,
     Reply,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct DialogueReference {
     pub event_ref: Uuid,
     pub part: DialoguePart,
@@ -290,6 +293,8 @@ pub struct DialogueMessage {
     session_ref: Uuid,
     pub event_ref: Uuid,
     pub seq: i64,
+    #[serde(default)]
+    pub received_at_ms: Option<i64>,
     pub request_id: String,
     pub text: Option<String>,
     pub discussion: Option<serde_json::Value>,
@@ -317,6 +322,8 @@ pub struct Receipt {
     pub event_ref: Uuid,
     scope_ref: String,
     pub seq: i64,
+    #[serde(default, deserialize_with = "read_workspace_epoch")]
+    pub(crate) workspace_epoch: Option<String>,
 }
 
 pub enum SendOutcome {
@@ -335,6 +342,10 @@ pub struct MessageResult {
     pub progress: Option<SessionProgress>,
     #[serde(default, deserialize_with = "read_chart_drawings")]
     pub(crate) chart_drawings: Vec<ChartDrawing>,
+    #[serde(default, deserialize_with = "read_workspace_epoch")]
+    pub(crate) workspace_epoch: Option<String>,
+    #[serde(default, deserialize_with = "read_workspace_action")]
+    pub(crate) workspace_action: Option<WorkspaceAction>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -344,6 +355,8 @@ pub enum MessageState {
     Pending,
     Reply {
         text: String,
+        #[serde(default, rename = "delivery", deserialize_with = "read_sent_delivery")]
+        sent: bool,
         #[serde(
             default,
             deserialize_with = "super::order_proposals::read_order_view_ref"
@@ -360,6 +373,35 @@ pub enum MessageState {
         text_recovery: Option<super::TextRecoveryOffer>,
     },
     Unavailable,
+}
+
+fn read_sent_delivery<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let delivery = serde_json::Value::deserialize(d)?;
+    Ok(delivery.get("status").and_then(|s| s.as_str()) == Some("sent"))
+}
+
+fn is_private_submission(body: &str, personal: bool) -> bool {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(body) else {
+        return false;
+    };
+    if fields.contains_key("audience") || !fields.get("text").is_some_and(|text| text.is_string()) {
+        return false;
+    }
+    if let Some(parent) = fields.get("reply_to") {
+        if !parent.as_object().is_some_and(|p| p.len() == 2)
+            || DialogueReference::deserialize(parent).is_err()
+        {
+            return false;
+        }
+        let attachment = fields.contains_key("attachment");
+        return fields.keys().all(|key| match key.as_str() {
+            "text" | "reply_to" => true,
+            "attachment" => !personal,
+            "chart_context" | "watch_layer" => !personal && !attachment,
+            _ => false,
+        });
+    }
+    !personal || fields.len() == 1
 }
 
 impl MessageState {
@@ -522,14 +564,10 @@ impl Client {
     /// Every new message has its own key. Reusing the key requires the same body.
     pub fn send(&self, session: Uuid, request: Uuid, body: &str) -> SendOutcome {
         // Retries also pass through here, including requests restored from disk.
-        if self.personal
-            && !serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
-                value
-                    .as_object()
-                    .is_some_and(|map| map.len() == 1 && value["text"].is_string())
-            })
-        {
-            return SendOutcome::Rejected("个人助手仅支持文字消息".into());
+        if !is_private_submission(body, self.personal) {
+            return SendOutcome::Rejected(
+                "不支持此发送组合，私下追问仅支持文字和普通会话的文本附件".into(),
+            );
         }
         if body.len() > MAX_MESSAGE_BYTES {
             return SendOutcome::Rejected("Session message exceeds the request limit".into());
@@ -623,7 +661,10 @@ pub(super) fn read_message_result(response: Response<ureq::Body>) -> Result<Mess
 }
 
 fn read_receipt(response: Response<ureq::Body>, expected: StatusCode) -> Result<Receipt, String> {
-    let receipt: Receipt = read_json(response, expected)?;
+    let mut receipt: Receipt = read_json(response, expected)?;
+    if expected != StatusCode::CREATED {
+        receipt.workspace_epoch = None;
+    }
     if receipt.schema_version != 1
         || receipt.kind != "accepted"
         || receipt.scope_ref.is_empty()
@@ -904,6 +945,7 @@ mod tests {
                 result.state,
                 MessageState::Reply {
                     text: "已归档的正式正文".into(),
+                    sent: false,
                     order_view_ref: None,
                 }
             );
@@ -1000,6 +1042,7 @@ mod tests {
             result.state,
             MessageState::Reply {
                 text: "先核对成交量。".into(),
+                sent: false,
                 order_view_ref: None,
             }
         );
@@ -1411,6 +1454,25 @@ mod tests {
             "Mismatched Hrafn candle response"
         );
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn private_follow_up_only_accepts_supported_combinations() {
+        let mut body =
+            json!({"text":"继续", "reply_to":{"event_ref": Uuid::new_v4(),"part":"reply"}});
+        for personal in [true, false] {
+            assert!(is_private_submission(&body.to_string(), personal));
+            for field in ["audience", "discussion", "discussion_only"] {
+                let mut invalid = body.clone();
+                invalid[field] = json!("telegram");
+                assert!(!is_private_submission(&invalid.to_string(), personal));
+            }
+        }
+        body["attachment"] = json!({"name":"brief.csv","body":"1"});
+        assert!(is_private_submission(&body.to_string(), false));
+        assert!(!is_private_submission(&body.to_string(), true));
+        body["reply_to"]["text"] = json!("fake");
+        assert!(!is_private_submission(&body.to_string(), false));
     }
 
     #[test]

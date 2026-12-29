@@ -10,7 +10,7 @@ pub enum ResultProtocol {
 }
 
 pub enum ResultRead {
-    Found(MessageResult),
+    Found(Box<MessageResult>),
     Missing,
     Inaccessible,
 }
@@ -184,13 +184,17 @@ impl Client {
             StatusCode::NOT_FOUND => Ok(ResultRead::Missing),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Ok(ResultRead::Inaccessible),
             _ => {
-                let result = read_message_result(response)?;
+                let mut result = read_message_result(response)?;
+                if !queried_progress {
+                    result.workspace_epoch = None;
+                    result.workspace_action = None;
+                }
                 if result.progress.is_some() {
                     *protocol = ResultProtocol::Progress;
                 } else if queried_progress {
                     *protocol = ResultProtocol::Legacy;
                 }
-                Ok(ResultRead::Found(result))
+                Ok(ResultRead::Found(Box::new(result)))
             }
         }
     }

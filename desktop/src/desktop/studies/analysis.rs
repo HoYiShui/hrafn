@@ -234,7 +234,7 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn analysis_button(
+    pub(in crate::desktop) fn analysis_button(
         index: usize,
         study: &Study,
         desktop: &Entity<Self>,
@@ -244,7 +244,6 @@ impl Desktop {
         let (task, revision) = (study.task_ref, study.revision);
         let desktop = desktop.clone();
         button(p, format!("{prefix}-{task}"), true)
-            .h(px(27.))
             .child("自定义分析")
             .on_click(move |_, window, cx| {
                 desktop.update(cx, |app, cx| {
@@ -572,16 +571,17 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .px(px(if docked { 14. } else { 28. }))
+            .px(px(if docked { 16. } else { 24. }))
             .pb(px(20.))
             .bg(rgb(p.background))
             .text_color(rgb(p.text))
-            .text_sm()
+            .text_size(px(14.))
+            .line_height(px(20.))
             .font_family("Geist")
             .child(
                 row()
-                    .pl(px(if docked { 0. } else { 70. }))
-                    .h(px(if docked { 38. } else { 52. }))
+                    .pl(px(if docked { 0. } else { 72. }))
+                    .h(px(if docked { 40. } else { 56. }))
                     .flex_shrink_0()
                     .justify_between()
                     .child(
@@ -589,6 +589,8 @@ impl Desktop {
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .text_size(px(18.))
+                            .line_height(px(24.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if docked {
                                 if w.delegation.is_some() {
@@ -829,7 +831,7 @@ impl Desktop {
         if w.can_export(study, run_id) {
             body = body.child(self.study_export_controls(index, study, run_id, &cx.entity(), p));
         }
-        let mut tabs = row().gap(px(6.));
+        let mut tabs = row().flex_wrap().gap(px(4.));
         for (tab, id, label) in [
             (Preview::Result, "study-analysis-result", "结果"),
             (Preview::Code, "study-analysis-code", "代码"),
@@ -866,9 +868,7 @@ impl Desktop {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .p(px(16.))
-                .rounded(px(10.))
-                .bg(rgb(p.subtle))
+                .py(px(8.))
                 .child(preview),
         );
         Some(
@@ -943,13 +943,12 @@ fn render_result(result: &Value, p: &'static Palette) -> Div {
             let line = |values: Vec<String>| {
                 row()
                     .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(rgb(p.border))
                     .children(values.into_iter().zip(&columns).map(|(v, key)| {
                         div()
                             .flex_1()
                             .min_w(px(column_width(key)))
-                            .p(px(6.))
+                            .px(px(4.))
+                            .py(px(8.))
                             .child(v)
                     }))
             };
@@ -963,7 +962,9 @@ fn render_result(result: &Value, p: &'static Palette) -> Div {
                             .map(|k| column_label(k).1.to_owned())
                             .collect(),
                     )
-                    .font_weight(FontWeight::SEMIBOLD),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .border_b_1()
+                    .border_color(rgb(p.border)),
                 )
                 .children(rows.iter().map(|r| {
                     line(

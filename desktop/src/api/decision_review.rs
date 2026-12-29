@@ -101,6 +101,7 @@ pub(crate) struct Position {
 pub(crate) struct Execution {
     pub refs: ExecutionRefs,
     pub episode_ref: Option<Uuid>,
+    pub source: Option<String>,
     pub at_ms: i64,
     pub known_at_ms: i64,
     pub price: String,
@@ -112,6 +113,7 @@ pub(crate) struct Execution {
 #[derive(Deserialize, PartialEq, Eq)]
 pub(crate) struct ExecutionRefs {
     pub fill_ref: Uuid,
+    pub record_ref: Option<Uuid>,
     pub attempt_ref: Option<Uuid>,
     pub order_ref: Option<Uuid>,
     pub attribution_record_ref: Option<Uuid>,

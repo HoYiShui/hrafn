@@ -37,23 +37,35 @@ impl Desktop {
         } else {
             "停止生成"
         };
-        let tip = error.map_or_else(
-            || label.to_owned(),
-            |(_, error)| format!("停止状态待核实 · {error}"),
-        );
+
         Some(
-            button(p, "stop-generation", !pending)
-                .tooltip(Tooltip::text(tip))
-                .child(div().size(px(8.)).rounded(px(1.5)).bg(rgb(if pending {
-                    p.muted
-                } else {
-                    p.accent
-                })))
-                .child(if error.is_some() {
+            button(p, "stop-generation", false)
+                .aria_label(if error.is_some() {
                     "重试停止"
                 } else {
                     label
                 })
+                .map(|b| match error {
+                    Some((_, error)) => {
+                        b.tooltip(Tooltip::text(format!("停止状态待核实 · {error}")))
+                    }
+                    None if pending || session.composer_size.expanded => {
+                        b.tooltip(Tooltip::text(label))
+                    }
+                    None => b.tooltip(Tooltip::with_meta(label, "Esc")),
+                })
+                .h(px(26.))
+                .rounded_full()
+                .bg(rgb(p.error_fill))
+                .text_color(rgb(p.negative))
+                .when(error.is_none() && !pending, |b| b.w(px(26.)).px_0())
+                .child(div().size(px(10.)).rounded(px(2.)).bg(rgb(if pending {
+                    p.muted
+                } else {
+                    p.negative
+                })))
+                .when(error.is_some(), |b| b.child("重试停止"))
+                .when(pending, |b| b.cursor(CursorStyle::Arrow).child(label))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .when(!pending, |control| {
                     control.on_click(
@@ -61,6 +73,18 @@ impl Desktop {
                     )
                 }),
         )
+    }
+
+    pub(super) fn stop_current_generation(&mut self, cx: &mut Context<Self>) -> bool {
+        let index = self.current;
+        let s = &self.sessions[index];
+        let Some(event) = s.stoppable_input().map(|target| target.event_ref) else {
+            return false;
+        };
+        if s.generation_stop.pending.is_none() {
+            self.stop_generation(index, event, cx);
+        }
+        true
     }
 
     fn stop_generation(&mut self, index: usize, event: Uuid, cx: &mut Context<Self>) {
@@ -78,6 +102,7 @@ impl Desktop {
             return;
         }
         let request = target.request_id.clone();
+        session.workspace_authority.revoke();
         session.generation_stop.pending = Some(event);
         session.generation_stop.error = None;
         let access_generation = session.result_poll.access_generation;

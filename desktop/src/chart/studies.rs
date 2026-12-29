@@ -55,28 +55,38 @@ impl Studies {
         let mut line = div()
             .absolute()
             .top(px(top))
-            .left(px(6.))
-            .h(px(21.))
+            .left(px(8.))
+            .max_w(px((width - 16.).max(0.)))
+            .overflow_hidden()
+            .h(px(20.))
             .flex()
             .items_center()
-            .gap(px(if width < 385. { 6. } else { 10. }))
-            .text_size(px(if width < 385. { 11. } else { 12. }))
-            .line_height(px(18.))
+            .gap(px(if width < 384. { 4. } else { 8. }))
+            .text_size(px(if width < 384. { 11. } else { 12. }))
+            .line_height(px(20.))
             .whitespace_nowrap()
             .text_color(rgb(p.muted))
-            .child(if width < 385. {
-                "EMA".to_string()
-            } else {
-                format!("EMA  {}", self.lengths.map(|v| v.to_string()).join("  "))
-            });
-        for (k, v) in self.values[index].iter().enumerate() {
-            let number = v.map_or_else(|| "—".into(), |n| instrument.format_price(n));
-            let value = if width < 385. {
-                format!("{}·{number}", self.lengths[k])
-            } else {
-                number
-            };
-            line = line.child(div().text_color(rgb(p.chart.ema[k])).child(value));
+            .child("EMA");
+        let readings = self.values[index].map(|v| v.map(|n| instrument.format_price(n)));
+        for (k, reading) in readings.iter().enumerate() {
+            if readings[..k].contains(reading) {
+                continue;
+            }
+            let mut group = div().flex().items_center().flex_shrink_0();
+            for (i, _) in readings.iter().enumerate().filter(|(_, v)| *v == reading) {
+                group = group.child(div().text_color(rgb(p.chart.ema[i])).child(format!(
+                    "{}{}",
+                    if i == k { "" } else { "/" },
+                    self.lengths[i]
+                )));
+            }
+            line = line.child(
+                group.child(
+                    div()
+                        .ml(px(4.))
+                        .child(reading.clone().unwrap_or_else(|| "—".into())),
+                ),
+            );
         }
         ely_core::typography::tabular(line)
     }
@@ -141,43 +151,32 @@ impl Studies {
         .size_full()
     }
 
-    pub(super) fn price_tags(&self, a: Axes, mut reserved: Vec<f32>) -> Vec<(f32, f64, usize)> {
+    pub(super) fn price_tags(
+        &self,
+        a: Axes,
+        instrument: Instrument,
+        mut reserved: Vec<(f32, String)>,
+    ) -> Vec<(f32, String, usize)> {
         let Some(values) = self.values.last() else {
             return vec![];
         };
         let (bottom, top) = a.price.range;
-        let mut tags: Vec<_> = values
-            .iter()
-            .enumerate()
-            .filter_map(|(k, &v)| v.map(|v| (a.price.at(v), v, k)))
-            .filter(|(y, _, _)| (top..=bottom).contains(y))
-            .collect();
-        tags.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut lower = top + 10.;
-        let mut out = Vec::new();
-        for (i, &(y, v, ink)) in tags.iter().enumerate() {
-            let upper = bottom - 10. - (tags.len() - 1 - i) as f32 * 20.;
-            if lower > upper {
-                break;
+        let mut tags = Vec::new();
+        // Keep each label on its line. The legend retains every omitted period.
+        for (k, &value) in values.iter().enumerate() {
+            let Some(value) = value else { continue };
+            let y = a.price.at(value);
+            let text = price(instrument, value);
+            if (top + LABEL_HEIGHT / 2. ..=bottom - LABEL_HEIGHT / 2.).contains(&y)
+                && reserved
+                    .iter()
+                    .all(|(pos, label)| (y - pos).abs() >= LABEL_HEIGHT + 4. && *label != text)
+            {
+                reserved.push((y, text.clone()));
+                tags.push((y, text, k));
             }
-            let target = y.clamp(lower, upper);
-            let fits =
-                |p: f32| p >= lower && p <= upper && reserved.iter().all(|r| (p - r).abs() >= 20.);
-            let Some(pos) = std::iter::once(target)
-                .chain(reserved.iter().flat_map(|r| [r - 20., r + 20.]))
-                .filter(|&p| fits(p))
-                .min_by(|x, z| (x - y).abs().total_cmp(&(z - y).abs()))
-            else {
-                continue;
-            };
-            if (pos - y).abs() > 82. {
-                continue;
-            }
-            out.push((pos, v, ink));
-            reserved.push(pos);
-            lower = pos + 20.;
         }
-        out
+        tags
     }
 }
 
@@ -209,6 +208,23 @@ mod tests {
         assert_eq!(Studies::new(&chart).values[102], [None; 4]);
     }
     #[test]
+    fn nearby_ema_labels_stay_on_their_own_side_of_the_close() {
+        let mut chart = Chart::example();
+        chart.bounds = Bounds::new(point(px(0.), px(0.)), size(px(344.), px(560.)));
+        let mut a = chart.axes();
+        a.price.domain = (49_000., 50_000.);
+        let s = Studies {
+            lengths: chart.indicators.group(),
+            values: vec![[180., 188., 239., 300.].map(|y| Some(a.price.value(y)))],
+        };
+        let tags = s.price_tags(a, chart.instrument, vec![(240., String::new())]);
+        assert_eq!(tags.len(), 2);
+        assert_eq!([tags[0].2, tags[1].2], [0, 3]);
+        assert!((tags[0].0 - 180.).abs() < 0.01);
+        assert!((tags[1].0 - 300.).abs() < 0.01);
+    }
+
+    #[test]
     fn clustered_prices_keep_the_cursor_and_close_unobstructed() {
         let mut chart = Chart::example();
         chart.bounds = Bounds::new(point(px(0.), px(0.)), size(px(480.), px(560.)));
@@ -217,12 +233,14 @@ mod tests {
             lengths: chart.indicators.group(),
             values: vec![[Some(a.price.value(240.)); 4]],
         };
-        let tags = s.price_tags(a, vec![239., 259.]);
-        assert_eq!(tags.len(), 4);
-        assert!(tags.windows(2).all(|p| p[1].0 - p[0].0 >= 20.));
-        assert!(
-            tags.iter()
-                .all(|p| (p.0 - 239.).abs() >= 20. && (p.0 - 259.).abs() >= 20.)
-        );
+        let tags = s.price_tags(a, chart.instrument, vec![]);
+        assert_eq!(tags.len(), 1);
+        assert!((tags[0].0 - 240.).abs() < 0.01);
+        for reserved in [
+            vec![(239., String::new()), (259., String::new())],
+            vec![(300., tags[0].1.clone())],
+        ] {
+            assert!(s.price_tags(a, chart.instrument, reserved).is_empty());
+        }
     }
 }

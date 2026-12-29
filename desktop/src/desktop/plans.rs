@@ -40,13 +40,16 @@ fn section(title: impl Into<SharedString>, p: &'static Palette) -> Div {
         .mt(px(16.))
         .pb(px(8.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(p.muted))
+        .text_size(px(16.))
+        .text_color(rgb(p.text))
         .child(title.into())
 }
 impl Desktop {
     pub(super) fn open_plans(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_chart_interaction(cx);
-        window.focus(&self.focus, cx);
+        if !self.is_opening_workspace_dock() {
+            window.focus(&self.focus, cx);
+        }
         self.request_plans(Action::Load, cx);
     }
     fn request_plans(&mut self, action: Action, cx: &mut Context<Self>) {
@@ -167,6 +170,7 @@ impl Desktop {
     }
     fn close_plans(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.plans = None;
+        self.sessions[self.current].dock.tab = dock::Tab::Chart;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -178,6 +182,7 @@ impl Desktop {
         }
         let p = Palette::get(cx);
         let header = row()
+            .group("plans-header")
             .pl(px(92.))
             .pr(px(20.))
             .h(px(56.))
@@ -187,6 +192,7 @@ impl Desktop {
             .border_color(rgb(p.border))
             .child(
                 div()
+                    .text_size(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("交易系统与计划"),
             )
@@ -201,6 +207,11 @@ impl Desktop {
             .when(panel.result.is_some() && panel.editor.is_none(), |bar| {
                 bar.child(
                     button(p, "plans-refresh", false)
+                        .when(matches!(&panel.result, Some(Ok(_))), |b| {
+                            b.opacity(0.)
+                                .group_hover("plans-header", |s| s.opacity(1.))
+                                .focus(|s| s.opacity(1.))
+                        })
                         .child("刷新")
                         .on_click(cx.listener(|app, _, _, cx| app.request_plans(Action::Load, cx))),
                 )
@@ -236,7 +247,7 @@ impl Desktop {
                 } else if let Some(view) = &snapshot.view {
                     let plan = h.plans.iter().find(|v| v.view_ref == view.view_ref)?;
                     let id = view.view_ref;
-                    let mut controls = row().gap(px(10.)).flex_wrap().child(
+                    let mut controls = row().gap(px(12.)).flex_wrap().child(
                         button(p, "plan-back", false).child("返回计划").on_click(
                             cx.listener(|app, _, _, cx| app.request_plans(Action::Load, cx)),
                         ),
@@ -303,7 +314,7 @@ impl Desktop {
                         .child(
                             div()
                                 .py(px(16.))
-                                .line_height(px(25.))
+                                .line_height(px(24.))
                                 .child(view.text.clone()),
                         )
                         .child(controls)
@@ -352,7 +363,7 @@ impl Desktop {
         for (i, label) in labels.iter().enumerate() {
             body = body.child(
                 row()
-                    .py(px(7.))
+                    .py(px(8.))
                     .child(div().w(px(144.)).child(*label))
                     .child(
                         window_button_probe!(div(), format!("plan-field-{i}"))
@@ -402,8 +413,12 @@ impl Desktop {
             }
             body = body.child(list);
         }
-        body.child(section(editor.error, p)).child(
+        body.when(!editor.error.is_empty(), |body| {
+            body.child(section(editor.error, p).text_color(rgb(p.warning)))
+        })
+        .child(
             row()
+                .mt(px(16.))
                 .gap(px(12.))
                 .child(
                     button(p, "plan-cancel", false)
@@ -428,7 +443,7 @@ impl Desktop {
         let mut body = div().child(
             row()
                 .mt(px(20.))
-                .gap(px(10.))
+                .gap(px(12.))
                 .flex_wrap()
                 .child(
                     div().font_weight(FontWeight::SEMIBOLD).child(
@@ -485,11 +500,7 @@ impl Desktop {
                 body = body.child(tabs);
             }
             for (i, text) in v.content.fields().iter().enumerate() {
-                let mut field = div()
-                    .py(px(12.))
-                    .border_b_1()
-                    .border_color(rgb(p.border))
-                    .child(section(SYSTEM[i], p));
+                let mut field = div().line_height(px(24.)).child(section(SYSTEM[i], p));
                 if let Some(o) = old {
                     let before = o.content.fields()[i];
                     if before != *text {
@@ -513,7 +524,7 @@ impl Desktop {
                 body = body.child(field);
             }
         }
-        body = body.child(section("提案与决定 · 点击核对原展示", p));
+        body = body.child(section("提案与决定", p));
         if h.plans.is_empty() {
             body = body.child("本会话暂无系统或安排提案。")
         }
@@ -538,6 +549,7 @@ impl Desktop {
             body = body.child(
                 row()
                     .py(px(4.))
+                    .flex_wrap()
                     .gap(px(12.))
                     .child(
                         button(p, format!("plan-view-{i}"), false)

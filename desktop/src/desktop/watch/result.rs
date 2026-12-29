@@ -85,7 +85,6 @@ impl Desktop {
                     format!("watch-result-{}-{message}", source.event_ref),
                     true,
                 )
-                .h(px(28.))
                 .child("查看观察结果")
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(move |_, _, cx| {
@@ -105,7 +104,7 @@ impl Desktop {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(13.))
+                        .text_size(px(14.))
                         .text_color(rgb(p.muted))
                         .child(market_reply_summary(&item.text)),
                 )

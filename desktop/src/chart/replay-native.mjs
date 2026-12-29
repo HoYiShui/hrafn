@@ -79,24 +79,39 @@ const span = c => c.visible[1] - c.visible[0];
 try {
   await market('1h');
   const initial = await inspect('button,focus-chart', 'shot,01-original');
+  const toolbarZoom = await inspect('button,chart-zoom-in');
+  assert(Math.abs(span(toolbarZoom) / span(initial) - 0.8) < 0.001);
+  const toolbarPan = await inspect('button,chart-pan-left');
+  assert(toolbarPan.visible[0] < toolbarZoom.visible[0]);
+  assert(Math.abs(span(toolbarPan) - span(toolbarZoom)) <= 2);
+  const day = await inspect('button,chart-range-1D');
+  assert(day.visible[0] <= cutoff - 24 * periods['1h']);
+  assert(day.visible[1] >= cutoff);
+  await inspect('button,重置视图', 'button,chart-interval-trigger', 'shot,01b-interval-menu', 'button,chart-interval-1h');
   const enabled = await inspect('button,indicator-trigger', 'button,study-ema-single', 'button,study-sma',
     'button,study-atr', 'button,study-vol', 'button,study-rsi', 'button,study-vwap',
     'button,ema-length', 'button,sma-length', 'button,atr-length', 'button,vol-length',
-    'button,rsi-length', 'button,vwap-anchor', 'shot,02-presets', 'click,681,80', 'move,630,340', 'shot,03-magnet');
+    'button,rsi-length', 'button,vwap-anchor', 'shot,02-presets', 'click,740,215', 'move,630,340', 'shot,03-magnet');
   for (const key of ['ema_period', 'average_period', 'atr_period', 'volume_period', 'rsi_period', 'vwap_anchor']) {
     assert.equal(enabled.indicators[key], 'short');
   }
   assert(enabled.volume && enabled.readings.volume_ma > 4000);
-  const zoom = await inspect('button,磁吸对齐', 'move,630,340', 'shot,04-free', 'pinch,630,340,0.4', 'wheel,630,340,2');
+  const free = await inspect('button,磁吸对齐', 'move,630,340', 'shot,04-free');
+  assert.equal(free.cursor.time_ms, enabled.cursor.time_ms);
+  assert.deepEqual(free.cursor.ohlc, enabled.cursor.ohlc);
+  assert.equal(enabled.cursor.price, enabled.cursor.ohlc[3]);
+  assert.notEqual(free.cursor.price, enabled.cursor.price);
+  const zoom = await inspect('pinch,630,340,0.4', 'wheel,630,340,2');
   assert(span(zoom) < span(initial));
   const pan = await inspect('hscroll,630,340,48', 'down,450,620', 'drag,510,620', 'up,510,620');
   assert(pan.visible[0] < zoom.visible[0]);
   assert.equal(pan.manual_price_range, null);
   const scaled = await inspect('down,1134,260', 'drag,1134,306', 'up,1134,306', 'shot,05-price');
   assert(scaled.manual_price_range);
-  const time = await inspect('down,600,670', 'drag,520,670', 'up,520,670');
+  const timeY = scaled.axes.time_y + 12;
+  const time = await inspect(`down,600,${timeY}`, `drag,520,${timeY}`, `up,520,${timeY}`);
   assert(span(time) < span(scaled));
-  const resetTime = await inspect('double,600,670');
+  const resetTime = await inspect(`double,600,${timeY}`);
   assert.deepEqual(resetTime.visible, initial.visible);
   assert.deepEqual(resetTime.manual_price_range, scaled.manual_price_range);
   const before = await inspect('double,1134,260', 'pinch,780,340,1.1', 'move,680,620', 'shot,06-before');
@@ -114,15 +129,15 @@ try {
     assert(c.readings.atr >= 80 && c.readings.atr < 120);
   }
   const after = await inspect('button,replay-exit', 'move,680,620', 'shot,09-restored');
-  assert.deepEqual(after, before);
+  assert.deepEqual({...after, cursor: null}, {...before, cursor: null});
   const frame = name => readFile(resolve(output, 'frames', `${name}.png`));
   assert((await frame('06-before')).equals(await frame('09-restored')), 'restored frame differs');
   assert(!(await frame('03-magnet')).equals(await frame('04-free')), 'magnet did not change the frame');
-  for (const interval of ['15m', '4h', '1d']) await market(interval, `button,${interval}`);
-  const daily = await inspect('button,indicator-trigger', 'button,study-vwap', 'click,681,80',
+  for (const interval of ['15m', '4h', '1d']) await market(interval, 'button,chart-interval-trigger', `button,chart-interval-${interval}`);
+  const daily = await inspect('button,indicator-trigger', 'button,study-vwap', 'click,740,215',
     'hscroll,630,340,240', 'shot,10-daily');
   assert.equal(daily.readings.vwap, 58000);
-  await market('1h', 'button,1h');
+  await market('1h', 'button,chart-interval-trigger', 'button,chart-interval-1h');
   const restored = await inspect('shot,11-intervals');
   assert.deepEqual(restored.indicators, enabled.indicators);
   assert.deepEqual(restored.readings, enabled.readings);

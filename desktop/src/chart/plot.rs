@@ -1,8 +1,8 @@
-use super::*;
+use super::{viewport::PRICE_GUTTER, *};
 use crate::annotation::{DrawingStyle, Price, StrokePattern};
 use crate::palette::{ChartPalette, Palette};
 use ely_charts::{Rect, nice_step, place};
-use ely_core::typography::tabular;
+use ely_core::{primitives::Tooltip, typography::tabular};
 #[path = "agent_layer.rs"]
 mod agent_layer;
 #[path = "studies.rs"]
@@ -13,8 +13,7 @@ mod indicator_plot;
 use indicator_plot::IndicatorPlot;
 
 const LABEL_HEIGHT: f32 = 20.;
-const PRICE_GUTTER: f32 = 80.;
-const PRICE_INSET: f32 = 10.;
+const PRICE_INSET: f32 = 8.;
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Div {
     div()
@@ -53,6 +52,14 @@ fn clock(ms: i64, format: &str) -> String {
 
 fn direction_ink(p: &Palette, rose: bool) -> u32 {
     if rose { p.positive } else { p.negative }
+}
+
+fn candle_ink(rose: bool) -> u32 {
+    if rose {
+        ChartPalette::UP
+    } else {
+        ChartPalette::DOWN
+    }
 }
 
 fn price(instrument: Instrument, value: f64) -> String {
@@ -100,6 +107,38 @@ fn candle_widths(spacing: f32, scale: f32, mono: bool) -> (f32, f32) {
 
 fn time_ticks(time: Linear, interval: i64) -> Vec<(f32, String, bool)> {
     let min_step = (time.domain.1 - time.domain.0) * 72. / f64::from(time.range.1);
+    if interval >= 24 * HOUR && time.domain.1 - time.domain.0 >= (60 * 24 * HOUR) as f64 {
+        let step = [1, 2, 3, 6, 12, 24, 60]
+            .into_iter()
+            .find(|&months| (months * 28 * 24 * HOUR) as f64 >= min_step)
+            .unwrap_or(60);
+        if let Some(mut month) = Timestamp::from_millisecond(time.domain.0 as i64)
+            .ok()
+            .and_then(|start| {
+                start
+                    .to_zoned(jiff::tz::TimeZone::UTC)
+                    .first_of_month()
+                    .ok()
+            })
+            .and_then(|start| start.start_of_day().ok())
+        {
+            let mut ticks = Vec::new();
+            while month.timestamp().as_millisecond() as f64 <= time.domain.1 {
+                let x = time.at(month.timestamp().as_millisecond() as f64);
+                let index = i64::from(month.year()) * 12 + i64::from(month.month()) - 1;
+                if (24. ..=time.range.1 - 24.).contains(&x) && index.rem_euclid(step) == 0 {
+                    let year = month.month() == 1;
+                    let text = month.strftime(if step >= 12 || year { "%Y" } else { "%b" });
+                    ticks.push((x, text.to_string(), year));
+                }
+                let Ok(next) = month.checked_add(jiff::Span::new().months(1)) else {
+                    break;
+                };
+                month = next;
+            }
+            return ticks;
+        }
+    }
     let step = [
         1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 72, 96, 144, 192, 288, 480, 672, 960, 1344, 2016,
         2688, 4032, 5376, 8064, 12096, 16128, 24192, 32256, 48384, 64512, 96768, 129024, 193536,
@@ -128,80 +167,73 @@ struct Reading {
     bar: Option<Candle>,
 }
 
-fn quote(p: &Palette, b: Candle, right: f32, instrument: Instrument) -> Div {
-    let change = b.close - b.open;
-    // Keep the quote inside the plot when the price gutter holds the layer switch.
-    let compact = right < 420.;
-    let narrow = right < 360.;
-    let percent = change / b.open * 100.;
-    let delta = if narrow {
-        format!("{percent:+.2}%")
-    } else {
-        let sign = if change < 0. { '-' } else { '+' };
-        format!("{sign}{} ({percent:+.2}%)", price(instrument, change.abs()))
+fn instrument_header(p: &Palette, instrument: Instrument, interval: i64, right: f32) -> Div {
+    let name = match instrument {
+        Instrument::Btc => "Bitcoin",
+        Instrument::Eth => "Ethereum",
+        Instrument::Sol => "Solana",
     };
+    let interval = crate::api::Interval::from_ms(interval).map_or("", |iv| iv.chart_label());
+    let title = if right < 300. {
+        instrument.label()
+    } else {
+        name
+    };
+    label(p, 8., 13., format!("{title} · {interval}"))
+        .text_color(rgb(p.text))
+        .text_size(px(15.))
+        .font_weight(FontWeight::MEDIUM)
+}
+
+fn quote(
+    p: &Palette,
+    b: Candle,
+    previous: Option<Candle>,
+    right: f32,
+    instrument: Instrument,
+) -> Div {
+    let compact = right < 420.;
+    let narrow = right < 355.;
+    let ink = direction_ink(p, b.rose());
     let mut info = tabular(
-        div()
-            .absolute()
-            .left_0()
-            .right(px(PRICE_INSET))
-            .top_0()
-            .h(px(24.))
+        rect(8., 23., right - 12., 18.)
             .flex()
             .items_center()
-            .gap(px(if narrow {
-                4.
-            } else if compact {
-                8.
-            } else {
-                12.
-            }))
-            .text_size(px(if narrow {
-                11.
-            } else if compact {
-                12.
-            } else {
-                13.
-            }))
+            .overflow_hidden()
+            .gap(px(if narrow { 4. } else { 7. }))
+            .text_size(px(if narrow { 11. } else { 13. }))
             .line_height(px(18.))
             .whitespace_nowrap()
             .text_color(rgb(p.text)),
     );
-    if right > 624. {
-        info = info.child(
-            div()
-                .flex_none()
-                .text_color(rgb(p.muted))
-                .child(clock(b.time.as_millisecond(), "%m/%d %H:%M")),
-        );
-    }
-    for (name, value) in [
-        ("开", b.open),
-        ("高", b.high),
-        ("低", b.low),
-        ("收", b.close),
-    ] {
+    for (name, value) in [("O", b.open), ("H", b.high), ("L", b.low), ("C", b.close)] {
         info = info.child(
             div()
                 .flex()
                 .flex_none()
                 .items_baseline()
-                .gap(px(3.))
-                .child(div().text_color(rgb(p.muted)).child(name))
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(price(instrument, value)),
-                ),
+                .gap(px(2.))
+                .child(name)
+                .child(div().text_color(rgb(ink)).child(price(instrument, value))),
         );
     }
-    info.child(
-        div()
-            .flex_none()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(direction_ink(p, b.rose())))
-            .child(delta),
-    )
+    if let Some(previous) = previous.filter(|previous| previous.close > 0.) {
+        let change = b.close - previous.close;
+        let percent = change / previous.close * 100.;
+        let sign = if change < 0. { '−' } else { '+' };
+        let delta = if compact {
+            format!("{percent:+.2}%")
+        } else {
+            format!("{sign}{} ({percent:+.2}%)", price(instrument, change.abs()))
+        };
+        info = info.child(
+            div()
+                .flex_none()
+                .text_color(rgb(direction_ink(p, change >= 0.)))
+                .child(delta),
+        );
+    }
+    info
 }
 
 impl Chart {
@@ -264,7 +296,7 @@ impl Chart {
 
     fn price_ticks(&self, a: Axes) -> impl Iterator<Item = f64> + use<> {
         let (low, high) = a.price.domain;
-        let count = ((a.price.range.0 - a.price.range.1) / 36.).max(2.) as usize;
+        let count = ((a.price.range.0 - a.price.range.1) / 44.).max(2.) as usize;
         let step = nice_step(high - low, count).max(self.price_resolution((low, high)));
         let start = (low / step).ceil();
         (0..=count)
@@ -401,15 +433,15 @@ impl Chart {
         }
         let time = a.time.value(x);
         let ms = (time / self.interval_ms as f64).round() as i64 * self.interval_ms;
+        let center = a.time.at(ms as f64);
+        let at_slot = (self.tool.is_none() || in_pane) && (0. ..=a.time.range.1).contains(&center);
         let mut reading = Reading {
-            x,
-            ms: time.round() as i64,
-            price: Some((y, a.price.value(y))),
+            x: if at_slot { center } else { x },
+            ms: if at_slot { ms } else { time.round() as i64 },
+            price: (!in_pane).then(|| (y, a.price.value(y))),
             bar: None,
         };
-        let center = a.time.at(ms as f64);
-        if (self.tool.is_none() || in_pane)
-            && (0. ..=a.time.range.1).contains(&center)
+        if at_slot
             && let Some(b) = self
                 .forming
                 .as_ref()
@@ -433,7 +465,6 @@ impl Chart {
         a: Axes,
         reading: Option<Reading>,
         last_y: Option<f32>,
-        extrema: Vec<f32>,
         volume_axis: Option<Linear>,
     ) -> impl IntoElement + use<> {
         let right = a.time.range.1;
@@ -486,10 +517,8 @@ impl Chart {
                         p.chart.forming
                     } else if mono {
                         p.chart.mono_outline
-                    } else if b.rose() {
-                        ChartPalette::UP
                     } else {
-                        ChartPalette::DOWN
+                        candle_ink(b.rose())
                     };
                     let left = snap(x - body / 2.);
                     if let Some(axis) = volume_axis {
@@ -539,22 +568,19 @@ impl Chart {
                         p += step;
                     }
                 };
-                for &y in &extrema {
-                    dash(false, y, 4., rgba(p.muted << 8 | 0x77));
-                }
                 if let Some(last_y) = last_y {
                     let thin = if mono {
                         p.chart.mono_outline
                     } else {
-                        direction_ink(p, up)
+                        candle_ink(up)
                     };
                     dash(false, last_y, 4., rgba(thin << 8 | 180));
                 }
                 if let Some(r) = reading {
                     let ink = rgba(p.muted << 8 | 0xaa);
-                    dash(true, r.x, 10., ink);
+                    dash(true, r.x, 8., ink);
                     if let Some((y, _)) = r.price.filter(|(y, _)| a.contains((r.x, *y))) {
-                        dash(false, y, 10., ink);
+                        dash(false, y, 8., ink);
                     }
                 }
             },
@@ -599,46 +625,26 @@ impl Chart {
                         .unwrap_or(y)
                 },
             );
-        let show_tag = show_last && cursor_y != Some(last_tag_y);
+        // A snapped crosshair can have the same displayed price as the last trade.
+        // Keep the live line in place, but don't draw a second, displaced copy of its label.
+        let cursor_text = cursor_price.map(|(_, value)| price(self.instrument, value));
+        let last_text = price(self.instrument, last.close);
+        let show_tag =
+            show_last && cursor_y != Some(last_tag_y) && cursor_text.as_ref() != Some(&last_text);
         let studies = Studies::new(self);
-        let reserved: Vec<f32> = cursor_y
-            .into_iter()
-            .chain(show_tag.then_some(last_tag_y))
-            .collect();
         let ema_tags =
             if (left..=right).contains(&a.time.at(last_closed.time.as_millisecond() as f64)) {
-                studies.price_tags(a, reserved)
+                let mut reserved = Vec::new();
+                if let Some((y, text)) = cursor_y.zip(cursor_text.as_ref()) {
+                    reserved.push((y, text.clone()));
+                }
+                if show_tag {
+                    reserved.push((last_tag_y, last_text.clone()));
+                }
+                studies.price_tags(a, self.instrument, reserved)
             } else {
                 Vec::new()
             };
-        let mut ranges = Vec::new();
-        if right >= 520.
-            && bottom - top >= 260.
-            && let Some((low, high)) = self.visible_candle_prices(a.time.domain)
-        {
-            for (prefix, value) in [("高", high), ("低", low)] {
-                let y = a.price.at(value);
-                if (top + 10. ..=bottom - 10.).contains(&y)
-                    && cursor_y.is_none_or(|v| (v - y).abs() >= 22.)
-                    && (!show_tag || (last_tag_y - y).abs() >= 22.)
-                    && ema_tags.iter().all(|(v, _, _)| (v - y).abs() >= 20.)
-                    && ranges.iter().all(|&v: &f32| (v - y).abs() >= 20.)
-                {
-                    ranges.push(y);
-                    root = root.child(
-                        price_label(
-                            p,
-                            right,
-                            y,
-                            format!("{prefix} {}", price(self.instrument, value)),
-                        )
-                        .text_size(px(11.))
-                        .bg(rgb(p.chart.tag_neutral))
-                        .text_color(rgb(p.chart.tag_text)),
-                    );
-                }
-            }
-        }
         let time_label_x = |x: f32| x.clamp(64., right - 64.);
         let mut layer = rect(0., top, right, bottom - top).overflow_hidden();
         // Keep the price and time axes out of the clipping region used by candles and drawings.
@@ -656,7 +662,6 @@ impl Chart {
                 && cursor_y.is_none_or(|c| (c - y).abs() >= 22.)
                 && (!show_tag || (last_tag_y - y).abs() >= 22.)
                 && ema_tags.iter().all(|(tag, _, _)| (tag - y).abs() >= 20.)
-                && ranges.iter().all(|tag| (tag - y).abs() >= 20.)
             {
                 root = root.child(
                     price_label(p, right, y, price(self.instrument, value)).text_color(rgb(p.text)),
@@ -680,20 +685,18 @@ impl Chart {
             }
         }
         root = root
-            .child(rect(right, top, 1., bottom - top).bg(rgb(p.chart.axis)))
-            .child(rect(left, bottom, right - left, 1.).bg(rgb(p.chart.axis)))
-            .child(price_label(
+            .child(rect(right, 0., 1., self.time_axis_y()).bg(rgb(p.chart.axis)))
+            .child(rect(left, self.time_axis_y(), right + PRICE_GUTTER, 1.).bg(rgb(p.chart.axis)))
+            .child(instrument_header(
                 p,
+                self.instrument,
+                self.interval_ms,
                 right,
-                self.time_axis_y() + 16.,
-                "UTC".into(),
             ));
         let bar = if reading.is_some() || self.linked_time().is_some() {
             reading.and_then(|r| r.bar)
         } else {
-            self.forming
-                .filter(|b| (left..=right).contains(&a.time.at(b.time.as_millisecond() as f64)))
-                .or_else(|| self.visible_bars(a.time.domain).last().copied())
+            Some(last)
         };
         let mut volume_axis = None;
         if self.indicators.active() || self.show_volume {
@@ -710,7 +713,12 @@ impl Chart {
         }
         if let Some(b) = bar {
             if self.settings.ohlc {
-                root = root.child(quote(p, b, right, self.instrument));
+                let previous_ms = (b.time.as_millisecond() - self.interval_ms) as f64;
+                let previous = self
+                    .visible_bars((previous_ms, previous_ms))
+                    .first()
+                    .copied();
+                root = root.child(quote(p, b, previous, right, self.instrument));
             }
             if self.show_ema {
                 let i = self
@@ -721,55 +729,36 @@ impl Chart {
                     p,
                     self.instrument,
                     i,
-                    if self.settings.ohlc { 24. } else { 1. },
+                    if self.settings.ohlc { 42. } else { 24. },
                     right + PRICE_GUTTER,
                 ));
             }
         }
         if self.show_ema {
             content = content.child(studies.lines(p, self, a));
-            for (y, value, tone) in ema_tags {
-                root = root.child(
-                    price_label(p, right, y, price(self.instrument, value))
-                        .bg(rgb(p.subtle))
-                        .text_color(rgb(p.chart.ema[tone]))
-                        .line_height(px(19.)),
-                );
+            for (y, text, tone) in ema_tags {
+                root =
+                    root.child(price_label(p, right, y, text).text_color(rgb(p.chart.ema[tone])));
             }
         }
-        content = content.child(self.candles(
-            p,
-            a,
-            reading,
-            show_last.then_some(last_y),
-            ranges,
-            volume_axis,
-        ));
+        content =
+            content.child(self.candles(p, a, reading, show_last.then_some(last_y), volume_axis));
         if show_tag {
             root = root.child(
-                price_label(p, right, last_tag_y, price(self.instrument, last.close))
+                price_label(p, right, last_tag_y, last_text)
                     .rounded(px(2.))
                     .bg(rgb(if self.settings.monochrome {
                         p.chart.tag
-                    } else if last.rose() {
-                        p.positive_fill
-                    } else {
-                        p.error_fill
-                    }))
-                    .text_color(rgb(if self.settings.monochrome {
-                        p.chart.tag_text
                     } else {
                         direction_ink(p, last.rose())
                     }))
+                    .text_color(rgb(p.chart.tag_text))
                     .font_weight(FontWeight::SEMIBOLD),
             );
         }
         if let Some(r) = reading {
-            if let Some((y, value)) = cursor_price {
-                root = root.child(cursor_tag(
-                    p,
-                    price_label(p, right, bounded_y(y), price(self.instrument, value)),
-                ));
+            if let Some((y, text)) = cursor_y.zip(cursor_text) {
+                root = root.child(cursor_tag(p, price_label(p, right, y, text)));
             }
             root = root.child(cursor_tag(
                 p,
@@ -777,7 +766,14 @@ impl Chart {
                     p,
                     time_label_x(r.x) - 56.,
                     self.time_axis_y() + 16.,
-                    clock(r.ms, "%m/%d %H:%M"),
+                    clock(
+                        r.ms,
+                        if self.interval_ms >= 24 * HOUR {
+                            "%a %d %b '%y"
+                        } else {
+                            "%m/%d %H:%M"
+                        },
+                    ),
                 )
                 .w(px(112.))
                 .text_center(),
@@ -911,8 +907,77 @@ impl Chart {
         if self.tool.is_none() && self.drag.is_none() {
             layer = self.plot_fills(layer, a, cx);
         }
+        root = root.child(layer);
+        if self.tool.is_none() && self.drag.is_none() && !self.controls.has_properties() {
+            if right >= 260. && bottom - top >= 110. && self.drawings.selected.is_none() {
+                root = root.child(
+                    rect(right / 2. - 54., bottom - 38., 108., 24.)
+                        .flex()
+                        .gap(px(4.))
+                        .child(view_button(
+                            p,
+                            cx,
+                            "chart-zoom-out",
+                            "−",
+                            "缩小时间轴",
+                            false,
+                            |c| c.zoom_time(1.25),
+                        ))
+                        .child(view_button(
+                            p,
+                            cx,
+                            "chart-zoom-in",
+                            "+",
+                            "放大时间轴",
+                            false,
+                            |c| c.zoom_time(0.8),
+                        ))
+                        .child(view_button(
+                            p,
+                            cx,
+                            "chart-pan-left",
+                            "‹",
+                            "查看更早时段",
+                            false,
+                            |c| c.pan_time(-0.15),
+                        ))
+                        .child(view_button(
+                            p,
+                            cx,
+                            "chart-pan-right",
+                            "›",
+                            "查看更晚时段",
+                            false,
+                            |c| c.pan_time(0.15),
+                        )),
+                );
+            }
+            if self.history.is_none() {
+                root = root.child(
+                    rect(
+                        right + PRICE_GUTTER / 2. - 12.,
+                        self.time_axis_y() + 2.,
+                        24.,
+                        24.,
+                    )
+                    .child(view_button(
+                        p,
+                        cx,
+                        "chart-auto-scale",
+                        "A",
+                        "价格轴自动缩放",
+                        self.settings.auto_scale,
+                        |chart| {
+                            let mut settings = chart.settings;
+                            settings.auto_scale = !settings.auto_scale;
+                            chart.apply_settings(settings);
+                        },
+                    )),
+                );
+            }
+        }
         window_plot_probe!(
-            root.child(layer),
+            root,
             self.bounds,
             self.history,
             self.history.is_none_or(|mark| {
@@ -922,6 +987,42 @@ impl Chart {
             })
         )
     }
+}
+
+fn view_button(
+    p: &'static Palette,
+    cx: &Context<Chart>,
+    id: &'static str,
+    text: &'static str,
+    hint: &'static str,
+    active: bool,
+    change: fn(&mut Chart),
+) -> Stateful<Div> {
+    window_button_probe!(div(), id)
+        .id(id)
+        .size(px(24.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(p.border))
+        .bg(rgb(if active { p.hover } else { p.chart.background }))
+        .text_color(rgb(p.text))
+        .text_size(px(14.))
+        .role(Role::Button)
+        .aria_label(hint)
+        .tab_index(0)
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(p.hover)))
+        .tooltip(Tooltip::text(hint))
+        .child(text)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |chart, _, _, cx| {
+            change(chart);
+            cx.emit(ChartPointer(chart.pointer_time()));
+            cx.notify();
+        }))
 }
 
 fn mark_label_centers(levels: [f32; 3], top: f32, bottom: f32) -> [Option<f32>; 3] {
@@ -1549,7 +1650,7 @@ mod tests {
         c.bars.remove(index);
         let gap = c.reading(a).unwrap();
         assert!(gap.bar.is_none());
-        assert_eq!(gap.x, x + 3.);
+        assert_eq!((gap.x, gap.ms), (x, ms));
         assert_eq!(gap.price.unwrap().0, 100.);
         c.hover = Some((a.time.range.1 + 2., 100.));
         assert!(c.reading(a).is_none());

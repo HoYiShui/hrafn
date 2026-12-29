@@ -221,6 +221,9 @@ impl Desktop {
             return;
         }
         self.cancel_chart_interaction(cx);
+        self.sessions[index].dock.tab = dock::Tab::Review;
+        self.sessions[index].watch.open = false;
+        self.workspace.show_history(window.viewport_size().width);
         window.focus(&self.focus, cx);
         self.load_review(
             Query {
@@ -238,7 +241,9 @@ impl Desktop {
 
     pub(super) fn open_decision_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_chart_interaction(cx);
-        window.focus(&self.focus, cx);
+        if !self.is_opening_workspace_dock() {
+            window.focus(&self.focus, cx);
+        }
         self.load_review(
             Query {
                 cutoff: Timestamp::now().as_millisecond(),
@@ -392,6 +397,7 @@ impl Desktop {
     }
 
     fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sessions[self.current].dock.tab = dock::Tab::Chart;
         if let Some(index) = self.decision_review.take().and_then(|r| r.return_to)
             && self.personal == Some(index)
             && !self.is_session_archived(index)
@@ -445,6 +451,7 @@ impl Desktop {
             .border_color(rgb(p.border))
             .child(
                 div()
+                    .text_size(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(if decision_chart.is_some() {
                         "原图复盘"
@@ -550,7 +557,7 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(20.))
+            .px(px(24.))
             .py(px(12.));
         body = match &review.state {
             State::Loading => body.child(content.child("正在读取复盘…")),
@@ -867,12 +874,7 @@ fn review_row(
         format!("review-mask-{i}"),
         cx,
     ));
-    let mut card = div()
-        .border_t_1()
-        .border_color(rgb(p.border))
-        .py(px(12.))
-        .line_height(px(23.))
-        .child(tools);
+    let mut card = div().py(px(16.)).line_height(px(24.)).child(tools);
     if e.kind == "fill" {
         let plan = page.timeline.iter().find(|row| {
             row.kind == "proposal"

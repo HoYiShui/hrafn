@@ -3,6 +3,28 @@ use gpui::SharedString;
 use std::collections::HashSet;
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ToolActivityStatus {
+    Running,
+    Succeeded,
+    Failed,
+    ResponseLost,
+    EndUnconfirmed,
+}
+
+impl ToolActivityStatus {
+    pub fn from_tool_status(status: ToolStatus, is_pending: bool) -> Self {
+        match status {
+            ToolStatus::Running if is_pending => Self::Running,
+            // The turn ended, but this snapshot does not establish the tool's outcome.
+            ToolStatus::Running => Self::EndUnconfirmed,
+            ToolStatus::Succeeded => Self::Succeeded,
+            ToolStatus::Failed => Self::Failed,
+            ToolStatus::ResponseLost => Self::ResponseLost,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MessageProgress {
     pub tools: Vec<ToolProgress>,
