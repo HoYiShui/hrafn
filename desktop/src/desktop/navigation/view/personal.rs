@@ -101,6 +101,58 @@ impl Desktop {
         portrait(20., dark, &Pose::default())
     }
 
+    pub(super) fn build_personal_menu(&self, index: usize, cx: &Context<Self>) -> Menu {
+        let Some((_, change)) = self.get_personal_main_change(index) else {
+            return Menu::new();
+        };
+        let desktop = cx.weak_entity();
+        let (label, icon) = if change.restore.is_some() {
+            ("设为主对话", IconName::ArrowLeft)
+        } else {
+            ("新对话", IconName::SquarePen)
+        };
+        let mut menu = Menu::new().item(
+            MenuItem::new(label)
+                .disabled(self.navigation.personal_change_pending)
+                .icon(icon)
+                .on_click(move |w, cx| {
+                    let _ = desktop
+                        .update(cx, |app, cx| app.change_personal_main(index, change, w, cx));
+                }),
+        );
+        if change.restore.is_none() {
+            let mut history = Menu::new();
+            let mut has_history = false;
+            for past in self.list_navigation_sessions(true, "") {
+                let Some((_, target)) = self.get_personal_main_change(past) else {
+                    continue;
+                };
+                if target.restore.is_none() {
+                    continue;
+                }
+                has_history = true;
+                let desktop = cx.weak_entity();
+                history = history.item(
+                    MenuItem::new(self.navigation_title(past).to_owned()).on_click(move |w, cx| {
+                        let _ = desktop.update(cx, |app, cx| {
+                            if app.can_navigate_sessions(cx)
+                                && app
+                                    .get_personal_main_change(past)
+                                    .is_some_and(|(_, current)| current == target)
+                            {
+                                app.open_navigation_session(past, w, cx);
+                            }
+                        });
+                    }),
+                );
+            }
+            if has_history {
+                menu = menu.item(MenuItem::submenu("历史对话", history).icon(IconName::History));
+            }
+        }
+        menu.separator()
+    }
+
     pub(super) fn personal_avatar(
         &self,
         index: usize,

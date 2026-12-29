@@ -632,6 +632,7 @@ impl Desktop {
                     .size(px(26.))
                     .px_0()
                     .rounded(px(7.))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .aria_label("后台任务")
                     .desktop_tip(Tooltip::text("后台任务"))
                     .child(small_icon(IconName::History, p.muted))
@@ -687,6 +688,7 @@ impl Desktop {
                     .size(px(26.))
                     .px_0()
                     .rounded(px(7.))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .aria_label("更多")
                     .desktop_tip(Tooltip::text("更多"))
                     .child(small_icon(IconName::Ellipsis, p.muted))
@@ -781,34 +783,7 @@ impl Desktop {
         let favorite = pin.clone();
         let personal = self.sessions[index].is_personal();
         let starred = self.navigation_metadata(index).is_some_and(|e| e.favorite);
-        let mut menu = Menu::new();
-        if let Some((_, change)) = self.get_personal_main_change(index) {
-            let desktop = cx.weak_entity();
-            let pending = self.navigation.personal_change_pending;
-            let (label, icon) = if change.restore.is_some() {
-                ("恢复为主会话", IconName::ArrowLeft)
-            } else {
-                ("归档并新建主会话", IconName::SquarePen)
-            };
-            let label = if pending {
-                "正在更换主会话…"
-            } else {
-                label
-            };
-            let change_main = move |window: &mut Window, cx: &mut App| {
-                let _ = desktop.update(cx, |app, cx| {
-                    app.change_personal_main(index, change, window, cx)
-                });
-            };
-            menu = menu
-                .item(
-                    MenuItem::new(label)
-                        .disabled(pending)
-                        .icon(icon)
-                        .on_click(change_main),
-                )
-                .separator();
-        }
+        let mut menu = self.build_personal_menu(index, cx);
         if !personal {
             menu = menu.item(
                 MenuItem::new(if pinned { "取消置顶" } else { "置顶" })

@@ -561,16 +561,56 @@ impl Desktop {
         }
         let client = client.clone();
         let PersonalMainChange { archive, restore } = change;
+        let origin = self.current;
+        let session = &self.sessions[index];
+        // An unopened card has no local transcript yet. Ask Core before deciding
+        // that the existing main conversation can be reused.
+        let unused = restore.is_none()
+            && session.conversation.messages.is_empty()
+            && session.navigation_activity.latest_message_seq.is_none()
+            && !session.navigation_activity.running
+            && !session.navigation_activity.awaiting_confirmation
+            && !self
+                .navigation_metadata(index)
+                .is_some_and(|m| m.favorite || m.name.is_some())
+            && self.get_default_navigation_title(index) == "主会话"
+            && session.field.read(cx).committed().trim().is_empty()
+            && matches!(session.attachment, attachment::Attachment::Empty)
+            && session.continuity.draft().is_none_or(|s| {
+                s.data.pending.is_empty()
+                    && s.data.draft.text.trim().is_empty()
+                    && s.data.draft.reply_to.is_none()
+                    && s.data.draft.discussion.is_none()
+            });
         self.navigation.personal_change_pending = true;
         self.navigation.personal_change_error = None;
-        let task =
-            cx.background_spawn(async move { client.change_personal_main(archive, restore) });
+        let task = cx.background_spawn(async move {
+            if unused {
+                let page = client
+                    .get_session_messages(archive, None)
+                    .map_err(|_| "无法确认主对话历史，请稍后重试".to_owned())?;
+                if page.messages.is_empty() && page.next_before.is_none() {
+                    return Ok(());
+                }
+            }
+            client.change_personal_main(archive, restore)
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.navigation.personal_change_pending = false;
-                if result.is_ok() && restore.is_some() && app.current == index {
+                if result.is_ok()
+                    && app.current == origin
+                    && app
+                        .get_personal_main_change(index)
+                        .is_some_and(|(_, active)| active == change)
+                {
                     app.navigation.archived = false;
+                    // A refreshed directory follows the old main to its successor.
+                    // Picking an entry in History never reaches this mutation path.
+                    if app.current != index {
+                        app.open_navigation_session(index, window, cx);
+                    }
                 }
                 app.navigation.personal_change_error = result.err();
                 app.refresh_navigation_sessions(window, cx);
