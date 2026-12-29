@@ -84,14 +84,22 @@ export async function create_core_fixture_for_tests(t: TestContext) {
 
   async function start(extra: NodeJS.ProcessEnv = {}, entry?: string) {
     const proc = launch(extra, entry);
+    const is_ready = () => proc.stdout.includes('"kind":"core_ready"');
+    let finished = false;
+    const mark_finished = () => { finished = true; };
+    void proc.finished.then(mark_finished, mark_finished);
+
+    let cause: unknown;
     try {
-      await wait_for_for_tests(() => proc.stdout.includes('"kind":"core_ready"'), 7000);
-    } catch (cause) {
-      const { exitCode, signalCode } = proc.child;
-      const codes = [...new Set(proc.stderr.match(/\b(?:EADDRINUSE|EACCES|ECONNREFUSED|SQLITE_BUSY|ERR_SQLITE_ERROR)\b/g))];
-      throw new Error(`Core did not signal readiness (${JSON.stringify({ exitCode, signalCode, codes })})`, { cause });
+      await wait_for_for_tests(() => is_ready() || finished, 7000);
+    } catch (error) {
+      cause = error;
     }
-    return proc;
+    if (is_ready()) return proc;
+    const { exitCode, signalCode } = proc.child;
+    const codes = [...new Set(proc.stderr.match(/\b(?:EADDRINUSE|EACCES|ECONNREFUSED|SQLITE_BUSY|ERR_SQLITE_ERROR)\b/g))];
+    const message = finished ? "Core exited before signaling readiness" : "Core did not signal readiness";
+    throw new Error(`${message} (${JSON.stringify({ exitCode, signalCode, codes })})`, { cause });
   }
 
   function api(path: string, options: { method?: string; body?: object | string; id?: string; authorized?: boolean; signal?: AbortSignal; order_cards?: boolean } = {}) {

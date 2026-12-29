@@ -140,9 +140,16 @@ test("a stalled poll retains its last success until restart while the Telegram p
   assert.equal(tg.pins.get(String(chat_id)), remote_pin);
 });
 
+test("Core startup reports a rejected configuration as an exit before readiness", async t => {
+  const f = await create_core_fixture_for_tests(t);
+  await assert.rejects(f.start({ API_PORT: "invalid" }), {
+    message: 'Core exited before signaling readiness ({"exitCode":1,"signalCode":null,"codes":[]})',
+  });
+});
+
 test("a private SQLite backup restores a receipt but inspect omits identifying data and old API authorization fails", { timeout: 20_000 }, async t => {
   const f = await create_core_fixture_for_tests(t);
-  const core = await f.start(subprocess_env);
+  const core = await f.start();
   const request_id = randomUUID();
   const text = `synthetic private message ${randomUUID()}`;
   const written = await f.api("/v1/messages", { method: "POST", body: { text }, id: request_id });

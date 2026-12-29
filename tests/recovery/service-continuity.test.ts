@@ -11,7 +11,6 @@ const health = z.object({ core: z.literal("ready"), telegram: z.object({ connect
 const result = z.object({ state: z.string(), event_ref: z.uuid(), notice: z.string().optional(), text: z.string().optional() });
 const model_name = "synthetic-continuity";
 const answer = "模型已恢复，已收到新的问题。";
-const subprocess_env = { TMPDIR: process.env.TMPDIR, TSX_DISABLE_CACHE: "1" };
 
 test("the loopback model pauses once, health stays fresh across client reconnect, and recovery replies once", { timeout: 20_000 }, async t => {
   const requests: string[] = [];
@@ -31,9 +30,9 @@ test("the loopback model pauses once, health stays fresh across client reconnect
   const tg = await create_telegram_fixture_for_tests(t);
   const f = await create_core_fixture_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  await f.start({ ...subprocess_env, ...tg.env_for_database(f.db), ...tools });
+  await f.start({ ...tg.env_for_database(f.db), ...tools });
   const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], {
-    ...subprocess_env, ...tools, HRAFN_DB_PATH: f.db, TEST_MODEL: model_name, TEST_MODEL_TIMEOUT: "2000",
+    ...tools, HRAFN_DB_PATH: f.db, TEST_MODEL: model_name, TEST_MODEL_TIMEOUT: "2000",
     TEST_MODEL_URL: `http://127.0.0.1:${model_port}`, TEST_MODEL_KEY: randomUUID(),
   });
   t.after(async () => {
@@ -46,7 +45,7 @@ test("the loopback model pauses once, health stays fresh across client reconnect
   await wait_for_for_tests(() => tg.calls.filter(call => call.method === "getUpdates").length >= 2);
 
   async function read_health_for_tests() {
-    const client = await f.cli(["health"], "", subprocess_env);
+    const client = await f.cli(["health"]);
     assert.equal(client.status, 0, client.stderr);
     return health.parse(JSON.parse(client.stdout));
   }

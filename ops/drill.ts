@@ -83,7 +83,8 @@ async function create_role_config(db: string, mock_port: number) {
   await using api_reservation = createServer();
   await using tools_reservation = createServer();
   return {
-    TMPDIR: dirname(db), TSX_DISABLE_CACHE: "1",
+    // Share transforms across role restarts inside the disposable drill directory.
+    TMPDIR: dirname(db),
     HRAFN_DB_PATH: db,
     API_PORT: String(await listen(api_reservation)), API_AUTH_TOKEN: randomUUID(),
     TOOL_RUNTIME_PORT: String(await listen(tools_reservation)), TOOL_RUNTIME_TOKEN: randomUUID(),
