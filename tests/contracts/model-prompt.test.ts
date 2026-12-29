@@ -153,6 +153,26 @@ for (const read_only of [false, true]) {
   });
 }
 
+for (const mode of ["discussion", "http"] as const) {
+  test(`${mode} Session separates live first touch of the confirmed line from candle close`, () => {
+    using db = new DatabaseSync(":memory:");
+    const { request } = open_request_for_tests(db, "http", mode === "discussion"
+      ? { text: "先讨论这条线，触线和收盘怎么区分？", discussion }
+      : { text: "确认按刚才选定的线从上方首次触线提醒一次，不等收盘。" });
+    require_tool_for_tests(request, "register_watch");
+    const { system } = request;
+    assert.match(system, /If touch versus close changes the result, ask which one the user wants\. Wait for explicit confirmation of that condition/);
+    assert.match(system, /price_cross with once:true and cooldown_ms:0/);
+    assert.match(system, /input_ref into line\.event_ref and its zero-based line\.annotation_index/);
+    assert.match(system, /Use the attached price even when confirmation is a later message/);
+    assert.ok(!/minute sampling can miss touches/i.test(system), "live first-touch guidance still describes minute sampling");
+    assert.match(system, /successive received Hyperliquid public best-bid updates/);
+    assert.match(system, /The first eligible quote after a gap rebuilds the baseline/);
+    assert.match(system, /Observed best bids cannot establish trades or what happened during a gap/);
+    assert.match(system, /independent of the candle close[\s\S]*use candle_close and report the verified closed candle/i);
+  });
+}
+
 test("General uses public reads and health, and attribution passes through the explicit command", () => {
   using general = new DatabaseSync(":memory:");
   const { request } = open_request_for_tests(general, "general", { text: "What was the ETH close yesterday, and is market data available?" });
