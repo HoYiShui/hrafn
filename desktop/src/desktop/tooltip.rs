@@ -1,5 +1,6 @@
 //! Shared trigger-relative tooltips. Keep hover state in the trigger's element path so
 //! exiting content can outlive hover without keeping the originating view alive.
+use super::chrome::ToolbarButtonBounds;
 use crate::palette::Palette;
 use ely_core::theme::{ActiveTheme, Mode};
 use gpui::{prelude::FluentBuilder, *};
@@ -36,6 +37,7 @@ pub(crate) struct Tooltip {
     below: bool,
     delay: Duration,
     hover_mode: HoverListenerMode,
+    toolbar_bounds: Option<ToolbarButtonBounds>,
 }
 
 impl Tooltip {
@@ -46,6 +48,7 @@ impl Tooltip {
             below: false,
             delay: Duration::ZERO,
             hover_mode: HoverListenerMode::default(),
+            toolbar_bounds: None,
         }
     }
 
@@ -70,6 +73,7 @@ impl Tooltip {
             below: false,
             delay: Duration::ZERO,
             hover_mode: HoverListenerMode::default(),
+            toolbar_bounds: None,
         }
     }
 
@@ -80,6 +84,11 @@ impl Tooltip {
 
     pub(crate) fn with_hover_mode(mut self, mode: HoverListenerMode) -> Self {
         self.hover_mode = mode;
+        self
+    }
+
+    pub(super) fn with_toolbar_bounds(mut self, bounds: ToolbarButtonBounds) -> Self {
+        self.toolbar_bounds = Some(bounds);
         self
     }
 
@@ -102,7 +111,8 @@ impl TooltipExt for Stateful<Div> {
 #[derive(Default)]
 struct Transition {
     bounds: Cell<Bounds<Pixels>>,
-    start: Option<Instant>,
+    start: Cell<Option<Instant>>,
+    last_progress: Cell<f32>,
     from: f32,
     visible: bool,
     pressed: bool,
@@ -131,14 +141,24 @@ fn ease(time: f32) -> f32 {
 impl Transition {
     fn progress(&self, now: Instant, reduced: bool) -> f32 {
         let target = if self.visible { 1. } else { 0. };
-        let Some(start) = self.start else {
-            return target;
-        };
-        let time = now.duration_since(start).as_secs_f32() / 0.15;
-        if reduced || time >= 1. {
+        // Start at the first rendered frame. Retarget from the last frame's
+        // progress so a delayed input callback cannot skip part of the fade.
+        if self.from == target || self.last_progress.get() == target || reduced {
+            self.last_progress.set(target);
             return target;
         }
-        self.from + (target - self.from) * ease(time)
+        let start = self.start.get().unwrap_or_else(|| {
+            self.start.set(Some(now));
+            now
+        });
+        let time = now.saturating_duration_since(start).as_secs_f32() / 0.15;
+        let value = if time >= 1. {
+            target
+        } else {
+            self.from + (target - self.from) * ease(time)
+        };
+        self.last_progress.set(value);
+        value
     }
 
     fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -146,11 +166,14 @@ impl Transition {
         if self.visible == visible {
             return;
         }
-        let now = Instant::now();
-        self.from = self.progress(now, cx.theme().reduced_motion);
-        self.start = Some(now);
-        self.visible = visible;
+        self.retarget(visible);
         cx.notify();
+    }
+
+    fn retarget(&mut self, visible: bool) {
+        self.from = self.last_progress.get();
+        self.start.set(None);
+        self.visible = visible;
     }
 }
 
@@ -191,6 +214,11 @@ impl RenderOnce for Tooltip {
         });
         let transition = state.read(cx);
         let delay = self.delay;
+        let toolbar_bounds = self.toolbar_bounds;
+        let hit_area = move |trigger: Stateful<Div>| match toolbar_bounds {
+            Some(button) => button.wrap(trigger).into_any_element(),
+            None => trigger.into_any_element(),
+        };
         let entering = transition.visible;
         let progress = transition.progress(
             Instant::now(),
@@ -234,7 +262,9 @@ impl RenderOnce for Tooltip {
                     move |bounds, _, cx| {
                         let tip = layout.read(cx);
                         if tip.visible {
-                            tip.bounds.set(bounds);
+                            tip.bounds.set(
+                                toolbar_bounds.map_or(bounds, |button| button.resolve(bounds)),
+                            );
                             cx.default_global::<HoverOwner>().0 = Some(layout.entity_id());
                         }
                         layout
@@ -252,7 +282,7 @@ impl RenderOnce for Tooltip {
                 .inset_0(),
             );
         if progress <= 0. {
-            return trigger;
+            return hit_area(trigger);
         }
         let below = self.below;
         let gap = px(if entering { 6. * progress } else { 6. });
@@ -289,7 +319,7 @@ impl RenderOnce for Tooltip {
         )
         .absolute()
         .inset_0();
-        trigger.child(deferred(layer).with_priority(5))
+        hit_area(trigger.child(deferred(layer).with_priority(5)))
     }
 }
 
@@ -319,7 +349,11 @@ impl Tooltip {
             (p.overlay, p.border, p.text, p.subtle, p.muted)
         };
         let max_width = px(320.).min(window.viewport_size().width - px(8.));
-        if let Some(Suffix::Keys(keys)) = &self.suffix {
+        if !matches!(self.suffix, Some(Suffix::Detail(_))) {
+            let keys = match &self.suffix {
+                Some(Suffix::Keys(keys)) => Some(keys),
+                _ => None,
+            };
             let label_font = if cfg!(target_os = "macos") {
                 font(".SystemUIFont")
             } else {
@@ -441,19 +475,32 @@ mod tests {
     #[test]
     fn interrupted_fade_resumes_from_current_opacity() {
         let now = Instant::now();
-        let mut state = Transition {
-            start: Some(now),
-            visible: true,
-            ..Default::default()
-        };
+        let mut state = Transition::default();
+        state.retarget(true);
+        assert_eq!(state.progress(now, false), 0.);
         let mid = now + Duration::from_millis(75);
         let at_exit = state.progress(mid, false);
         assert!(at_exit > 0.5 && at_exit < 1.);
-        state.from = at_exit;
-        state.visible = false;
-        state.start = Some(mid);
-        assert_eq!(state.progress(mid, false), at_exit);
-        assert_eq!(state.progress(mid, true), 0.);
-        assert_eq!(state.progress(mid + Duration::from_millis(150), false), 0.);
+        state.retarget(false);
+        let next_frame = mid + Duration::from_millis(38);
+        assert_eq!(state.progress(next_frame, false), at_exit);
+        let interrupted = state.progress(next_frame + Duration::from_millis(50), false);
+        assert!(interrupted > 0. && interrupted < at_exit);
+        state.retarget(true);
+        let restart = next_frame + Duration::from_millis(65);
+        assert_eq!(state.progress(restart, false), interrupted);
+        assert_eq!(
+            state.progress(restart + Duration::from_millis(150), false),
+            1.
+        );
+        state.retarget(false);
+        assert_eq!(
+            state.progress(restart + Duration::from_millis(165), true),
+            0.
+        );
+        assert_eq!(
+            state.progress(restart + Duration::from_millis(181), false),
+            0.
+        );
     }
 }

@@ -82,8 +82,18 @@ struct ShortcutLayout {
 }
 
 impl ShortcutLayout {
-    fn new(label_width: Pixels, keys_width: Pixels, scale: f32) -> Self {
+    fn new(label_width: Pixels, keys_width: Option<Pixels>, scale: f32) -> Self {
         let inset = PANEL_PADDING * scale + point(BORDER, BORDER) * scale;
+        let Some(keys_width) = keys_width else {
+            return Self {
+                size: size(
+                    label_width + inset.x * 2.,
+                    LABEL_HEIGHT * scale + inset.y * 2.,
+                ),
+                label: inset,
+                keycap: Bounds::default(),
+            };
+        };
         let key_padding = KEY_PADDING * scale;
         let key_size = size(
             keys_width + key_padding.x * 2.,
@@ -122,7 +132,7 @@ impl ShortcutLayout {
 
 pub(super) struct ShortcutPanel {
     label: ShortcutLine,
-    keys: ShortcutLine,
+    keys: Option<ShortcutLine>,
     layout: ShortcutLayout,
     colors: ShortcutColors,
     scale: f32,
@@ -132,14 +142,14 @@ pub(super) struct ShortcutPanel {
 impl ShortcutPanel {
     pub(super) fn new(
         label: &SharedString,
-        keys: &SharedString,
+        keys: Option<&SharedString>,
         label_font: Font,
         colors: ShortcutColors,
         max_width: Pixels,
         progress: f32,
         window: &Window,
     ) -> Option<Self> {
-        if label.contains('\n') || keys.contains('\n') {
+        if label.contains('\n') || keys.is_some_and(|keys| keys.contains('\n')) {
             return None;
         }
         let scale = 0.95 + 0.05 * progress;
@@ -151,16 +161,22 @@ impl ShortcutPanel {
             colors.text.opacity(progress),
             window,
         );
-        let keys = ShortcutLine::shape(
-            keys,
-            font("Ioskeley Mono"),
-            KEY_FONT_SIZE * scale,
-            KEY_HEIGHT * scale,
-            colors.key_text.opacity(progress),
-            window,
+        let keys = keys.map(|keys| {
+            ShortcutLine::shape(
+                keys,
+                font("Ioskeley Mono"),
+                KEY_FONT_SIZE * scale,
+                KEY_HEIGHT * scale,
+                colors.key_text.opacity(progress),
+                window,
+            )
+        });
+        let layout = ShortcutLayout::new(
+            label.text.width(),
+            keys.as_ref().map(|k| k.text.width()),
+            scale,
         );
-        let layout = ShortcutLayout::new(label.text.width(), keys.text.width(), scale);
-        (layout.size.width <= max_width).then_some(Self {
+        (layout.size.width <= max_width * scale).then_some(Self {
             label,
             keys,
             layout,
@@ -182,11 +198,6 @@ impl ShortcutPanel {
         let viewport = window.viewport_size();
         let origin = position_panel(control, self.layout.size, viewport, gap, below);
         let surface = self.layout.get_surface_bounds(origin, density);
-        let keycap = self.layout.keycap + origin;
-        let snapped_keycap = Bounds::from_corners(
-            keycap.origin.map(|edge| snap_edge(edge, density)),
-            keycap.bottom_right().map(|edge| snap_edge(edge, density)),
-        );
         let radius = px(7.) * self.scale;
         let shadow_color = |dark, light| {
             rgba(if self.colors.dark { dark } else { light })
@@ -222,6 +233,15 @@ impl ShortcutPanel {
             stroke,
             self.colors.border.opacity(self.opacity),
         );
+        self.label.paint(origin + self.layout.label, window, cx);
+        let Some(keys) = &self.keys else {
+            return;
+        };
+        let keycap = self.layout.keycap + origin;
+        let snapped_keycap = Bounds::from_corners(
+            keycap.origin.map(|edge| snap_edge(edge, density)),
+            keycap.bottom_right().map(|edge| snap_edge(edge, density)),
+        );
         paint_surface(
             window,
             snapped_keycap,
@@ -230,9 +250,7 @@ impl ShortcutPanel {
             px(0.),
             transparent_black(),
         );
-        self.label.paint(origin + self.layout.label, window, cx);
-        self.keys
-            .paint(keycap.origin + KEY_PADDING * self.scale, window, cx);
+        keys.paint(keycap.origin + KEY_PADDING * self.scale, window, cx);
     }
 }
 
@@ -355,8 +373,8 @@ mod tests {
                 (fill.top() - control.bottom()) * density,
             )
         };
-        let search = ShortcutLayout::new(px(44.), px(15.6), 1.);
-        let toggle = ShortcutLayout::new(px(55.), px(15.6), 1.);
+        let search = ShortcutLayout::new(px(44.), Some(px(15.6)), 1.);
+        let toggle = ShortcutLayout::new(px(55.), Some(px(15.6)), 1.);
         assert_eq!(
             measure(&search, 127.5, 9.5, 2.),
             (size(px(190.), px(50.)), px(14.))
@@ -377,9 +395,17 @@ mod tests {
     }
 
     #[test]
+    fn plain_label_reserves_no_keycap_or_gap() {
+        let plain = ShortcutLayout::new(px(44.), None, 1.);
+        assert_eq!(plain.size, size(px(65.5), px(27.25)));
+        assert_eq!(plain.label, point(px(10.75), px(5.875)));
+        assert_eq!(plain.keycap.size, size(px(0.), px(0.)));
+    }
+
+    #[test]
     fn keycap_padding_tracks_glyph_advance_without_rounding_each_inset() {
-        let layout = ShortcutLayout::new(px(43.7432), px(15.6), 1.);
-        let more_text = ShortcutLayout::new(px(44.), px(16.125), 1.);
+        let layout = ShortcutLayout::new(px(43.7432), Some(px(15.6)), 1.);
+        let more_text = ShortcutLayout::new(px(44.), Some(px(16.125)), 1.);
         let difference = more_text.size.width - layout.size.width;
         assert!((f32::from(difference) - 0.7818).abs() < 0.00001);
         assert_eq!(layout.keycap.size.width, px(15.6) + KEY_PADDING.x * 2.);

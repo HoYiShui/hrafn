@@ -1,7 +1,7 @@
 use super::*;
 use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use crate::desktop::{
-    chrome::{SIDEBAR_TOOL_GAP, SIDEBAR_TOOL_SIZE},
+    chrome::{SidebarToolbarLayout, ToolbarButtonBounds},
     layout::{focusable_button, glyph, row},
 };
 use ely_core::{primitives::FocusRing, theme::ActiveTheme};
@@ -9,58 +9,14 @@ use gpui::prelude::FluentBuilder;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-const FADE: Duration = Duration::from_millis(200);
+mod feedback;
+mod icons;
 
-#[derive(Default)]
-pub(super) struct ToolbarHover {
-    current: Option<&'static str>,
-    suspended: bool,
-    fades: HashMap<&'static str, (Instant, f32)>,
-}
+pub(super) use feedback::ToolbarFeedback;
+use feedback::track_toolbar_button;
 
-impl ToolbarHover {
-    pub(super) fn suspend(&mut self) {
-        self.current = None;
-        self.suspended = true;
-        self.fades.clear();
-    }
-
-    fn update_hover(&mut self, id: &'static str, inside: bool, now: Instant) {
-        if self.suspended || (self.current == Some(id)) == inside {
-            return;
-        }
-        if let Some(old) = self.current {
-            self.fades.insert(old, (now, self.opacity(old, now, false)));
-        }
-        if inside {
-            self.fades.insert(id, (now, self.opacity(id, now, false)));
-        }
-        self.current = inside.then_some(id);
-    }
-
-    fn opacity(&self, id: &'static str, now: Instant, reduced: bool) -> f32 {
-        let target = if self.current == Some(id) { 1. } else { 0.6 };
-        let Some(&(start, from)) = self.fades.get(id) else {
-            return target;
-        };
-        let elapsed = now.saturating_duration_since(start);
-        if reduced || elapsed >= FADE {
-            return target;
-        }
-        // Solve the time coordinate of cubic-bezier(.4, 0, .2, 1).
-        let time = elapsed.as_secs_f32() / FADE.as_secs_f32();
-        let (mut lo, mut hi) = (0., 1.);
-        for _ in 0..16 {
-            let t = (lo + hi) / 2.;
-            if t * (1.2 + t * (-1.8 + t * 1.6)) < time {
-                lo = t;
-            } else {
-                hi = t;
-            }
-        }
-        from + (target - from) * lo * lo * (3. - 2. * lo)
-    }
-}
+const BUTTON_RADIUS: Pixels = px(12.);
+const ICON_SIZE: Pixels = px(15.);
 
 actions!(sidebar, [ToggleSidebar, GoBack, GoForward, NewSession]);
 
@@ -201,21 +157,18 @@ impl Desktop {
 
     pub(in crate::desktop) fn sidebar_toolbar(
         &self,
+        layout: SidebarToolbarLayout,
         window: &mut Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let now = Instant::now();
-        let hover = &self.navigation.toolbar_hover;
+        let now = cx.background_executor().now();
+        let feedback = &self.navigation.toolbar_feedback;
         let reduced = cx.reduce_motion() || cx.theme().reduced_motion;
-        if !reduced
-            && hover
-                .fades
-                .values()
-                .any(|(start, _)| now.duration_since(*start) < FADE)
-        {
+        if !reduced && feedback.is_animating(now) {
             window.request_animation_frame();
         }
-        let tracking = window.is_window_active() && !hover.suspended;
+        let active = window.is_window_active();
+        let tracking = active && !feedback.suspended;
         let p = if self.workspace.sidebar_visible() {
             Palette::sidebar(cx)
         } else {
@@ -231,89 +184,104 @@ impl Desktop {
                     && self.get_navigation_unread_count(index) > 0
             });
         let creation = self.session_creation_status();
-        let tool = |id: &'static str,
+        let tool = |index,
+                    id: &'static str,
                     label: String,
                     keys: &'static str,
                     svg: &'static [u8],
                     enabled: bool| {
-            let hovered = enabled && tracking && hover.current == Some(id);
-            let opacity = if enabled && tracking {
-                hover.opacity(id, now, reduced)
+            let history = matches!(id, "session-back" | "session-forward");
+            let hovered = enabled && tracking && feedback.current == Some(id);
+            let opacity = if !enabled {
+                if history { 0.2 } else { 0.35 }
+            } else if tracking {
+                feedback.opacity(id, now, reduced)
             } else {
                 0.6
             };
-            let fill = rgb(Palette::muted_fill(cx));
-            let animate_press = enabled && !reduced;
-            let mode = HoverListenerMode::InputModalityIndependent;
+            let fill = if history && enabled && tracking {
+                let alpha = if cx.theme().mode() == ely_core::theme::Mode::Dark {
+                    0.09
+                } else {
+                    0.06
+                };
+                rgb(p.text).opacity(alpha * feedback.history_fill(id, now, reduced))
+            } else if hovered {
+                rgb(Palette::muted_fill(cx))
+            } else if id == "search-sessions" && searching {
+                rgb(p.accent_fill)
+            } else {
+                transparent_black().into()
+            };
+            let scale = if enabled && active {
+                feedback.scale(id, now, reduced)
+            } else {
+                1.
+            };
             let control = if enabled {
-                // GPUI's style-only hover is suppressed by keyboard input even when
-                // the tooltip's hitbox remains under the pointer after Escape.
                 focusable_button(p, id)
-                    .hover_listener_mode(mode)
-                    .on_hover(cx.listener(move |app, inside, _, cx| {
-                        app.navigation
-                            .toolbar_hover
-                            .update_hover(id, *inside, Instant::now());
-                        cx.notify();
-                    }))
             } else {
                 window_button_probe!(row(), id)
                     .id(id)
                     .role(Role::Button)
                     .justify_center()
-                    .flex_shrink_0()
+                    .cursor_default()
+                    .tab_stop(false)
             };
-            control
-                .size(SIDEBAR_TOOL_SIZE)
+            let bounds = layout.button_bounds(index);
+            let control = position_toolbar_button(control, bounds.layout)
                 .px_0()
-                .rounded(px(12.))
+                .rounded(BUTTON_RADIUS)
                 .aria_label(format!("{label} {keys}"))
-                .when(!tracking, |b| {
-                    b.on_mouse_move(cx.listener(move |app, _, window, cx| {
-                        if window.is_window_active() {
-                            let hover = &mut app.navigation.toolbar_hover;
-                            hover.suspended = false;
-                            hover.update_hover(id, enabled, Instant::now());
-                            cx.notify();
-                        }
-                    }))
-                })
                 .when(
-                    tracking && !searching && (enabled || id == "new-session"),
+                    tracking
+                        && !searching
+                        && feedback.allows_tooltip(id)
+                        && (enabled || id == "new-session"),
                     |b| {
                         b.desktop_tip(
                             Tooltip::with_meta(label, keys)
                                 .below()
-                                .with_hover_mode(mode),
+                                .with_toolbar_bounds(bounds)
+                                .with_hover_mode(HoverListenerMode::InputModalityIndependent),
                         )
                     },
                 )
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .when(!enabled, |b| {
-                    b.opacity(0.32).cursor_default().tab_stop(false)
-                })
                 .focus_ring(cx)
-                .group(id)
-                .relative()
                 .child(
-                    toolbar_face(
-                        id,
-                        fill,
-                        opacity,
-                        enabled && tracking,
-                        hovered,
-                        animate_press,
-                    )
-                    .child(
-                        glyph(svg, 15., p.text)
-                            .size(relative(px(15.) / SIDEBAR_TOOL_SIZE))
-                            .when(id == "toggle-sidebar" && rotation != 0., |icon| {
+                    toolbar_face(bounds.layout.size, scale, fill, opacity)
+                        .child(glyph(svg, f32::from(ICON_SIZE * scale), p.text).when(
+                            id == "toggle-sidebar" && rotation != 0.,
+                            |icon| {
                                 icon.with_transformation(Transformation::rotate(radians(rotation)))
-                            }),
-                    ),
-                )
+                            },
+                        ))
+                        .when(id == "toggle-sidebar" && unread, |face| {
+                            face.child(
+                                div()
+                                    .absolute()
+                                    .size(px(8.) * scale)
+                                    .top(px(-1.625) * scale)
+                                    .right(px(-1.625) * scale)
+                                    .border(px(2.) * scale)
+                                    .border_color(rgb(p.background))
+                                    .rounded_full()
+                                    .bg(rgb(p.focus)),
+                            )
+                        }),
+                );
+            track_toolbar_button(
+                control,
+                bounds,
+                id,
+                enabled,
+                |app| &mut app.navigation.toolbar_feedback,
+                cx,
+            )
         };
-        let history = |id, direction, caption: &str, keys, svg| {
+        let wrap =
+            |index, control, enabled| layout.button_bounds(index).wrap_button(control, enabled);
+        let history = |index, id, direction, caption: &str, keys, svg| {
             let next = self.history_target(direction);
             let label = next.map_or_else(
                 || caption.to_owned(),
@@ -327,23 +295,24 @@ impl Desktop {
                     format!("{caption}到“{short}”")
                 },
             );
-            tool(id, label, keys, svg, next.is_some()).when(next.is_some(), |b| {
+            let enabled = next.is_some();
+            let control = tool(index, id, label, keys, svg, enabled).when(enabled, |b| {
                 b.on_click(cx.listener(move |app, _, window, cx| {
                     app.navigate_history(direction, window, cx)
                 }))
-            })
+            });
+            wrap(index, control, enabled)
         };
-        row()
+        toolbar_row(layout)
             .id(if visible {
                 "sidebar-open-tools"
             } else {
                 "sidebar-closed-tools"
             })
-            .gap(SIDEBAR_TOOL_GAP)
-            .flex_shrink_0()
-            .occlude()
-            .child(
+            .child(wrap(
+                0,
                 tool(
+                    0,
                     "toggle-sidebar",
                     if visible {
                         "收起侧边栏"
@@ -352,41 +321,33 @@ impl Desktop {
                     }
                     .into(),
                     "⌘B",
-                    include_bytes!("../../../assets/sidebar.svg"),
+                    icons::TOGGLE,
                     true,
                 )
-                .when(unread, |b| {
-                    b.child(
-                        div()
-                            .absolute()
-                            .size(px(8.))
-                            .top(px(-1.625))
-                            .right(px(-1.625))
-                            .border_2()
-                            .border_color(rgb(p.background))
-                            .rounded_full()
-                            .bg(rgb(p.focus)),
-                    )
-                })
                 .aria_expanded(visible)
                 .on_click(cx.listener(|app, _, window, cx| app.toggle_sidebar(window, cx))),
-            )
+                true,
+            ))
             .child(history(
+                1,
                 "session-back",
                 Direction::Back,
                 "后退",
                 "⌘[",
-                include_bytes!("../../../assets/session-back.svg"),
+                icons::BACK,
             ))
             .child(history(
+                2,
                 "session-forward",
                 Direction::Forward,
                 "前进",
                 "⌘]",
-                include_bytes!("../../../assets/session-forward.svg"),
+                icons::FORWARD,
             ))
-            .child(
+            .child(wrap(
+                3,
                 tool(
+                    3,
                     "search-sessions",
                     if searching {
                         "关闭搜索"
@@ -395,11 +356,10 @@ impl Desktop {
                     }
                     .into(),
                     if searching { "Esc" } else { "⌘K" },
-                    include_bytes!("../../../assets/session-search.svg"),
+                    icons::SEARCH,
                     true,
                 )
                 .aria_expanded(searching)
-                .when(searching, |b| b.bg(rgb(p.accent_fill)))
                 .on_click(cx.listener(|app, _, window, cx| {
                     if app.navigation.searching {
                         app.close_session_search(window, cx);
@@ -407,55 +367,62 @@ impl Desktop {
                         app.open_session_search(window, cx);
                     }
                 })),
-            )
-            .child(
+                true,
+            ))
+            .child(wrap(
+                4,
                 tool(
+                    4,
                     "new-session",
                     creation.unwrap_or("新建会话").into(),
                     "⌘N",
-                    include_bytes!("../../../assets/session-new.svg"),
+                    icons::NEW,
                     self.can_create_session(),
                 )
                 .when(self.can_create_session(), |b| {
                     b.on_click(cx.listener(|app, _, window, cx| app.start_session(window, cx)))
                 }),
-            )
+                self.can_create_session(),
+            ))
     }
 }
 
-fn toolbar_face(
-    id: &'static str,
-    fill: Rgba,
-    opacity: f32,
-    tracking: bool,
-    hovered: bool,
-    animate_press: bool,
-) -> Stateful<Div> {
+fn toolbar_row(layout: SidebarToolbarLayout) -> Div {
     row()
-        .id("toolbar-face")
-        .size(SIDEBAR_TOOL_SIZE)
+        .relative()
+        .mt(layout.top())
+        .w(layout.right() - layout.left())
+        .h(layout.button_bounds(0).layout.size.height)
+        .flex_shrink_0()
+        .occlude()
+}
+
+fn position_toolbar_button(control: Stateful<Div>, bounds: Bounds<Pixels>) -> Stateful<Div> {
+    control
+        .absolute()
+        .left(bounds.origin.x)
+        .top_0()
+        .w(bounds.size.width)
+        .h(bounds.size.height)
+}
+
+fn toolbar_face(button: Size<Pixels>, scale: f32, fill: Rgba, opacity: f32) -> Div {
+    row()
+        .relative()
+        .flex_shrink_0()
+        .w(button.width * scale)
+        .h(button.height * scale)
         .justify_center()
-        .rounded(px(12.))
+        .rounded(BUTTON_RADIUS * scale)
+        .bg(fill)
         .opacity(opacity)
-        .when(hovered, |face| face.bg(fill))
-        // GPUI only registers the face's group press listener if it has a
-        // hitbox. Keep group hover attached even after on_hover has fired.
-        // While dragging, the parent still tracks re-entry without on_hover.
-        .when(tracking, |face| {
-            face.group_hover(id, |s| {
-                s.bg(fill).opacity(if hovered { opacity } else { 1. })
-            })
-        })
-        .when(animate_press, |face| {
-            face.group_active(id, |s| s.size(SIDEBAR_TOOL_SIZE * 0.9))
-        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         Direction::{Back, Forward},
-        FADE, History, Instant, ToolbarHover,
+        History,
     };
 
     #[cfg(feature = "replay-gpu")]
@@ -464,65 +431,242 @@ mod tests {
         use gpui::*;
         use std::{cell::Cell, rc::Rc};
 
-        struct Tool(Rc<Cell<Pixels>>);
+        struct Tool {
+            face: Rc<Cell<Bounds<Pixels>>>,
+            feedback: super::ToolbarFeedback,
+            clicks: usize,
+            toggle_clicks: usize,
+        }
         impl Render for Tool {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let width = self.0.clone();
-                super::row()
-                    .size(super::SIDEBAR_TOOL_SIZE)
-                    .justify_center()
-                    .on_children_prepainted(move |bounds, _, _| width.set(bounds[0].size.width))
-                    .id("search")
-                    .group("search")
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .child(super::toolbar_face(
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let now = cx.background_executor().now();
+                let reduced = cx.reduce_motion();
+                if self.feedback.is_animating(now) && !reduced {
+                    window.request_animation_frame();
+                }
+                let layout = super::SidebarToolbarLayout::new(px(266.), 1., window.scale_factor());
+                let bounds = layout.button_bounds(3);
+                let scale = self.feedback.scale("search", now, reduced);
+                let face = self.face.clone();
+                let button = super::position_toolbar_button(
+                    super::row()
+                        .justify_center()
+                        .on_children_prepainted(move |bounds, _, _| face.set(bounds[0]))
+                        .id("search")
+                        .role(Role::Button),
+                    bounds.layout,
+                )
+                .on_click(cx.listener(|view, _, _, _| view.clicks += 1))
+                .child(super::toolbar_face(
+                    bounds.layout.size,
+                    scale,
+                    rgb(0x303344),
+                    1.,
+                ));
+                let button = bounds.wrap_button(
+                    super::track_toolbar_button(
+                        button,
+                        bounds,
                         "search",
-                        rgb(0x303344),
-                        1.,
                         true,
+                        |view| &mut view.feedback,
+                        cx,
+                    ),
+                    true,
+                );
+                let toggle_bounds = layout.button_bounds(0);
+                let toggle = super::position_toolbar_button(
+                    div().id("toggle").role(Role::Button),
+                    toggle_bounds.layout,
+                )
+                .on_click(cx.listener(|view, _, _, _| view.toggle_clicks += 1));
+                let toggle = toggle_bounds.wrap_button(
+                    super::track_toolbar_button(
+                        toggle,
+                        toggle_bounds,
+                        "toggle",
                         true,
-                        true,
-                    ))
+                        |view| &mut view.feedback,
+                        cx,
+                    ),
+                    true,
+                );
+                super::row()
+                    .items_start()
+                    .child(div().w(layout.left()))
+                    .child(super::toolbar_row(layout).child(toggle).child(button))
             }
         }
-        let width = Rc::new(Cell::new(px(0.)));
-        let (_, cx) = cx.add_window_view(|_, _| Tool(width.clone()));
+
+        let face = Rc::new(Cell::new(Bounds::default()));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            cx.observe_window_activation(window, |view: &mut Tool, window, cx| {
+                if !window.is_window_active() {
+                    view.feedback.suspend();
+                    cx.notify();
+                }
+            })
+            .detach();
+            Tool {
+                face: face.clone(),
+                feedback: Default::default(),
+                clicks: 0,
+                toggle_clicks: 0,
+            }
+        });
+        let frame_after = |cx: &mut VisualTestContext, ms| {
+            cx.executor()
+                .advance_clock(super::Duration::from_millis(ms));
+            cx.update(|window, app| {
+                window.simulate_next_frame(app);
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.is_window_active()));
         cx.simulate_scale_factor_change(2.);
-        let center = point(px(13.), px(13.));
-        let edge = point(px(0.5), px(13.));
+        frame_after(cx, 0);
+        let bounds = Bounds::new(point(px(194.5), px(10.)), size(px(26.), px(26.)));
+        let center = bounds.center();
+        let edge = point(bounds.origin.x + px(0.5), px(9.75));
+        let outside = point(bounds.origin.x - px(0.5), center.y);
         let left = MouseButton::Left;
-        cx.simulate_mouse_move(center, None, Modifiers::default());
-        assert_eq!(width.get(), super::SIDEBAR_TOOL_SIZE);
-        cx.simulate_mouse_down(center, left, Modifiers::default());
-        let pressed = width.get();
-        // The 0.9 scale is quantized to the test display's device pixel grid.
-        assert_eq!(pressed, (super::SIDEBAR_TOOL_SIZE * 0.9 * 2.).round() / 2.);
-        cx.simulate_mouse_move(point(px(50.), px(13.)), left, Modifiers::default());
-        cx.simulate_mouse_move(edge, left, Modifiers::default());
-        assert_eq!(width.get(), pressed);
-        cx.simulate_mouse_up(edge, left, Modifiers::default());
-        assert_eq!(width.get(), super::SIDEBAR_TOOL_SIZE);
+        let modifiers = Modifiers::default();
+        cx.simulate_mouse_move(center, None, modifiers);
+        frame_after(cx, 200);
+        assert_eq!(face.get(), bounds);
+        cx.simulate_mouse_down(center, left, modifiers);
+        assert_eq!(face.get(), bounds);
+        frame_after(cx, 16);
+        assert!(face.get().size.width < px(26.) && face.get().size.width > px(23.5));
+        frame_after(cx, 144);
+        let pressed = face.get().size.width;
+        assert_eq!(pressed, (px(26.) * 0.9 * 2.).round() / 2.);
+
+        cx.simulate_mouse_move(outside, left, modifiers);
+        frame_after(cx, 160);
+        assert_eq!(face.get(), bounds);
+        assert_eq!(
+            cx.read(|app| view.read(app).feedback.current),
+            Some("search")
+        );
+        cx.simulate_mouse_move(edge, left, modifiers);
+        frame_after(cx, 160);
+        assert_eq!(face.get().size.width, pressed);
+        cx.simulate_mouse_up(edge, left, modifiers);
+        frame_after(cx, 160);
+        assert_eq!(face.get(), bounds);
+        assert_eq!(cx.read(|app| view.read(app).clicks), 1);
+
+        cx.simulate_mouse_down(center, left, modifiers);
+        cx.simulate_mouse_move(outside, left, modifiers);
+        cx.simulate_mouse_up(outside, left, modifiers);
+        frame_after(cx, 160);
+        assert_eq!(face.get(), bounds);
+        assert_eq!(cx.read(|app| view.read(app).clicks), 1);
+
+        let toggle_left_edge = point(px(106.75), px(22.75));
+        let toggle_outside = point(px(106.625), px(22.75));
+        assert_eq!(cx.read(|app| view.read(app).toggle_clicks), 0);
+        for (position, clicks) in [(toggle_outside, 0), (toggle_left_edge, 1)] {
+            cx.simulate_mouse_move(position, None, modifiers);
+            cx.simulate_mouse_down(position, left, modifiers);
+            cx.simulate_mouse_up(position, left, modifiers);
+            assert_eq!(cx.read(|app| view.read(app).toggle_clicks), clicks);
+        }
+
+        cx.simulate_mouse_move(center, None, modifiers);
+        cx.simulate_mouse_down(center, left, modifiers);
+        cx.simulate_mouse_move(toggle_left_edge, left, modifiers);
+        frame_after(cx, 160);
+        cx.read(|app| {
+            let feedback = &view.read(app).feedback;
+            assert_eq!(feedback.current, Some("search"));
+            assert!(feedback.allows_tooltip("search"));
+            assert!(!feedback.allows_tooltip("toggle"));
+        });
+        cx.simulate_mouse_up(toggle_left_edge, left, modifiers);
+        frame_after(cx, 200);
+        cx.read(|app| {
+            let tool = view.read(app);
+            assert_eq!(tool.feedback.current, Some("toggle"));
+            assert!(tool.feedback.allows_tooltip("toggle"));
+            assert_eq!(tool.clicks, 1);
+            assert_eq!(tool.toggle_clicks, 1);
+        });
+
+        for position in [
+            point(center.x, px(9.625)),
+            point(center.x, px(35.75)),
+            point(bounds.right(), center.y),
+        ] {
+            cx.simulate_mouse_move(position, None, modifiers);
+            cx.simulate_mouse_down(position, left, modifiers);
+            cx.simulate_mouse_up(position, left, modifiers);
+            assert_eq!(cx.read(|app| view.read(app).clicks), 1);
+        }
+
+        cx.update(|_, app| app.set_reduce_motion(true));
+        cx.simulate_mouse_down(center, left, modifiers);
+        assert_eq!(face.get().size.width, pressed);
+        cx.simulate_mouse_up(center, left, modifiers);
+        assert_eq!(face.get(), bounds);
+
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert_eq!(cx.read(|app| view.read(app).feedback.current), None);
+        cx.simulate_mouse_move(point(center.x + px(0.5), center.y), None, modifiers);
+        assert_eq!(
+            cx.read(|app| view.read(app).feedback.current),
+            Some("search")
+        );
     }
 
     #[test]
-    fn toolbar_fade_reverses_and_resets_on_deactivation() {
-        let start = Instant::now();
-        let mut hover = ToolbarHover::default();
-        hover.update_hover("search", true, start);
-        assert_eq!(hover.opacity("search", start, false), 0.6);
-        assert_eq!(hover.opacity("search", start, true), 1.);
-        let mid = start + FADE / 2;
-        let value = hover.opacity("search", mid, false);
-        assert!(value > 0.9 && value < 1.);
-        hover.update_hover("toggle", true, mid);
-        hover.update_hover("search", false, mid);
-        assert_eq!(hover.opacity("search", mid, false), value);
-        assert_eq!(hover.opacity("search", mid + FADE, false), 0.6);
-        assert_eq!(hover.opacity("toggle", mid + FADE, false), 1.);
-        hover.suspend();
-        hover.update_hover("toggle", true, mid + FADE);
-        assert_eq!(hover.current, None);
-        assert_eq!(hover.opacity("toggle", mid + FADE, false), 0.6);
+    fn disabled_toolbar_button_exposes_disabled_accesskit_semantics() {
+        use gpui::*;
+
+        let bounds = super::SidebarToolbarLayout::new(px(266.), 1., 2.).button_bounds(1);
+        for enabled in [false, true] {
+            let control = div().id("history").role(Role::Button).aria_label("Back");
+            let control = if enabled {
+                control.on_click(|_, _, _| {})
+            } else {
+                control
+            };
+            let element = bounds.wrap_button(control, enabled).into_element();
+            let mut node = accesskit::Node::new(element.a11y_role().unwrap());
+            element.write_a11y_info(&mut node);
+            assert_eq!(node.role(), Role::Button);
+            assert_eq!(node.label(), Some("Back"));
+            assert_eq!(node.is_disabled(), !enabled);
+            assert_eq!(node.supports_action(AccessibleAction::Click), enabled);
+        }
+    }
+
+    #[test]
+    fn toolbar_snaps_absolute_edges_at_each_scale() {
+        use super::{SidebarToolbarLayout, px, size};
+        for (scale, expected_x, expected_y) in [
+            (1., [107., 136., 165., 195., 224.], 10.),
+            (2., [107., 136., 165.5, 194.5, 224.], 10.),
+            (4., [106.75, 136., 165.25, 194.5, 223.75], 9.75),
+        ] {
+            let open = SidebarToolbarLayout::new(px(266.), 1., scale);
+            let resized = SidebarToolbarLayout::new(px(306.), 1., scale);
+            let closed = SidebarToolbarLayout::new(px(306.), 0., scale);
+            assert_eq!(open.top(), px(expected_y));
+            assert_eq!(closed.left(), px((99.25_f32 * scale).round() / scale));
+            for (index, x) in expected_x.into_iter().enumerate() {
+                let button = open.button_bounds(index).layout;
+                assert_eq!(open.left() + button.origin.x, px(x));
+                assert_eq!(button.size, size(px(26.), px(26.)));
+                assert_eq!(resized.button_bounds(index).layout, button);
+                assert_eq!(resized.left() + button.origin.x, px(x + 40.));
+            }
+        }
     }
 
     #[test]

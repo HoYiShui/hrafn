@@ -104,7 +104,7 @@ pub(super) struct Navigation {
     observed_query: String,
     rename_field: Entity<TextInput>,
     searching: bool,
-    toolbar_hover: toolbar::ToolbarHover,
+    toolbar_feedback: toolbar::ToolbarFeedback,
     archived: bool,
     notices: archive::ArchiveNotices,
     cursor: Option<usize>,
@@ -140,7 +140,7 @@ impl Navigation {
             };
         cx.observe_window_activation(window, |app, window, cx| {
             if !window.is_window_active() {
-                app.navigation.toolbar_hover.suspend();
+                app.navigation.toolbar_feedback.suspend();
                 cx.notify();
             }
         })
@@ -200,7 +200,7 @@ impl Navigation {
             observed_query: String::new(),
             rename_field,
             searching: false,
-            toolbar_hover: Default::default(),
+            toolbar_feedback: Default::default(),
             archived: false,
             cursor: None,
             recent: Vec::new(),
