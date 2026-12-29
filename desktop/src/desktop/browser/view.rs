@@ -3,7 +3,7 @@ use std::{rc::Rc, time::Duration};
 use ely_core::{
     buttons::{Button, ButtonVariant, IconButton},
     forms::{Input, InputEvent, TextInput},
-    primitives::IconName,
+    primitives::{IconName, Tooltip},
 };
 use gpui::{prelude::FluentBuilder, *};
 use url::Url;
@@ -217,6 +217,55 @@ impl Browser {
         }
     }
 
+    fn zoom_controls(&self, native: &NativeTab, cx: &Context<Self>) -> Div {
+        let p = Palette::get(cx);
+        let zoom = native.page_zoom_percent();
+        let tab_id = self.tabs[self.active].id;
+        let control = |id: &'static str, title: &'static str, label: String, target: u16| {
+            let target = target.clamp(NativeTab::MIN_ZOOM, NativeTab::MAX_ZOOM);
+            button(p, id, false)
+                .aria_label(title)
+                .tooltip(Tooltip::text(title))
+                .h(px(24.))
+                .px_0()
+                .w(px(if id == "browser-zoom-reset" { 44. } else { 24. }))
+                .text_size(px(12.))
+                .child(label)
+                .when(target == zoom, |b| b.opacity(0.6).cursor_default())
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(cx.listener(move |browser, _, _, cx| {
+                    let tab = &browser.tabs[browser.active];
+                    if tab.id == tab_id
+                        && let Some(page) = &tab.native
+                        && target != zoom
+                    {
+                        page.set_page_zoom_percent(target);
+                        cx.notify();
+                    }
+                }))
+        };
+        row()
+            .flex_shrink_0()
+            .child(control(
+                "browser-zoom-out",
+                "缩小网页",
+                "−".into(),
+                zoom.saturating_sub(25),
+            ))
+            .child(control(
+                "browser-zoom-reset",
+                "恢复网页原始大小",
+                format!("{zoom}%"),
+                100,
+            ))
+            .child(control(
+                "browser-zoom-in",
+                "放大网页",
+                "+".into(),
+                zoom.saturating_add(25),
+            ))
+    }
+
     fn quote_selection(&mut self, cx: &mut Context<Self>) {
         let tab = &self.tabs[self.active];
         let Some(native) = tab.native.as_ref() else {
@@ -346,7 +395,11 @@ impl Render for Browser {
                                 browser.add_tab(window, cx);
                                 browser.focus_address(window, cx);
                             })),
-                    ),
+                    )
+                    .when_some(surface, |bar, native| {
+                        bar.child(div().w(px(1.)).h(px(14.)).bg(rgb(p.border)))
+                            .child(self.zoom_controls(native, cx))
+                    }),
             )
             .child(
                 row()
@@ -379,15 +432,23 @@ impl Render for Browser {
                                 browser.update_page(cx);
                             })),
                     )
-                    .child(
-                        IconButton::new("browser-reload", IconName::RefreshCw)
+                    .child({
+                        let refresh = IconButton::new("browser-reload", IconName::RefreshCw)
                             .tooltip("刷新")
                             .disabled(!reload)
                             .on_click(
                                 cx.listener(|browser, _, window, cx| browser.reload(window, cx)),
-                            ),
+                            );
+                        progress_replay!({
+                            window_button_probe!(div().flex_shrink_0(), "browser-reload").child(refresh)
+                        } else {
+                            refresh
+                        })
+                    })
+                    .child(
+                        window_button_probe!(div().flex_1().min_w_0(), "browser-address")
+                            .child(Input::new(&tab.field)),
                     )
-                    .child(div().flex_1().min_w_0().child(Input::new(&tab.field)))
                     .child(
                         button(p, "browser-go", false)
                             .child("打开")
@@ -401,10 +462,34 @@ impl Render for Browser {
                             })),
                     )
                     .child(
-                        Button::new("browser-quote-selection", "引用选区")
-                            .variant(ButtonVariant::Ghost)
-                            .disabled(!can_quote)
-                            .on_click(cx.listener(|browser, _, _, cx| browser.quote_selection(cx))),
+                        div()
+                            .flex_shrink_0()
+                            .when_some(surface.cloned(), |wrapper, native| {
+                                wrapper.on_children_prepainted(move |children, _window, _| {
+                                    progress_replay!({
+                                        if can_quote {
+                                            crate::window_replay::record_button(
+                                                "browser-quote-selection",
+                                                &children,
+                                                _window,
+                                            );
+                                        }
+                                    });
+                                    native
+                                        .quote_bounds
+                                        .set(children.first().copied().filter(|_| can_quote));
+                                })
+                            })
+                            .child(
+                                Button::new("browser-quote-selection", "引用选区")
+                                    .variant(ButtonVariant::Ghost)
+                                    .disabled(!can_quote)
+                                    .on_click(
+                                        cx.listener(|browser, _, _, cx| {
+                                            browser.quote_selection(cx)
+                                        }),
+                                    ),
+                            ),
                     ),
             )
             .when(tab.page.loading || tab.notice.is_some(), |panel| {

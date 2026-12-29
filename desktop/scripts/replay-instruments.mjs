@@ -250,12 +250,12 @@ try {
     assert.equal(current.user_marks,0);
     assert.equal(posted.length,2);
   });
-  await run('offline',true,async chart=>{
+  await run('offline-frames',true,async chart=>{
     await chart('BTC','1h','button,focus-chart');
     for(const symbol of ['BTC','ETH','SOL']) {
       await chart(symbol,'1h',...pair(symbol));
       for (const interval of ['15m','4h','1d','1h']) {
-        const c=await chart(symbol,interval,`button,${interval}`);
+        const c=await chart(symbol,interval,'button,chart-interval-trigger',`button,chart-interval-${interval}`);
         assert(c.bars>100 && c.ordered && !c.forming);
       }
     }

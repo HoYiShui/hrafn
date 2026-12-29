@@ -30,8 +30,10 @@ const prior = {
     annotation:{...line, start_ms:cutoff-2*hour, price:'49321'}, label:'上一根收盘 49321'}],
 };
 const origin = {event_ref:randomUUID(), seq:4};
-const submitted = {...line, price:'49365', start_ms:cutoff-3*hour};
-const retest = process.argv.includes('--retest');
+const trend = process.argv.includes('--trend');
+const submitted = trend ? {kind:'trend_line', start_ms:cutoff-4*hour, end_ms:cutoff-3*hour,
+  start_price:'48581', end_price:'48593'} : {...line, price:'49365', start_ms:cutoff-3*hour};
+const retest = trend || process.argv.includes('--retest');
 const linked = {watch_ref:randomUUID(), revision:3, kind:'observation', status:'active', trigger:'price_cross',
   ...(retest && {trigger:'chart_retest',status:'completed',stage:'retested',record_ref:randomUUID(),
     touch_ref:randomUUID(),close_ref:randomUUID(),detail:'模拟行情 · 已确认后回踩'}),
@@ -46,6 +48,18 @@ const linkedAlert = {...follow, input_ref:randomUUID(), message_ref:randomUUID()
     watch_ref:linked.watch_ref,disposition:'triggered',...(retest && {stage:'retested',record_ref:linked.record_ref}),
     sample:{kind:'best_bid',status:'current',instrument:'BTC',price:retest?submitted.price:'49340',
       source_time_ms:cutoff,observed_at_ms:cutoff}}]}};
+if (trend) {
+  delete linked.chart_line;
+  linkedInput.discussion.annotations[0] = {...line, price:'49260'};
+  linkedInput.text = '按第二条趋势线观察，15 分钟收盘后回踩再提醒';
+  linked.trend_line = {event_ref:origin.event_ref,annotation_index:1,instrument:'BTC',interval:'1h',
+    as_of_ms:linkedInput.discussion.as_of_ms,annotation:{...submitted}};
+  linked.trigger_details = {kind:'chart_retest',instrument:'BTC',interval:'15m',direction:'up',
+    line:{event_ref:origin.event_ref,annotation_index:1}};
+  linkedAlert.event.checks[0].sample.price = '48582.0';
+  linkedAlert.event.checks[0].trend_line = structuredClone(linked.trend_line);
+  linkedAlert.event.checks[0].trigger = structuredClone(linked.trigger_details);
+}
 // Reproduce the six-line reminder with fresh identities and relative timestamps.
 const six = process.argv.includes('--six-lines');
 const watches = [linked];
@@ -215,9 +229,13 @@ async function checkPublishedDrawings(before) {
   await until(s => s.chart?.interval_ms===hour/4 && empty(s),'different interval');
   await inspect('shot,other-interval',`button,watch-locate-${follow.message_ref}-BTC-1h-${ref}`);
   await until(s => s.chart?.interval_ms===hour && displayed(s) && s.chart.agent_marks[0][2],'locate from card');
-  await inspect('shot,located','button,focus-chart','assert,layout,0,focused','shot,focus',
-    'button,agent-source','assert,layout,0,480','wait,350','shot,source');
-  const old = await inspect(`button,watch-locate-${prior.message_ref}-BTC-1h-${prior.chart_drawings[0].drawing_ref}`,'wait,350','shot,prior');
+  const source = await inspect('shot,located','button,focus-chart','assert,layout,0,focused','shot,focus',
+    'button,agent-source','wait,380','shot,source');
+  assert.equal(source.dock_tab,'Watch');
+  assert.equal(source.workspace.chart_focused,false);
+  assert.equal(source.workspace.chart_width,480);
+  const old = await inspect(`button,watch-locate-${prior.message_ref}-BTC-1h-${prior.chart_drawings[0].drawing_ref}`,'wait,380','assert,layout,0,480','shot,prior');
+  assert.equal(old.dock_tab,'Chart');
   assert.deepEqual(old.chart.agent_marks,[[prior.chart_drawings[0].drawing_ref,1,true]]);
   assert.deepEqual(old.chart.agent_annotations,[prior.chart_drawings[0].annotation]);
   assert(empty(await inspect('button,agent-layer-toggle','wait,220','shot,hidden')));
@@ -251,6 +269,13 @@ async function checkResults() {
   console.log(ids);
   await until(s => s.ready && s.messages===1 && s.watch_unread[0]===3,'three published results');
   await inspect('wait,350','shot,loaded','no-button,'+ids[2]);
+  const closed = await inspect('button,toggle-chart','wait,350','button,dock-more','wait,250',
+    'button,dock-auto-hide','move,320,345','wait,400','shot,unread-hidden-rail');
+  assert.equal(closed.workspace.chart_open,false);
+  assert.equal(closed.watch_unread[0],3);
+  const hover = await inspect('move,1014,19','wait,450','shot,unread-hover-rail','button,dock-chart','wait,380');
+  assert.equal(hover.dock_tab,'Chart');
+  assert.equal(hover.watch_unread[0],3);
   for (const i of [0,1]) {
     const state = await inspect('button,'+ids[i],'wait,350','shot,result-'+i);
     assert(state.watch_open);

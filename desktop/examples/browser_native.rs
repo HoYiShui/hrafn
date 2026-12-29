@@ -181,6 +181,22 @@ mod smoke {
                 })
                 .unwrap()
         };
+        let width = eval(&views[0], "String(innerWidth)", cx)
+            .await
+            .parse::<f64>()
+            .unwrap();
+        let frame = views[0].frame();
+        assert_eq!(tabs[0].page_zoom_percent(), 100);
+        tabs[0].set_page_zoom_percent(125);
+        let zoomed = eval(&views[0], "String(innerWidth)", cx)
+            .await
+            .parse::<f64>()
+            .unwrap();
+        assert!(
+            (zoomed * 1.25 - width).abs() <= 2.,
+            "viewport {width} to {zoomed}"
+        );
+        assert_eq!(views[0].frame(), frame);
         toggle(cx, Some(1), false);
         tabs[1].load(&format!("{base}/b")).unwrap();
         wait(cx, || {
@@ -195,10 +211,25 @@ mod smoke {
             .timer(Duration::from_millis(250))
             .await;
         print_capture(&parent, "fixture B", [42, 66, 221]);
+        assert_eq!(tabs[1].page_zoom_percent(), 100);
+        tabs[1].set_page_zoom_percent(10);
+        assert_eq!(tabs[1].page_zoom_percent(), 50);
+        tabs[1].set_page_zoom_percent(400);
+        assert_eq!(tabs[1].page_zoom_percent(), 200);
+        tabs[1].set_page_zoom_percent(100);
         toggle(cx, None, false);
         wait(cx, || views.iter().all(|view| view.isHidden())).await;
         toggle(cx, Some(0), false);
         wait(cx, || !views[0].isHidden() && views[1].isHidden()).await;
+        assert_eq!(tabs[0].page_zoom_percent(), 125);
+        tabs[0].set_page_zoom_percent(100);
+        assert_eq!(
+            eval(&views[0], "String(innerWidth)", cx).await,
+            width.to_string()
+        );
+        println!(
+            "PASS WebKit tab zoom 100% → 125% → 100%, CSS viewport {width} → {zoomed} → {width}, fixed frame, independent tabs and limits"
+        );
         assert_eq!(
             eval(
                 &views[0],

@@ -156,6 +156,7 @@ export function createToday(session_ref) {
     await click('today-check-43');
     await until(s => s.active_scope === trading, 'approved source');
     await inspect('no-button,personal-today', 'no-button,today-close', 'shot,today-source');
+    await inspect('button,toggle-sidebar', 'wait,380');
     await click('personal-session');
     await until(s => s.ready && s.active_scope === 'general', 'return to Personal');
     status = 404;

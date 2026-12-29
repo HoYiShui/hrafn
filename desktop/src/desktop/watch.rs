@@ -142,6 +142,8 @@ impl WatchPanel {
                 {
                     watch.origin = None;
                     watch.chart_line = None;
+                    watch.trend_line = None;
+                    watch.trigger_details = None;
                     watch.control = None;
                     self.controls.remove(watch.watch_ref);
                     self.controls.notice = None;

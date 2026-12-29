@@ -1,6 +1,9 @@
 //! Main-thread WebKit views and their GPUI mount lifetime.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use block2::{DynBlock, RcBlock};
 use gpui::{
@@ -169,6 +172,7 @@ pub(super) struct NativeTab {
     view: Retained<WKWebView>,
     parent: Retained<NSView>,
     delegate: Retained<NavigationDelegate>,
+    pub(super) quote_bounds: Cell<Option<Bounds<Pixels>>>,
 }
 
 impl NativeTab {
@@ -207,6 +211,7 @@ impl NativeTab {
             view,
             parent,
             delegate,
+            quote_bounds: Cell::new(None),
         }))
     }
 
@@ -226,6 +231,19 @@ impl NativeTab {
 
     pub fn go_forward(&self) {
         self.start_navigation(unsafe { self.view.goForward() });
+    }
+
+    pub const MIN_ZOOM: u16 = 50;
+    pub const MAX_ZOOM: u16 = 200;
+
+    pub fn page_zoom_percent(&self) -> u16 {
+        (unsafe { self.view.pageZoom() } * 100.).round() as u16
+    }
+
+    pub fn set_page_zoom_percent(&self, percent: u16) {
+        let percent = percent.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        // WebKit reflows the document without changing the GPUI surface bounds.
+        unsafe { self.view.setPageZoom(f64::from(percent) / 100.) };
     }
 
     pub fn reload(&self) {
@@ -276,7 +294,9 @@ impl NativeTab {
         let tab = Rc::downgrade(self);
         let done = RefCell::new(Some(done));
         self.evaluate(
-            "window.getSelection()?.toString().slice(0, 4096) ?? ''",
+            // JS slices UTF-16 units. Drop unpaired surrogates before bridging to NSString.
+            // With the Unicode flag, valid pairs match a single scalar outside this range.
+            r"(window.getSelection()?.toString() ?? '').slice(0, 4096).replace(/[\uD800-\uDFFF]/gu, '')",
             move |result| {
                 let Some(done) = done.borrow_mut().take() else {
                     return;
@@ -450,8 +470,16 @@ impl Element for Surface {
         _: &mut App,
     ) {
         let tab = self.tab.clone();
-        window.on_mouse_event(move |_: &MouseDownEvent, phase, _, _| {
-            if phase == DispatchPhase::Capture {
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, _| {
+            // WebKit clears the selection on blur. Let an explicit quote click
+            // read it first. All other clicks still return input to GPUI.
+            if phase == DispatchPhase::Capture
+                && !(event.button == gpui::MouseButton::Left
+                    && tab
+                        .quote_bounds
+                        .get()
+                        .is_some_and(|bounds| bounds.contains(&event.position)))
+            {
                 tab.restore_parent_focus();
             }
         });

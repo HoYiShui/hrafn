@@ -32,6 +32,8 @@ long.messages.unshift(earlier);
 let history = bea ? full : long;
 let reads = 0;
 let originalReads = 0;
+let earlierReads = 0;
+let unavailableStudies = 0;
 const server = createServer((req, res) => {
   assert.equal(req.method, 'GET');
   assert.equal(req.headers.authorization, `Bearer ${token}`);
@@ -40,9 +42,17 @@ const server = createServer((req, res) => {
     res.writeHead(status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ schema_version: 1, ...value }));
   }
-  if (pathname === '/v1/sessions') return send({ sessions: [session] });
+  if (pathname === '/v1/sessions') return send({ sessions: [session], market_studies: true });
+  if (pathname === `/v1/sessions/${session_ref}/studies`) {
+    unavailableStudies++;
+    return send({ error: { code: 'UNAVAILABLE' } }, 503);
+  }
   if (pathname === `/v1/sessions/${session_ref}/messages`) {
     reads++;
+    if (searchParams.get('before') === String(earlier.seq + 1)) {
+      earlierReads++;
+      return send({ ...history, messages: history.messages.filter(m => m.seq <= earlier.seq) });
+    }
     if (searchParams.get('before') === String(message.seq + 1)) originalReads++;
     return send(history);
   }
@@ -87,13 +97,13 @@ const source = `reply-sources-${event_ref}`;
 const tab = call => `button,source-tab-${call.tool_call_ref}`;
 const link = call => `button,source-copy-${call.tool_call_ref}-0`;
 const documentId = call => `research-web-${event_ref}-${call.tool_call_ref}`;
-async function verifyResearchDocument(page, continuation) {
+async function verifyResearchDocument(page, continuation, prefix = 'research') {
   const before = originalReads;
-  await run('button,dock-research', 'wait,380', 'shot,research-documents',
+  await run('button,dock-research', 'wait,380', `shot,${prefix}-documents`,
     `no-button,${documentId(continuation)}`, `button,${documentId(page)}`);
   for (let i = 0; i < 50 && originalReads === before; ++i) await delay(100);
   assert.equal(originalReads, before + 1, 'research must read the original message before revealing the source');
-  const reply = await run('wait,550', 'shot,research-original', link(page));
+  const reply = await run('wait,550', `shot,${prefix}-original`, link(page));
   assert.equal(reply.copied, page.receipt.item.url);
   await run(`button,${source}`, 'button,dock-chart');
 }
@@ -155,8 +165,24 @@ async function verifyFivePages(index) {
   previous = reads;
   history = legacy;
   await wait_for_history(previous);
-  await run(`no-button,${source}`, `button,dialogue-evidence-${event_ref}`, 'shot,07-legacy');
-  console.log('Metal Sources replay passed: long answer, five pages, collapse anchor, short answer, exact copy, tool card, incomplete, revoked, legacy');
+  await run(`no-button,${source}`, `button,dialogue-evidence-${event_ref}`, 'shot,07-legacy',
+    'button,dock-research', 'wait,350', `no-button,${documentId(fetch)}`, 'shot,research-legacy');
+  assert(unavailableStudies > 0, 'the research list was tested during a study service outage');
+  const copy = structuredClone(fetch);
+  copy.tool_call_ref = randomUUID();
+  const prior = { ...earlier, evidence: { reply_ref: randomUUID(), web_sources: [copy] } };
+  previous = reads;
+  history = { ...full, messages: [prior, message] };
+  await wait_for_history(previous);
+  const before = earlierReads;
+  await run('shot,research-two-replies', `button,research-web-${prior.event_ref}-${copy.tool_call_ref}`);
+  for (let i = 0; i < 50 && earlierReads === before; ++i) await delay(100);
+  assert.equal(earlierReads, before + 1);
+  const older = await run('wait,650', 'shot,research-earlier', link(copy));
+  assert.equal(older.copied, fetch.receipt.item.url);
+  await run(`button,reply-sources-${prior.event_ref}`, 'button,dock-chart');
+  await verifyResearchDocument(fetch, last, 'research-later');
+  console.log('Metal Sources replay passed: long answer, five pages, collapse anchor, short answer, exact copy, tool card, incomplete, revoked, legacy, study outage, identical URL in separate replies');
 }
 try {
   const index = await wait_for_history();

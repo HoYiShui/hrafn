@@ -82,7 +82,7 @@ impl Session {
         }
         match &snapshot.link {
             Some(HistoryLink::Watch(id, source, line)) => {
-                self.watch.original_line(*id, *source) == Some(line)
+                self.watch.original_line(*id, *source).as_ref() == Some(line)
                     && self.conversation.messages.iter().any(|m| {
                         m.identity
                             .as_ref()
@@ -593,14 +593,25 @@ impl Desktop {
             return None;
         }
         let mut bar = row()
-            .absolute()
-            .right(px(6.))
-            .bottom(px(32.))
-            .max_w_full()
+            .flex_shrink_0()
+            .min_w_0()
+            .justify_end()
             .flex_wrap()
-            .occlude()
-            .rounded(px(8.))
-            .bg(rgb(p.surface))
+            .when(history, |bar| {
+                bar.border_t_1()
+                    .border_color(rgb(p.border))
+                    .bg(rgb(p.chart.background))
+            })
+            .when(!history, |bar| {
+                // Adding an adjustment must not rescale the live plot beneath a drag.
+                bar.absolute()
+                    .right(px(6.))
+                    .bottom(px(32.))
+                    .max_w_full()
+                    .occlude()
+                    .rounded(px(8.))
+                    .bg(rgb(p.surface))
+            })
             .p(px(4.))
             .gap(px(4.));
         if has_versions {

@@ -402,8 +402,26 @@ impl Desktop {
                 if snapshot.list.studies.is_empty() {
                     list = list.child(status(p, "当前没有可读的委派研究任务"));
                 }
+                let local = &self.sessions[index];
+                let mut synchronizing = false;
                 for item in &snapshot.list.studies {
-                    let study = &item.study;
+                    // A delayed analysis read can include the list from an older revision.
+                    let study = if local.is_personal() {
+                        &item.study
+                    } else if let Some(current) = local.studies.items.iter().find(|s| {
+                        !local.studies.offline
+                            && local
+                                .remote
+                                .as_ref()
+                                .is_some_and(|(_, id)| *id == item.session_ref)
+                            && s.task_ref == item.study.task_ref
+                            && s.revision >= item.study.revision
+                    }) {
+                        current
+                    } else {
+                        synchronizing = true;
+                        continue;
+                    };
                     let target = (item.session_ref, study.task_ref, study.revision);
                     let expanded = state.expanded == Some(target);
                     let phase = match study.status {
@@ -470,18 +488,8 @@ impl Desktop {
                         {
                             card = match analysis {
                                 Ok(analysis) => {
-                                    let local = &self.sessions[index];
-                                    let available = !local.is_personal()
-                                        && !local.studies.offline
-                                        && local
-                                            .remote
-                                            .as_ref()
-                                            .is_some_and(|(_, id)| *id == target.0)
-                                        && local.studies.items.iter().any(|s| {
-                                            s.task_ref == target.1
-                                                && s.revision == target.2
-                                                && s.status == Status::Completed
-                                        });
+                                    let available =
+                                        !local.is_personal() && study.status == Status::Completed;
                                     card.when(available, |card| {
                                         card.child(Self::analysis_button(
                                             index,
@@ -500,6 +508,14 @@ impl Desktop {
                         }
                     }
                     list = list.child(card);
+                }
+                if synchronizing {
+                    let message = if local.studies.offline {
+                        "暂时无法读取最新研究"
+                    } else {
+                        "正在同步研究进度…"
+                    };
+                    list = list.child(status(p, message));
                 }
                 if !snapshot.list.more.is_empty() {
                     list = list.child(status(

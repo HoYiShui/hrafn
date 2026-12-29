@@ -30,7 +30,69 @@ pub(crate) struct Watch {
     pub control: Option<WatchAction>,
     pub origin: Option<DialogueSource>,
     pub chart_line: Option<WatchLine>,
+    pub trend_line: Option<TrendLine>,
+    pub trigger_details: Option<serde_json::Value>,
     pub episode_ref: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct TrendLine {
+    pub event_ref: Uuid,
+    pub annotation_index: usize,
+    pub instrument: String,
+    pub interval: String,
+    pub as_of_ms: i64,
+    pub annotation: crate::annotation::Annotation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SubmittedLine {
+    Horizontal(WatchLine),
+    Trend(TrendLine),
+}
+
+impl Watch {
+    pub fn submitted_line(&self) -> Option<SubmittedLine> {
+        let source = self.origin?;
+        match (&self.chart_line, &self.trend_line, self.trigger.as_deref()) {
+            (Some(line), None, Some("price_cross" | "chart_retest")) => {
+                Some(SubmittedLine::Horizontal(line.clone()))
+            }
+            (None, Some(line), Some("chart_retest")) => {
+                let trigger = self.trigger_details.as_ref()?;
+                let target = trigger.get("line")?;
+                (line.event_ref == source.event_ref
+                    && trigger.get("kind")? == "chart_retest"
+                    && trigger.get("instrument")? == &line.instrument
+                    && target.get("event_ref")?.as_str()?.parse::<Uuid>().ok()? == line.event_ref
+                    && target.get("annotation_index")?.as_u64()? == line.annotation_index as u64
+                    && matches!(line.annotation, crate::annotation::Annotation::Trend { start_ms, end_ms, .. } if start_ms < end_ms))
+                .then(|| SubmittedLine::Trend(line.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl SubmittedLine {
+    pub fn annotation_index(&self) -> usize {
+        match self {
+            Self::Horizontal(line) => line.annotation_index,
+            Self::Trend(line) => line.annotation_index,
+        }
+    }
+
+    pub fn matches(&self, discussion: &super::Discussion) -> bool {
+        match self {
+            Self::Horizontal(line) => line.matches(discussion),
+            Self::Trend(line) => {
+                line.instrument == discussion.instrument
+                    && line.interval == discussion.interval
+                    && line.as_of_ms == discussion.as_of_ms
+                    && discussion.annotations.get(line.annotation_index) == Some(&line.annotation)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]

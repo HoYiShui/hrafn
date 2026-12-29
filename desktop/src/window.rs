@@ -207,6 +207,7 @@ macro_rules! window_replay_fixture {
                     "workspace": self.workspace.preferences(),
                     "draft": s.field.read(cx).committed(),
                 });
+                state["browser_ready"] = (!crate::window_replay::visible_controls("browser-quote-selection").is_empty()).into();
                 state["dialogue_only"] = s.navigation_activity.dialogue_only.into();
                 state["reminder_controls"] = crate::window_replay::visible_controls("reminder-").into();
                 state["snapshot_controls"] = crate::window_replay::visible_controls("snapshot-").into();
@@ -928,6 +929,24 @@ fn main() {
                         _ => panic!("{command}"),
                     };
                     cx.update(|cx| cx.set_reduce_motion(reduced));
+                    continue;
+                }
+                if command == "select-web-page" {
+                    use objc2::rc::Retained;
+                    use objc2_app_kit::NSView;
+                    use objc2_web_kit::WKWebView;
+                    let page = handle.update(cx, |_, window, _| {
+                        let RawWindowHandle::AppKit(raw) = HasWindowHandle::window_handle(window).unwrap().as_raw() else { unreachable!() };
+                        // The current GPUI host owns the native subviews on the main thread.
+                        let host = unsafe { Retained::<NSView>::retain(raw.ns_view.as_ptr().cast()) }.unwrap();
+                        let pages = host.subviews().iter().filter_map(|view| view.downcast::<WKWebView>().ok())
+                            .filter(|view| !view.isHidden()).collect::<Vec<_>>();
+                        assert_eq!(pages.len(), 1, "expected one visible web page");
+                        pages.into_iter().next().unwrap()
+                    }).unwrap();
+                    assert!(page.window().unwrap().makeFirstResponder(Some(&page)));
+                    // Send the same AppKit selection action as Command-A to the visible WKWebView.
+                    unsafe { let _: () = msg_send![&*page, selectAll: std::ptr::null::<AnyObject>()]; }
                     continue;
                 }
                 if command == "inspect-chart" {

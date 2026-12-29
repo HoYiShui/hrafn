@@ -497,7 +497,7 @@ impl Desktop {
             .relative()
             .overflow_hidden()
             .child(plot)
-            .children(self.drawing_versions(cx));
+            .when(!history, |area| area.children(self.drawing_versions(cx)));
         let d = &c.drawings;
         let mut foot = row()
             .min_h(px(34.))
@@ -638,6 +638,7 @@ impl Desktop {
                     .when(editable, |r| r.child(tools(p, entity, c, width < px(470.))))
                     .child(area),
             )
+            .when(history, |pane| pane.children(self.drawing_versions(cx)))
             // A late market warning must not move the drawing tools under the pointer.
             .when(warning.is_some() || issue.is_some(), |container| {
                 container.child(

@@ -112,6 +112,16 @@ impl Dock {
     }
 }
 
+fn unread_dot(p: &Palette) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .right_0()
+        .size(px(6.5))
+        .rounded_full()
+        .bg(rgb(p.accent))
+}
+
 fn tool(
     id: &'static str,
     title: &'static str,
@@ -227,9 +237,14 @@ impl Desktop {
         }
     }
 
-    fn folded_tabs(&self, tabs: Vec<Tab>, cx: &Context<Self>) -> Popover {
+    fn folded_tabs(&self, tabs: Vec<Tab>, analysis: bool, cx: &Context<Self>) -> Popover {
         let desktop = cx.weak_entity();
-        let trigger = tool("dock-more", "更多标签页", IconName::Ellipsis, false, cx);
+        let unread = self.sessions[self.current].watch.unread_count();
+        let trigger = tool("dock-more", "更多标签页", IconName::Ellipsis, false, cx)
+            .relative()
+            .when(unread > 0 && tabs.contains(&Tab::Watch), |b| {
+                b.child(unread_dot(Palette::get(cx)))
+            });
         let hidden = self.dock_auto_hide;
         Popover::with_opener(
             "dock-folded",
@@ -250,9 +265,19 @@ impl Desktop {
                             .text_color(rgb(p.text))
                             .child(Icon::new(icon).size(IconSize::Sm))
                             .child(title)
+                            .when(tab == Tab::Watch && unread > 0, |row| {
+                                row.child(div().flex_1()).child(
+                                    div().text_color(rgb(p.accent)).child(unread.to_string()),
+                                )
+                            })
                             .on_click(move |_, window, cx| {
                                 close(window, cx);
-                                let _ = owner.update(cx, |app, cx| app.open_dock(tab, window, cx));
+                                let _ = owner.update(cx, |app, cx| {
+                                    if analysis && tab != Tab::Research {
+                                        app.close_study_analysis(window, cx);
+                                    }
+                                    app.open_dock(tab, window, cx);
+                                });
                             }),
                     );
                 }
@@ -342,7 +367,7 @@ impl Desktop {
                 .rounded(px(6.))
                 .h(px(if open { 22.75 } else { 24. }))
                 .when(selected, |b| b.bg(rgb(p.hover)).text_color(rgb(p.text)))
-                .when(!open && self.dock_auto_hide, |b| {
+                .when(!open && self.dock_auto_hide && unread == 0, |b| {
                     b.opacity(0.)
                         .group_hover("dock-header", |s| s.opacity(1.))
                         .focus(|s| s.opacity(1.))
@@ -362,17 +387,7 @@ impl Desktop {
                         .scale(if open { 0.93 } else { 1. }),
                 )
                 .when(strip.labels, |b| b.child(label))
-                .when(unread > 0, |b| {
-                    b.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .size(px(6.5))
-                            .rounded_full()
-                            .bg(rgb(p.accent)),
-                    )
-                })
+                .when(unread > 0, |b| b.child(unread_dot(p)))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(move |app, _, window, cx| {
                     if analysis && tab != Tab::Research {
@@ -387,14 +402,17 @@ impl Desktop {
             bar = bar.child(tab_button);
         }
         if !strip.folded.is_empty() || !open {
-            bar = bar.child(self.folded_tabs(strip.folded, cx));
+            bar = bar.child(self.folded_tabs(strip.folded, analysis, cx));
         }
         let pinned = session.dock.pinned;
         let filled = self.workspace.is_chart_focused();
         bar.child(div().flex_1().min_w_0())
             .child(
                 tool("dock-resources", "产物与来源", IconName::Network, false, cx).on_click(
-                    cx.listener(|app, _, window, cx| {
+                    cx.listener(move |app, _, window, cx| {
+                        if analysis {
+                            app.close_study_analysis(window, cx);
+                        }
                         app.open_dock(Tab::Outputs, window, cx);
                         app.sessions[app.current].dock.sources = true;
                     }),

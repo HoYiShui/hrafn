@@ -1,5 +1,5 @@
 use super::{Desktop, Palette, Watch, button};
-use crate::api::DialogueSource;
+use crate::api::{DialogueSource, watch::SubmittedLine};
 use gpui::*;
 use uuid::Uuid;
 
@@ -11,11 +11,24 @@ pub(super) fn line_button(
     reminder: Option<Uuid>,
 ) -> Option<Stateful<Div>> {
     let source = watch.origin?;
-    let line = watch.chart_line.as_ref()?;
-    let arrow = match line.direction.as_str() {
-        "down" => "↓",
-        "up" => "↑",
-        _ => return None,
+    let title = match watch.submitted_line()? {
+        SubmittedLine::Horizontal(line) => {
+            let arrow = match line.direction.as_str() {
+                "down" => "↓",
+                "up" => "↑",
+                _ => return None,
+            };
+            format!(
+                "回看原图 · {} {} 买一{arrow}{}",
+                line.instrument, line.interval, line.price
+            )
+        }
+        SubmittedLine::Trend(line) => format!(
+            "回看原图 · {} {} 趋势线 #{}",
+            line.instrument,
+            line.interval,
+            line.annotation_index.checked_add(1)?
+        ),
     };
     let watch = watch.watch_ref;
     let id = match reminder {
@@ -26,10 +39,7 @@ pub(super) fn line_button(
     Some(
         button(p, id, false)
             .text_color(rgb(p.accent))
-            .child(format!(
-                "回看原图 · {} {} 买一{arrow}{}",
-                line.instrument, line.interval, line.price
-            ))
+            .child(title)
             .on_click(move |_, window, cx| {
                 desktop.update(cx, |app, cx| {
                     app.open_dialogue_source(index, source, Some(watch), window, cx);
@@ -43,19 +53,14 @@ impl super::WatchPanel {
         &self,
         watch: Uuid,
         source: DialogueSource,
-    ) -> Option<&crate::api::watch::WatchLine> {
+    ) -> Option<SubmittedLine> {
         self.last
             .as_ref()?
             .1
             .watches
             .iter()
-            .find(|w| {
-                w.watch_ref == watch
-                    && w.origin == Some(source)
-                    && matches!(w.trigger.as_deref(), Some("price_cross" | "chart_retest"))
-            })?
-            .chart_line
-            .as_ref()
+            .find(|w| w.watch_ref == watch && w.origin == Some(source))?
+            .submitted_line()
     }
 }
 
@@ -102,7 +107,7 @@ impl Desktop {
                 crate::desktop::HistoryLink::Watch(watch, source, line.clone()),
             ),
             discussion.clone(),
-            line.annotation_index,
+            line.annotation_index(),
             window,
             cx,
         );
@@ -113,6 +118,50 @@ impl Desktop {
 mod tests {
     use crate::api::{Discussion, watch::WatchLine};
     use serde_json::json;
+
+    #[test]
+    fn trend_link_uses_the_submitted_interval_and_both_original_anchors() {
+        let event = uuid::Uuid::new_v4();
+        let annotation = json!({"kind":"trend_line","start_ms":1000,"end_ms":5000,
+            "start_price":"48581","end_price":"48593"});
+        let payload = json!({"watch_ref":uuid::Uuid::new_v4(),"revision":5,"kind":"observation",
+            "status":"completed","trigger":"chart_retest","origin":{"event_ref":event,"seq":4},
+            "trend_line":{"instrument":"BTC","interval":"1h","event_ref":event,
+                "annotation_index":0,"as_of_ms":7200000,"annotation":annotation},
+            "trigger_details":{"kind":"chart_retest","instrument":"BTC","interval":"15m",
+                "direction":"up","line":{"event_ref":event,"annotation_index":0}}});
+        let watch: super::Watch = serde_json::from_value(payload.clone()).unwrap();
+        let source = watch.submitted_line().unwrap();
+        let original = Discussion::btc(
+            7200000,
+            serde_json::from_value(json!([annotation])).unwrap(),
+        );
+        assert!(source.matches(&original));
+        for (field, value) in [
+            ("start_ms", json!(999)),
+            ("end_ms", json!(5001)),
+            ("start_price", json!("48580")),
+            ("end_price", json!("48594")),
+        ] {
+            let mut changed = annotation.clone();
+            changed[field] = value;
+            let wrong = Discussion::btc(7200000, serde_json::from_value(json!([changed])).unwrap());
+            assert!(!source.matches(&wrong));
+        }
+        for (path, value) in [
+            ("/origin", json!(null)),
+            ("/origin/event_ref", json!(uuid::Uuid::new_v4())),
+            ("/trigger_details/line/annotation_index", json!(1)),
+            ("/trigger_details/instrument", json!("ETH")),
+            ("/trigger", json!("price_cross")),
+            ("/trend_line", json!(null)),
+        ] {
+            let mut invalid = payload.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            let watch: super::Watch = serde_json::from_value(invalid).unwrap();
+            assert!(watch.submitted_line().is_none(), "{path}");
+        }
+    }
 
     #[test]
     fn source_link_rechecks_the_exact_line_before_opening() {

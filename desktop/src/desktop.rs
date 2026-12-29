@@ -76,7 +76,7 @@ enum HistoryLink {
     Watch(
         Uuid,
         crate::api::DialogueSource,
-        crate::api::watch::WatchLine,
+        crate::api::watch::SubmittedLine,
     ),
     Study(Uuid, u64),
 }
