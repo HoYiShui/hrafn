@@ -141,25 +141,27 @@ function restore_tool_receipt(db: DatabaseSync, request: SessionTool, state: Too
       return receipt(request, { kind: "rejected", reason: "item_not_applicable" });
     }
   }
+  const chart_personal = tool_name === "get_chart_context" ? personal : undefined;
   if (is_session_read_tool(tool_name)
-    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved)
-    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved, host.model_call_ref)) {
+    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved, undefined, chart_personal)
+    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved, host.model_call_ref, chart_personal)) {
     return receipt(request, { kind: "rejected", reason: "item_not_applicable" });
   }
   const result = { kind: "accepted", value: saved };
   return receipt(request, canonical ? { kind: "duplicate", canonical_tool_call_ref: canonical, result } : result);
 }
 
-function get_current_session_receipt(db: DatabaseSync, request: SessionTool, saved: Receipt, market_watch: boolean) {
+function get_current_session_receipt(db: DatabaseSync, request: SessionTool, saved: Receipt, market_watch: boolean,
+  personal?: SessionChannels["personal"]) {
   const { host, tool_name } = request;
   if (saved.outcome.kind === "rejected") return saved;
   const { value } = saved.outcome.kind === "duplicate" ? saved.outcome.result : saved.outcome;
-  const stale_memory = tool_name === "record_memory" && !is_input_memory_current(db, host.input_ref, host.tool_call_ref);
+  const stale_memory = tool_name === "record_memory" && !is_input_memory_current(db, host.input_ref, host.tool_call_ref, { personal });
   const stale_evidence = tool_name === "record_evidence" && (!("record_ref" in value)
     || !can_reference_current_record(db, host.scope.session_ref, value, host.input_ref));
   const stale_drawing = is_chart_tool(tool_name) && "chart_drawings" in value
     && (market_watch ? !is_watch_chart_result_current(db, { ...host.scope, input_ref: host.input_ref }, request.args, value)
-      : !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, value));
+      : !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, value, undefined, personal));
   const stale_control = (tool_name === "pause_watch" || tool_name === "resume_watch")
     && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, value);
   return stale_memory || stale_evidence || stale_drawing || stale_control
@@ -176,7 +178,7 @@ function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_i
         model_call_ref: batch.model_call_ref } });
     const saved = restore_tool_receipt(db, request, get_tool_state(db, request, batch.step_ref), personal);
     if (!saved) throw new Error("Missing tool result");
-    receipts.push(get_current_session_receipt(db, request, saved, market_watch));
+    receipts.push(get_current_session_receipt(db, request, saved, market_watch, personal));
   }
   return receipts;
 }
@@ -284,7 +286,7 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
     const query = get_chart_market_query(db, origin.input, request.args);
     return query ? { kind: "chart_market_query" as const, market_request: query.market_request } : null;
   }
-  if (register_tool_call(db, request, step, now) === "registered") return prepare_chart_read();
+  if (register_tool_call(db, request, step, now, args.personal) === "registered") return prepare_chart_read();
   const saved = restore_tool_receipt(db, request, get_tool_state(db, request, step), args.personal);
   return tool_name === "get_account_facts" || is_market_tool(tool_name) || is_research_tool(tool_name)
     ? saved : saved ? null : prepare_chart_read();
@@ -303,7 +305,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
       include_watch_cancellations: true });
   if (saved && state.kind !== "alias") {
     return saved_context_write_ineligible ? receipt(request, { kind: "rejected", reason: "item_not_applicable" })
-      : get_current_session_receipt(db, request, saved, origin.kind === "market_watch");
+      : get_current_session_receipt(db, request, saved, origin.kind === "market_watch", args.personal);
   }
 
   const new_context_write = !saved && (tool_name === "record_memory" || tool_name === "record_evidence");
@@ -389,7 +391,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
         JSON.stringify(request.args), now, now);
   }
   const current = saved_context_write_ineligible ? receipt(request, { kind: "rejected", reason: "item_not_applicable" })
-    : get_current_session_receipt(db, request, result, origin.kind === "market_watch");
+    : get_current_session_receipt(db, request, result, origin.kind === "market_watch", args.personal);
   if (new_context_write) {
     // The reader needs the successful receipt to follow the new Memory's model provenance.
     if (result.outcome.kind === "accepted" && current.outcome.kind === "rejected") {

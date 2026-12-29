@@ -298,18 +298,26 @@ function get_session_record(db: DatabaseSync, session: string, reader: SessionCo
 }
 
 export function get_readable_record(db: DatabaseSync, session: string, source: RecordSource, active?: string,
-  batch?: WatchCancellationBatch) {
-  return get_session_record(db, session, create_session_context_reader(db, session), source, active, batch);
+  batch?: WatchCancellationBatch, personal?: PersonalBinding) {
+  const reader = create_session_context_reader(db, session, { memory_statuses: new Map(), personal });
+  return get_session_record(db, session, reader, source, active, batch);
 }
 
-export function can_reference_current_record(db: DatabaseSync, session: string, source: RecordSource, active: string) {
-  const record = get_readable_record(db, session, source, active);
+export function can_reference_current_record(db: DatabaseSync, session: string, source: RecordSource, active: string, personal?: PersonalBinding) {
+  const record = get_readable_record(db, session, source, active, undefined, personal);
   return record?.successor_ref === null && (record.kind !== "memory" || !db.prepare(`SELECT 1 FROM context_records
     WHERE id=? AND content_json->>'$.target.kind'='close'`).get(source.record_ref));
 }
 
-export function is_input_memory_current(db: DatabaseSync, input_ref: string, tool_call_ref: string, batch?: WatchCancellationBatch,
-  reader?: SessionContextReader, validation?: ContextValidation, { historical = false }: { historical?: boolean } = {}) {
+type InputMemoryRead = {
+  batch?: WatchCancellationBatch | undefined;
+  reader?: SessionContextReader | undefined;
+  validation?: ContextValidation | undefined;
+  personal?: PersonalBinding | undefined;
+};
+
+export function is_input_memory_current(db: DatabaseSync, input_ref: string, tool_call_ref: string,
+  { batch, reader, validation, personal, historical = false }: InputMemoryRead & { historical?: boolean } = {}) {
   const row = db.prepare(`SELECT r.session_id,r.id record_ref,r.revision,r.supersedes_id,saved.args_json->>'$.target.kind' action
     FROM tool_calls t JOIN tool_calls saved ON saved.id=coalesce(t.canonical_call_id,t.id)
       AND saved.tool_name=t.tool_name AND saved.input_id=t.input_id AND saved.args_json=t.args_json
@@ -328,15 +336,16 @@ export function is_input_memory_current(db: DatabaseSync, input_ref: string, too
   const session = z.uuid().parse(row.session_id);
   if ((row.action === "replace" || row.action === "close")
     && (typeof row.supersedes_id !== "string" || !has_recorded_memory_successor(db, row.supersedes_id, source.record_ref))) return false;
-  const record = get_session_record(db, session, reader ?? create_session_context_reader(db, session), source, input_ref, batch, validation);
+  reader ??= create_session_context_reader(db, session, { memory_statuses: new Map(), personal });
+  const record = get_session_record(db, session, reader, source, input_ref, batch, validation);
   return record?.successor_ref === null || (historical && typeof record?.successor_ref === "string"
     && has_recorded_memory_successor(db, source.record_ref, record.successor_ref));
 }
 
 const memory_failure_state = z.object({ saved: z.int().nonnegative(), failed: z.int().nonnegative(), unavailable: z.int().nonnegative() });
 
-export function get_input_memory_failure(db: DatabaseSync, input_ref: string, batch?: WatchCancellationBatch,
-  reader?: SessionContextReader, validation?: ContextValidation) {
+export function get_input_memory_failure(db: DatabaseSync, input_ref: string,
+  { batch, reader, validation, personal }: InputMemoryRead = {}) {
   // Expected revisions fence the write. Recovery groups attempts by the same intent and frozen system version.
   const attempts = db.prepare(`SELECT t.id,t.status,c.session_id,
     json_array((m.request_json->>'$.messages[0].content')->>'$.basis.version_ref',
@@ -358,8 +367,8 @@ export function get_input_memory_failure(db: DatabaseSync, input_ref: string, ba
       failed++;
       continue;
     }
-    reader ??= create_session_context_reader(db, z.uuid().parse(attempt.session_id));
-    if (is_input_memory_current(db, input_ref, z.uuid().parse(attempt.id), batch, reader, validation, { historical: true })) saved++;
+    reader ??= create_session_context_reader(db, z.uuid().parse(attempt.session_id), { memory_statuses: new Map(), personal });
+    if (is_input_memory_current(db, input_ref, z.uuid().parse(attempt.id), { batch, reader, validation, historical: true })) saved++;
     else unavailable++;
   }
   if (failed || unavailable) return { saved, failed, unavailable };
@@ -553,7 +562,7 @@ export function get_reply_request(db: DatabaseSync, input_ref: string) {
 function is_reply_memory_current(db: DatabaseSync, input_ref: string, row: z.output<typeof reply_request>, reader: SessionContextReader,
   batch?: WatchCancellationBatch, validation = reader.validation) {
   if (row.revoked === 1) return false;
-  const memory = get_input_memory_failure(db, input_ref, batch, reader, validation);
+  const memory = get_input_memory_failure(db, input_ref, { batch, reader, validation });
   if (isDeepStrictEqual(row.memory_failure, memory)) return true;
   // Recovery can report omitted failed writes if all saved Memories are still readable.
   if (!validation.recovery || row.memory_failure_absent !== 1 || !memory?.failed || memory.unavailable) return false;
@@ -1036,7 +1045,7 @@ function is_readable_session_reply_current(db: DatabaseSync, input_ref: string, 
 export function get_committed_order_context(db: DatabaseSync, session: string, active: string, request_json: string, tool_name: string) {
   const reader = create_session_context_reader(db, session);
   const validation: ContextValidation = { memory_statuses: new Map(), recovery: "committed_order" };
-  const memory = get_input_memory_failure(db, active, undefined, reader, validation);
+  const memory = get_input_memory_failure(db, active, { reader, validation });
   const current = are_session_contexts_current(db, session, reader, active, get_model_contexts(request_json), undefined,
     validation, undefined, { account_purpose: get_account_read_purpose(tool_name) });
   const status = get_context_status(current, validation);

@@ -36,12 +36,12 @@ export type SessionOrigin = { entry_answer?: string; workspace_epoch?: string | 
 type Processing = Extract<SessionTool, { tool_name: "record_input_processing" }>;
 type Resolution = Extract<SessionTool, { tool_name: "record_clarification_resolution" }>;
 
-function record_input_processing(db: DatabaseSync, origin: SessionOrigin, { args, host }: Processing) {
+function record_input_processing(db: DatabaseSync, origin: SessionOrigin, { args, host }: Processing, personal?: PersonalBinding) {
   const { input, target, kind } = origin;
   const { scope_ref, input_ref, now, session_ref } = input;
   const blocking = args.kind === "blocking_clarification";
   if (blocking && (kind !== "user" || !are_session_clarification_targets_current(db, session_ref, args.targets))) return null;
-  const memory_failure = kind === "user" ? get_input_memory_failure(db, input_ref) : undefined;
+  const memory_failure = kind === "user" ? get_input_memory_failure(db, input_ref, { personal }) : undefined;
   const closed_clarifications = memory_failure ? count_input_clarification_closures(db, session_ref, input_ref) : 0;
   const attribution = memory_failure ? get_input_attribution_summary(db, session_ref, input_ref) : undefined;
   const question = blocking ? memory_failure ? { content: memory_clarification_question } : args.question : null;
@@ -117,7 +117,8 @@ function record_clarification_resolution(db: DatabaseSync, input: SessionInput, 
   return { closures };
 }
 
-function record_memory(db: DatabaseSync, input: SessionInput, { args, host }: Extract<SessionTool, { tool_name: "record_memory" }>) {
+function record_memory(db: DatabaseSync, input: SessionInput, { args, host }: Extract<SessionTool, { tool_name: "record_memory" }>,
+  personal?: PersonalBinding) {
   const { session_ref, input_ref, version_ref, now } = input;
   const scope = JSON.stringify({ system_version_ref: version_ref });
   const { target } = args;
@@ -125,7 +126,8 @@ function record_memory(db: DatabaseSync, input: SessionInput, { args, host }: Ex
   let supersedes_id: string | null = null;
   if (target.kind !== "create") {
     if (!is_owned_memory(db, session_ref, input_ref, target.record_ref, version_ref)) return null;
-    const previous = get_readable_record(db, session_ref, { record_ref: target.record_ref, revision: target.expected_revision }, input_ref);
+    const previous = get_readable_record(db, session_ref, { record_ref: target.record_ref, revision: target.expected_revision }, input_ref,
+      undefined, personal);
     if (!previous || previous.successor_ref !== null || !Number.isSafeInteger(target.expected_revision + 1)) return null;
     revision = target.expected_revision + 1;
     supersedes_id = target.record_ref;
@@ -153,7 +155,7 @@ function record_memory(db: DatabaseSync, input: SessionInput, { args, host }: Ex
     sources.push({ record_ref: excerpt_ref, revision: 1 });
   } else {
     for (const ref of args.sources) {
-      if (!can_reference_current_record(db, session_ref, ref, input_ref)) return null;
+      if (!can_reference_current_record(db, session_ref, ref, input_ref, personal)) return null;
       sources.push(ref);
     }
   }
@@ -193,7 +195,7 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
       return { session_data: read_session_recap(db, input, refs && refs.length > 1 ? { kind: "read_recap", episode_refs: refs }
         : { kind: "read_recap", episode_ref: refs?.[0] }) };
     }
-    case "present_session_proposal": return origin.target.channel === "telegram" && !get_input_memory_failure(db, input_ref)
+    case "present_session_proposal": return origin.target.channel === "telegram" && !get_input_memory_failure(db, input_ref, { personal })
       ? present_telegram_card(db, input, origin.target, request) : null;
     case "read_market_studies": {
       if (kind !== "user" || input.channel !== "http" || get_owned_study_input(db, input)?.semantic_status !== "pending") return null;
@@ -215,10 +217,10 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
     }
     case "draw_chart":
       if (kind === "market_watch") return build_watch_chart_drawings(db, input, request.args);
-      return kind === "user" ? apply_chart_tool(db, input, request, market_result) : null;
+      return kind === "user" ? apply_chart_tool(db, input, request, market_result, personal) : null;
     case "get_chart_context":
     case "update_drawing":
-    case "remove_drawing": return kind === "user" ? apply_chart_tool(db, input, request, market_result) : null;
+    case "remove_drawing": return kind === "user" ? apply_chart_tool(db, input, request, market_result, personal) : null;
     case "build_session_context": {
       const value = request.args.source ? get_readable_record(db, session_ref, request.args.source, input_ref)
         : build_session_context(db, session_ref, scope_ref, input_ref, personal);
@@ -232,7 +234,7 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
       const value = read_session_history(db, session_ref, input_ref, request, personal);
       return value ? { context_json: JSON.stringify(value) } : null;
     }
-    case "record_input_processing": return record_input_processing(db, origin, request);
+    case "record_input_processing": return record_input_processing(db, origin, request, personal);
     case "record_clarification_resolution": return kind !== "user" ? null : record_clarification_resolution(db, input, request);
     case "record_fact_attribution": return kind !== "user" ? null : record_fact_attribution(db, input, request);
     case "record_evidence": {
@@ -242,7 +244,7 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
       });
       return saved.state === "recorded" ? { record_ref: saved.record_ref, revision: saved.revision, affected_sessions: saved.affected_sessions } : null;
     }
-    case "record_memory": return kind === "user" ? record_memory(db, input, request) : null;
+    case "record_memory": return kind === "user" ? record_memory(db, input, request, personal) : null;
     case "register_watch": {
       const { trigger } = request.args.draft;
       if (kind !== "user" || !version_ref || (trigger.kind === "review" && trigger.due_at_ms <= now)) return null;

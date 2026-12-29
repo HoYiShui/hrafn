@@ -81,7 +81,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     ? list_input_watch_controls(db, session_ref, active) : [];
   const attachment = discussion && restore_user_message(active_input.text).discussion;
   const verified_adjustments = attachment && attachment.adjustments?.length
-    ? get_verified_adjustments(db, active, attachment, create_session_reply_reader(db, session_ref)) : undefined;
+    ? get_verified_adjustments(db, active, attachment, create_session_reply_reader(db, session_ref, personal)) : undefined;
   const mode: SessionPromptMode = market_observation ? http_market_watch ? "http_watch" : "telegram_watch"
     : active_input?.kind !== "user_message" ? "fixed_watch"
     : discussion_only ? "answer" : discussion ? "discussion"
@@ -117,7 +117,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     ...(verified_adjustments && { verified_adjustments }),
     ...(registrations.length && { watch_registrations: registrations.slice(0, 32) }),
     ...(controls.length && { watch_controls: controls.slice(-32) }),
-    ...(get_input_memory_failure(db, active) && { memory_save_failed: true }) };
+    ...(get_input_memory_failure(db, active, { personal }) && { memory_save_failed: true }) };
   const basis = get_session_basis(db, session_ref, active);
   const messages: MessageParam[] = [];
   const replayed_model_call_refs: string[] = [];
@@ -192,7 +192,8 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
         return is_watch_chart_result_current(db, watch_input, JSON.parse(tool.args_json), saved);
       }
       const ref = refs[index];
-      if (!result.is_error && tool?.tool_name === "record_memory" && (!ref || !is_input_memory_current(db, active, ref.tool_call_ref))) return false;
+      if (!result.is_error && tool?.tool_name === "record_memory"
+        && (!ref || !is_input_memory_current(db, active, ref.tool_call_ref, { personal }))) return false;
       if (!result.is_error && tool?.tool_name === "record_evidence") {
         const receipt = record_evidence_receipt.safeParse(saved);
         if (!receipt.success || !can_reference_current_record(db, session_ref, receipt.data, active)) return false;
