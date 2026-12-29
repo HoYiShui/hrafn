@@ -9,6 +9,7 @@ import { read_proposal_view } from "../trading/proposal-views.js";
 import { get_candle_reclaim_check } from "../watch/candle-reclaim.js";
 import { is_watch_chart_result_current } from "../watch/chart-evidence.js";
 import { format_close_time_utc, get_closed_candle_check, market_observation } from "../watch/close-display.js";
+import { telegram_topic_owner } from "./watch-charts.js";
 
 const delivered_brief = z.object({ input_ref: z.uuid(), target_json: z.string(), remote_id: telegram_message_id,
   payload_json: z.string(), terminal_model_call_ref: z.uuid() });
@@ -56,7 +57,7 @@ function prepare_delivered_watch_brief(db: DatabaseSync) {
     JOIN checkpoints ac ON ac.id=a.incorporated_checkpoint_id AND ac.step_id=ab.id AND ac.run_id=a.run_id
       AND ac.state_json->>'kind'='run_input' AND EXISTS (
         SELECT 1 FROM json_each(ac.state_json,'$.visible_input_refs') WHERE value=a.id)
-    JOIN inbox_events owner ON owner.scope_id=s.id AND owner.seq=1 AND owner.kind='user_message'
+    JOIN inbox_events owner ON owner.scope_id=s.id AND ${telegram_topic_owner}
       AND owner.source=a.source AND owner.principal_json=a.principal_json AND owner.payload_json->'$.target'=ts.route_json
     JOIN inbox_events e ON e.scope_id=a.scope_id AND e.seq<a.seq AND e.kind='watch' AND e.source='${market_watch_source}'
       AND e.principal_json IS NULL AND e.semantic_status='processed'

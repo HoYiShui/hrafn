@@ -10,7 +10,6 @@ import { episode_evidence_source } from "../contracts/session-history.js";
 import type { SessionHistoryQuery } from "../contracts/session-search.js";
 import { market_watch_source, watch_control_receipt } from "../contracts/watch.js";
 import { build_watch_sampling_status_sql, current_watch_input, list_input_watch_controls } from "../watch/lifecycle.js";
-import { can_accept_telegram } from "../store/telegram-config.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { list_attribution_facts } from "../trading/fact-attribution.js";
 import { source_version } from "../contracts/facts.js";
@@ -33,8 +32,8 @@ import { get_input_attribution_summary, list_input_watch_cancellations } from ".
 import { discussion_memory_copy, get_history_recall, get_recent_history, get_session_history_result,
   is_session_history_snapshot_current, list_input_watch_registrations, type HistoryReader, type WatchCancellationBatch } from "./session-search.js";
 import { get_reported_watch_layer } from "./watch-layer.js";
-import { get_delivered_topic_reminder, get_previous_watch_chart } from "./watch-charts.js";
-import { create_delivered_watch_close_reader, get_watch_request_contexts, type LegacyWatchBatch, type WatchReadReceipt } from "./watch-closes.js";
+import { are_topic_reminder_quotes_readable, get_delivered_topic_reminder, get_previous_watch_chart } from "./watch-charts.js";
+import { create_delivered_watch_close_reader, get_verified_watch_read, get_watch_request_contexts, type LegacyWatchBatch, type WatchReadReceipt } from "./watch-closes.js";
 import { build_watch_feedback_context, is_watch_feedback_context_current, type WatchFeedbackReader } from "./watch-feedback.js";
 import { list_watch_streak_closes } from "../watch/streak-receipts.js";
 import { is_study_analysis_read_current } from "../research/analysis-recall.js";
@@ -427,7 +426,7 @@ export function is_recap_context_current(db: DatabaseSync, session: string, snap
   });
 }
 
-const model_snapshot = z.object({ context: z.unknown() });
+const model_snapshot = z.object({ context: z.unknown(), inputs: z.array(z.unknown()).optional() });
 const tool_context = z.object({ context_json: z.string() });
 const model_messages = z.object({ messages: z.array(z.object({ role: z.string().optional(),
   content: z.union([z.string(), z.array(z.unknown())]) })) });
@@ -513,6 +512,8 @@ function get_model_contexts(request_json: string): unknown[] {
   if (typeof first !== "string" || !first.startsWith("{")) return [];
   const input = model_snapshot.safeParse(JSON.parse(first));
   const contexts = input.success ? [input.data.context] : [];
+  const topic_reminders = input.data?.inputs?.filter(value => value && typeof value === "object" && "reminder" in value);
+  if (topic_reminders?.length) contexts.push({ topic_reminders });
   const registrations: unknown[] = [];
   for (const [index, message] of request.data.messages.entries()) {
     if (typeof message.content === "string") continue;
@@ -839,6 +840,8 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       return true;
     }
     if (typeof snapshot === "object" && snapshot !== null) {
+      if ("topic_reminders" in snapshot && !are_topic_reminder_quotes_readable(db, session, snapshot.topic_reminders,
+        ref => is_watch_reply_readable(db, ref, reader))) return false;
       if ("personal_memory" in snapshot) {
         const saved = personal_memory.safeParse(snapshot.personal_memory);
         if (!saved.success || !is_session_personal_memory_current(db, session, active, saved.data)) return false;
@@ -1087,6 +1090,14 @@ export function is_session_reply_current(db: DatabaseSync, input_ref: string, pe
   return is_readable_session_reply_current(db, input_ref, undefined, { personal });
 }
 
+function is_watch_reply_readable(db: DatabaseSync, input_ref: string, reader?: SessionContextReader) {
+  return get_verified_watch_read(() => is_readable_session_reply_current(db, input_ref, reader, { require_request: true })) === true;
+}
+
+export function get_readable_topic_reminder(db: DatabaseSync, args: Parameters<typeof get_delivered_topic_reminder>[1]) {
+  return get_delivered_topic_reminder(db, args, ref => is_watch_reply_readable(db, ref));
+}
+
 export function create_session_reply_reader(db: DatabaseSync, session_ref: string, personal?: PersonalBinding) {
   let reader: SessionContextReader | undefined;
   return (input_ref: string) => is_readable_session_reply_current(db, input_ref,
@@ -1188,7 +1199,10 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
       typeof input_ref === "string" && !is_readable_session_reply_current(db, input_ref, reader) ? { ...view, display_json: null } : view);
   const order_binding = db.prepare(`SELECT id binding_ref,account_id account_ref,binding_generation generation
     FROM account_bindings WHERE session_id=? AND status='active'`).get(session);
-  const delivered_watch_closes = reader.get_watch_closes(active);
+  // A direct reply already names its source. The latest brief cannot supply a close for that quote.
+  const has_topic_reply = db.prepare(`SELECT 1 FROM inbox_events WHERE id=? AND source GLOB 'telegram:*'
+    AND json_type(payload_json,'$.reply_to')='text'`).get(active);
+  const delivered_watch_closes = has_topic_reply ? undefined : reader.get_watch_closes(active);
   const can_read_watch_reply = (ref: string) => is_readable_session_reply_current(db, ref, reader);
   const previous_watch_chart = get_previous_watch_chart(db, session, active, can_read_watch_reply);
   const reported_watch_layer = get_reported_watch_layer(db, session, active, can_read_watch_reply);
@@ -1228,8 +1242,9 @@ export function get_session_input(db: DatabaseSync, scope: string, input_ref: st
   const delivered = reply && get_delivered_topic_proposal(db, { scope_ref: scope, ...reply });
   const proposal_reply = delivered && delivered.kind === "original" ? { view_ref: delivered.view_ref, message_ref: delivered.message_ref,
     original: JSON.parse(delivered.display_json) } : undefined;
-  const reminder = reply && row.channel === "telegram" && row.user_id && can_accept_telegram(db, row.source, target.chat_id, row.user_id)
-    ? get_delivered_topic_reminder(db, { scope_id: scope, ...reply, before_seq: seq }) : undefined;
+  const reminder = reply && row.channel === "telegram" && row.user_id
+    ? get_readable_topic_reminder(db, { scope_id: scope, user_id: row.user_id, ...reply, before_seq: seq, received_at: received_at_ms })
+    : undefined;
   const hint = row.channel === "http" ? chart_context.safeParse(viewport).data : undefined;
   const discussion = hint && restore_user_message(text).discussion;
   return { ...origin, kind, actor: row.actor, channel: row.channel, text, reminder, proposal_reply,

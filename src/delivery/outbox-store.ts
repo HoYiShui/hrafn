@@ -4,10 +4,9 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
 import { get_recap_command_receipt, read_telegram_recap_notice } from "../context/active-recap.js";
-import { get_input_memory_failure, get_legacy_memory_clarification_reply, is_session_reply_current } from "../context/conversation.js";
+import { get_input_memory_failure, get_legacy_memory_clarification_reply, get_readable_topic_reminder, is_session_reply_current } from "../context/conversation.js";
 import { is_session_clarification_reply_current } from "../context/session-clarifications.js";
 import { get_legacy_memory_order_reply } from "../context/session-results.js";
-import { get_delivered_topic_reminder } from "../context/watch-charts.js";
 import { is_position_review_current, position_review_prefix } from "../context/position-review.js";
 import { testnet_grants, testnet_read_access } from "../contracts/hl-testnet.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
@@ -319,7 +318,7 @@ export function is_telegram_session_reply_current(db: DatabaseSync, claim: Teleg
   prefix: (typeof telegram_session_prefixes)[number] = telegram_reply): boolean {
   const row = db.prepare(`SELECT e.kind input_kind,json_extract(e.principal_json,'$.id') user_id,
       json_extract(e.processing_json,'$.kind') processing_kind,
-      e.semantic_status,e.run_id,m.scope_id,m.target_snapshot_json,json_extract(e.payload_json,'$.reply_to') reply_to,
+      e.semantic_status,e.run_id,e.seq,e.received_at,m.scope_id,m.target_snapshot_json,json_extract(e.payload_json,'$.reply_to') reply_to,
       CASE WHEN ?='${telegram_failed}' AND e.processing_json IS NULL
         THEN r.status='failed' OR (r.status='queued' AND ${failed_session_input}) END input_failed,
       (s.id=json_extract(e.processing_json,'$.result.session_ref')
@@ -353,7 +352,8 @@ export function is_telegram_session_reply_current(db: DatabaseSync, claim: Teleg
     if (row.reply_to === null) return true;
     const scope_ref = id.parse(row.scope_id);
     const reply = { source: claim.source, target_json: z.string().parse(row.target_snapshot_json), remote_id: id.parse(row.reply_to) };
-    return !!get_delivered_topic_reminder(db, { scope_id: scope_ref, ...reply })
+    return !!get_readable_topic_reminder(db, { scope_id: scope_ref, ...reply, user_id: row.user_id,
+      before_seq: z.int().parse(row.seq), received_at: z.int().parse(row.received_at) })
       || !!get_delivered_topic_proposal(db, { scope_ref, ...reply });
   }
   if (row.processing_kind !== "session_command") return false;

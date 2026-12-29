@@ -10,7 +10,7 @@ import { z } from "zod";
 import { create_hyperliquid_market } from "../../src/adapters/exchanges/hyperliquid/public-market.js";
 import { api_principal, discussion_input_prefix } from "../../src/adapters/http/protocol.js";
 import { build_session_context, get_input_memory_failure, get_readable_record, get_session_input,
-  is_model_session_context_current, is_session_context_result_current } from "../../src/context/conversation.js";
+  is_model_session_context_current, is_session_context_result_current, is_session_reply_current } from "../../src/context/conversation.js";
 import { is_watch_feedback_allowed } from "../../src/context/watch-feedback.js";
 import { personal_context_current } from "../../src/context/personal.js";
 import { get_personal_watch_summary } from "../../src/context/personal-watch.js";
@@ -490,6 +490,146 @@ function record_recall_observation_for_tests(f: ReturnType<typeof start_siblings
     .run(record_ref, f.session_ref, JSON.stringify(scope), JSON.stringify({ observation: content }), Date.now());
   return { record_ref, revision: 1 };
 }
+
+const reminder_target_for_tests = { channel: "telegram" as const, chat_id, topic: { kind: "topic" as const, topic_id: "10" } };
+
+function reply_to_reminder_for_tests(f: ReturnType<typeof start_siblings_for_tests>, update = "603", actor = user_id,
+  topic_id = "10") {
+  return f.run(ops.record_telegram_topic_text, { source, user_id: actor, source_event_id: update, received_at: Date.now(),
+    message_id: "601", target: { ...reminder_target_for_tests, topic: { kind: "topic", topic_id } }, text: "这条提醒里的收盘是多少？",
+    reply: { kind: "bot_message", bot_source: source, message_id: "501" } });
+}
+
+for (const revoke_at of ["before ingress", "before preparation", "after preparation", "after enqueue"]) {
+  test(`a native Topic Watch reply cannot disclose its original account observation revoked ${revoke_at}`, t => {
+    const f = start_siblings_for_tests(t);
+    f.deliver_for_tests("500");
+    const grant = bind_recall_account_for_tests(f);
+    const sensitive = "Synthetic protected account observation";
+    record_recall_observation_for_tests(f, sensitive, grant.scope);
+    f.sample_for_tests(f.slot, "101");
+    const original = f.start_model_for_tests();
+    assert.match(original.step.model.request_json, new RegExp(sensitive));
+    original.complete_for_tests(sensitive);
+    const delivered = f.deliver_for_tests("501");
+    const [parent] = f.events_for_tests();
+    assert.ok(parent);
+    assert.equal(is_session_reply_current(f.db, parent.id), true);
+    for (let i = 0; i < 5; i++) record_recall_observation_for_tests(f, `Unscoped observation ${i}`);
+    t.mock.timers.tick(hour);
+    f.sample_for_tests(f.slot + hour, "101", undefined, "103");
+    const newer = f.start_model_for_tests();
+    const newer_input_ref = newer.step.input.active_input_ref;
+    assert.ok(newer_input_ref);
+    assert.doesNotMatch(newer.step.model.request_json, new RegExp(sensitive));
+    newer.complete_for_tests("Synthetic newer brief");
+    f.deliver_for_tests("502");
+    const revoke = () => {
+      grant.revoke();
+      assert.equal(is_session_reply_current(f.db, parent.id), false);
+      assert.equal(is_session_reply_current(f.db, newer_input_ref), true);
+    };
+    if (revoke_at === "before ingress") revoke();
+    const admitted = reply_to_reminder_for_tests(f);
+    if (revoke_at === "before ingress") {
+      t.diagnostic(`Revoked original readable=false, admitted=${admitted}`);
+      assert.equal(admitted, null);
+      assert.equal(f.db.prepare("SELECT id FROM inbox_events WHERE source=? AND source_event_id='603'").get(source), undefined);
+      return;
+    }
+    assert.equal(admitted, true);
+    if (revoke_at === "before preparation") revoke();
+    const follow = f.start_model_for_tests();
+    const snapshot = get_model_snapshot_for_tests(follow.step.model.request_json);
+    const { reminder, ...input } = snapshot.inputs[0];
+    const exposed_elsewhere = JSON.stringify({ ...snapshot, inputs: [input] }).includes(sensitive);
+    assert.equal(exposed_elsewhere, false, "the old quote must be the sole possible source of the protected observation");
+    if (revoke_at === "before preparation") {
+      t.diagnostic(`Revoked original copied into prepared request=${!!reminder?.text.includes(sensitive)}`);
+      assert.equal(reminder, undefined);
+      return;
+    }
+    assert.equal(reminder.text, delivered);
+    assert.equal(follow.access_for_tests().allowed, true);
+    if (revoke_at === "after preparation") {
+      revoke();
+      const allowed = follow.access_for_tests().allowed;
+      t.diagnostic(`Prepared request after original grant revoked allowed=${allowed}`);
+      assert.equal(allowed, false);
+      return;
+    }
+    follow.complete_for_tests(`Synthetic answer derived from ${sensitive}`);
+    const queued = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+    assert.match(queued.content_json, new RegExp(sensitive));
+    assert.equal(f.run(ops.is_outbox_claim_current, queued), true);
+    revoke();
+    const can_send = f.run(ops.is_outbox_claim_current, queued);
+    t.diagnostic(`Queued reply after original grant revoked can_send=${can_send}`);
+    assert.equal(can_send, false);
+  });
+}
+
+for (const cancelled of ["BTC", "ETH", null]) {
+  test(`a native Topic Watch reply ${cancelled ? `still quotes the delivered mixed batch after cancelling ${cancelled}` : "does not use a newer brief's close"}`, t => {
+    const f = start_siblings_for_tests(t);
+    f.deliver_for_tests("500");
+    f.sample_for_tests(f.slot, "101");
+    f.start_model_for_tests().complete_for_tests("Synthetic older mixed brief");
+    const [parent] = f.events_for_tests();
+    const [message] = f.replies_for_tests();
+    assert.ok(parent && message);
+    const checks = sample_payload.parse(JSON.parse(parent.payload_json)).checks;
+    assert.deepEqual(new Map(checks.map(({ watch_ref, disposition }) => [watch_ref, disposition])),
+      new Map([[f.btc_ref, "triggered"], [f.eth_ref, "baseline"]]));
+    const claim = f.claim_reply_for_tests();
+    assert.equal(f.run(ops.is_outbox_claim_current, { ...claim, source, users: [user_id] }), true);
+    const sent_text = "Synthetic actual delivered body, close 102.0000000000000000001";
+    f.run(ops.record_outbox_outcome, { ...claim, now: Date.now(), outcome: { kind: "sent", remote_id: "501", replacement_text: sent_text } });
+    t.mock.timers.tick(hour);
+    f.sample_for_tests(f.slot + hour, "101", undefined, "103");
+    f.start_model_for_tests().complete_for_tests("Synthetic newer brief with close 103");
+    f.deliver_for_tests("502");
+    const cancelled_ref = cancelled === "BTC" ? f.btc_ref : cancelled === "ETH" ? f.eth_ref : undefined;
+    if (cancelled_ref) f.cancel_for_tests(cancelled_ref);
+    assert.equal(is_session_reply_current(f.db, parent.id), true);
+    assert.equal(reply_to_reminder_for_tests(f, "601", user_id, "11"), null);
+    const admitted = reply_to_reminder_for_tests(f);
+    t.diagnostic(`Cancelled ${cancelled}, original readable=true, admitted=${admitted}`);
+    assert.equal(admitted, true);
+    assert.equal(reply_to_reminder_for_tests(f), null);
+    const follow = f.start_model_for_tests();
+    const { inputs, context } = get_model_snapshot_for_tests(follow.step.model.request_json);
+    assert.deepEqual(inputs[0].reminder, { input_ref: parent.id, message_ref: message.id, text: sent_text, applicable: cancelled_ref ? 0 : 1 });
+    assert.equal(context.delivered_watch_closes, undefined, "the newer brief must not supply the close for this quoted reminder");
+    assert.doesNotMatch(follow.step.model.request_json, /Synthetic older mixed brief|Synthetic newer brief/);
+    follow.complete_for_tests("Synthetic answer about the older brief");
+    const reply = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+    assert.deepEqual(JSON.parse(reply.target_snapshot_json), reminder_target_for_tests);
+    assert.equal(f.run(ops.is_outbox_claim_current, reply), true);
+    f.run(ops.record_outbox_outcome, { ...reply, now: Date.now(), outcome: { kind: "sent", remote_id: "503" } });
+    assert.equal(reply_to_reminder_for_tests(f), null);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM inbox_events WHERE source=? AND source_event_id='603'").get(source)?.n, 1);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?")
+      .get(`telegram:reply:${follow.step.input.active_input_ref}`)?.n, 1);
+    if (cancelled_ref) assert.equal(f.db.prepare("SELECT status FROM watches WHERE id=?").get(cancelled_ref)?.status, "cancelled");
+  });
+}
+
+test("a native Topic Watch reply requires the original Topic owner", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.sample_for_tests(f.slot, "101");
+  f.start_model_for_tests().complete_for_tests("Synthetic original owner's brief");
+  f.deliver_for_tests("501");
+  const other_user = "12";
+  f.db.prepare(`INSERT INTO telegram_config_changes (version,expected_version,request_id,fingerprint,operation_json,
+    settings_json,changed_at,apply_state) VALUES (1,0,?,?,'{"action":"import"}',?,?,'applied')`)
+    .run(randomUUID(), "0".repeat(64), JSON.stringify({ enabled: true, bot_id: "7", credential_ref: randomUUID(),
+      api_base: "https://api.telegram.org", users: [user_id, other_user], chats: [chat_id] }), Date.now());
+  assert.equal(reply_to_reminder_for_tests(f, "602", other_user), null);
+  assert.equal(f.db.prepare("SELECT id FROM inbox_events WHERE source=? AND source_event_id='602'").get(source), undefined);
+  assert.equal(reply_to_reminder_for_tests(f), true);
+});
 
 for (const revision_first of [true, false]) {
   test(`a delivered Watch brief recalls a partial context record with ${revision_first ? "revision" : "record_ref"} first`, t => {
