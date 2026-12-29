@@ -683,7 +683,14 @@ impl Desktop {
                         if open_chart {
                             let original =
                                 Discussion::new(key, snapshot.as_of_ms, vec![snapshot.annotation]);
-                            app.open_snapshot(index, row, original, 0, window, cx);
+                            app.open_sourced_snapshot(
+                                index,
+                                SnapshotOrigin::Agent(row),
+                                original,
+                                0,
+                                window,
+                                cx,
+                            );
                             if let Some(snapshot) = &mut app.sessions[index].history_chart {
                                 snapshot.source = Some((id, revision));
                                 snapshot.source_chart = Some(key);

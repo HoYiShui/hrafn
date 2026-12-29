@@ -387,6 +387,14 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
   const history = await core.api(messagePath(sessions[0]));
   assert.equal(history.messages.length,1);
   assert.deepEqual(history.messages[0].discussion,attachment);
+  // The 4h draft belongs to the companion, even though the hourly chart is active at send time.
+  assert.equal(sent.pair.active.interval_ms,hour);
+  assert.equal(sent.pair.companion.interval_ms,4*hour);
+  const submitted = history.messages[0].chart_context;
+  assert.equal(submitted.interval,'4h');
+  assert.equal(submitted.as_of_ms,attachment.as_of_ms);
+  assert.deepEqual([submitted.visible_from_ms,submitted.visible_to_ms],sent.pair.companion.visible);
+  assert.notDeepEqual(sent.pair.active.visible,sent.pair.companion.visible);
   if (!core.publicMarket) core.set_snapshot_failure_for_tests(true);
   dispatch('button,snapshot-0');
   const opened = await until(s=>s.history && (s.history_chart_error || s.chart?.history_mark),'open the Core history snapshot');
@@ -424,6 +432,7 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
   }
   assert.equal(snapshot.chart.interval_ms,4*hour);
   assert.equal(snapshot.chart.as_of_ms,attachment.as_of_ms);
+  assert.deepEqual(snapshot.chart.visible,sent.pair.companion.visible);
   assert.deepEqual(snapshot.chart.history_mark,attachment.annotations[0]);
   dispatch('shot,06-history','button,restore');
   await until(s=>s.pair?.companion.interval_ms===4*hour,'restore pair after reading history');

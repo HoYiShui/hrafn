@@ -13,6 +13,7 @@ const root = await mkdtemp(resolve('target/personal-'));
 const session = randomUUID();
 const token = randomUUID();
 const trade = randomUUID();
+const secondTrade = randomUUID();
 const epoch = randomUUID();
 const today = process.env.HRAFN_REPLAY_TODAY === '1'
   ? (await import('./replay-today.mjs')).createToday(trade) : null;
@@ -83,7 +84,9 @@ const server = createServer(async (req, res) => {
   if (req.url === '/v1/sessions?navigation=1') await firstNavigation.promise;
   if (req.url === '/v1/sessions?navigation=1') return send({
     sessions: !showTrade ? [] : [{ session_ref: trade, name: 'BTC 盘中观察',
-      activity: { latest_activity_ms: Date.now(), running: false, awaiting_confirmation: true } }],
+      activity: { latest_activity_ms: Date.now(), running: false, awaiting_confirmation: true } },
+      ...(!today ? [{ session_ref: secondTrade, name: '第二个账户',
+        activity: { latest_activity_ms: Date.now() - 60000, running: false, awaiting_confirmation: false } }] : [])],
     personal: advertised ? personal : undefined,
   });
   if (url.pathname === '/v1/personal/messages') {
@@ -107,6 +110,14 @@ const server = createServer(async (req, res) => {
     if (row !== http) results++;
     return send({ kind: 'result', event_ref: row.event_ref, ...row.result });
   }
+  if (url.pathname === `/v1/sessions/${secondTrade}/messages`) {
+    return send({ session_ref: secondTrade, name: '第二个账户', messages: [], next_before: null });
+  }
+  if (url.pathname === `/v1/sessions/${secondTrade}`) {
+    return send({ kind: 'session_history_page', session_ref: secondTrade, next_cursor: null, watches: [],
+      follow_up: [], episodes: [] });
+  }
+  if (url.pathname === `/v1/sessions/${secondTrade}/chart-fills`) return send({}, 404);
   if (url.pathname === '/v1/sessions/' + trade + '/messages') {
     await firstHistory.promise;
     return send({ session_ref: trade, name: 'BTC 盘中观察', messages: [], next_before: null });
@@ -261,7 +272,7 @@ async function replayPersonal(trading) {
   await inspect('shot,overview-flat');
   const portfolioSnapshot = age => {
     const row = risk(age);
-    return { account_risk: [row, { session_ref: randomUUID(), status: 'unknown' }], portfolio: {
+    return { account_risk: [row, { session_ref: secondTrade, status: 'unknown' }], portfolio: {
       accounts: 2, current: 1, stale: 0, unknown: 1, duplicates: 0,
       oldest_source_us: row.source_time_us, latest_observed_ms: row.observed_at_ms,
       gaps: { positions: 0, margin: 0, pnl: 1, liquidation: 1 },
@@ -271,6 +282,11 @@ async function replayPersonal(trading) {
         distances: [{ session_ref: trade, market: 'SOL', percent: '12.5' }] }],
     } };
   };
+  const unlisted = portfolioSnapshot(0);
+  unlisted.account_risk[1].session_ref = randomUUID();
+  const filtered = await refresh(unlisted, /SOL 空/);
+  assert.doesNotMatch(filtered.overview.join(' '), /52\.01|-1\.22|净敞口/);
+  await inspect('shot,overview-unlisted');
   const portfolio = await refresh(portfolioSnapshot(0), /净敞口/);
   assert.match(portfolio.overview[0], /SOL 空 · 距强平 12\.5%/);
   assert.match(portfolio.overview.at(-1), /USDC.*52\.01.*-1\.22.*SOL -3\.15.*盈亏 1 笔/s);

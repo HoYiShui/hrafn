@@ -32,7 +32,7 @@ pub(crate) use candles::{
 };
 pub(crate) use dialogue::{
     AttachmentInfo, ChartContext, ChartDrawing, DialogueAudience, DialogueEvidence, DialoguePart,
-    DialogueReference, DialogueSource, MAX_MESSAGE_BYTES, MessageOrigin,
+    DialogueReference, DialogueSource, MAX_MESSAGE_BYTES, MessageOrigin, read_chart_context,
 };
 pub use dialogue::{
     DialogueMessage, Discussion, MessageResult, MessageState, Receipt, SendOutcome,

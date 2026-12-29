@@ -79,6 +79,29 @@ pub struct CandleHistory {
     pub(crate) warmup: Option<CandleWarmup>,
 }
 
+impl CandleHistory {
+    pub(super) fn covers_viewport(
+        &self,
+        interval: Interval,
+        (start, end): (i64, i64),
+        cutoff: i64,
+    ) -> bool {
+        let duration = interval.ms();
+        let boundary = self.as_of_ms.div_euclid(duration) * duration;
+        let from = self.warmup.and_then(|warmup| warmup.retry).map_or_else(
+            || (boundary - duration * HISTORY_BAR_COUNT as i64).max(0),
+            |retry| retry.before_ms,
+        );
+        // The submitted axis can include empty space beyond the last closed candle.
+        start >= from - duration / 2
+            && end.min(cutoff) <= self.as_of_ms
+            && self
+                .bars
+                .iter()
+                .any(|bar| (start..=end).contains(&bar.time.as_millisecond()))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WarmupRead {
     pub(crate) as_of_ms: i64,

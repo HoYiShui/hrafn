@@ -44,10 +44,6 @@ pub(super) fn glyph(data: &'static [u8], size: f32, color: u32) -> Svg {
         .text_color(rgb(color))
 }
 
-pub(super) fn raven(p: &'static Palette, size: f32) -> Svg {
-    glyph(include_bytes!("../../assets/raven.svg"), size, p.text)
-}
-
 pub(super) fn icon(p: &'static Palette, data: &'static [u8]) -> Div {
     row()
         .justify_center()
@@ -517,14 +513,12 @@ impl Desktop {
                 ("正在读取会话", "")
             } else if !s.ready || s.history_error.is_some() {
                 ("暂无可读消息", "")
-            } else if s.is_personal() {
-                ("个人助手", "")
             } else if s.draft_discussion(cx).is_some() {
                 ("标注已附上", "写下想核对的价位，或直接发送标注。")
             } else if s.remote.is_none() {
                 ("从图表开始复盘", "")
             } else {
-                ("开始讨论", "")
+                return chat.into_any_element();
             };
             return chat
                 .child(
@@ -536,13 +530,6 @@ impl Desktop {
                         .justify_center()
                         .text_center()
                         .gap(px(8.))
-                        .child(
-                            svg()
-                                .data(include_bytes!("../../assets/perch.svg").as_slice())
-                                .w(px(148.))
-                                .h(px(84.))
-                                .text_color(rgb(p.accent)),
-                        )
                         .child(
                             div()
                                 .text_size(px(18.))
@@ -567,13 +554,8 @@ impl Desktop {
         chat.child(div().flex_1().min_h_0().min_w_0().child(s.timeline.clone()))
             .into_any_element()
     }
-    pub(super) fn message(
-        &self,
-        index: usize,
-        n: usize,
-        desktop: &Entity<Self>,
-        p: &'static Palette,
-    ) -> Div {
+    pub(super) fn message(&self, index: usize, n: usize, desktop: &Entity<Self>, cx: &App) -> Div {
+        let p = Palette::get(cx);
         let m = &self.sessions[index].conversation.messages[n];
         let author = div()
             .min_w_0()
@@ -650,6 +632,7 @@ impl Desktop {
             message = message.child(div().text_color(rgb(p.muted)).child("原问题暂不可恢复"));
         }
         if let Some(discussion) = &m.discussion {
+            let event = m.id();
             let context = format!("{}  {}", discussion.instrument, discussion.interval);
             for (k, &mark) in discussion.annotations.iter().enumerate() {
                 let desktop = desktop.clone();
@@ -704,7 +687,14 @@ impl Desktop {
                             desktop.update(cx, |app, cx| {
                                 if app.current == index {
                                     app.close_study_analysis(window, cx);
-                                    app.open_snapshot(index, n, discussion.clone(), k, window, cx);
+                                    app.open_snapshot(
+                                        index,
+                                        event,
+                                        discussion.clone(),
+                                        k,
+                                        window,
+                                        cx,
+                                    );
                                 }
                             });
                         }),
@@ -758,7 +748,7 @@ impl Desktop {
             )
             .when_some(m.identity.as_ref(), |item, id| {
                 let result = self
-                    .render_result(index, n, m, desktop, p)
+                    .render_result(index, n, m, desktop, cx)
                     .children(self.watch_result_links(index, n, desktop, p))
                     .children(self.chart_drawing_links(index, id.event_ref, desktop, p))
                     .children(self.study_links(index, m, desktop, p))
@@ -917,8 +907,6 @@ impl Render for Desktop {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(16.))
-                .child(raven(p, 32.))
                 .child(loading_label("session-startup", "正在连接会话…", p))
                 .into_any_element();
         }

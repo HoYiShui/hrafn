@@ -41,6 +41,8 @@ fn replay_session_navigation_for_tests() {
     let worker = std::thread::spawn(move || {
         let replacement = Uuid::new_v4();
         let archive = Uuid::new_v4();
+        let newer_archive = Uuid::new_v4();
+        let older_archive = Uuid::new_v4();
         let avatar_message = Uuid::new_v4();
         let notice = json!({"seq":1,"input_ref":Uuid::new_v4(),"message_ref":Uuid::new_v4(),
             "received_at_ms":1760000000000_i64,"queued_at_ms":1760000001000_i64,
@@ -70,7 +72,11 @@ fn replay_session_navigation_for_tests() {
                     let main = (avatar_phase < 4).then(|| json!({"session_ref":personal,"name":"个人助手",
                         "activity":{"running":avatar_phase == 2,"awaiting_confirmation":false,"latest_message_seq":1}}));
                     let archives = if main.is_some() {
-                        vec![json!({"session_ref":archive,"name":"以往的主会话"})]
+                        vec![
+                            json!({"session_ref":archive,"name":"以往的主会话"}),
+                            json!({"session_ref":newer_archive,"name":format!("个人助手 · {:.8}", newer_archive.to_string())}),
+                            json!({"session_ref":older_archive,"name":format!("个人助手 · {:.8}", older_archive.to_string())}),
+                        ]
                     } else {
                         Vec::new()
                     };
@@ -89,11 +95,16 @@ fn replay_session_navigation_for_tests() {
                                 "request_id":avatar_message,"text":"隔离主会话","result":{"state":"reply","text":"已读取"}}],
                             "next_before":null})
                     } else {
-                        assert!(
-                            target.ends_with(&format!("&conversation={archive}")),
-                            "{target}"
-                        );
-                        json!({"schema_version":1,"session_ref":archive,"name":"以往的主会话","messages":[],"next_before":null})
+                        let id = [archive, newer_archive, older_archive]
+                            .into_iter()
+                            .find(|id| target.ends_with(&format!("&conversation={id}")))
+                            .unwrap_or_else(|| panic!("{target}"));
+                        let name = if id == archive {
+                            "以往的主会话"
+                        } else {
+                            "个人助手"
+                        };
+                        json!({"schema_version":1,"session_ref":id,"name":name,"messages":[],"next_before":null})
                     }
                 }
                 "/v1/personal/messages" => {
@@ -241,10 +252,11 @@ fn replay_session_navigation_for_tests() {
             "stroke,down",
             "stroke,enter",
             "key,cmd-k",
-            "commit,Personal",
-            "nav,rows,个人助手",
+            "commit,个人助手",
+            "nav,rows,主会话",
             "key,enter",
-            "nav,active,个人助手",
+            "nav,active,主会话",
+            "nav,title,主会话",
             "stroke,cmd-d",
             "stroke,cmd-shift-r",
             "commit,日常",
@@ -290,7 +302,7 @@ fn replay_session_navigation_for_tests() {
             "nav,rows,",
             "button,session-favorites",
             "button,personal-session",
-            "nav,active,个人助手",
+            "nav,active,主会话",
             "shot,replaced",
         ],
     );
@@ -312,9 +324,11 @@ fn replay_session_navigation_for_tests() {
             "stroke,escape",
             "button,session-archive-list",
             "no-button,personal-session",
-            "nav,rows,以往的主会话",
+            "nav,rows,以往的主会话/归档会话 2/归档会话 1",
+            "button,session-open-6",
+            "nav,title,归档会话 1",
             "button,session-open-4",
-            "nav,active,以往的主会话",
+            "nav,title,以往的主会话",
             "has-button,personal-change-main",
             "shot,avatar-archive",
             "button,session-archive-list",
@@ -364,6 +378,9 @@ fn replay_session_navigation_for_tests() {
             "button,refresh-navigation",
             "wait,550",
             "nav,active,隔离复盘",
+            "nav,title,隔离复盘",
+            "nav,title-at,3,会话不可用",
+            "nav,title-at,4,会话不可用",
             "no-button,personal-session",
             "key,cmd-k",
             "commit,Personal",

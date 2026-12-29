@@ -573,7 +573,7 @@ impl Desktop {
             .filter(|(task, rev)| *task == id && *rev != revision)
         {
             card = card.child(format!(
-                "研究已更新 · 个人助手引用第 {cited} 版，当前为第 {revision} 版"
+                "研究已更新 · 对话引用第 {cited} 版，当前为第 {revision} 版"
             ));
         }
         if let Some((_, notice)) = state.notice.filter(|(task, _)| *task == id) {

@@ -31,6 +31,7 @@ pub(super) struct Message {
     pub reply_to: Option<DialogueReference>,
     pub audience: Option<DialogueAudience>,
     pub discussion: Option<Discussion>,
+    pub submitted_viewport: Option<(i64, i64)>,
     pub attachment: Option<crate::api::AttachmentInfo>,
     pub discussion_only: bool,
     pub attachment_unavailable: bool,
@@ -123,6 +124,7 @@ impl Message {
             reply_to: None,
             audience: None,
             discussion,
+            submitted_viewport: None,
             attachment: None,
             discussion_only: false,
             attachment_unavailable: false,
@@ -192,6 +194,14 @@ impl Message {
             attachment_unavailable = discussion.annotations.len() != count;
             (!discussion.annotations.is_empty()).then_some(discussion)
         });
+        let submitted_viewport = discussion.as_ref().and_then(|discussion| {
+            if message.origin != MessageOrigin::Http {
+                return None;
+            }
+            message
+                .chart_context?
+                .get_viewport_for_discussion(discussion)
+        });
         Self {
             identity: Some(MessageIdentity {
                 origin: message.origin,
@@ -211,6 +221,7 @@ impl Message {
             audience: message.audience,
             attachment_unavailable,
             discussion,
+            submitted_viewport,
             attachment: message.attachment,
             discussion_only: message.discussion_only,
             study_links: message.study_links,
@@ -506,6 +517,7 @@ impl Conversation {
                 || message.reply_to != incoming.reply_to
                 || message.audience != incoming.audience
                 || message.discussion != incoming.discussion
+                || message.submitted_viewport != incoming.submitted_viewport
                 || message.attachment != incoming.attachment
                 || message.discussion_only != incoming.discussion_only
                 || message.attachment_unavailable != incoming.attachment_unavailable
@@ -517,6 +529,7 @@ impl Conversation {
                 message.reply_to = incoming.reply_to;
                 message.audience = incoming.audience;
                 message.discussion = incoming.discussion;
+                message.submitted_viewport = incoming.submitted_viewport;
                 message.attachment = incoming.attachment;
                 message.discussion_only = incoming.discussion_only;
                 message.attachment_unavailable = incoming.attachment_unavailable;
@@ -842,6 +855,57 @@ mod tests {
                 .as_millisecond(),
             1798192805000
         );
+    }
+
+    #[test]
+    fn history_merges_a_viewport_only_from_its_own_http_attachment() {
+        use super::{Conversation, Message};
+        use serde_json::json;
+        use uuid::Uuid;
+
+        let cutoff = 1_798_491_600_000_i64;
+        let start = 1_798_290_000_000_i64;
+        let end = 1_798_329_600_000_i64;
+        let event = Uuid::from_u128(1);
+        let mut row = json!({
+            "session_ref": Uuid::nil(), "event_ref": event, "seq": 1,
+            "request_id": "viewport", "text": "选区", "result": {"state":"received"},
+            "discussion": {"venue":"hyperliquid", "network":"MAINNET", "instrument_type":"perpetual",
+                "instrument":"BTC", "interval":"1h", "as_of_ms":cutoff,
+                "annotations":[{"kind":"horizontal_line", "start_ms":start, "price":"47000"}]}
+        });
+        let read = |row, observation| {
+            Message::from_history(serde_json::from_value(row).unwrap(), observation)
+        };
+        let mut conversation = Conversation::default();
+        conversation.merge(read(row.clone(), 1));
+        assert_eq!(conversation.messages[0].submitted_viewport, None);
+        let viewport = json!({"instrument":"BTC", "interval":"1h", "as_of_ms":cutoff,
+            "visible_from_ms":start, "visible_to_ms":end});
+        row["chart_context"] = viewport.clone();
+        conversation.merge(read(row.clone(), 2));
+        assert_eq!(conversation.messages.len(), 1);
+        assert_eq!(
+            conversation.messages[0].submitted_viewport,
+            Some((start, end))
+        );
+        for (field, value) in [
+            ("instrument", json!("ETH")),
+            ("interval", json!("4h")),
+            ("as_of_ms", json!(cutoff + 1)),
+            ("visible_to_ms", json!(start)),
+            ("visible_to_ms", json!("bad")),
+        ] {
+            row["chart_context"] = viewport.clone();
+            row["chart_context"][field] = value;
+            let message = read(row.clone(), 3);
+            assert_eq!(message.submitted_viewport, None);
+            assert!(message.discussion.is_some());
+        }
+        row["chart_context"] = viewport;
+        row["origin"] = json!("telegram");
+        row["request_id"] = json!(format!("tg-{event}"));
+        assert_eq!(read(row, 3).submitted_viewport, None);
     }
 
     #[test]

@@ -2,7 +2,7 @@ progress_replay!({
     use super::replay::{PaintedKind, paint_probe};
 });
 use super::{
-    layout::{button, raven, row},
+    layout::{button, row},
     markdown_view::MarkdownText,
     *,
 };
@@ -80,7 +80,7 @@ impl Render for Timeline {
             list(scroll.clone(), move |row, _, cx| {
                 desktop
                     .read(cx)
-                    .message(index, row, &desktop, p)
+                    .message(index, row, &desktop, cx)
                     .into_any_element()
             })
             .flex_1()
@@ -182,8 +182,9 @@ impl Desktop {
         row_index: usize,
         message: &Message,
         desktop: &Entity<Self>,
-        p: &'static Palette,
+        cx: &App,
     ) -> Div {
+        let p = Palette::get(cx);
         let Some(id) = &message.identity else {
             return div();
         };
@@ -202,7 +203,7 @@ impl Desktop {
                 .text_color(rgb(p.text))
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(raven(p, 20.))
+                .child(Self::reply_avatar(cx))
                 .child(if message.is_telegram() {
                     "Hrafn · Telegram"
                 } else {

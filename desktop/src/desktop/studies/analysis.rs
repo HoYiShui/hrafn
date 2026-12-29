@@ -590,7 +590,7 @@ impl Desktop {
                         .child(w.notice.unwrap_or("正在核对研究来源…"))
                         .child(
                             button(p, "study-analysis-back", false)
-                                .child("返回个人助手")
+                                .child("返回对话")
                                 .on_click(cx.listener(|app, _, window, cx| {
                                     app.close_study_analysis(window, cx)
                                 })),
@@ -598,9 +598,9 @@ impl Desktop {
                         .into_any_element(),
                 );
             };
-            (&self.sessions[d.target], study)
+            (d.target, study)
         } else {
-            (session, state.items.iter().find(|s| w.matches(s))?)
+            (index, state.items.iter().find(|s| w.matches(s))?)
         };
         let revision = study.revision;
         let (task, start, end) = (study.task_ref, study.start_ms, study.end_ms);
@@ -611,7 +611,7 @@ impl Desktop {
         };
         let source = format!(
             "{} · {} · {} · {} 至 {} UTC · 回看 {} 天{} · 第 {} 版",
-            owner.name,
+            self.navigation_title(owner),
             study.instruments.join(" / "),
             study.interval,
             time(study.start_ms),
@@ -657,7 +657,7 @@ impl Desktop {
                                     "自定义分析"
                                 }
                             } else if w.delegation.is_some() {
-                                "个人助手  /  原会话后台分析"
+                                "原会话后台分析"
                             } else {
                                 "选区研究  /  自定义分析"
                             }),
@@ -693,7 +693,7 @@ impl Desktop {
                     .child(
                         button(p, "study-analysis-back", false)
                             .child(if w.delegation.is_some() {
-                                "返回个人助手"
+                                "返回对话"
                             } else if self.study_snapshot(index, task, start, end).is_some() {
                                 "返回原图"
                             } else {

@@ -200,19 +200,31 @@ impl Chart {
         Self::new(warmup, end)
     }
     pub fn locate(&mut self, mark: Annotation) {
+        self.locate_snapshot(mark, None);
+    }
+
+    pub(crate) fn locate_snapshot(&mut self, mark: Annotation, viewport: Option<(i64, i64)>) {
         self.original.get_or_insert(self.view);
         self.history = Some(mark);
-        self.reveal_annotation(mark);
+        self.reveal_annotation_in_viewport(mark, viewport);
     }
 
     pub(crate) fn reveal_annotation(&mut self, mark: Annotation) {
+        self.reveal_annotation_in_viewport(mark, None);
+    }
+
+    fn reveal_annotation_in_viewport(&mut self, mark: Annotation, viewport: Option<(i64, i64)>) {
         self.cancel();
         let original = self.history_original.unwrap_or(mark);
-        let start = mark.start_ms().min(original.start_ms()) as f64;
-        let end = mark.end_ms().max(original.end_ms()) as f64;
-        let center = (start + end) / 2.;
-        let half = ((end - start) * 1.125).max(12. * self.interval_ms.max(1) as f64);
-        let time = (center - half, center + half);
+        let time = if let Some((start, end)) = viewport {
+            (start as f64, end as f64)
+        } else {
+            let start = mark.start_ms().min(original.start_ms()) as f64;
+            let end = mark.end_ms().max(original.end_ms()) as f64;
+            let center = (start + end) / 2.;
+            let half = ((end - start) * 1.125).max(12. * self.interval_ms.max(1) as f64);
+            (center - half, center + half)
+        };
         let (low, high) = mark.price_range();
         let (low, high) = if let Some(original) = self.history_original {
             let (min, max) = original.price_range();

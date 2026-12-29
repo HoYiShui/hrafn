@@ -95,6 +95,11 @@ struct Pose {
 }
 
 impl Desktop {
+    pub(in crate::desktop) fn reply_avatar(cx: &App) -> Div {
+        let dark = cx.global::<Theme>().mode() == Mode::Dark;
+        portrait(20., dark, &Pose::default())
+    }
+
     pub(super) fn personal_avatar(
         &self,
         index: usize,

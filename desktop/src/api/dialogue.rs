@@ -91,10 +91,11 @@ impl Discussion {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ChartContext {
-    instrument: &'static str,
-    interval: &'static str,
+    instrument: String,
+    interval: String,
     as_of_ms: i64,
     visible_from_ms: i64,
     visible_to_ms: i64,
@@ -106,14 +107,35 @@ impl ChartContext {
             && is_timestamp_ms(visible.0)
             && is_timestamp_ms(visible.1)
             && visible.0 < visible.1)
-            .then_some(Self {
-                instrument: key.instrument.label(),
-                interval: key.interval.label(),
+            .then(|| Self {
+                instrument: key.instrument.label().into(),
+                interval: key.interval.label().into(),
                 as_of_ms,
                 visible_from_ms: visible.0,
                 visible_to_ms: visible.1,
             })
     }
+
+    pub(crate) fn get_viewport_for_discussion(
+        &self,
+        discussion: &Discussion,
+    ) -> Option<(i64, i64)> {
+        (self.instrument == discussion.instrument
+            && self.interval == discussion.interval
+            && self.as_of_ms == discussion.as_of_ms
+            && self.visible_from_ms > 0
+            && self.visible_from_ms < self.visible_to_ms
+            && is_timestamp_ms(self.visible_to_ms))
+        .then_some((self.visible_from_ms, self.visible_to_ms))
+    }
+}
+
+pub(crate) fn read_chart_context<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<ChartContext>, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    // Optional history metadata must not make the message unreadable.
+    Ok(ChartContext::deserialize(value).ok())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -298,6 +320,8 @@ pub struct DialogueMessage {
     pub request_id: String,
     pub text: Option<String>,
     pub discussion: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "read_chart_context")]
+    pub(crate) chart_context: Option<ChartContext>,
     #[serde(default)]
     pub discussion_only: bool,
     #[serde(default, deserialize_with = "read_dialogue_evidence")]
@@ -559,6 +583,41 @@ impl Client {
             .ok_or_else(|| "无法读取该市场或周期的历史行情".to_owned())?;
         let focus = mark.start_ms().midpoint(mark.end_ms());
         self.candle_history_near(key, discussion.as_of_ms, focus)
+    }
+
+    pub(crate) fn get_snapshot_candles(
+        &self,
+        discussion: &Discussion,
+        mark: Annotation,
+        viewport: Option<(i64, i64)>,
+    ) -> Result<(CandleHistory, Option<(i64, i64)>), String> {
+        let history = self.get_discussion_candles(discussion, mark)?;
+        let (Some(viewport), Some(key)) = (viewport, discussion.supported_key()) else {
+            return Ok((history, None));
+        };
+        // Horizontal lines span the whole chart. Other annotations must intersect the time axis.
+        if !matches!(mark, Annotation::Horizontal { .. })
+            && (mark.end_ms() < viewport.0 || mark.start_ms() > viewport.1)
+        {
+            return Ok((history, None));
+        }
+        let cutoff = discussion.as_of_ms;
+        let covers_viewport =
+            |history: &CandleHistory| history.covers_viewport(key.interval, viewport, cutoff);
+        if covers_viewport(&history) {
+            return Ok((history, Some(viewport)));
+        }
+        // If the marker's read window misses the viewport, try one bounded read around its right edge.
+        let duration = key.interval.ms();
+        let viewport_cutoff = ((viewport.1.div_euclid(duration) + 1) * duration).min(cutoff);
+        if viewport.0 < viewport_cutoff
+            && history.as_of_ms != viewport_cutoff
+            && let Ok(window) = self.candle_history(key, Some(viewport_cutoff))
+            && covers_viewport(&window)
+        {
+            return Ok((window, Some(viewport)));
+        }
+        Ok((history, None))
     }
 
     /// Every new message has its own key. Reusing the key requires the same body.
@@ -1183,6 +1242,94 @@ mod tests {
         response.2["candles"] = json!([]);
         response.2["missing_count"] = json!(100);
         response
+    }
+
+    #[test]
+    fn restores_the_submitted_axis_and_keeps_the_marker_fallback() {
+        use crate::{
+            annotation::{Annotation, Price},
+            api::{ChartKey, Discussion, Interval},
+            chart::Chart,
+        };
+        use serde_json::json;
+
+        let interval = Interval::H1;
+        let hour = interval.ms();
+        let cutoff = 1_798_491_600_000_i64;
+        let start = 1_798_297_200_000_i64;
+        let discussion: Discussion = serde_json::from_value(json!({
+            "venue":"hyperliquid", "network":"MAINNET", "instrument_type":"perpetual",
+            "instrument":"BTC", "interval":"1h", "as_of_ms":cutoff,
+            "annotations":[{"kind":"rectangle", "start_ms":start, "end_ms":start + 6 * hour,
+                "start_price":"47000", "end_price":"51000"}]
+        }))
+        .unwrap();
+        let mark = discussion.annotations[0];
+        let submitted = (start - 2 * hour, start + 9 * hour);
+        let legacy = (start - 9 * hour, start + 15 * hour);
+        let older = (cutoff - 600 * hour, cutoff - 589 * hour);
+        let older_cutoff = older.1 + hour;
+        let horizontal = Annotation::Horizontal {
+            start_ms: start,
+            price: Price::from_dollars(47_000),
+        };
+        for (mark, requested, visible, read_cutoff) in [
+            (mark, Some(submitted), submitted, cutoff),
+            (mark, None, legacy, cutoff),
+            (mark, Some(older), legacy, cutoff),
+            (horizontal, Some(older), older, older_cutoff),
+            (
+                horizontal,
+                Some((cutoff + hour, cutoff + 2 * hour)),
+                (start - 12 * hour, start + 12 * hour),
+                cutoff,
+            ),
+        ] {
+            let pages_at = |end| {
+                (0..4).map(move |page| {
+                    candle_page_for_tests(interval, end - page * 100 * hour, 100, false)
+                })
+            };
+            let mut pages: Vec<_> = pages_at(cutoff).collect();
+            if read_cutoff != cutoff {
+                pages.extend(pages_at(read_cutoff));
+            }
+            let (client, worker) = api_for_tests(pages);
+            let mut discussion = discussion.clone();
+            discussion.annotations[0] = mark;
+            let (history, viewport) = client
+                .get_snapshot_candles(&discussion, mark, requested)
+                .unwrap();
+            assert_eq!(history.as_of_ms, read_cutoff);
+            let mut chart = Chart::from_candle_history(ChartKey::default(), history);
+            chart.as_of_ms = discussion.as_of_ms;
+            chart.locate_snapshot(mark, viewport);
+            assert_eq!(chart.visible_range_ms(), visible);
+            assert_eq!(chart.history, Some(mark));
+            assert_eq!(chart.as_of_ms, cutoff);
+            assert_eq!(chart.last_closed_ms(), read_cutoff);
+            worker.join().unwrap();
+        }
+
+        let denied = candle_page_for_tests(interval, cutoff, 100, false).0;
+        let (client, worker) = api_for_tests(vec![(denied, "403 Forbidden", json!({}))]);
+        let invalid = Annotation::Horizontal {
+            start_ms: -1,
+            price: Price::from_dollars(47_000),
+        };
+        assert_eq!(
+            client
+                .get_snapshot_candles(&discussion, invalid, Some(older))
+                .unwrap_err(),
+            "无法读取该市场或周期的历史行情"
+        );
+        assert_eq!(
+            client
+                .get_snapshot_candles(&discussion, horizontal, Some(older))
+                .unwrap_err(),
+            status_error(StatusCode::FORBIDDEN)
+        );
+        worker.join().unwrap();
     }
 
     #[test]

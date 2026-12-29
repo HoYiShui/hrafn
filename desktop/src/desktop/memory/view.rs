@@ -110,7 +110,7 @@ impl Desktop {
                 .overview_source(id)
                 .map(|i| self.navigation_title(i).to_owned())
                 .unwrap_or_else(|| format!("交易会话 · {:.8}", id.to_string())),
-            None => "个人助手".into(),
+            None => "日常对话".into(),
         };
         let time = local_time(Some(record.received_at_ms));
         let partial = if record.partial { " · 节选" } else { "" };

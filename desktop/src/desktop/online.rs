@@ -458,10 +458,17 @@ impl Desktop {
         let previous_count = self.sessions.len();
         let mut main_index = None;
         let mut visible = std::collections::HashSet::new();
-        for (primary, item) in main
+        let archives = archives.unwrap_or_default();
+        let archive_count = archives.len();
+        // Core lists archives newest first. Number from the oldest so new archives follow them.
+        let numbered_archives = archives
             .into_iter()
-            .map(|item| (true, item))
-            .chain(archives.into_iter().flatten().map(|item| (false, item)))
+            .enumerate()
+            .map(|(index, item)| (Some(archive_count - index), item));
+        for (archive_number, item) in main
+            .into_iter()
+            .map(|item| (None, item))
+            .chain(numbered_archives)
         {
             let found = self.sessions.iter().position(|session| {
                 session.remote.as_ref().is_some_and(|(source, id)| {
@@ -486,7 +493,9 @@ impl Desktop {
             session.remote.as_mut().unwrap().0.personal_conversations = shared;
             session.name = item.name;
             session.navigation_activity = item.activity;
-            if primary {
+            session.personal_archive_title =
+                archive_number.map(|number| format!("归档会话 {number}"));
+            if archive_number.is_none() {
                 main_index = Some(index);
             }
         }

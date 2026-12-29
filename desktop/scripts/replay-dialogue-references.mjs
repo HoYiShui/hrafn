@@ -134,7 +134,7 @@ async function replayMissingPages({ rows, reads, topic, setMode, closeGate, open
   await inspect('shot,older-loading', 'button,personal-session');
   await until(s => s.ready && s.active_scope === 'general', 'switch to Personal with page pending');
   openGate();
-  await inspect('wait,400', 'nav,active,个人助手');
+  await inspect('wait,400', 'nav,active,主会话');
   const personal = await inspect();
   assert.equal(personal.messages, 1);
   assert.deepEqual(personal.reference_targets, []);

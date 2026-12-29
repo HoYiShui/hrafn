@@ -2,7 +2,7 @@ use super::{
     layout::{button, row},
     *,
 };
-use crate::api::overview::{AccountRisk, Portfolio, Positions, Side};
+use crate::api::overview::{AccountRisk, Observation, Portfolio, Positions, Side};
 use gpui::prelude::FluentBuilder;
 use jiff::Timestamp;
 use std::time::Duration;
@@ -29,55 +29,18 @@ impl Overview {
         changed
     }
 
-    fn summary(&self, now: i64) -> Option<String> {
-        let p = self
-            .portfolio
-            .as_ref()
-            .filter(|p| p.accounts > 0 && p.is_current(now))?;
-        let mut lines = vec![format!(
-            "{} 个账户 · 当前 {} · 过期 {} · 未知 {} · 去重 {}",
-            p.accounts, p.current, p.stale, p.unknown, p.duplicates
-        )];
-        for g in &p.groups {
-            lines.push(format!(
-                "{} · {} · {}    保证金占用 {}    未实现盈亏 {}",
-                g.exchange,
-                g.network,
-                g.asset.as_deref().unwrap_or("币种未知"),
-                g.margin_used.as_deref().unwrap_or("—"),
-                g.unrealized_pnl.as_deref().unwrap_or("—")
-            ));
-            if !g.net.is_empty() {
-                lines.push(format!(
-                    "可见净敞口（数量）  {}",
-                    g.net
-                        .iter()
-                        .map(|n| format!("{} {}", n.market, n.quantity))
-                        .collect::<Vec<_>>()
-                        .join("  ·  ")
-                ));
-            }
-        }
-        let gaps = &p.gaps;
-        if p.current > 0 {
-            lines.push(format!(
-                "仅计已知值 · 当前缺口  持仓 {} 户 / 保证金 {} 户 / 盈亏 {} 笔 / 距强平 {} 笔",
-                gaps.positions, gaps.margin, gaps.pnl, gaps.liquidation
-            ));
-        }
-        Some(lines.join("\n"))
-    }
-
-    pub(super) fn lines(&self) -> Vec<String> {
+    pub(super) fn lines(&self, desktop: &Desktop) -> Vec<String> {
+        let now = Timestamp::now().as_millisecond();
+        let is_source_visible = |id| desktop.is_overview_source_visible(id);
         if self.rows.is_empty() {
             return vec![self.notice.unwrap_or("暂无已授权的账户来源").into()];
         }
-        let now = Timestamp::now().as_millisecond();
         let portfolio = self.portfolio.as_ref().filter(|p| p.is_current(now));
         self.rows
             .iter()
             .map(|item| {
                 let session_ref = item.session_ref;
+                let source_portfolio = portfolio.filter(|_| is_source_visible(session_ref));
                 let (observation, positions) = item.risk.visible(now);
                 let Some(obs) = observation else {
                     return "持仓未确认".into();
@@ -98,24 +61,16 @@ impl Overview {
                         let labels = items
                             .iter()
                             .map(|item| {
-                                let direction = match item.side {
-                                    Side::Long => "多",
-                                    Side::Short => "空",
-                                };
-                                let distance = portfolio
-                                    .into_iter()
-                                    .flat_map(|p| &p.groups)
-                                    .flat_map(|g| &g.distances)
-                                    .find(|d| {
-                                        d.session_ref == session_ref && d.market == item.market
-                                    });
-                                match distance {
-                                    Some(d) => format!(
-                                        "{} {direction} · 距强平 {}%",
-                                        item.market, d.percent
-                                    ),
-                                    None => format!("{} {direction}", item.market),
-                                }
+                                let distance = source_portfolio.and_then(|portfolio| {
+                                    get_liquidation_distance(
+                                        portfolio,
+                                        session_ref,
+                                        obs,
+                                        &item.market,
+                                        items.iter().map(|item| item.market.as_str()),
+                                    )
+                                });
+                                build_position_label(&item.market, &item.side, None, distance)
                             })
                             .collect::<Vec<_>>()
                             .join("  ·  ");
@@ -127,12 +82,124 @@ impl Overview {
                     obs.exchange, obs.network
                 )
             })
-            .chain(self.summary(now))
+            .chain(
+                get_portfolio_for_visible_sources(portfolio, &self.rows, &is_source_visible)
+                    .map(|portfolio| build_portfolio_lines(portfolio, self.rows.len()).join("\n")),
+            )
             .collect()
     }
 }
 
+pub(super) fn get_portfolio_for_visible_sources<'a>(
+    portfolio: Option<&'a Portfolio>,
+    rows: &[AccountRisk],
+    mut is_source_visible: impl FnMut(Uuid) -> bool,
+) -> Option<&'a Portfolio> {
+    // The server deduplicates accounts and the totals have no per-source breakdown.
+    portfolio.filter(|portfolio| {
+        portfolio.accounts > 0
+            && portfolio.accounts <= rows.len()
+            && rows.iter().all(|row| is_source_visible(row.session_ref))
+    })
+}
+
+pub(super) fn build_portfolio_lines(portfolio: &Portfolio, source_count: usize) -> Vec<String> {
+    // The wire duplicate count can include sources omitted for lack of read access.
+    let duplicates = portfolio
+        .duplicates
+        .min(source_count.saturating_sub(portfolio.accounts));
+    let mut lines = vec![format!(
+        "{} 个账户 · 当前 {} · 过期 {} · 未知 {} · 去重 {}",
+        portfolio.accounts, portfolio.current, portfolio.stale, portfolio.unknown, duplicates
+    )];
+    for group in &portfolio.groups {
+        lines.push(format!(
+            "{} · {} · {} · 保证金占用 {} · 未实现盈亏 {}",
+            group.exchange,
+            group.network,
+            group.asset.as_deref().unwrap_or("币种未知"),
+            group.margin_used.as_deref().unwrap_or("—"),
+            group.unrealized_pnl.as_deref().unwrap_or("—")
+        ));
+        if !group.net.is_empty() {
+            lines.push(format!(
+                "可见净敞口（数量） {}",
+                group
+                    .net
+                    .iter()
+                    .map(|net| format!("{} {}", net.market, net.quantity))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            ));
+        }
+    }
+    let gaps = &portfolio.gaps;
+    if portfolio.current > 0 {
+        lines.push(format!(
+            "仅计已知值 · 当前缺口 持仓 {} 户 / 保证金 {} 户 / 盈亏 {} 笔 / 距强平 {} 笔",
+            gaps.positions, gaps.margin, gaps.pnl, gaps.liquidation
+        ));
+    }
+    lines
+}
+
+pub(super) fn get_liquidation_distance<'a, 'm>(
+    portfolio: &'a Portfolio,
+    session_ref: Uuid,
+    observation: &Observation,
+    market: &str,
+    markets: impl Iterator<Item = &'m str>,
+) -> Option<&'a str> {
+    // The wire distance identifies a market within a source, without a leg identifier.
+    if markets.filter(|&item| item == market).take(2).count() != 1 {
+        return None;
+    }
+    let mut matches = portfolio
+        .groups
+        .iter()
+        .filter(|group| {
+            group.exchange == observation.exchange && group.network == observation.network
+        })
+        .flat_map(|group| &group.distances)
+        .filter(|entry| entry.session_ref == session_ref && entry.market == market);
+    let distance = matches.next()?;
+    matches
+        .next()
+        .is_none()
+        .then_some(distance.percent.as_str())
+}
+
+pub(super) fn build_position_label(
+    market: &str,
+    side: &Side,
+    quantity: Option<&str>,
+    distance: Option<&str>,
+) -> String {
+    let direction = match side {
+        Side::Long => "多",
+        Side::Short => "空",
+    };
+    let mut label = format!("{market} {direction}");
+    if let Some(quantity) = quantity {
+        label.push(' ');
+        label.push_str(quantity);
+    }
+    if let Some(distance) = distance {
+        label.push_str(" · 距强平 ");
+        label.push_str(distance);
+        label.push('%');
+    }
+    label
+}
+
 impl Desktop {
+    pub(super) fn is_overview_source_visible(&self, id: Uuid) -> bool {
+        self.overview_sessions.contains(&id)
+            && self.overview_source(id).is_none_or(|index| {
+                !self.is_navigation_revoked(index) && !self.is_session_archived(index)
+            })
+    }
+
     pub(super) fn overview_source(&self, id: Uuid) -> Option<usize> {
         if !self.overview_sessions.contains(&id) {
             return None;
@@ -321,7 +388,7 @@ impl Desktop {
         {
             list = list.child(notice);
         }
-        let mut lines = panel.lines();
+        let mut lines = panel.lines(self);
         if !panel.rows.is_empty()
             && lines.len() > panel.rows.len()
             && let Some(summary) = lines.pop()

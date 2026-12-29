@@ -809,6 +809,12 @@ impl Desktop {
         }) {
             self.poll_studies(index, true, cx);
         }
+        let viewport = message.discussion.as_ref().and_then(|discussion| {
+            message
+                .chart_context
+                .as_ref()?
+                .get_viewport_for_discussion(discussion)
+        });
         let mut row = Message::from_receipt(
             request,
             receipt,
@@ -818,6 +824,7 @@ impl Desktop {
         );
         row.reply_to = message.reply_to;
         row.attachment = message.attachment;
+        row.submitted_viewport = viewport;
         self.sessions[index].conversation.merge(row);
         self.invalidate_timeline(index, cx);
         self.poll_results(index, cx);

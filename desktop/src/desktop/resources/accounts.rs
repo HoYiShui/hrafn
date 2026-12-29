@@ -1,6 +1,13 @@
 use super::*;
-use crate::api::overview::{
-    AccountDetail, AccountField, Observation, OverviewError, PersonalOverview, Positions, Side,
+use crate::{
+    api::overview::{
+        AccountDetail, AccountField, Observation, OverviewError, PersonalOverview, Portfolio,
+        Positions,
+    },
+    desktop::overview::{
+        build_portfolio_lines, build_position_label, get_liquidation_distance,
+        get_portfolio_for_visible_sources,
+    },
 };
 use jiff::Timestamp;
 
@@ -43,6 +50,16 @@ impl Desktop {
     }
 
     pub(super) fn render_accounts(&self, cx: &Context<Self>) -> Div {
+        div().w_full().min_h_0().flex_1().child(
+            div()
+                .id("accounts-resources")
+                .size_full()
+                .overflow_y_scroll()
+                .child(self.render_account_cards(cx)),
+        )
+    }
+
+    fn render_account_cards(&self, cx: &Context<Self>) -> Div {
         let p = Palette::get(cx);
         let mut body = panel(p);
         let Some(scope) = self.account_scope() else {
@@ -56,28 +73,39 @@ impl Desktop {
                     .on_click(cx.listener(|app, _, _, cx| app.refresh_accounts(cx))),
             ),
         );
-        if state.scope != Some(scope) || state.snapshot.is_none() {
-            return body.child(note(
-                p,
-                if state.scope != Some(scope) {
-                    "等待读取账户概况"
-                } else {
-                    state.notice.unwrap_or("正在读取账户概况…")
-                },
-            ));
+        if state.scope != Some(scope) {
+            return body.child(note(p, "等待读取账户概况"));
         }
-        let snapshot = state.snapshot.as_ref().unwrap();
+        let Some(snapshot) = state.snapshot.as_ref() else {
+            return body.child(note(p, state.notice.unwrap_or("正在读取账户概况…")));
+        };
         let now = Timestamp::now().as_millisecond();
+        let portfolio = snapshot.portfolio.as_ref().filter(|p| p.is_current(now));
+        let visible_portfolio = get_portfolio_for_visible_sources(
+            snapshot.portfolio.as_ref(),
+            &snapshot.account_risk,
+            |id| self.is_overview_source_visible(id),
+        );
+        if let Some(summary) = visible_portfolio {
+            body = body.child(if portfolio.is_some() {
+                card(p)
+                    .child(div().font_weight(FontWeight::MEDIUM).child("组合风险"))
+                    .children(
+                        build_portfolio_lines(summary, snapshot.account_risk.len())
+                            .into_iter()
+                            .map(|line| div().child(line)),
+                    )
+            } else {
+                note(p, "组合风险汇总已过期")
+            });
+        }
         let mut found = false;
         for account in &snapshot.account_risk {
             let id = account.session_ref;
-            if !self.overview_sessions.contains(&id) {
+            if !self.is_overview_source_visible(id) {
                 continue;
             }
             let target = self.overview_source(id);
-            if target.is_some_and(|index| self.is_navigation_revoked(index)) {
-                continue;
-            }
             found = true;
             let title = target.map_or("账户来源", |index| self.navigation_title(index));
             let mut item = card(p).child(
@@ -94,11 +122,16 @@ impl Desktop {
                 item = item.child(note(p, observation_label(observation)));
             }
             item = match detail {
-                Some(row) if row.observation.is_current(now) == Some(true) => {
-                    item.children(account_lines(row).into_iter().map(|line| div().child(line)))
-                }
+                Some(row) if row.observation.is_current(now) == Some(true) => item.children(
+                    build_account_lines(row, portfolio)
+                        .into_iter()
+                        .map(|line| div().child(line)),
+                ),
                 Some(_) => item.child(note(p, "观察已过期 · 余额和持仓待核实")),
-                None => item.child(note(p, position_label(observation, positions))),
+                None => item.child(note(
+                    p,
+                    build_position_summary(id, observation, positions, portfolio),
+                )),
             };
             body = body.child(
                 item.child(
@@ -120,13 +153,23 @@ impl Desktop {
 
     pub(in crate::desktop) fn poll_accounts(&mut self, cx: &mut Context<Self>) {
         if self.accounts.opened {
+            if self.dock_tab() == dock::Tab::Accounts
+                && self
+                    .accounts
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.portfolio.as_ref())
+                    .is_some_and(|p| !p.is_current(Timestamp::now().as_millisecond()))
+            {
+                cx.notify();
+            }
             self.read_accounts(None, cx);
         }
     }
 
     fn open_account_source(&mut self, id: Uuid, window: AnyWindowHandle, cx: &mut Context<Self>) {
         if self.account_scope() == self.accounts.scope
-            && self.overview_sessions.contains(&id)
+            && self.is_overview_source_visible(id)
             && self
                 .accounts
                 .snapshot
@@ -192,7 +235,7 @@ impl Desktop {
                     let jump = match result {
                         Ok((snapshot, listing)) => {
                             let jump = destination.filter(|(id, _)| {
-                                app.overview_sessions.contains(id)
+                                app.is_overview_source_visible(*id)
                                     && snapshot
                                         .account_risk
                                         .iter()
@@ -273,20 +316,32 @@ fn observation_label(observation: &Observation) -> String {
     })
 }
 
-fn side_label(side: &Side) -> &'static str {
-    match side {
-        Side::Long => "多",
-        Side::Short => "空",
-    }
-}
-
-fn position_label(observation: Option<&Observation>, positions: Option<&Positions>) -> String {
+fn build_position_summary(
+    id: Uuid,
+    observation: Option<&Observation>,
+    positions: Option<&Positions>,
+    portfolio: Option<&Portfolio>,
+) -> String {
     match positions {
         Some(Positions::Known(rows)) if rows.is_empty() => "空仓".into(),
         Some(Positions::Known(rows) | Positions::Partial(rows)) => {
             let entries = rows
                 .iter()
-                .map(|row| format!("{} {}", row.market, side_label(&row.side)))
+                .map(|row| {
+                    let distance =
+                        portfolio
+                            .zip(observation)
+                            .and_then(|(portfolio, observation)| {
+                                get_liquidation_distance(
+                                    portfolio,
+                                    id,
+                                    observation,
+                                    &row.market,
+                                    rows.iter().map(|row| row.market.as_str()),
+                                )
+                            });
+                    build_position_label(&row.market, &row.side, None, distance)
+                })
                 .collect::<Vec<_>>()
                 .join(" · ");
             if matches!(positions, Some(Positions::Partial(_))) {
@@ -300,7 +355,7 @@ fn position_label(observation: Option<&Observation>, positions: Option<&Position
     }
 }
 
-fn account_lines(row: &AccountDetail) -> Vec<String> {
+fn build_account_lines(row: &AccountDetail, portfolio: Option<&Portfolio>) -> Vec<String> {
     let mut lines = Vec::new();
     match &row.balances {
         AccountField::Known(rows) | AccountField::Partial(rows) => {
@@ -316,11 +371,17 @@ fn account_lines(row: &AccountDetail) -> Vec<String> {
         }
         AccountField::Unknown => lines.push("余额待核实".into()),
     }
-    if let AccountField::Known(margin) | AccountField::Partial(margin) = &row.margin {
-        lines.push(format!(
-            "{} · 可用保证金 {} · 占用 {}",
-            margin.asset, margin.available, margin.used
-        ));
+    match &row.margin {
+        AccountField::Known(margin) | AccountField::Partial(margin) => {
+            if matches!(row.margin, AccountField::Partial(_)) {
+                lines.push("部分保证金可见".into());
+            }
+            lines.push(format!(
+                "{} · 可用保证金 {} · 占用 {}",
+                margin.asset, margin.available, margin.used
+            ));
+        }
+        AccountField::Unknown => lines.push("保证金待核实".into()),
     }
     if let Some(amount) = &row.withdrawable {
         lines.push(format!("合约可提取 {amount} USDC"));
@@ -333,15 +394,101 @@ fn account_lines(row: &AccountDetail) -> Vec<String> {
                 lines.push("空仓".into());
             }
             lines.extend(rows.iter().map(|position| {
-                format!(
-                    "{} {} {}",
-                    position.market,
-                    side_label(&position.side),
-                    position.quantity
+                let distance = portfolio.and_then(|portfolio| {
+                    get_liquidation_distance(
+                        portfolio,
+                        row.session_ref,
+                        &row.observation,
+                        &position.market,
+                        rows.iter().map(|row| row.market.as_str()),
+                    )
+                });
+                build_position_label(
+                    &position.market,
+                    &position.side,
+                    Some(&position.quantity),
+                    distance,
                 )
             }));
         }
         AccountField::Unknown => lines.push("持仓待核实".into()),
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AccountField, PersonalOverview, Uuid, build_account_lines, build_portfolio_lines,
+        get_portfolio_for_visible_sources,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn account_snapshot_filters_totals_and_matches_only_unique_legs() {
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+        let now = 1_800_000_000_000_i64;
+        let snapshot: PersonalOverview = serde_json::from_value(json!({
+            "schema_version": 1,
+            "account_risk": [
+                { "session_ref": first, "status": "current", "exchange": "hyperliquid",
+                  "network": "replay", "observed_at_ms": now, "source_time_us": "1800000000000000",
+                  "positions": { "kind": "known", "value": [{ "market": "ETH", "side": "long" }] } },
+                { "session_ref": second, "status": "unknown" }
+            ],
+            "account_details": [{
+                "session_ref": first, "exchange": "hyperliquid", "network": "replay",
+                "observed_at_ms": now, "source_time_us": "1800000000000000",
+                "balances": { "kind": "partial", "value": [{ "asset": "USDC", "total": "2", "available": "1" }] },
+                "margin": { "kind": "partial", "value": { "asset": "USDC", "available": "1", "used": "1" } },
+                "positions": { "kind": "known", "value": [{ "market": "ETH", "side": "long", "quantity": "0.0000000000000000001" }] }
+            }],
+            "portfolio": {
+                "accounts": 2, "duplicates": 1, "current": 1, "stale": 0, "unknown": 1,
+                "oldest_source_us": "1800000000000000", "latest_observed_ms": now,
+                "gaps": { "positions": 0, "margin": 1, "pnl": 1, "liquidation": 0 },
+                "groups": [{
+                    "exchange": "hyperliquid", "network": "replay", "asset": "USDC",
+                    "net": [{ "market": "ETH", "quantity": "0.0000000000000000001" }],
+                    "margin_used": "1.0000000000000000001", "unrealized_pnl": null,
+                    "distances": [{ "session_ref": first, "market": "ETH", "percent": "10.12345678" }]
+                }]
+            }
+        })).unwrap();
+        let portfolio = snapshot.portfolio.as_ref();
+        let rows = &snapshot.account_risk;
+        assert!(get_portfolio_for_visible_sources(portfolio, rows, |id| id == first).is_none());
+        let portfolio = get_portfolio_for_visible_sources(portfolio, rows, |_| true).unwrap();
+        assert!(portfolio.is_current(now + 30_000));
+        assert!(!portfolio.is_current(now + 30_001));
+        let summary = build_portfolio_lines(portfolio, rows.len()).join("\n");
+        assert!(summary.contains("去重 0"));
+        assert!(summary.contains("保证金占用 1.0000000000000000001"));
+        assert!(summary.contains("ETH 0.0000000000000000001"));
+        assert!(summary.contains("保证金 1 户"));
+
+        let mut detail = snapshot.account_details.into_iter().next().unwrap();
+        let lines = build_account_lines(&detail, Some(portfolio));
+        assert!(lines.iter().any(|line| line == "部分余额可见"));
+        assert!(lines.iter().any(|line| line == "部分保证金可见"));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "ETH 多 0.0000000000000000001 · 距强平 10.12345678%")
+        );
+        let AccountField::Known(positions) = &mut detail.positions else {
+            unreachable!();
+        };
+        positions.push(crate::api::overview::Position {
+            market: "ETH".into(),
+            side: crate::api::overview::Side::Short,
+            quantity: "1".into(),
+        });
+        assert!(
+            !build_account_lines(&detail, Some(portfolio))
+                .iter()
+                .any(|line| line.contains("距强平"))
+        );
+    }
 }

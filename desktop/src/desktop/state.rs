@@ -1,5 +1,5 @@
 use super::chart_state::{ChartWorkspace, deserialize_or_default};
-use crate::api::{DialogueReference, Discussion};
+use crate::api::{ChartContext, DialogueReference, Discussion, read_chart_context};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -56,6 +56,8 @@ pub(super) struct SubmittedMessage {
     pub attachment: Option<crate::api::AttachmentInfo>,
     pub text: String,
     pub discussion: Option<Discussion>,
+    #[serde(default, deserialize_with = "read_chart_context")]
+    pub chart_context: Option<ChartContext>,
     #[serde(default)]
     pub discussion_only: bool,
 }

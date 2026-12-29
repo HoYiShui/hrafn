@@ -331,16 +331,24 @@ mod smoke {
             eval(&views[0], "document.querySelector('input').value", cx).await,
             ""
         );
+        println!("PASS page link, history and reload");
+        eprintln!("Testing WebKit cancellation of an unsupported URL scheme");
         eval(
             &views[0],
-            "setTimeout(() => { location.href = 'hrafn://blocked'; }, 50); 'blocked'",
+            "setTimeout(() => { location.href = 'hrafn://blocked'; document.title = 'Attempted'; }, 50); 'blocked'",
             cx,
         )
         .await;
         cx.background_executor()
             .timer(Duration::from_millis(200))
             .await;
+        assert_eq!(eval(&views[0], "document.title", cx).await, "Attempted");
+        assert_eq!(
+            eval(&views[0], "location.href", cx).await,
+            format!("{base}/b")
+        );
         assert_eq!(tabs[0].page().location, Some(format!("{base}/b")));
+        eprintln!("PASS unsupported navigation attempted, DOM and host stayed on Page B");
         assert!(tabs[0].load("file:///etc/hosts").is_err());
         tabs[0].load(&format!("{base}/fail")).unwrap();
         wait(cx, || tabs[0].page().error.is_some()).await;

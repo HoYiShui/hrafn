@@ -67,7 +67,8 @@ pub(crate) use navigation::bind_navigation_keys;
 use workspace::{Layout, Pane, Workspace};
 
 enum SnapshotOrigin {
-    Message(usize),
+    Message(Uuid),
+    Agent(usize),
     Linked(usize, HistoryLink),
     Watch(agent_drawings::DrawingKey),
 }
@@ -92,6 +93,7 @@ struct HistoryChart {
     mark: Option<Annotation>,
     as_of_ms: i64,
     window_cutoff_ms: i64,
+    submitted_viewport: Option<(i64, i64)>,
     retry: Option<(Discussion, Option<Annotation>)>,
     chart: Option<Entity<Chart>>,
     error: Option<String>,
@@ -108,6 +110,7 @@ struct Session {
     navigation_id: String,
     dock: dock::Dock,
     navigation_activity: crate::api::SessionActivity,
+    personal_archive_title: Option<String>,
     remote: Option<(Client, Uuid)>,
     watch: watch::WatchPanel,
     studies: studies::Studies,
@@ -351,6 +354,7 @@ impl Desktop {
             navigation_id,
             dock: Default::default(),
             navigation_activity: Default::default(),
+            personal_archive_title: None,
             remote,
             watch: watch::WatchPanel::default(),
             studies: Default::default(),
@@ -525,7 +529,7 @@ impl Desktop {
     fn open_snapshot(
         &mut self,
         index: usize,
-        row: usize,
+        event: Uuid,
         discussion: Discussion,
         annotation_index: usize,
         window: &Window,
@@ -533,7 +537,7 @@ impl Desktop {
     ) {
         self.open_sourced_snapshot(
             index,
-            SnapshotOrigin::Message(row),
+            SnapshotOrigin::Message(event),
             discussion,
             annotation_index,
             window,
@@ -558,11 +562,32 @@ impl Desktop {
         self.clear_pair_pointer(cx);
         self.close_watch_candles(cx);
         let session = &mut self.sessions[index];
-        let (row, watch_source, link) = match origin {
-            SnapshotOrigin::Message(row) => (Some(row), None, None),
-            SnapshotOrigin::Linked(row, link) => (Some(row), None, Some(link)),
-            SnapshotOrigin::Watch(key) => (None, Some(key), None),
+        let (row, watch_source, link, submitted_event) = match origin {
+            SnapshotOrigin::Message(event) => {
+                let Some(row) = session.conversation.messages.iter().position(|message| {
+                    message.id() == event && message.discussion.as_ref() == Some(&discussion)
+                }) else {
+                    return;
+                };
+                (Some(row), None, None, Some(event))
+            }
+            SnapshotOrigin::Agent(row) => (Some(row), None, None, None),
+            SnapshotOrigin::Linked(row, link) => {
+                let event = match &link {
+                    HistoryLink::Study(event, _) => Some(*event),
+                    HistoryLink::Watch(..) => None,
+                };
+                (Some(row), None, Some(link), event)
+            }
+            SnapshotOrigin::Watch(key) => (None, Some(key), None, None),
         };
+        let message = row.and_then(|row| session.conversation.messages.get(row));
+        let submitted_viewport = message
+            .filter(|message| {
+                Some(message.id()) == submitted_event
+                    && message.discussion.as_ref() == Some(&discussion)
+            })
+            .and_then(|message| message.submitted_viewport);
         let mark = discussion.annotations[annotation_index];
         let original = session
             .conversation
@@ -595,14 +620,13 @@ impl Desktop {
                 .map(|a| (a.drawing_ref, a.revision)),
             source_chart: None,
             link,
-            message_event: row
-                .and_then(|i| session.conversation.messages.get(i))
-                .map(Message::id),
+            message_event: message.map(Message::id),
             live_key,
             request,
             mark: Some(mark),
             as_of_ms: discussion.as_of_ms,
             window_cutoff_ms: discussion.as_of_ms,
+            submitted_viewport,
             retry: None,
             chart,
             error,
@@ -686,8 +710,9 @@ impl Desktop {
         let Some(mark) = snapshot.mark else {
             return;
         };
+        let viewport = snapshot.submitted_viewport;
         let task = cx.background_spawn(async move {
-            let result = client.get_discussion_candles(&discussion, mark);
+            let result = client.get_snapshot_candles(&discussion, mark, viewport);
             (result, discussion)
         });
         cx.spawn(async move |this, cx| {
@@ -701,12 +726,12 @@ impl Desktop {
                     return;
                 };
                 match response {
-                    Ok(history) => {
+                    Ok((history, viewport)) => {
                         snapshot.window_cutoff_ms = history.as_of_ms;
                         let mut chart = Chart::from_candle_history(key, history);
                         chart.as_of_ms = snapshot.as_of_ms;
                         chart.history_original = original;
-                        chart.locate(mark);
+                        chart.locate_snapshot(mark, viewport);
                         snapshot.chart = Some(Self::create_chart(chart, None, cx));
                         snapshot.error = None;
                     }

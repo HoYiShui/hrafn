@@ -366,7 +366,7 @@ impl Desktop {
                                         .truncate()
                                         .text_color(rgb(p.muted))
                                         .text_sm()
-                                        .child(self.sessions[self.current].name.clone()),
+                                        .child(self.navigation_title(self.current).to_owned()),
                                 )
                                 .child(Self::replay_indicators(&replay.chart, cx))
                                 .child(button(p, "replay-exit", false).child("退出回放").on_click(

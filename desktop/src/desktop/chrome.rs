@@ -199,6 +199,7 @@ impl Desktop {
                     cx,
                 ));
         }
+        let title = self.navigation_title(self.current).to_owned();
         bar = bar.pl(padding).gap(px(4.)).child(
             ely_core::shell::drag_region("header-drag", window, cx)
                 .flex_1()
@@ -209,12 +210,17 @@ impl Desktop {
                 .text_size(px(13.))
                 .line_height(px(18.2))
                 .font_weight(FontWeight::MEDIUM)
-                .child(
+                .child(progress_replay!({
                     div()
                         .min_w_0()
                         .truncate()
-                        .child(self.navigation_title(self.current).to_owned()),
-                ),
+                        .child(title.clone())
+                        .on_children_prepainted(move |_, _, _| {
+                            crate::window_replay::record_navigation_title_for_tests(&title)
+                        })
+                } else {
+                    div().min_w_0().truncate().child(title)
+                })),
         );
         if panel.is_some() && !research && !self.sessions[self.current].is_personal() {
             bar = bar.child(

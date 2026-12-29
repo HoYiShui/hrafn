@@ -35,6 +35,7 @@ thread_local! {
     static PLOT: Cell<Option<PlotFrame>> = const { Cell::new(None) };
     static FRAME_WAKER: RefCell<Option<Waker>> = const { RefCell::new(None) };
     static CHAT_ANCHOR: Cell<Option<(usize, Pixels)>> = const { Cell::new(None) };
+    static NAVIGATION_TITLE: RefCell<Option<String>> = const { RefCell::new(None) };
     static DRAFT_DISCUSSION: RefCell<Option<Discussion>> = const { RefCell::new(None) };
 }
 
@@ -49,6 +50,20 @@ pub(super) fn record_button(id: &str, children: &[Bounds<Pixels>], window: &Wind
             BUTTONS.with_borrow_mut(|map| map.insert(id.to_owned(), center));
         }
     }
+}
+
+pub(super) fn record_navigation_title_for_tests(title: &str) {
+    NAVIGATION_TITLE.replace(Some(title.to_owned()));
+}
+
+pub(super) fn assert_navigation_title_for_tests(expected: &str) {
+    NAVIGATION_TITLE.with_borrow(|title| {
+        assert_eq!(
+            title.as_deref(),
+            Some(expected),
+            "rendered navigation title"
+        );
+    });
 }
 
 pub(super) fn visible_controls(prefix: &str) -> Vec<String> {
@@ -239,6 +254,7 @@ pub(super) async fn prepare_frame(handle: AnyWindowHandle, cx: &mut AsyncApp, gp
         handle
             .update(cx, |_, window, cx| {
                 BUTTONS.with_borrow_mut(|map| map.clear());
+                NAVIGATION_TITLE.replace(None);
                 window.refresh();
                 window.draw(cx).clear(cx);
             })
@@ -248,6 +264,7 @@ pub(super) async fn prepare_frame(handle: AnyWindowHandle, cx: &mut AsyncApp, gp
         handle
             .update(cx, |_, window, _| {
                 BUTTONS.with_borrow_mut(|map| map.clear());
+                NAVIGATION_TITLE.replace(None);
                 window.refresh();
             })
             .unwrap();

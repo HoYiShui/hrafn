@@ -45,6 +45,11 @@ macro_rules! window_replay_fixture {
                         assert!(focus.is_focused(window), "{detail} focus");
                     }
                     "active" => assert_eq!(self.navigation_title(self.current), detail),
+                    "title" => crate::window_replay::assert_navigation_title_for_tests(detail),
+                    "title-at" => {
+                        let (index, expected) = detail.split_once(',').unwrap();
+                        assert_eq!(self.navigation_title(index.parse::<usize>().unwrap()), expected);
+                    }
                     "draft" => assert_eq!(self.sessions[self.current].field.read(cx).committed(), detail),
                     "group" => {
                         let (name, group) = detail.split_once(',').unwrap();
@@ -186,7 +191,7 @@ macro_rules! window_replay_fixture {
                     "study_selected": s.studies.selected, "study_cited": s.studies.cited,
                     "study_link_notice": s.studies.link_notice,
                     "personal_study": self.replay_personal_study(),
-                    "overview": s.overview.as_ref().map(|panel| panel.lines()), "memory": memory,
+                    "overview": s.overview.as_ref().map(|panel| panel.lines(self)), "memory": memory,
                     "study_target": s.studies.target, "study_controls": crate::window_replay::visible_controls("study-"),
                     "messages": s.conversation.messages.len(),
                     "telegram": s.conversation.messages.iter().filter(|m| m.is_telegram()).map(|m| m.id()).collect::<Vec<_>>(),

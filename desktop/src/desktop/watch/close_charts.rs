@@ -253,6 +253,7 @@ impl Desktop {
             mark: None,
             as_of_ms: pair.cutoff,
             window_cutoff_ms: pair.cutoff,
+            submitted_viewport: None,
             retry: None,
             chart: Some(chart),
             error: None,

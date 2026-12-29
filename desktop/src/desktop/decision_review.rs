@@ -514,7 +514,7 @@ impl Desktop {
             .child(
                 button(p, "review-exit", false)
                     .child(if review.return_to.is_some() {
-                        "返回个人助手"
+                        "返回对话"
                     } else {
                         "退出复盘"
                     })

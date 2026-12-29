@@ -409,9 +409,32 @@ impl Desktop {
     }
 
     pub(super) fn navigation_title(&self, index: usize) -> &str {
+        if self.is_navigation_revoked(index) {
+            return "会话不可用";
+        }
         self.navigation_metadata(index)
             .and_then(|entry| entry.name.as_deref())
-            .unwrap_or(&self.sessions[index].name)
+            .unwrap_or_else(|| self.get_default_navigation_title(index))
+    }
+
+    fn get_default_navigation_title(&self, index: usize) -> &str {
+        let session = &self.sessions[index];
+        if let Some((client, id)) = &session.remote
+            && client.personal
+            && (session.name == "个人助手"
+                || session
+                    .name
+                    .strip_prefix("个人助手 · ")
+                    .is_some_and(|suffix| {
+                        suffix.len() == 8 && u32::from_str_radix(suffix, 16) == Ok(id.as_fields().0)
+                    }))
+        {
+            return session
+                .personal_archive_title
+                .as_deref()
+                .unwrap_or("主会话");
+        }
+        &session.name
     }
 
     pub(super) fn is_session_navigation_open(&self) -> bool {
@@ -514,6 +537,7 @@ impl Desktop {
             session.invalidate_history_sources();
             session.revoke_conversation_access();
             session.navigation_activity = Default::default();
+            session.personal_archive_title = None;
             self.navigation.cursor = self.navigation.cursor.filter(|&i| i != index);
             self.navigation.recent.retain(|&i| i != index);
             self.navigation.history.remove(index);
@@ -949,7 +973,11 @@ impl Desktop {
     }
 
     fn save_session_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.navigation.renaming else {
+        let Some(index) = self
+            .navigation
+            .renaming
+            .filter(|&i| !self.is_navigation_revoked(i))
+        else {
             return;
         };
         let input = self.navigation.rename_field.read(cx);
@@ -960,8 +988,10 @@ impl Desktop {
         let saved = if self.navigation.creating_group {
             !name.is_empty() && self.move_session_to_group(index, Some(name.to_owned()), cx)
         } else {
-            let name =
-                (!name.is_empty() && name != self.sessions[index].name).then(|| name.to_owned());
+            let name = (!name.is_empty()
+                && name != self.sessions[index].name
+                && name != self.get_default_navigation_title(index))
+            .then(|| name.to_owned());
             let id = self.navigation_key(index).into_owned();
             self.navigation
                 .update_session(&id, |entry| entry.name = name)
