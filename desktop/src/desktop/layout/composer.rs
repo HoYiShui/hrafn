@@ -173,7 +173,10 @@ impl Desktop {
                                 adjustment_label(p, mark, original, true)
                             } else {
                                 attachment_levels(p, mark)
-                            },
+                            }
+                            .min_w_0()
+                            .flex_shrink(1.)
+                            .whitespace_normal(),
                         )
                         .child(
                             button(p, ("detach", i), false)

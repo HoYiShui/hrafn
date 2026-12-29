@@ -11,7 +11,6 @@ pub(super) struct Replay {
     task: Uuid,
     revision: u64,
     request: Uuid,
-    previous_focus: Option<FocusHandle>,
     series: Vec<Series>,
     coin: usize,
     rank: usize,
@@ -81,7 +80,6 @@ impl Desktop {
             task,
             revision,
             request,
-            previous_focus: window.focused(cx),
             series: vec![],
             coin: 0,
             rank: 0,
@@ -91,6 +89,7 @@ impl Desktop {
         let Some(study) = state.items.iter().find(|s| replay.matches(s)).cloned() else {
             return;
         };
+        state.replay_return_focus = window.focused(cx);
         state.replay = Some(replay);
         window.focus(&self.focus, cx);
         cx.notify();
@@ -121,9 +120,8 @@ impl Desktop {
         .detach();
     }
 
-    fn exit_sample_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(replay) = self.sessions[self.current].studies.replay.take() {
-            window.focus(replay.previous_focus.as_ref().unwrap_or(&self.focus), cx);
+    fn exit_sample_replay(&mut self, cx: &mut Context<Self>) {
+        if self.sessions[self.current].studies.replay.take().is_some() {
             cx.notify();
         }
     }
@@ -138,10 +136,22 @@ impl Desktop {
     }
 
     pub(in crate::desktop) fn render_sample_replay(
-        &self,
-        cx: &Context<Self>,
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let replay = self.sessions[self.current].studies.replay.as_ref()?;
+        let studies = &self.sessions[self.current].studies;
+        let Some(replay) = studies.replay.as_ref() else {
+            // The list poll can also close the replay when its source is withdrawn.
+            if let Some(focus) = self.sessions[self.current]
+                .studies
+                .replay_return_focus
+                .take()
+            {
+                window.focus(&focus, cx);
+            }
+            return None;
+        };
         let p = Palette::get(cx);
         let mut body = div()
             .size_full()
@@ -166,9 +176,11 @@ impl Desktop {
                             .child("相似样本回放"),
                     )
                     .child(div().flex_1())
-                    .child(button(p, "study-back", false).child("返回研究").on_click(
-                        cx.listener(|app, _, window, cx| app.exit_sample_replay(window, cx)),
-                    )),
+                    .child(
+                        button(p, "study-back", false)
+                            .child("返回研究")
+                            .on_click(cx.listener(|app, _, _, cx| app.exit_sample_replay(cx))),
+                    ),
             );
         if let Some(chart) = self.sample_replay_chart() {
             let series = &replay.series[replay.coin];
@@ -245,9 +257,9 @@ impl Desktop {
         Some(
             div()
                 .size_full()
-                .on_key_down(cx.listener(|app, e: &KeyDownEvent, window, cx| {
+                .on_key_down(cx.listener(|app, e: &KeyDownEvent, _, cx| {
                     if e.keystroke.key == "escape" {
-                        app.exit_sample_replay(window, cx);
+                        app.exit_sample_replay(cx);
                         cx.stop_propagation();
                     }
                 }))

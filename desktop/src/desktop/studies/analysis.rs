@@ -2,6 +2,7 @@ use super::*;
 use crate::api::studies::analysis::{Analysis, Command, Phase};
 use crate::api::studies::{StudyLink, analysis::PersonalSource};
 use ely_core::primitives::FocusScope;
+use gpui::prelude::FluentBuilder;
 use serde_json::Value;
 
 mod evidence;
@@ -195,6 +196,63 @@ impl Desktop {
         self.sessions[index].studies.link_notice = None;
         self.sessions[index].studies.analysis = Some(w);
         self.poll_study_analysis(index, cx);
+    }
+
+    pub(in crate::desktop) fn open_exported_analysis_if_visible(
+        &mut self,
+        index: usize,
+        export: crate::api::studies::export::Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(run) = export.run else { return };
+        if self.get_visible_export(index, export).is_none() {
+            return;
+        }
+        let state = &self.sessions[index].studies;
+        if state.analysis.is_some() || state.pending.contains_key(&export.task) || state.offline {
+            return;
+        }
+        let mut w = Workspace::new(export.task, export.revision, window, cx);
+        w.history = Some(run);
+        if let Some((personal, event)) = export.personal {
+            let citation = match event {
+                Some(event) => {
+                    let Some(link) = self.get_export_citation(index, export, event) else {
+                        return;
+                    };
+                    Some((event, link.clone()))
+                }
+                None => None,
+            };
+            let Ok(target) = self.personal_study_target(
+                index,
+                export.session,
+                export.task,
+                export.revision,
+                citation.as_ref().map(|(id, link)| (*id, link)),
+            ) else {
+                return;
+            };
+            w.delegation = Some(Delegation {
+                target,
+                generation: self.sessions[target].result_poll.access_generation,
+                personal,
+                session: export.session,
+                citation,
+                study: None,
+            });
+        } else if self.study_remote(index).map(|(_, id)| *id) != Some(export.session)
+            || !state.items.iter().any(|study| w.matches(study))
+        {
+            return;
+        }
+        let state = &mut self.sessions[index].studies;
+        state.link_read = None;
+        state.link_notice = None;
+        state.analysis = Some(w);
+        self.poll_study_analysis(index, cx);
+        cx.notify();
     }
 
     pub(super) fn analysis_remote(&self, index: usize) -> Option<&(Client, Uuid)> {
@@ -478,7 +536,7 @@ impl Desktop {
         .detach();
     }
 
-    pub(super) fn study_snapshot(
+    pub(in crate::desktop) fn study_snapshot(
         &self,
         index: usize,
         task: Uuid,
@@ -868,6 +926,9 @@ impl Desktop {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .when(w.preview == Preview::Result, |view| {
+                    view.restrict_scroll_to_axis()
+                })
                 .py(px(8.))
                 .child(preview),
         );
@@ -940,23 +1001,32 @@ fn render_result(result: &Value, p: &'static Palette) -> Div {
             if rows[0].is_object() {
                 columns.sort_by_key(|key| column_label(key).0);
             }
-            let line = |values: Vec<String>| {
-                row()
-                    .flex_shrink_0()
-                    .children(values.into_iter().zip(&columns).map(|(v, key)| {
+            // GPUI measures the scroll range from the row bounds, not the nested cells.
+            let width = columns.iter().map(|key| column_width(key)).sum::<f32>();
+            let line = |header: bool, values: Vec<String>| {
+                row().min_w(px(width)).flex_shrink_0().children(
+                    values.into_iter().zip(&columns).map(|(v, key)| {
                         div()
+                            .when(header, |cell| {
+                                window_button_probe!(cell, format!("analysis-column-{key}"))
+                            })
                             .flex_1()
                             .min_w(px(column_width(key)))
                             .px(px(4.))
                             .py(px(8.))
                             .child(v)
-                    }))
+                    }),
+                )
             };
             let table = div()
                 .id("analysis-table")
+                .w_full()
+                .min_w_0()
                 .overflow_x_scroll()
+                .restrict_scroll_to_axis()
                 .child(
                     line(
+                        true,
                         columns
                             .iter()
                             .map(|k| column_label(k).1.to_owned())
@@ -968,6 +1038,7 @@ fn render_result(result: &Value, p: &'static Palette) -> Div {
                 )
                 .children(rows.iter().map(|r| {
                     line(
+                        false,
                         columns
                             .iter()
                             .enumerate()

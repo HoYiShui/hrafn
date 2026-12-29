@@ -228,6 +228,24 @@ async function replay_export() {
     console.log(execFileSync('/usr/bin/python3',['-SB','../ops/study_files.py','verify',output],{encoding:'utf8',env:{}}).trim());
     await until(control(run_ref),click('cancel'));
     mode='ok';
+    const openExport = `outputs-analysis-${run_ref}-${revision}`;
+    const countBeforeReopen = reads.length;
+    await inspect(button('back'),'wait,350','button,dock-outputs','wait,450','shot,02-outputs');
+    await inspect(`has-button,outputs-export-${run_ref}-${revision}`,`has-button,${openExport}`,
+      'resize,912,624','wait,550','shot,02-outputs-narrow',`has-button,outputs-export-${run_ref}-${revision}`,`has-button,${openExport}`);
+    await until(s=>visible('latest')(s) && control(run_ref)(s),`button,${openExport}`,'wait,450','shot,02-open-narrow');
+    const grouped = JSON.parse(await member('analysis-result.json')).result?.results;
+    if (Array.isArray(grouped) && grouped[0]?.instrument && grouped[0]?.end_close_time_ms_utc
+        && grouped[0]?.start_open_time_ms_utc && grouped[0]?.complete_groups != null) {
+      const first = 'analysis-column-instrument', last = 'analysis-column-end_close_time_ms_utc';
+      await inspect(`has-button,${first}`,`no-button,${last}`,`scroll-at,${first},hscroll,-10000`,
+        'wait,200','shot,02-right',`has-button,${last}`,`no-button,${first}`,
+        `scroll-at,${last},hscroll,10000`,'wait,200','shot,02-left',`has-button,${first}`,`no-button,${last}`);
+    }
+    await inspect('resize,1350,860','wait,450');
+    assert.deepEqual(reads.slice(countBeforeReopen).map(r=>r.run_ref),[run_ref]);
+    await inspect('no-button,study-analysis-start','no-button,study-analysis-rerun','shot,02-exact-run');
+    assert.equal(writes.length,0);
     await until(visible('copy-script'),button('report'));
     await inspect('shot,context',button('size'),'resize,1350,1120','wait,250','shot,context-full');
     const digest = data=>createHash('sha256').update(data).digest('hex');
@@ -268,6 +286,24 @@ async function replay_export() {
     await inspect('wait,900','shot,03-revoked');
     assert.deepEqual(await readdir(revoked),[]);
     console.log('PASS Metal historical analysis, cancellation, authenticated reads',exportsRead,'six identical files');
+  });
+  mode='ok';
+  const openExport=`outputs-analysis-${run_ref}-${revision}`;
+  await replay('export-denied',async inspect=>{
+    await inspect('button,dock-outputs','wait,500',`no-button,${openExport}`,'shot,04-denied');
+  });
+  denied=false;
+  await replay('export-restored',async(inspect,until)=>{
+    await until(visible(task_ref));
+    await inspect('button,dock-outputs','wait,500','shot,05-restored',`has-button,${openExport}`);
+    const count = reads.length;
+    await until(s=>visible('latest')(s) && control(run_ref)(s),`button,${openExport}`);
+    await inspect('no-button,study-analysis-start','no-button,study-analysis-rerun','shot,06-reopened');
+    assert.deepEqual(reads.slice(count).map(r=>r.run_ref),[run_ref]);
+    assert.equal(writes.length,0);
+    const nav = await readFile(resolve(state,'session-navigation.json'),'utf8');
+    assert(!nav.includes(parent) && !nav.includes(question) && !nav.includes('analysis.py'));
+    console.log('PASS export revalidated after restart, exact Run, no new analysis writes');
   });
 }
 async function replay_synthetic() {
@@ -416,9 +452,16 @@ async function replay_synthetic() {
     await inspect('wait,2400');
     await until(s=>canResume(s) && reads.at(-1)?.revision===5,expand);
     assert.equal(writes.length,before);
+    await until(visible('start'), `button,${agent}`);
+    const beforeDenial = await until(s=>s.history && s.chart?.history_mark,button('back'));
+    assert.deepEqual(beforeDenial.chart.history_mark,message.discussion.annotations[0]);
+    await inspect('shot,11c-original');
     denied=true;
-    await until(s=>!s.studies.length && !canResume(s) && !s.study_controls.some(id=>id.startsWith('study-analysis-')));
+    const afterDenial = await until(s=>!s.studies.length && !canResume(s) && !s.history &&
+      !s.study_controls.some(id=>id.startsWith('study-analysis-')) && s.chart?.bars>=100);
+    assert(afterDenial.ready && afterDenial.messages && !afterDenial.chart.history_mark);
     await inspect('shot,12-denied');
+    await writeFile(resolve(root,'history-access.json'),JSON.stringify({beforeDenial,afterDenial}));
     assert.equal(writes.length,before,'stale and denied analysis views must not submit new work');
   });
   await writeFile(resolve(root,'passed.json'),JSON.stringify({processes,reads,writes},null,2));

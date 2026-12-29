@@ -251,11 +251,54 @@ async function openOriginalSnapshot({dispatch, inspect}) {
   }
   assert.fail('The original adjustment must be reachable by scrolling the conversation');
 }
+async function checkNarrowComparison(dispatch, inspect, state) {
+  const mode = state.history ? 'history' : 'live';
+  const span = s => s.chart.visible[1] - s.chart.visible[0];
+  dispatch('resize,912,624', 'wait,430', `shot,${mode}-small`);
+  const initial = await inspect();
+  dispatch('button,chart-zoom-in', `shot,${mode}-small-zoom`);
+  const zoomed = await inspect();
+  assert(span(zoomed) < span(initial), `${mode}: zoom in`);
+  dispatch('button,chart-pan-left');
+  const left = await inspect();
+  assert(left.chart.visible[0] < zoomed.chart.visible[0], `${mode}: pan left`);
+  dispatch('button,chart-pan-right');
+  const right = await inspect();
+  assert(right.chart.visible[0] > left.chart.visible[0], `${mode}: pan right`);
+  dispatch('button,chart-zoom-out');
+  assert(span(await inspect()) > span(right), `${mode}: zoom out`);
+  const versions = [['version-mine', 'hide_adjusted']];
+  if (state.history) versions.push(['version-agent', 'hide_original']);
+  else dispatch('no-button,version-agent'); // Live originals belong to the Agent layer.
+  for (const [button, field] of versions) {
+    dispatch(`button,${button}`);
+    assert.equal((await inspect()).chart[field], !initial.chart[field], `${mode}: ${button}`);
+    dispatch(`button,${button}`);
+    assert.equal((await inspect()).chart[field], initial.chart[field]);
+  }
+  if (!state.history) {
+    dispatch('button,detach-0', 'wait,300', 'shot,live-detached');
+    const detached = await inspect();
+    assert.equal(detached.chart.attachments, 0, 'the remove button must fit the narrow composer');
+    assert.deepEqual(detached.chart.annotations, state.chart.annotations);
+    // The blue adjusted support is at y=356 in the 912 × 624 detached view.
+    dispatch('right,600,356', 'shot,live-reattach-menu', 'button,drawing-control-加入对话草稿', 'wait,300', 'shot,live-reattached');
+    assert.deepEqual(assertAdjustment(await inspect()), draft);
+  }
+  dispatch('resize,1350,860', 'wait,430');
+  const back = await inspect();
+  assert.equal(back.chart.as_of_ms, state.chart.as_of_ms);
+  if (state.history) {
+    assert.deepEqual(back.chart.history_original, state.chart.history_original);
+    assert.deepEqual(back.chart.history_mark, state.chart.history_mark);
+  } else assert.deepEqual(assertAdjustment(back), draft);
+}
 async function sendAdjustment({dispatch, inspect, waitFor}) {
   dispatch('resize,1350,860');
   const restored = await waitFor(s => s.ready && s.chart?.agent_marks.length === 2, 'reopen draft');
   assert.deepEqual(assertAdjustment(restored), draft);
-  dispatch('shot,10-reopened', 'click,320,770', 'commit,我按实体下沿看支撑', 'key,enter');
+  await checkNarrowComparison(dispatch, inspect, restored);
+  dispatch('shot,10-reopened', 'key,cmd-l', 'commit,我按实体下沿看支撑', 'key,enter');
   await waitFor(s => posted.length === 2 && s.chart?.attachments === 0, 'receipt');
   assert.deepEqual(posted[1].discussion, draft);
   dispatch('click,1010,360', 'stroke,cmd-z', 'stroke,cmd-shift-z', 'shot,11-sent');
@@ -280,6 +323,7 @@ async function sendAdjustment({dispatch, inspect, waitFor}) {
   assert.deepEqual(restoredView.chart.history_original, origin);
   assert.deepEqual(restoredView.chart.history_mark, draft.annotations[0]);
   assert.equal(restoredView.chart.as_of_ms, history.chart.as_of_ms);
+  await checkNarrowComparison(dispatch, inspect, restoredView);
   dispatch('button,version-agent', 'shot,12-mine');
   assert((await inspect()).chart.hide_original);
   dispatch('button,version-agent', 'button,version-mine', 'shot,12-agent');

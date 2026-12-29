@@ -1,4 +1,5 @@
 mod accounts;
+mod study_compare;
 
 use super::{
     layout::{button, row},
@@ -9,13 +10,28 @@ use crate::api::{
     studies::{Status, Study, StudyLink, export::Target},
     web_sources::WebSourceReceipt,
 };
+use gpui::prelude::FluentBuilder;
 
 pub(super) use accounts::Accounts;
+pub(super) use study_compare::StudyComparison;
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct StudyExport {
     target: Target,
     link: StudyLink,
     name: String,
+}
+
+impl StudyExport {
+    pub(super) fn same_source(&self, other: &Self) -> bool {
+        Target {
+            generation: 0,
+            ..self.target
+        } == Target {
+            generation: 0,
+            ..other.target
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -59,20 +75,30 @@ impl Desktop {
         let index = self.current;
         let session = &self.sessions[index];
         let p = Palette::get(cx);
-        let mut list = panel(p);
+        let mut list = panel(p).flex_shrink_0();
         if !self.has_resource_access(index) {
             return list.child(note(p, "研究暂不可用"));
         }
         let mut found = false;
-        if session.studies.offline {
+        let studies_unavailable = session.studies.offline || session.result_poll.disconnected;
+        if studies_unavailable {
             list = list.child(note(p, "选区研究暂不可用"));
         } else {
+            if self.has_study_comparison_access(index)
+                && session
+                    .studies
+                    .items
+                    .iter()
+                    .any(|study| study.status == Status::Completed)
+            {
+                list = list.child(self.render_study_comparison(index, cx));
+            }
             for study in &session.studies.items {
                 found = true;
                 list = list.child(self.render_study_resource(index, study, "research", cx));
             }
         }
-        if self.personal == Some(index) && !session.studies.offline {
+        if self.personal == Some(index) && !studies_unavailable {
             for message in session.conversation.messages.iter().rev() {
                 if !message.has_hidden_reply() && !message.study_links.is_empty() {
                     found = true;
@@ -121,10 +147,16 @@ impl Desktop {
                 ));
             }
         }
-        if !found && !session.studies.offline {
+        if !found && !studies_unavailable {
             list = list.child(note(p, "当前会话暂无研究"));
         }
-        list
+        div().w_full().min_h_0().flex_1().child(
+            div()
+                .id(format!("research-resources-{index}"))
+                .size_full()
+                .overflow_y_scroll()
+                .child(list),
+        )
     }
 
     pub(super) fn accounts_panel(&self, cx: &Context<Self>) -> Div {
@@ -167,25 +199,70 @@ impl Desktop {
             found = true;
             let target = export.target;
             let key = target.run.unwrap_or(target.task);
+            let (suffix, origin) = match target.personal {
+                Some((_, Some(event))) => (format!("-citation-{event}"), " · 对话引用"),
+                Some((_, None)) => ("-today".to_owned(), " · Today"),
+                None => (String::new(), ""),
+            };
+            let kind = if target.run.is_some() {
+                "分析"
+            } else {
+                "研究"
+            };
+            let title = format!(
+                "{} · {} · 第 {} 版",
+                export.link.instruments.join(" / "),
+                export.link.interval,
+                target.revision
+            );
             list = list.child(
                 card(p)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "{name}-folder-{key}-{}{suffix}",
+                                target.revision
+                            )))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title)
+                            .tooltip(ely_core::primitives::Tooltip::text(export.name.clone())),
+                    )
                     .child(note(
                         p,
-                        if target.run.is_some() {
-                            "分析导出"
-                        } else {
-                            "研究导出"
-                        },
+                        format!("{kind}导出 · {}{origin}", &key.simple().to_string()[..8]),
                     ))
-                    .child(div().truncate().child(export.name.clone()))
                     .child(
-                        row().child(
-                            button(p, format!("{name}-export-{key}-{}", target.revision), false)
+                        row()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .children(target.run.map(|run| {
+                                button(
+                                    p,
+                                    format!("{name}-analysis-{run}-{}{suffix}", target.revision),
+                                    false,
+                                )
+                                .child("查看导出时的分析")
+                                .on_click(cx.listener(
+                                    move |app, _, window, cx| {
+                                        app.open_exported_analysis_if_visible(
+                                            index, target, window, cx,
+                                        )
+                                    },
+                                ))
+                            }))
+                            .child(
+                                button(
+                                    p,
+                                    format!("{name}-export-{key}-{}{suffix}", target.revision),
+                                    false,
+                                )
                                 .child("回到原研究")
-                                .on_click(cx.listener(move |app, _, window, cx| {
-                                    app.open_resource_export(index, target, window, cx)
-                                })),
-                        ),
+                                .on_click(cx.listener(
+                                    move |app, _, window, cx| {
+                                        app.open_resource_export(index, target, window, cx)
+                                    },
+                                )),
+                            ),
                     ),
             );
         }
@@ -293,9 +370,7 @@ impl Desktop {
         study: &Study,
         name: String,
     ) {
-        let exports = &mut self.sessions[index].resource_exports;
-        exports.retain(|item| item.target != target);
-        exports.push(StudyExport {
+        let export = StudyExport {
             target,
             name,
             link: StudyLink {
@@ -307,10 +382,19 @@ impl Desktop {
                 start_ms: study.start_ms,
                 end_ms: study.end_ms,
             },
-        });
+        };
+        let exports = &mut self.sessions[index].resource_exports;
+        exports.retain(|item| item.target != target);
+        exports.push(export.clone());
+        self.save_export_record(index, export);
     }
 
-    fn get_export_citation(&self, index: usize, target: Target, event: Uuid) -> Option<&StudyLink> {
+    pub(super) fn get_export_citation(
+        &self,
+        index: usize,
+        target: Target,
+        event: Uuid,
+    ) -> Option<&StudyLink> {
         let session = &self.sessions[index];
         let message =
             session.conversation.messages.iter().find(|message| {
@@ -367,6 +451,16 @@ impl Desktop {
             })
     }
 
+    pub(super) fn get_visible_export(&self, index: usize, target: Target) -> Option<&StudyExport> {
+        if self.current != index {
+            return None;
+        }
+        self.sessions[index]
+            .resource_exports
+            .iter()
+            .find(|item| item.target == target && self.is_resource_export_visible(index, item))
+    }
+
     fn open_resource_export(
         &mut self,
         index: usize,
@@ -374,14 +468,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.current != index {
-            return;
-        }
-        let Some(export) = self.sessions[index]
-            .resource_exports
-            .iter()
-            .find(|item| item.target == target && self.is_resource_export_visible(index, item))
-        else {
+        let Some(export) = self.get_visible_export(index, target) else {
             return;
         };
         if let Some((_, event)) = target.personal {
@@ -413,18 +500,27 @@ impl Desktop {
                 study.interval
             )))
             .child(note(p, format!("{} · 第 {revision} 版", study.progress())))
+            .when(panel_id == "research" && completed, |card| {
+                card.child(note(p, study_compare::study_range(study)))
+            })
             .child(
-                row().flex_wrap().child(
-                    button(p, format!("{panel_id}-study-{id}"), false)
-                        .child(if completed {
-                            "查看完整报告"
-                        } else {
-                            "回到原问题"
-                        })
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.open_resource_study(index, id, revision, window, cx)
-                        })),
-                ),
+                row()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .child(
+                        button(p, format!("{panel_id}-study-{id}"), false)
+                            .child(if completed {
+                                "查看完整报告"
+                            } else {
+                                "回到原问题"
+                            })
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.open_resource_study(index, id, revision, window, cx)
+                            })),
+                    )
+                    .when(panel_id == "research", |actions| {
+                        actions.children(self.render_study_compare_actions(index, study, cx))
+                    }),
             )
     }
 

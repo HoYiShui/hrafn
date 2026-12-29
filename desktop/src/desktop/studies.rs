@@ -28,6 +28,7 @@ pub(super) struct Studies {
     pub items: Vec<Study>,
     pub pending: HashMap<Uuid, Uuid>,
     pub offline: bool,
+    pub(super) comparison: resources::StudyComparison,
     pub notice: Option<(Uuid, &'static str)>,
     pub target: Option<Uuid>,
     pub expanded: std::collections::HashSet<Uuid>,
@@ -38,6 +39,7 @@ pub(super) struct Studies {
     analysis: Option<analysis::Workspace>,
     control: Option<control::Control>,
     replay: Option<samples::Replay>,
+    replay_return_focus: Option<FocusHandle>,
     link_read: Option<Uuid>,
     read: Option<Uuid>,
     next: Option<Instant>,
@@ -82,6 +84,34 @@ impl Study {
     }
 }
 
+impl Session {
+    pub(super) fn reset_studies_for_session_switch(&mut self) {
+        let mut comparison = Default::default();
+        if self.ready
+            && self.history_error.is_none()
+            && !self.result_poll.disconnected
+            && !self.studies.offline
+        {
+            comparison = std::mem::take(&mut self.studies.comparison);
+            comparison.suspend_for_session_switch();
+        }
+        self.studies = Studies {
+            comparison,
+            ..Studies::default()
+        };
+    }
+
+    fn close_comparison_chart(&mut self, request: Option<Uuid>) {
+        if self
+            .history_chart
+            .as_ref()
+            .is_some_and(|chart| Some(chart.request) == request)
+        {
+            self.history_chart = None;
+        }
+    }
+}
+
 impl Desktop {
     pub(super) fn set_study_port(&mut self, port: Option<u16>, cx: &mut Context<Self>) {
         if self.study_port == port {
@@ -106,6 +136,11 @@ impl Desktop {
     pub(super) fn poll_studies(&mut self, index: usize, immediate: bool, cx: &mut Context<Self>) {
         self.poll_study_analysis(index, cx);
         self.poll_personal_study(index, cx);
+        if !self.can_read_study_comparison(index) {
+            let session = &mut self.sessions[index];
+            session.close_comparison_chart(session.studies.comparison.snapshot);
+            session.studies.comparison = Default::default();
+        }
         let Some(remote) = self.study_remote(index) else {
             return;
         };
@@ -117,20 +152,32 @@ impl Desktop {
         }
         let (client, session) = remote.clone();
         let token = Uuid::new_v4();
+        let history_generation = self.sessions[index].history_generation;
         self.sessions[index].studies.read = Some(token);
         let task = cx.background_spawn(async move { client.list_studies(session) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
+                let can_compare = app.can_read_study_comparison(index)
+                    && app.sessions[index].history_generation == history_generation;
                 let s = &mut app.sessions[index];
                 let state = &mut s.studies;
                 if state.read != Some(token) {
                     return;
                 }
                 state.read = None;
+                let lost_snapshot = result
+                    .is_err()
+                    .then_some(state.comparison.snapshot)
+                    .flatten();
                 let changed = match result {
                     Ok(items) => {
                         let changed = state.offline || state.items != items;
+                        let comparison_available =
+                            can_compare && !state.comparison.is_current(history_generation);
+                        if can_compare {
+                            state.comparison.apply_read(&items, history_generation);
+                        }
                         state.offline = false;
                         if changed {
                             state.expanded.retain(|id| {
@@ -155,13 +202,19 @@ impl Desktop {
                             }
                             state.items = items;
                         }
-                        changed
+                        changed || comparison_available
                     }
                     Err(Failure::Denied) => {
-                        *state = Default::default();
+                        *state = Studies {
+                            replay_return_focus: state.replay_return_focus.take(),
+                            ..Default::default()
+                        };
                         true
                     }
-                    Err(_) => !std::mem::replace(&mut state.offline, true),
+                    Err(_) => {
+                        state.comparison = Default::default();
+                        !std::mem::replace(&mut state.offline, true)
+                    }
                 };
                 let busy = state.items.iter().any(Study::active)
                     || s.conversation
@@ -179,6 +232,7 @@ impl Desktop {
                 };
                 state.next = Some(Instant::now() + Duration::from_millis(delay));
                 if changed {
+                    s.close_comparison_chart(lost_snapshot);
                     app.refresh_study_rows(index, cx);
                 }
             });
@@ -261,13 +315,16 @@ impl Desktop {
                         {
                             state.expanded.remove(&id);
                             *item = updated;
+                            state.comparison.retain_current_selection(&state.items);
                         }
                     }
                     Err(Failure::Denied) => *state = Default::default(),
                     Err(Failure::Conflict) => {
+                        state.comparison.invalidate_read();
                         state.notice = Some((id, "研究已变更，请核对最新进度后重试"))
                     }
                     Err(Failure::Unavailable) => {
+                        state.comparison.invalidate_read();
                         state.notice = Some((id, "操作尚未确认，请核对最新进度"))
                     }
                 }
@@ -628,6 +685,7 @@ impl Desktop {
             actions = actions.child(
                 button(p, format!("study-replay-{id}"), false)
                     .child("样本回放")
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_click(move |_, window, cx| {
                         desktop.update(cx, |app, cx| {
                             app.start_sample_replay(index, id, revision, window, cx)

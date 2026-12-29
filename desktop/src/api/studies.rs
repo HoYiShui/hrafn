@@ -78,7 +78,7 @@ impl Study {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct StudyLink {
     pub session_ref: Uuid,
     pub task_ref: Uuid,

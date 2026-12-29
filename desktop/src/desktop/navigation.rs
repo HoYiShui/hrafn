@@ -257,6 +257,22 @@ impl Desktop {
         });
     }
 
+    pub(super) fn restore_export_records(&mut self, index: usize) {
+        if let Some(entry) = self.navigation_metadata(index) {
+            self.sessions[index].resource_exports = entry.study_exports.clone();
+        }
+    }
+
+    pub(super) fn save_export_record(&mut self, index: usize, export: resources::StudyExport) {
+        let key = self.navigation_key(index).into_owned();
+        self.navigation.update_session(&key, |entry| {
+            entry
+                .study_exports
+                .retain(|item| !item.same_source(&export));
+            entry.study_exports.push(export);
+        });
+    }
+
     pub(super) fn get_pinned_dock(&self, index: usize) -> Option<&str> {
         self.navigation_metadata(index)?.pinned_dock.as_deref()
     }

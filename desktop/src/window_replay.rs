@@ -64,11 +64,15 @@ pub(super) fn assert_button_absent_for_tests(id: &str) {
     BUTTONS.with_borrow(|map| assert!(!map.contains_key(id), "Unexpected visible button {id}"));
 }
 
-pub(super) fn click_button(id: &str, count: usize, window: &mut Window, cx: &mut App) {
-    let point = BUTTONS.with_borrow(|map| {
+pub(super) fn control_center(id: &str) -> Point<Pixels> {
+    BUTTONS.with_borrow(|map| {
         *map.get(id)
             .unwrap_or_else(|| panic!("No visible button {id}. Painted controls: {:?}", map.keys()))
-    });
+    })
+}
+
+pub(super) fn click_button(id: &str, count: usize, window: &mut Window, cx: &mut App) {
+    let point = control_center(id);
     let command = format!("click,{},{}", f32::from(point.x), f32::from(point.y));
     for _ in 0..count {
         input(&command, window, cx);

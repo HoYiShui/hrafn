@@ -68,7 +68,7 @@ const server = createServer(async (req,res)=>{
   if (pathname==='/v1/sessions') return send({sessions:[session],market_studies:true});
   if (pathname===path+'/messages') return send({...session,messages:[message],next_before:null});
   if (pathname===`/v1/results/${request_id}`) return send({kind:'result',event_ref,...message.result});
-  if (pathname===path+'/studies') return send({studies:[study]});
+  if (pathname===path+'/studies') return mode==='denied' ? send({},403) : send({studies:[study]});
   if (pathname===path+'/studies/'+event_ref) {
     assert.equal(searchParams.get('revision'),String(study.revision));
     if (mode==='stale') return send({...evidence,artifact:{...artifact,revision:artifact.revision+1}});
@@ -233,6 +233,22 @@ try {
   await until(s=>s.study_controls.includes(entry),'button,study-back');
   await inspect('button,'+entry,'wait,600','no-button,study-reveal','shot,10-stale');
   await until(s=>s.study_controls.includes(entry),'key,escape');
+  mode = 'ok';
+  [matches[5],matches[6]]=[matches[6],matches[5]];
+  await inspect('key,cmd-l','commit,研究','nav,focus,composer','nav,draft,研究');
+  await open();
+  await until(s=>s.study_controls.includes(entry),'button,study-back');
+  await inspect('nav,focus,composer','commit,草稿','nav,draft,研究草稿');
+  await open();
+  verify(await inspect('button,study-rank-7','shot,11-before-denial'),'BTC');
+  mode = 'denied';
+  await until(s=>!s.studies.length && !s.chart?.sample_window);
+  await inspect(`no-button,${entry}`,'no-button,study-rank-7','nav,focus,composer',
+    'commit,续写','nav,draft,研究草稿续写','shot,12-after-denial');
+  mode = 'ok';
+  const regained=await until(s=>s.study_controls.includes(entry));
+  assert.equal(regained.chart.sample_window,null);
+  await inspect('no-button,study-rank-7','nav,draft,研究草稿续写','shot,13-restored');
   child.stdin.end();
   assert.deepEqual(await exit,[0,null]);
   console.log(`PASS Metal rank 7, ${study.instruments.join('/')}, blind frame equality, pan, reveal, reset, return, stale revision`);

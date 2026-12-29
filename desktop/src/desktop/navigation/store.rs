@@ -14,6 +14,8 @@ pub(super) struct SessionMetadata {
     pub pinned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned_dock: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub study_exports: Vec<super::super::resources::StudyExport>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub favorite: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

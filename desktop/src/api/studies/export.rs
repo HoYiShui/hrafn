@@ -3,13 +3,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Target {
     pub session: Uuid,
     pub task: Uuid,
     pub revision: u64,
     pub run: Option<Uuid>,
     pub personal: Option<(Uuid, Option<Uuid>)>,
+    #[serde(skip)]
     pub generation: u64,
 }
 

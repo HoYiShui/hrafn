@@ -389,6 +389,7 @@ impl Desktop {
             error,
         });
         self.restore_dock_pin(index);
+        self.restore_export_records(index);
         self.load_draft(index, cx);
     }
 
@@ -466,7 +467,7 @@ impl Desktop {
         self.plans = None;
         self.order_proposal = None;
         self.research_skill = None;
-        previous.studies = Default::default();
+        previous.reset_studies_for_session_switch();
         if previous.remote.is_some() {
             previous.invalidate_history_sources();
         }

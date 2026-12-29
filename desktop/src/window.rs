@@ -914,6 +914,14 @@ fn main() {
                     handle.update(cx, |_, w, cx| window_replay::click_button(id, 2, w, cx)).unwrap();
                     continue;
                 }
+                if let Some(args) = command.strip_prefix("scroll-at,") {
+                    let [id, axis, delta] = args.split(',').collect::<Vec<_>>().try_into().unwrap();
+                    assert!(matches!(axis, "scroll" | "hscroll"));
+                    let at = window_replay::control_center(id);
+                    let action = format!("{axis},{},{},{delta}", f32::from(at.x), f32::from(at.y));
+                    handle.update(cx, |_, w, cx| { input(&action, w, cx); }).unwrap();
+                    continue;
+                }
                 if let Some(id) = command.strip_prefix("no-button,") {
                     window_replay::assert_button_absent_for_tests(id);
                     continue;

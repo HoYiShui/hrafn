@@ -209,6 +209,7 @@ impl Desktop {
             Tab::Research => self.poll_studies(index, true, cx),
             Tab::Watch => self.refresh_watch(cx),
             Tab::Accounts => self.refresh_accounts(cx),
+            Tab::Outputs if self.personal == Some(index) => self.poll_today(window, cx),
             Tab::Plans if self.plans.is_none() => self.open_plans(window, cx),
             Tab::Review if self.decision_review.is_none() => self.open_decision_review(window, cx),
             _ => {}

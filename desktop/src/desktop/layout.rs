@@ -928,7 +928,7 @@ impl Render for Desktop {
         if let Some(view) = self.render_order_proposal(cx) {
             return view;
         }
-        if let Some(view) = self.render_sample_replay(cx) {
+        if let Some(view) = self.render_sample_replay(window, cx) {
             return view;
         }
         self.sync_workspace(cx);
