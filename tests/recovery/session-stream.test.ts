@@ -9,16 +9,18 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { read_messages_stream } from "../../src/adapters/llm/messages-stream.js";
 import { step_operations } from "../../src/agent/loop.js";
-import { is_core_instance_unlocked } from "../../src/bootstrap/core-lock.js";
+import { acquire_core_lock, is_core_instance_unlocked, start_core_instance } from "../../src/bootstrap/core-lock.js";
+import { release_model_claims_from_stopped_cores } from "../../src/bootstrap/model-recovery.js";
 import { is_model_session_context_current } from "../../src/context/conversation.js";
 import { personal_context_current } from "../../src/context/personal.js";
 import { chart_context_result, chart_drawing, chart_drawing_result } from "../../src/contracts/chart.js";
 import { get_session_tool_args_json, session_receipt } from "../../src/contracts/conversation.js";
 import { personal_study_summary, study_analysis_read_result } from "../../src/contracts/study.js";
 import { read_session_study_analysis } from "../../src/research/analysis-recall.js";
-import { study_operations } from "../../src/research/tasks.js";
+import { can_access_analysis_input, study_operations } from "../../src/research/tasks.js";
 import { run_claim } from "../../src/runtime/run_lifecycle.js";
 import { SessionPreviews, session_preview_binding } from "../../src/runtime/session-preview.js";
+import { run_transaction } from "../../src/store/db-connection.js";
 import { open_database } from "../../src/store/db.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, user_id } from "../scenarios/telegram-fixture.js";
@@ -1991,6 +1993,225 @@ test("a running preview becomes unreadable when Session authorization is removed
 });
 
 const long_model_timeout_ms = 180_000;
+
+async function start_study_generation_for_tests(t: TestContext, stream = false) {
+  const { execFileSync } = await import("node:child_process");
+  const evidence = JSON.parse(execFileSync("/usr/bin/python3", ["-SB", "-c",
+    "import json, test_study_evidence as ev; print(json.dumps(ev.fixture()))"],
+  { cwd: new URL("../../ops/", import.meta.url), env: {}, encoding: "utf8" }));
+  const fixture = await setup(t, stream, direct_role_entry, { HRAFN_STUDY_PYTHON: "local-linux" }, long_model_timeout_ms);
+  const { app, create, db, next, requests } = fixture;
+  const { annotation_index, instrument, interval, as_of_ms, ...rectangle } = evidence.selection;
+  const source = await create("Research analysis recovery", randomUUID(), { text: "研究这段走势", discussion: {
+    venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", instrument, interval, as_of_ms, annotations: [rectangle],
+  } });
+  const { session_ref, event_ref: task_ref } = source;
+  function answer(response: ServerResponse, content: object[], stop_reason = "end_turn") {
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: randomUUID(), type: "message",
+      role: "assistant", model, content, stop_reason, usage: { input_tokens: 8, output_tokens: 4 } }));
+  }
+  answer(await next(0), [{ type: "tool_use", id: "study-recovery", name: "start_market_study",
+    input: { annotation_index, instruments: [instrument], lookback_days: 21, include_volume: false } }], "tool_use");
+  answer(await next(1), [{ type: "text", text: "已发起研究。" }]);
+  await wait_for_snapshot(source.read, snapshot => snapshot.state === "reply");
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM market_studies WHERE task_ref=?").get(task_ref)?.status === "failed");
+
+  // The study is completed with local evidence so there is no exchange or external sandbox traffic.
+  const revision = 2;
+  run_transaction(db, "write", 1, undefined, () => {
+    study_operations.change_market_study.run(db, { session_ref, task_ref, change: { action: "retry", expected_revision: 1 } });
+    assert.equal(study_operations.next_market_study.run(db, undefined)?.study.revision, revision);
+    assert.ok(study_operations.advance_market_study.run(db, { task_ref, revision, status: "completed", completed_pages: 2,
+      total_pages: 2, summary: evidence.study.summary, artifact_json: JSON.stringify({ ...evidence.artifact, task_ref }) }));
+  });
+
+  const study_path = `/v1/sessions/${session_ref}/studies/${task_ref}`;
+  const analysis_path = `${study_path}/analysis`;
+  const analysis = { revision, run_ref: randomUUID(), action: "start", question: "统计选区样本数" };
+  const post = () => app.api(analysis_path, { method: "POST", body: analysis });
+  assert.equal((await post()).status, 200);
+  const held = await next(2);
+  const { event_ref, request_id } = z.object({ event_ref: z.uuid(), request_id: z.uuid() }).parse(
+    db.prepare("SELECT event_ref,request_id FROM study_analyses WHERE run_ref=?").get(analysis.run_ref));
+  const read_wait = () => db.prepare(`SELECT a.status analysis_status,a.code,a.result_json,r.id run_ref,r.scope_id,r.status run_status,
+    r.research,r.lease_owner,r.lease_expires_at,r.claim_generation,j.id job_ref,j.research job_research,j.status job_status,
+    m.id model_call_ref,m.step_id,m.status model_status,m.response_json,d.state_json dispatch
+    FROM study_analyses a JOIN inbox_events e ON e.id=a.event_ref JOIN agent_runs r ON r.id=e.run_id
+    JOIN jobs j ON j.run_id=r.id AND j.kind='session_driver'
+    JOIN checkpoints c ON c.run_id=r.id AND c.state_json->>'$.active_input_ref'=e.id
+    JOIN model_calls m ON m.input_checkpoint_id=c.id
+    JOIN checkpoints d ON d.run_id=r.id AND d.sequence=(SELECT max(sequence) FROM checkpoints WHERE run_id=r.id)
+    WHERE a.run_ref=?`).get(analysis.run_ref);
+  const before = read_wait();
+  assert.ok(before);
+  assert.partialDeepStrictEqual(before, { analysis_status: "generating", code: null, result_json: null, run_status: "running",
+    research: 1, claim_generation: 1, job_research: 1, job_status: "running", model_status: "running", response_json: null });
+  assert.ok(Number(before.lease_expires_at) > Date.now() + 170_000);
+  assert.partialDeepStrictEqual(JSON.parse(String(before.dispatch)), { kind: "model_core_dispatch", model_call_ref: before.model_call_ref,
+    claim_generation: before.claim_generation, lease_owner: before.lease_owner, lease_expires_at_ms: before.lease_expires_at });
+  const request = JSON.parse(requests[2]!.request);
+  assert.deepEqual(request.tools, []);
+  assert.partialDeepStrictEqual(JSON.parse(request.messages[0].content), { study_analysis: {
+    task_ref, revision, session_ref, run_ref: analysis.run_ref, question: analysis.question,
+  } });
+  const result_path = `/v1/results/${request_id}`;
+  return { fixture, analysis, analysis_path, result_path, post, source, task_ref, event_ref, held, before, read_wait, answer };
+}
+
+test("Study analysis fast takeover redispatches one in-flight request before the original lease expires", { timeout: 30_000 }, async t => {
+  const { fixture, analysis, analysis_path, result_path, post, source, event_ref, held, before, read_wait, answer } =
+    await start_study_generation_for_tests(t);
+  const { app, db, requests, restart } = fixture;
+  const original = fixture.core;
+  assert.equal(held.destroyed, false);
+  assert.equal(held.writableFinished, false);
+  const closed = once(held, "close", { signal: t.signal });
+  const killed_at = performance.now();
+  await Promise.all([restart(), closed]);
+  assert.equal(original.child.signalCode, "SIGKILL");
+  assert.equal(held.writableFinished, false);
+  const path = `${result_path}?scope=${source.scope}&progress=1`;
+  const read = async () => reply.parse(await (await app.api(path)).json());
+  assert.partialDeepStrictEqual(await read(), { state: "pending", event_ref });
+  const other = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "Other research Session" } });
+  assert.equal(other.status, 200);
+  const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await other.json());
+  assert.equal((await app.api(`${result_path}?scope=session:${session_ref}&progress=1`)).status, 404);
+
+  try { await wait_for_for_tests(() => requests.length >= 4, 10_000); }
+  catch (error) {
+    const current = read_wait();
+    throw new Error(`Analysis was not redispatched after SIGKILL. Requests=${requests.length - 2}, generation=${current?.claim_generation}, original lease remaining=${Number(before.lease_expires_at) - Date.now()} ms`, { cause: error });
+  }
+  const redispatch = requests[3]!;
+  const redispatch_elapsed_ms = Math.round(redispatch.received_at - killed_at);
+  const original_lease_remaining_ms = Number(before.lease_expires_at) - Date.now();
+  assert.ok(redispatch_elapsed_ms >= 0);
+  assert.ok(original_lease_remaining_ms > 0);
+  assert.partialDeepStrictEqual(read_wait(), { run_ref: before.run_ref, scope_id: before.scope_id, job_ref: before.job_ref,
+    model_call_ref: before.model_call_ref, claim_generation: Number(before.claim_generation) + 1, response_json: null });
+  assert.equal(redispatch.request, requests[2]!.request);
+  assert.equal(redispatch.stream, false);
+  const late_reply = step_operations.record_model_reply.input.parse({
+    claim: run_claim.parse({ run_ref: before.run_ref, claim_generation: before.claim_generation, lease_owner: before.lease_owner,
+      lease_expires_at_ms: before.lease_expires_at, scope: { kind: "session", scope_ref: before.scope_id, session_ref: source.session_ref } }),
+    model_call_ref: before.model_call_ref, reply: { response_json: "{}", tools: [] },
+  });
+  assert.throws(() => step_operations.record_model_reply.run(db, late_reply), /Invalid or expired Run claim/);
+  assert.equal((await post()).status, 200);
+  const text = "这个合成回答故意不包含可执行代码。";
+  answer(redispatch.response, [{ type: "text", text }]);
+  assert.partialDeepStrictEqual(await wait_for_snapshot(read, snapshot => snapshot.state === "reply"), { event_ref, text });
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM study_analyses WHERE run_ref=?").get(analysis.run_ref)?.status === "failed");
+  const retained = await app.api(`${analysis_path}?revision=${analysis.revision}&run_ref=${analysis.run_ref}`);
+  assert.equal(retained.status, 200);
+  assert.partialDeepStrictEqual(await retained.json(), { analysis: { run_ref: analysis.run_ref, code: null, result: null } });
+  assert.equal(requests.length, 4);
+  t.diagnostic(`Same analysis, Run, job and model call redispatched in ${redispatch_elapsed_ms} ms with generation 2 and ${original_lease_remaining_ms} ms left on the original lease`);
+});
+
+for (const fence of ["unlinked research input", "revised source", "running code", "saved model response", "unresolved tools",
+  "offered tools", "streamed dispatch"] as const) {
+  test(`Study analysis fast takeover keeps the lease with ${fence}`, { timeout: 30_000 }, async t => {
+    const { fixture, analysis, task_ref, event_ref, held, before, source } =
+      await start_study_generation_for_tests(t, fence === "streamed dispatch");
+    const { app, core, agent, db, requests } = fixture;
+    const dispatch = z.object({ instance: z.object({ id: z.uuid(), fingerprint: z.string() }) }).parse(JSON.parse(String(before.dispatch)));
+    const read_lease = () => db.prepare("SELECT status,lease_owner,lease_expires_at,claim_generation FROM agent_runs WHERE id=?")
+      .get(before.run_ref ?? null);
+    const lease = read_lease();
+    assert.equal(is_core_instance_unlocked(app.db, dispatch.instance), false);
+    assert.equal(held.destroyed, false);
+    const closed = once(held, "close", { signal: t.signal });
+    assert.ok(core.child.kill("SIGKILL"));
+    assert.ok(agent.child.kill("SIGKILL"));
+    const [crashed, worker] = await Promise.all([core.finished, agent.finished, closed]);
+    assert.equal(crashed.signal, "SIGKILL");
+    assert.equal(worker.signal, "SIGKILL");
+    assert.equal(held.writableFinished, false);
+
+    // Probe the actual startup transaction before AnalysisRunner can cancel an invalidated input.
+    using lock = acquire_core_lock(app.db);
+    const shutdown = new AbortController();
+    const successor = start_core_instance(app.db, shutdown.signal);
+    function assert_lease_retained() {
+      assert.ok(Number(lease?.lease_expires_at) > Date.now());
+      release_model_claims_from_stopped_cores(db, successor);
+      assert.deepEqual(read_lease(), lease);
+      assert.equal(requests.length, 3);
+    }
+    function inject_database_fault(trigger: string, change: () => void) {
+      const definition = z.string().parse(db.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?").get(trigger)?.sql);
+      run_transaction(db, "write", 1, undefined, () => {
+        db.exec(`DROP TRIGGER ${trigger}`);
+        change();
+        db.exec(definition);
+      });
+    }
+    try {
+      assert.equal(is_core_instance_unlocked(app.db, dispatch.instance), true);
+      assert.deepEqual(read_lease(), lease);
+      const { session_ref } = source;
+      const authorized = () => can_access_analysis_input(db, event_ref, session_ref, true);
+      assert.equal(authorized(), true);
+      switch (fence) {
+        case "unlinked research input":
+          // Model the research lane with a saved wait and no analysis attached to its input.
+          inject_database_fault("study_analyses_no_delete", () => {
+            assert.equal(db.prepare("DELETE FROM study_analyses WHERE run_ref=?").run(analysis.run_ref).changes, 1);
+          });
+          assert.equal(authorized(), true);
+          break;
+        case "revised source": {
+          const updated = study_operations.change_market_study.run(db, { session_ref, task_ref,
+            change: { action: "update", expected_revision: analysis.revision, lookback_days: 22 } });
+          assert.partialDeepStrictEqual(updated, { revision: analysis.revision + 1 });
+          assert.equal(db.prepare("SELECT status FROM study_analyses WHERE run_ref=?").get(analysis.run_ref)?.status, "generating");
+          assert.equal(authorized(), false);
+          break;
+        }
+        case "running code":
+          assert.equal(db.prepare(`UPDATE study_analyses SET status='running',code='print("{}")',reply_sha256=? WHERE run_ref=?`)
+            .run("a".repeat(64), analysis.run_ref).changes, 1);
+          break;
+        case "saved model response":
+          assert.equal(db.prepare("UPDATE model_calls SET response_json='{}' WHERE id=?").run(before.model_call_ref ?? null).changes, 1);
+          break;
+        case "unresolved tools": {
+          const tool = randomUUID();
+          // Inject a persisted unresolved ToolCall with the model wait still current.
+          inject_database_fault("tools_validate_host_input", () => {
+            db.prepare(`INSERT INTO tool_calls(id,step_id,model_call_id,input_id,host_call_id,tool_name,args_digest,args_json,
+              status,claim_generation,schema_version,created_at) VALUES(?,?,?,?,?,'synthetic_read','synthetic','{}','running',1,1,?)`)
+              .run(tool, before.step_id ?? null, before.model_call_ref ?? null, event_ref, tool, Date.now());
+          });
+          assert_lease_retained();
+          assert.equal(db.prepare("UPDATE tool_calls SET status='response_lost',finished_at=max(created_at,?) WHERE id=?")
+            .run(Date.now(), tool).changes, 1);
+          break;
+        }
+        case "offered tools": {
+          const { tools } = z.object({ tools: z.array(z.unknown()).nonempty() }).parse(JSON.parse(requests[0]!.request));
+          inject_database_fault("model_calls_identity_immutable", () => {
+            assert.equal(db.prepare("UPDATE model_calls SET request_json=json_set(request_json,'$.tools',json(?)) WHERE id=?")
+              .run(JSON.stringify(tools), before.model_call_ref ?? null).changes, 1);
+          });
+          break;
+        }
+        case "streamed dispatch":
+          assert.equal(db.prepare("SELECT request_json->'$.stream' stream FROM model_calls WHERE id=?")
+            .get(before.model_call_ref ?? null)?.stream, "false");
+          assert.equal(requests[2]!.stream, true);
+          assert.ok(db.prepare(`SELECT 1 FROM checkpoints WHERE step_id=? AND state_json->>'$.kind'='model_stream_dispatch'`)
+            .get(before.step_id ?? null));
+          break;
+      }
+      assert_lease_retained();
+    } finally {
+      shutdown.abort();
+    }
+  });
+}
 
 test("a Core restart during streaming exposes failure without redispatching or repeating a tool", { timeout: 30_000 }, async t => {
   const { create, next, db, restart, requests } = await setup(t, true, direct_role_entry, {}, long_model_timeout_ms);
