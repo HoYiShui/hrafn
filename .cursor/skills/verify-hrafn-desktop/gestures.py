@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image
 
 from compare import SPEC, box, check, delta, read_recording
+from witness import connected_fill
 
 
 def measure_drag(recording):
@@ -28,9 +29,7 @@ def measure_drag(recording):
     check(hot_pixels and np.any(transition), 'no local button and overlay response')
     check(all(e.get('exposed') for e in meta['events']), 'input occlusion or no AX hit evidence')
     check(np.array_equal(back[-1][hot],rest[hot]), 'button changed on release')
-    colors,counts = np.unique(shown[transition],axis=0,return_counts=True)
-    color = colors[counts.argmax()].tolist()
-    fill = np.all(shown==color,axis=2) & transition
+    color,fill = connected_fill(shown,transition)
     bounds = box(fill)
     check(bounds is not None,'no fill')
     left,t,right,b = bounds
@@ -55,7 +54,7 @@ def measure_drag(recording):
     gone = 1+max((j for j,img in enumerate(back) if not np.array_equal(img[fill],rest[fill])),default=-1)
     def interval(k,index):
         return [times[k][index-1][0] if index else 0,times[k][index][1]]
-    stats = dict(held_rgba_mode=color,fill_bounds=bounds,relative_center_top_width_height=relative,
+    stats = dict(held_rgba=color.tolist(),fill_bounds=bounds,relative_center_top_width_height=relative,
                  anchor=meta['anchor'],hover_pixels=hot_pixels,pre_frames=pre,
                  onset_ms=interval(2,onset),settled_ms=interval(2,settled),gone_ms=interval(3,gone),
                  exit_intermediates=sum(not np.array_equal(img[fill],rest[fill]) and not np.array_equal(img[fill],shown[fill]) for img in back),
@@ -77,18 +76,24 @@ def compare_gesture(name,ref,target,out):
     Image.fromarray(diff.astype('uint8')*255).save(out/'full-diff.png')
     for k in ('profile','icc','scale','os','active','display_id','reduce_motion','label','roi'):
         check(a[k]==b[k], 'different '+k)
-    if name=='adjacent':
+    if SPEC['cases'][name]['expected']=='transition':
         def observe_switch(groups,meta):
             idle,first,second,last = [g[-1] for g in groups]
             y = meta['zone'][1]
-            result = {}
+            x,top,width,height = meta['next_anchor']
+            scale = meta['scale']
+            dx,dy = meta['roi'][:2]
+            hot = np.s_[int(np.ceil(top*scale))-dy:int(np.ceil((top+height)*scale))-dy,
+                        int(np.ceil(x*scale))-dx:int(np.ceil((x+width)*scale))-dx]
+            result = dict(second_anchor=meta['next_anchor'],second_selector=meta['next_selector'],
+                          second_response=int(delta(first[hot],second[hot]).sum()))
             for key,p,q in [('enter',idle,first),('switch',first,second),('second',idle,second),('exit',idle,last)]:
                 result[key] = {'button_band':int(delta(p[:y],q[:y]).sum()),'below':int(delta(p[y:],q[y:]).sum()),'full':int(delta(p,q).sum())}
             return result
         changes = [observe_switch(groups,m) for groups,m in [(ga,a),(gb,b)]]
-        missing = any(any(not row[step]['button_band'] or not row[step]['below'] for step in ['enter','switch','second']) for row in changes)
+        missing = any(not row['second_response'] or any(not row[step]['button_band'] or not row[step]['below'] for step in ['enter','switch','second']) for row in changes)
         return dict(status='BLOCKED' if missing else 'UNVERIFIED',reference=changes[0],target=changes[1],
-                    reason='missing observable transition' if missing else 'second AX anchor and content not confirmed')
+                    reason='missing observable transition' if missing else 'second control response observed, content and mutual exclusion unconfirmed')
     r,first,rf = measure_drag(ref)
     s,second,sf = measure_drag(target)
     common = first & second & ~delta(ga[-1][-1],gb[-1][-1])
@@ -115,6 +120,10 @@ def evaluate(name,reference,candidate,out,count,sha=None):
             ref = read_recording(reference/(key+'-alma'),case,0)
             sample = read_recording(candidate/(key+'-preview'),case,1,sha)
             rows[key] = compare_gesture(name,ref,sample,out/key)
+        except FileNotFoundError as error:
+            missing = Path(error.filename)
+            status = 'UNVERIFIED' if missing.name=='trace.json' and not missing.parent.exists() else 'BLOCKED'
+            rows[key] = dict(status=status,reason=str(error))
         except (OSError,ValueError,KeyError,IndexError,TypeError) as error:
             rows[key] = dict(status='BLOCKED',reason=str(error))
     return rows
@@ -124,7 +133,7 @@ if __name__=='__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('source',type=Path)
     parser.add_argument('out',type=Path)
-    parser.add_argument('--case',choices=('drag-toggle','adjacent'),default='drag-toggle')
+    parser.add_argument('--case',choices=('drag-toggle','adjacent','online-adjacent'),default='drag-toggle')
     parser.add_argument('--repeat',type=int,choices=range(1,21),default=5)
     args = parser.parse_args()
     args.out.mkdir(parents=True,exist_ok=False)
@@ -132,4 +141,4 @@ if __name__=='__main__':
     (args.out/'report.json').write_text(json.dumps(result,indent=2))
     totals = Counter(row['status'] for row in result.values())
     print(dict(totals))
-    raise SystemExit(2 if totals['BLOCKED'] else 1 if totals['FAIL'] else 3)
+    raise SystemExit(1 if totals['FAIL'] else 2 if totals['BLOCKED'] else 3)

@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageFilter
 from compare import SPEC, check, compare, read_trace
+from entries import inspect_absence
 
 
 def main():
@@ -15,8 +16,20 @@ def main():
     parser.add_argument('source',type=Path)
     parser.add_argument('output',type=Path)
     args = parser.parse_args()
-    t = read_trace(args.source/'search-0-alma',SPEC['cases']['search'],0)
-    negative = read_trace(args.source/'outside-0-alma',SPEC['cases']['outside'],0)
+    args.output.parent.mkdir(parents=True,exist_ok=True)
+    try:
+        t = read_trace(args.source/'search-0-alma',SPEC['cases']['search'],0)
+        negative = read_trace(args.source/'outside-0-alma',SPEC['cases']['outside'],0)
+        check(len(negative.enter)>=8 and len(t.enter)>12,'insufficient samples for timed mutations')
+        check(t.held.shape == (256,640,4),'unexpected reference size')
+        observation = inspect_absence(negative,t)
+        check(not observation['frames_changed'],'negative control changed')
+        check(np.array_equal(t.before,negative.before),'different initial scenes')
+    except (OSError,ValueError,KeyError,IndexError,TypeError) as error:
+        with args.output.open('x') as stream:
+            json.dump(dict(status='BLOCKED',reason=str(error)),stream,indent=2)
+        print('BLOCKED',error)
+        return 2
     results = {}
 
     def exercise(name, mutant, required, positive=True):
@@ -27,8 +40,11 @@ def main():
 
     exercise('original',t,None)
     exercise('negative-control',negative,None,False)
-    check(results['original']['verified'] and results['negative-control']['verified'],'reference controls invalid')
-    check(t.held.shape == (256,640,4),'unexpected reference size')
+    if not all(row['verified'] for row in results.values()):
+        with args.output.open('x') as stream:
+            json.dump(dict(status='BLOCKED',reason='reference controls invalid',controls=results),stream,indent=2)
+        print('BLOCKED reference controls invalid')
+        return 2
     src=t.held
     def change(name, fn, failure='rgba'):
         frame=src.copy()
@@ -100,7 +116,15 @@ def main():
         altered=source.held.copy()
         altered[point[0],point[1],0]^=1
         exercise(name,replace(source,enter=source.enter[:-1]+[altered]),cause,source is t)
-    args.output.parent.mkdir(parents=True,exist_ok=True)
+    restored = replace(t,leave=t.leave[:-3]+[t.before]*3)
+    drift = t.before.copy()
+    drift[0,0,0] ^= 1
+    for name,frame,status,cause in [('cross-stuck',src,'FAIL','not restored'),
+                                    ('cross-unrelated-drift',drift,'BLOCKED','unresolved raw restoration difference')]:
+        candidate = replace(restored,meta={**t.meta,'bundle':'test-cross-branch'},leave=[frame]*len(t.leave))
+        row = compare(restored,candidate,True)
+        results[name] = dict(expected=cause,observed=row['status'],causes=row['failures'],blocks=row['blocks'],
+                             verified=row['status']==status and cause in row['failures']+row['blocks'])
     with args.output.open('x') as f:
         json.dump(results,f,indent=2)
     missed = [name for name,row in results.items() if not row['verified']]

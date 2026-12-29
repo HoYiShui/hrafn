@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
+import plistlib
+import shutil
 import pathlib
 import subprocess
 import sys
@@ -13,7 +16,7 @@ P = pathlib.Path
 HERE = P(__file__).resolve().parent
 TREE = HERE.parents[2]
 SPEC = json.loads((HERE/'cases.json').read_text())
-APPS = [P('/Applications/Alma.app/Contents/MacOS/Alma'), TREE.parent/'night28/Hrafn Preview.app/Contents/MacOS/Hrafn']
+APPS = [P('/Applications/Alma.app/Contents/MacOS/Alma'), TREE/'.local/tooltip-parity/Hrafn Preview.app/Contents/MacOS/Hrafn']
 
 
 def sha(path):
@@ -25,10 +28,42 @@ def run(*cmd):
     return subprocess.check_output(cmd, text=True).strip()
 
 
+RELEASE = TREE/'desktop/target/release/hrafn-desktop'
+
+
+def sign_preview(app):
+    contents = app.parents[1]
+    contents.parent.mkdir(parents=True, exist_ok=False)
+    app.parent.mkdir(parents=True)
+    info = plistlib.loads((TREE/'desktop/packaging/Info.plist').read_bytes())
+    info.update(CFBundleIdentifier='app.hrafn.desktop.tooltip', CFBundleDisplayName='Hrafn Preview', CFBundleName='Hrafn Preview')
+    info.pop('CFBundleIconFile',None)
+    (contents/'Info.plist').write_bytes(plistlib.dumps(info))
+    shutil.copy2(RELEASE,app)
+    run('codesign','--force','--sign','-',contents.parent)
+
+
+
+def verify_preview():
+    app = APPS[1]
+    run('codesign','--verify','--strict',app.parents[2])
+    with tempfile.TemporaryDirectory(dir=app.parents[3]) as folder:
+        rebuilt = P(folder)/app.relative_to(app.parents[3])
+        sign_preview(rebuilt)
+        if sha(rebuilt) != sha(app):
+            raise ValueError('Preview does not match a signed copy of this release')
+    return sha(app)
+
+
+def package_preview():
+    if not APPS[1].exists():
+        sign_preview(APPS[1])
+    print('release',sha(RELEASE),'signed Preview',verify_preview())
+
+
 def doctor(driver, side, pid, wid):
     app = APPS[side]
-    release = TREE/'desktop/target/release/hrafn-desktop'
-    expected = sha(release) if side else SPEC['reference_sha256']
+    expected = verify_preview() if side else SPEC['reference_sha256']
     live = run('lsof', '-a', '-p', str(pid), '-d', 'txt', '-Fni').splitlines()
     if (f'i{app.stat().st_ino}', 'n'+str(app)) not in zip(live,live[1:]):
         raise ValueError(f'PID {pid} does not map the current file at {app}')
@@ -36,8 +71,6 @@ def doctor(driver, side, pid, wid):
     info = json.loads(run(*commanded))
     if side == 0 and SPEC['reference_version'] != info['version']:
         raise ValueError('reference version mismatch')
-    if side == 1:
-        run('codesign','--verify','--strict',str(app.parents[2]))
     if side == 0:
         info['revision'] = next(s.split('vcs.revision=')[1] for s in run('go','version','-m',app).splitlines() if 'vcs.revision=' in s)
     print(json.dumps(info,ensure_ascii=False), flush=True)
@@ -61,13 +94,16 @@ def build_plan(case, side):
                  {'name':'return','event':'leftMouseDragged','point':rest,'ms':450},
                  {'name':'release','event':'leftMouseUp','point':rest,'ms':450}]
         return dict(anchor=rect,roi=case['roi'],label=case['label'],steps=steps)
-    steps = [{'name':'before','point':[100,557],'ms':480},
+    rest = case.get('rest',[100,557])
+    steps = [{'name':'before','point':rest,'ms':480},
              {'name':'enter','point':center(rect,case.get('move',(0,0))),'ms':920}]
     if 'next' in case:
         new = SPEC['cases'][case['next']]['anchors'][side]
         steps.append({'name':'switch','point':center(new),'ms':540})
-    steps.append({'name':'leave','point':[100,557],'ms':450})
-    return dict(anchor=rect,roi=case['roi'],label=case['label'],steps=steps)
+    steps.append({'name':'leave','point':rest,'ms':450})
+    return dict(anchor=rect,roi=case['roi'],label=case['label'],steps=steps,
+                selector=case.get('selectors',[None,None])[side],
+                next_selector=SPEC['cases'][case['next']]['selectors'][side] if 'next' in case else None)
 
 
 def capture(options):
@@ -77,6 +113,7 @@ def capture(options):
     if not any(pair for _,pair in pairs):
         raise ValueError('supply --alma PID WINDOW and/or --preview PID WINDOW')
     jobs = []
+    current = {}
     for side, pair in pairs:
         if not pair:
             continue
@@ -89,16 +126,31 @@ def capture(options):
             (out/'SURVEY').touch()
         if options.action == 'doctor':
             continue
+        current[side] = info
         jobs.append((side,cmd))
     failures = []
     for name in options.cases.split(','):
         case = SPEC['cases'][name]
+        if not any(case['anchors'][side] for side,_ in jobs) and options.action == 'capture':
+            failures.append([name,'no requested window provides this control'])
         for i in range(options.repeat):
             for side,cmd in jobs:
                 plan = build_plan(case,side)
                 if plan is None:
                     continue
                 key = f'{name}-{i}-' + ('preview' if side else 'alma')
+                if options.resume and not options.survey and case['expected'] in ('present','absent','transition'):
+                    from compare import read_recording
+                    previous = options.resume.resolve()/key
+                    try:
+                        meta,frames,_ = read_recording(previous,case,side,cmd[-1])
+                        identity = ('pid','window','path','bounds','scale','profile','display_id','reduce_motion','os')
+                        if all(meta[k]==current[side][k] for k in identity) and (frames[0][-1]==frames[-1][-1]).all():
+                            (out/key).symlink_to(previous,target_is_directory=True)
+                            print('reuse',key,flush=True)
+                            continue
+                    except (OSError,ValueError,KeyError,IndexError,TypeError) as exc:
+                        print('recapture',key,str(exc),flush=True)
                 plan['survey'] = options.survey
                 src = out/(key+'.json')
                 src.write_text(json.dumps(plan,ensure_ascii=False,indent=2))
@@ -115,31 +167,44 @@ def capture(options):
 
 
 def main():
+    if sys.argv[1:] == ['package']:
+        package_preview()
+        return 0
     parser = argparse.ArgumentParser()
     parser.add_argument('action',choices=['doctor','capture','launch'])
     parser.add_argument('--out',required=True,type=P)
+    parser.add_argument('--resume',type=P,help='Reuse complete active hover recordings after checking inputs and environment')
     parser.add_argument('--driver',type=P,default=P('./capture'))
     parser.add_argument('--alma',nargs=2,type=int,metavar=('PID','WINDOW'))
     parser.add_argument('--preview',nargs=2,type=int,metavar=('PID','WINDOW'))
-    parser.add_argument('--cases',default=','.join(k for k,v in SPEC['cases'].items() if v['expected'] in ('present','absent','transition')))
+    parser.add_argument('--cases',default=','.join(k for k,v in SPEC['cases'].items() if v['expected'] in ('present','absent','transition') and not k.startswith('online-')))
+    parser.add_argument('--fixture',action='store_true',help='Use a separate synthetic loopback Preview, survey only')
     parser.add_argument('--fit',action='store_true',help='Position only the child started by this invocation on the test display')
     parser.add_argument('--survey',action='store_true',help='Diagnostic evidence on another window size, never eligible for parity')
     parser.add_argument('--repeat',type=int,default=1,choices=range(1,21))
     options = parser.parse_args()
+    if options.fixture:
+        APPS[1] = APPS[1].parents[3]/'diagnostic'/APPS[1].relative_to(APPS[1].parents[3])
+        options.survey = True
     if options.action != 'launch':
         return capture(options)
     app = APPS[1]
-    if sha(app) != sha(TREE/'desktop/target/release/hrafn-desktop'):
-        raise ValueError('Preview does not match release')
-    run('codesign','--verify','--strict',str(app.parents[2]))
+    service = nullcontext({})
+    if options.fixture:
+        from fixture import fixture
+        package_preview()
+        service = fixture()
+    else:
+        verify_preview()
     folder = options.out.resolve()
     folder.mkdir(mode=0o700,parents=True,exist_ok=False)
-    with tempfile.TemporaryDirectory(prefix='state-',dir=folder) as directory:
+    with tempfile.TemporaryDirectory(prefix='state-',dir=folder) as directory, service as settings:
         (P(directory)/'appearance.json').write_text('"dark"')
         env = {k:os.environ[k] for k in ('HOME','PATH','USER','LANG','TMPDIR') if k in os.environ}
         env.update(HRAFN_DESKTOP_BACKGROUND='1',HRAFN_DESKTOP_STATE_DIR=directory)
+        env.update(settings)
         proc = subprocess.Popen([app],env=env)
-        (folder/'launch.json').write_text(json.dumps(dict(pid=proc.pid,launcher=os.getpid(),sha256=sha(app))))
+        (folder/'launch.json').write_text(json.dumps(dict(pid=proc.pid,launcher=os.getpid(),sha256=sha(app),fixture=options.fixture)))
         print(f'Preview PID {proc.pid}. Confirm the AX window with Computer Use. Stop this launcher with Ctrl-C.',flush=True)
         try:
             if options.fit:
