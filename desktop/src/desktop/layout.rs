@@ -2,6 +2,7 @@ use super::{workspace::DIVIDER, *};
 use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use ely_core::theme::ActiveTheme;
 mod composer;
+mod ghost_icon;
 #[path = "studio.rs"]
 pub(super) mod studio;
 pub(super) use composer::{ComposerSize, INPUT_HISTORY_LIMIT, InputHistoryItem, PromptStash};
@@ -13,6 +14,7 @@ use ely_core::{
     primitives::{FocusRing, FocusScope},
     theme::IconSize,
 };
+pub(super) use ghost_icon::ghost_icon_button;
 use gpui::prelude::FluentBuilder;
 
 pub(super) fn row() -> Div {
