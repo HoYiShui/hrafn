@@ -160,17 +160,18 @@ impl Desktop {
                                 .iter()
                                 .any(|a| a.annotation_index == i)
                             {
-                                let original = s
-                                    .chart
-                                    .as_ref()
-                                    .and_then(|chart| {
-                                        let drawings = &chart.read(cx).drawings;
-                                        drawings
-                                            .agent_source(*drawings.attached.get(i)?)
-                                            .map(|source| source.original)
-                                    })
-                                    .or_else(|| s.conversation.original_annotation(discussion, i));
-                                adjustment_label(p, mark, original, true)
+                                // A local copy survives revocation for editing. Only a
+                                // readable reply can supply the original for comparison.
+                                match s.conversation.original_annotation(discussion, i) {
+                                    Some(original) => {
+                                        adjustment_label(p, mark, Some(original), true)
+                                    }
+                                    None => row()
+                                        .flex_wrap()
+                                        .gap(px(4.))
+                                        .child("原版暂不可用 · 我的标注")
+                                        .child(attachment_levels(p, mark)),
+                                }
                             } else {
                                 attachment_levels(p, mark)
                             }
