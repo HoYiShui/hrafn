@@ -74,10 +74,13 @@ export const post_user_message = z.union([
   user_message.extend({ audience: z.literal("telegram") }).refine(({ text }) => !is_discussion_input(text)),
   user_message.extend({ ...chart_metadata, reply_to: dialogue_parent.optional() }).refine(({ text }) => !is_discussion_input(text))
     .transform(({ reply_to, ...message }) => ({ ...message, ...(reply_to && { dialogue_parent: reply_to }) })),
-  z.union([discussion_message.extend(chart_metadata), discussion_only_message.extend(chart_metadata)])
-    .refine(({ chart_context, discussion }) => !chart_context || !discussion || is_same_chart_market(chart_context, discussion),
-      { path: ["chart_context"], message: "Viewport and discussion must use the same instrument and interval" })
-    .transform(({ chart_context, watch_layer, ...message }): z.input<typeof stored_discussion_input> => ({
+  z.union([
+    discussion_message.extend({ ...chart_metadata, reply_to: dialogue_parent.optional() }),
+    discussion_only_message.extend({ ...chart_metadata, reply_to: z.never().exactOptional() }),
+  ]).refine(({ chart_context, discussion }) => !chart_context || !discussion || is_same_chart_market(chart_context, discussion),
+    { path: ["chart_context"], message: "Viewport and discussion must use the same instrument and interval" })
+    .transform(({ chart_context, watch_layer, reply_to, ...message }): z.input<typeof stored_discussion_input> => ({
       text: discussion_input_prefix + JSON.stringify(message), ...(chart_context && { chart_context }), ...(watch_layer && { watch_layer }),
+      ...(reply_to && { dialogue_parent: reply_to }),
     })).pipe(stored_discussion_input),
 ]).refine(value => "audience" in value || !value.watch_layer || !!value.chart_context, "Watch layer requires a chart viewport");

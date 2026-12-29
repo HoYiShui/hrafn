@@ -192,6 +192,35 @@ mise exec -- node --import tsx --test --test-concurrency=1 --test-name-pattern='
 
 `discussion.adjustments` 可指明从哪笔已发布的 Agent 水平线开始修改。每项包括从 0 起算的 `annotation_index`、`drawing_ref` 和 `revision`。一个下标至多一个来源，最多 8 项。只提交修改后的图形和来源引用，由 Core 核对同一会话、可读状态、市场、周期和版本。无法核实时不把原价或归属作为事实提供给模型。讨论本身不改写已登记观察。
 
+#### 引用 Topic 原话并附图讨论
+
+对私有交易会话使用 `POST /v1/messages?scope=session:<uuid>` 和一个 `Idempotency-Key`。下面的示例引用已送达的原答，同时提交一条由用户改到 3450.5 的线。联调时把示例 ID 换成当前会话可读的值。`reply_to.event_ref` 取自已配对 Topic 的历史行，`part` 可取 `question` 或 `reply`。`drawing_ref` 和 `revision` 独立取自原图的 `result.chart_drawings[]`，原图可以来自另一轮。
+
+```json
+{
+  "text": "复核本次改线对原判断的影响",
+  "reply_to": { "event_ref": "a634b99b-51d8-4a37-b0c0-920346369980", "part": "reply" },
+  "chart_context": {
+    "instrument": "ETH", "interval": "1h", "as_of_ms": 1770003600000,
+    "visible_from_ms": 1770000000000, "visible_to_ms": 1770003600000
+  },
+  "discussion": {
+    "venue": "hyperliquid", "network": "MAINNET", "instrument_type": "perpetual",
+    "instrument": "ETH", "interval": "1h", "as_of_ms": 1770003600000,
+    "annotations": [{ "kind": "horizontal_line", "start_ms": 1770001800000, "price": "3450.5" }],
+    "adjustments": [{ "annotation_index": 0, "drawing_ref": "04d2cc72-89c4-4337-99ef-ca0a3364f3f7", "revision": 1 }]
+  }
+}
+```
+
+`chart_context` 可省略。附 `watch_layer` 时需同时附视口。组合只供本机讨论，不允许带 `audience`、`attachment` 或 `discussion_only`。General 不支持该组合。私有父消息、未送达的原轮次、其他 Topic 或当前无权引用的对象返回 `404 NOT_FOUND`。验证失败时保留整份草稿。
+
+成功时 `201` 只返回一个新事件的回执。用原请求 ID 和原 scope 读 `/v1/results/<id>?scope=session:<uuid>&progress=1`，按回执的 `event_ref` 在 `/v1/sessions/<uuid>/messages?limit=50` 定位同一行的 `reply_to`、`discussion`、视口和结果。引用的父事件与新事件分开定位。重连先查询已有结果。相同请求重放沿用原事件，同键改动引用或标注返回 `409 IDEMPOTENCY_CONFLICT`。撤销配对授权后历史保留本机提交内容，隐藏受限引用和依赖它的回复正文。
+
+沿用 `schema_version: 1`，旧版 Core（含 `7092dab3`）会拒绝该组合并返回 `400 INVALID_MESSAGE`。客户端不能仅凭版本号推断支持，也不能自动删字段、改投论坛或拆分发送。
+
+#### 观察与图层
+
 登记 `price_cross` 的原始桌面消息有唯一同标的、同价格水平线时，`desktop=1` 的观察记录附 `chart_line`。客户端按 `origin` 找到原始消息，复核 `instrument`、`interval`、`as_of_ms`、`annotation_index`、`start_ms` 和 `price` 后再打开快照。
 
 当导航响应声明 `watch_layer: true` 时，桌面可以在含 `chart_context` 的 Session 消息中附带 `watch_layer`。字段为同一条已发布提醒的 `message_ref` 与一至八个互不重复的 `drawing_refs`。客户端只报告提交时启用的图层，隐藏时省略。Core 在原会话核实投递、来源是否仍可读、市场与周期、图形编号以及截止时间，只将核验后的原图数据放进 `context.reported_watch_layer`。不能通过此字段修改图形或授予交易权限。它反映客户端发出消息时报告的图层，不能证明此刻窗口仍在显示该线。没有该字段也不能推断用户已经隐藏图层。
