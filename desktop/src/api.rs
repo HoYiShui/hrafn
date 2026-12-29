@@ -65,6 +65,18 @@ pub enum SessionSource {
 }
 
 impl Client {
+    #[cfg(all(test, feature = "replay-gpu"))]
+    pub(crate) fn loopback_client_for_tests(port: u16) -> Self {
+        Self {
+            personal: false,
+            personal_conversations: false,
+            agent: ureq::Agent::new_with_config(ureq::Agent::config_builder().proxy(None).build()),
+            base: format!("http://127.0.0.1:{port}"),
+            port,
+            authorization: HeaderValue::from_static("Bearer synthetic"),
+        }
+    }
+
     pub fn from_env() -> Result<Option<(Self, SessionSource)>, String> {
         let sessions = read_env("HRAFN_DESKTOP_SESSIONS")?
             .map(|refs| parse_session_refs(&refs))

@@ -404,28 +404,75 @@ fn read_sent_delivery<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D:
     Ok(delivery.get("status").and_then(|s| s.as_str()) == Some("sent"))
 }
 
-fn is_private_submission(body: &str, personal: bool) -> bool {
-    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(body) else {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrivateSubmission {
+    Standard,
+    QuotedDiscussion,
+}
+
+fn get_private_submission(body: &str, personal: bool) -> Option<PrivateSubmission> {
+    let serde_json::Value::Object(fields) = serde_json::from_str(body).ok()? else {
+        return None;
     };
     if fields.contains_key("audience") || !fields.get("text").is_some_and(|text| text.is_string()) {
-        return false;
+        return None;
     }
-    if let Some(parent) = fields.get("reply_to") {
-        if !parent.as_object().is_some_and(|p| p.len() == 2)
-            || DialogueReference::deserialize(parent).is_err()
+    let Some(parent) = fields.get("reply_to") else {
+        return (!personal || fields.len() == 1).then_some(PrivateSubmission::Standard);
+    };
+    let target = DialogueReference::deserialize(parent).ok()?;
+    if !parent.as_object().is_some_and(|p| p.len() == 2) {
+        return None;
+    }
+    let attachment = fields.contains_key("attachment");
+    let discussion = fields.get("discussion");
+    if !fields.keys().all(|key| match key.as_str() {
+        "text" | "reply_to" => true,
+        "attachment" => !personal && discussion.is_none(),
+        "discussion" | "chart_context" | "watch_layer" => !personal && !attachment,
+        _ => false,
+    }) {
+        return None;
+    }
+    let Some(discussion) = discussion else {
+        return Some(PrivateSubmission::Standard);
+    };
+    let discussion = Discussion::deserialize(discussion).ok()?;
+    let key = discussion.supported_key()?;
+    if target.event_ref.is_nil()
+        || !(1..=8).contains(&discussion.annotations.len())
+        || !discussion
+            .annotations
+            .iter()
+            .all(|mark| mark.is_valid_for(key.instrument))
+    {
+        return None;
+    }
+    let mut adjusted = [false; 8];
+    for item in &discussion.adjustments {
+        if item.annotation_index >= discussion.annotations.len()
+            || item.drawing_ref.is_nil()
+            || !(1..=MAX_SAFE_INTEGER as u64).contains(&item.revision)
+            || std::mem::replace(&mut adjusted[item.annotation_index], true)
         {
-            return false;
+            return None;
         }
-        let attachment = fields.contains_key("attachment");
-        return fields.keys().all(|key| match key.as_str() {
-            "text" | "reply_to" => true,
-            "attachment" => !personal,
-            "chart_context" | "watch_layer" => !personal && !attachment,
-            _ => false,
-        });
     }
-    !personal || fields.len() == 1
+    if let Some(viewport) = fields.get("chart_context") {
+        let viewport = ChartContext::deserialize(viewport).ok()?;
+        if viewport.instrument != discussion.instrument
+            || viewport.interval != discussion.interval
+            || !is_timestamp_ms(viewport.as_of_ms)
+            || !is_timestamp_ms(viewport.visible_from_ms)
+            || !is_timestamp_ms(viewport.visible_to_ms)
+            || viewport.visible_from_ms >= viewport.visible_to_ms
+        {
+            return None;
+        }
+    } else if fields.contains_key("watch_layer") {
+        return None;
+    }
+    Some(PrivateSubmission::QuotedDiscussion)
 }
 
 impl MessageState {
@@ -623,11 +670,9 @@ impl Client {
     /// Every new message has its own key. Reusing the key requires the same body.
     pub fn send(&self, session: Uuid, request: Uuid, body: &str) -> SendOutcome {
         // Retries also pass through here, including requests restored from disk.
-        if !is_private_submission(body, self.personal) {
-            return SendOutcome::Rejected(
-                "不支持此发送组合，私下追问仅支持文字和普通会话的文本附件".into(),
-            );
-        }
+        let Some(submission) = get_private_submission(body, self.personal) else {
+            return SendOutcome::Rejected("当前会话或请求内容不支持此发送组合".into());
+        };
         if body.len() > MAX_MESSAGE_BYTES {
             return SendOutcome::Rejected("Session message exceeds the request limit".into());
         }
@@ -651,10 +696,18 @@ impl Client {
             }
             Ok(response) => {
                 let status = response.status();
-                let error = if self.personal_conversations && status == StatusCode::CONFLICT {
-                    "个人主会话状态已变化，请刷新会话后重试".into()
-                } else {
-                    status_error(status)
+                let error = match (submission, status) {
+                    (PrivateSubmission::QuotedDiscussion, StatusCode::BAD_REQUEST) => {
+                        "Core 拒绝了带图标注的私下追问（HTTP 400）。此版本可能尚不支持该组合。"
+                            .into()
+                    }
+                    (PrivateSubmission::QuotedDiscussion, StatusCode::NOT_FOUND) => {
+                        "找不到已送达的配对 Topic 原文，或当前无权引用。".into()
+                    }
+                    (_, StatusCode::CONFLICT) if self.personal_conversations => {
+                        "个人主会话状态已变化，请刷新会话后重试".into()
+                    }
+                    _ => status_error(status),
                 };
                 if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
                     return SendOutcome::Rejected(error);
@@ -1608,18 +1661,137 @@ mod tests {
         let mut body =
             json!({"text":"继续", "reply_to":{"event_ref": Uuid::new_v4(),"part":"reply"}});
         for personal in [true, false] {
-            assert!(is_private_submission(&body.to_string(), personal));
+            assert_eq!(
+                get_private_submission(&body.to_string(), personal),
+                Some(PrivateSubmission::Standard)
+            );
             for field in ["audience", "discussion", "discussion_only"] {
                 let mut invalid = body.clone();
                 invalid[field] = json!("telegram");
-                assert!(!is_private_submission(&invalid.to_string(), personal));
+                assert_eq!(get_private_submission(&invalid.to_string(), personal), None);
             }
         }
         body["attachment"] = json!({"name":"brief.csv","body":"1"});
-        assert!(is_private_submission(&body.to_string(), false));
-        assert!(!is_private_submission(&body.to_string(), true));
+        assert_eq!(
+            get_private_submission(&body.to_string(), false),
+            Some(PrivateSubmission::Standard)
+        );
+        assert_eq!(get_private_submission(&body.to_string(), true), None);
         body["reply_to"]["text"] = json!("fake");
-        assert!(!is_private_submission(&body.to_string(), false));
+        assert_eq!(get_private_submission(&body.to_string(), false), None);
+    }
+
+    fn quoted_discussion_for_tests(part: &str, revised: bool) -> serde_json::Value {
+        // Match the ETH line and viewport in Backend's session-discussion-reply scenario.
+        let as_of_ms = 1_770_003_600_000_i64;
+        let parent = Uuid::new_v4();
+        let drawing = Uuid::new_v4();
+        let mut body = json!({
+            "text": "复核本次标注",
+            "reply_to": {"event_ref": parent, "part": part},
+            "discussion": {
+                "venue": "hyperliquid", "network": "MAINNET", "instrument_type": "perpetual",
+                "instrument": "ETH", "interval": "1h", "as_of_ms": as_of_ms,
+                "annotations": [{"kind": "horizontal_line", "start_ms": as_of_ms - 1_800_000, "price": "3450.5"}]
+            },
+            "chart_context": {
+                "instrument": "ETH", "interval": "1h", "as_of_ms": as_of_ms,
+                "visible_from_ms": as_of_ms - 3_600_000, "visible_to_ms": as_of_ms
+            }
+        });
+        if revised {
+            body["discussion"]["adjustments"] =
+                json!([{"annotation_index": 0, "drawing_ref": drawing, "revision": 1}]);
+            body["watch_layer"] = json!({"message_ref": Uuid::new_v4(), "drawing_refs": [drawing]});
+        }
+        body
+    }
+
+    #[test]
+    fn quoted_discussion_accepts_both_parts_and_rejects_disallowed_combinations() {
+        for part in ["question", "reply"] {
+            for revised in [false, true] {
+                let body = quoted_discussion_for_tests(part, revised).to_string();
+                assert_eq!(
+                    get_private_submission(&body, false),
+                    Some(PrivateSubmission::QuotedDiscussion)
+                );
+                assert_eq!(get_private_submission(&body, true), None);
+            }
+        }
+        let body = quoted_discussion_for_tests("reply", true);
+        for (key, value) in [
+            ("audience", json!("telegram")),
+            (
+                "attachment",
+                json!({"name": "sample.txt", "body": "sample"}),
+            ),
+            ("discussion_only", json!(true)),
+        ] {
+            let mut invalid = body.clone();
+            invalid[key] = value;
+            assert_eq!(get_private_submission(&invalid.to_string(), false), None);
+        }
+        let mut no_viewport = body.clone();
+        no_viewport.as_object_mut().unwrap().remove("chart_context");
+        assert_eq!(
+            get_private_submission(&no_viewport.to_string(), false),
+            None
+        );
+        no_viewport.as_object_mut().unwrap().remove("watch_layer");
+        assert_eq!(
+            get_private_submission(&no_viewport.to_string(), false),
+            Some(PrivateSubmission::QuotedDiscussion)
+        );
+        let mut other_market = body.clone();
+        other_market["chart_context"]["instrument"] = json!("BTC");
+        assert_eq!(
+            get_private_submission(&other_market.to_string(), false),
+            None
+        );
+        let mut wrong_index = body;
+        wrong_index["discussion"]["adjustments"][0]["annotation_index"] = json!(1);
+        assert_eq!(
+            get_private_submission(&wrong_index.to_string(), false),
+            None
+        );
+    }
+
+    #[test]
+    fn quoted_discussion_posts_one_intact_body_and_retries_only_on_request() {
+        let session = Uuid::from_u128(104);
+        let event = Uuid::from_u128(105);
+        let request = Uuid::from_u128(106);
+        let body = quoted_discussion_for_tests("reply", true).to_string();
+        let scope = format!("session:{session}");
+        let receipt = json!({"schema_version":1, "kind":"accepted", "seq":2,
+            "scope_ref":Uuid::new_v4(), "event_ref":event});
+        let exchange = |status, reply| Exchange {
+            path: format!("/v1/messages?scope={scope}"),
+            submission: Some((request, body.clone())),
+            response: Some((status, reply)),
+        };
+        let (client, worker) = serve_for_tests(vec![
+            exchange(
+                "400 Bad Request",
+                json!({"schema_version":1, "error":{"code":"INVALID_MESSAGE"}}),
+            ),
+            Exchange {
+                path: format!("/v1/receipts/{request}?scope={scope}"),
+                submission: None,
+                response: Some(("404 Not Found", json!({}))),
+            },
+            exchange("201 Created", receipt),
+        ]);
+        assert!(
+            matches!(client.send(session, request, &body), SendOutcome::Rejected(error)
+            if error.contains("HTTP 400") && error.contains("可能尚不支持该组合"))
+        );
+        assert!(
+            matches!(client.retry_submission(session, request, &body), SendOutcome::Accepted(r)
+            if r.event_ref == event)
+        );
+        worker.join().unwrap();
     }
 
     #[test]

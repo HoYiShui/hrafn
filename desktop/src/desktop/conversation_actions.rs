@@ -434,7 +434,7 @@ impl Desktop {
         let body = if text.is_empty() {
             Err("请先填写要重新回答的问题".into())
         } else {
-            build_request(text, draft.attachment.as_ref(), None).map(|mut body| {
+            build_request(text, draft.attachment.as_ref(), None, None).map(|mut body| {
                 body["discussion_only"] = json!(true);
                 body.to_string()
             })
@@ -782,11 +782,20 @@ mod tests {
 
     #[cfg(feature = "replay-gpu")]
     #[test]
-    fn telegram_quotes_only_append_to_the_current_draft() {
-        use super::{Desktop, MessageAction, Part, SessionOrigin, Uuid};
+    fn telegram_quotes_only_update_the_current_draft_reference() {
+        use super::{
+            Client, Continuity, Desktop, DialogueReference, MessageAction, Part, SessionOrigin,
+            Uuid,
+        };
         use gpui::{NoopTextSystem, TestApp};
-        use std::sync::Arc;
+        use serde_json::json;
+        use std::{net::TcpListener, sync::Arc};
 
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = Client::loopback_client_for_tests(port);
         let mut app = TestApp::with_text_system_and_assets(
             Arc::new(NoopTextSystem::new()),
             Arc::new(ely_core::Assets),
@@ -795,48 +804,99 @@ mod tests {
             ely_core::theme::Theme::init(cx);
             ely_core::forms::bind_keys(cx);
         });
-        let event = Uuid::new_v4();
+        let delivered = Uuid::new_v4();
+        let undelivered = Uuid::new_v4();
+        let private = Uuid::new_v4();
         let mut view = app.open_window(|window, cx| {
             let mut desktop = Desktop::empty(window, cx);
-            desktop.add_session("BTC".into(), SessionOrigin::Offline("quote"), window, cx);
-            let session = &mut desktop.sessions[0];
-            session
-                .field
-                .update(cx, |field, cx| field.set_text("原草稿", cx));
-            let wire = serde_json::from_value(serde_json::json!({
-                "session_ref":Uuid::nil(), "event_ref":event, "seq":1, "origin":"telegram",
-                "request_id":format!("tg-{event}"), "text":"支撑在哪？",
-                "result":{"state":"reply", "text":"看前低。"}
-            }))
-            .unwrap();
-            session.conversation.merge(Message::from_history(wire, 1));
+            for draft in ["原草稿", "另一会话草稿"] {
+                let id = Uuid::new_v4();
+                desktop.insert_session("BTC".into(), SessionOrigin::Online(client.clone(), id), window, cx);
+                let session = desktop.sessions.last_mut().unwrap();
+                session.continuity = Continuity::open_online_for_tests(root.path(), port, id);
+                session.ready = true;
+                session.field.update(cx, |field, cx| {
+                    field.set_disabled(false, cx);
+                    field.set_text(draft, cx);
+                });
+                for (seq, event, origin, request, delivery) in [
+                    (1, delivered, "telegram", format!("tg-{delivered}"), "sent"),
+                    (2, undelivered, "telegram", format!("tg-{undelivered}"), "pending"),
+                    (3, private, "http", "private-http".into(), "sent"),
+                ] {
+                    let wire = serde_json::from_value(json!({
+                        "session_ref":id, "event_ref":event, "seq":seq, "origin":origin,
+                        "request_id":request, "text":"支撑在哪？",
+                        "result":{"state":"reply", "text":"看前低。", "delivery":{"status":delivery}}
+                    })).unwrap();
+                    session.conversation.merge(Message::from_history(wire, 1));
+                }
+            }
             desktop
         });
-        view.draw();
         view.update(|desktop, window, cx| {
+            desktop.apply_message_action(
+                1,
+                delivered,
+                Part::Question,
+                MessageAction::Quote,
+                window,
+                cx,
+            );
+            desktop.apply_message_action(
+                0,
+                undelivered,
+                Part::Question,
+                MessageAction::Quote,
+                window,
+                cx,
+            );
+            assert!(desktop.sessions[0].draft_reference().is_none());
+            assert!(desktop.sessions[1].draft_reference().is_none());
+
             for part in [Part::Question, Part::Reply] {
-                desktop.apply_message_action(0, event, part, MessageAction::Quote, window, cx);
+                desktop.apply_message_action(0, delivered, part, MessageAction::Quote, window, cx);
+                assert_eq!(
+                    desktop.sessions[0].draft_reference(),
+                    Some(DialogueReference {
+                        event_ref: delivered,
+                        part: part.into(),
+                    })
+                );
+                assert_eq!(desktop.sessions[0].field.read(cx).committed(), "原草稿");
             }
             desktop.apply_message_action(
                 0,
-                event,
+                delivered,
                 Part::Reply,
                 MessageAction::Regenerate,
                 window,
                 cx,
             );
-            let session = &desktop.sessions[0];
-            assert!(session.message_actions.panel.is_none());
-            assert_eq!(session.conversation.messages.len(), 1);
-            let draft = session.field.read(cx).committed();
+            assert!(desktop.sessions[0].message_actions.panel.is_none());
+
+            desktop.set_draft_reference(0, None, cx);
+            desktop.apply_message_action(0, private, Part::Reply, MessageAction::Quote, window, cx);
             assert!(
-                draft.starts_with(
-                    "原草稿\n\n> 引用你在 Telegram 的问题（仅作上下文）\n> 支撑在哪？"
-                )
+                desktop.sessions[0]
+                    .field
+                    .read(cx)
+                    .committed()
+                    .contains("> 看前低。")
             );
-            assert!(draft.contains("> 引用Hrafn 在 Telegram 的回答（仅作上下文）\n> 看前低。"));
+            assert!(desktop.sessions[0].draft_reference().is_none());
+            assert_eq!(
+                desktop.sessions[1].field.read(cx).committed(),
+                "另一会话草稿"
+            );
+            for session in &desktop.sessions {
+                assert_eq!(session.conversation.messages.len(), 3);
+                assert!(session.continuity.online().unwrap().data.pending.is_empty());
+            }
         });
-        view.draw();
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::{
     annotation::{Annotation, Instrument},
-    api::{ChartContext, ChartKey, Client, Discussion, Interval, SessionSource},
+    api::{ChartContext, ChartKey, Client, DialogueReference, Discussion, Interval, SessionSource},
     chart::Chart,
     palette::Palette,
 };
@@ -187,6 +187,7 @@ fn build_request(
     text: &str,
     discussion: Option<&Discussion>,
     chart_context: Option<&ChartContext>,
+    reply_to: Option<DialogueReference>,
 ) -> Result<serde_json::Value, String> {
     if text.encode_utf16().count() > attachment::LIMIT || text.contains('\0') {
         return Err("消息不能超过 4096 个 UTF-16 单元或含空字符".into());
@@ -200,6 +201,9 @@ fn build_request(
     }
     if let Some(context) = chart_context {
         value["chart_context"] = json!(context);
+    }
+    if let Some(target) = reply_to {
+        value["reply_to"] = json!(target);
     }
     Ok(value)
 }
@@ -307,6 +311,20 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let index = self.sessions.len();
+        self.insert_session(name, origin, window, cx);
+        self.restore_dock_pin(index);
+        self.restore_export_records(index);
+        self.load_draft(index, cx);
+    }
+
+    fn insert_session(
+        &mut self,
+        name: String,
+        origin: SessionOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self.sessions.len();
         let (navigation_id, remote, continuity, error) = match origin {
             SessionOrigin::Offline(key) => {
                 let (continuity, error) = Continuity::open_offline(key);
@@ -394,9 +412,6 @@ impl Desktop {
             continuity,
             error,
         });
-        self.restore_dock_pin(index);
-        self.restore_export_records(index);
-        self.load_draft(index, cx);
     }
 
     fn create_chart(
@@ -777,7 +792,11 @@ impl Desktop {
         }
         let discussion = s.draft_discussion(cx);
         let reply_to = s.draft_reference();
-        if reply_to.is_some() && discussion.is_some() {
+        if let (Some(target), Some(_)) = (reply_to, &discussion)
+            && let Some(error) = s.get_quoted_discussion_block(target)
+        {
+            s.error = Some(error.into());
+            cx.notify();
             return;
         }
         let mut text = s.field.read(cx).committed().trim().to_owned();
@@ -803,18 +822,16 @@ impl Desktop {
             }
             text = "请分析图中标注，仅供讨论。".into();
         }
-        let chart_context = s.get_chart_context(layout, cx);
-        let mut body = match build_request(&text, discussion.as_ref(), chart_context.as_ref()) {
-            Ok(body) => body,
-            Err(error) => {
-                s.error = Some(error);
-                cx.notify();
-                return;
-            }
-        };
-        if let Some(target) = reply_to {
-            body["reply_to"] = json!(target);
-        }
+        let chart_context = s.get_chart_context(layout, discussion.as_ref(), cx);
+        let mut body =
+            match build_request(&text, discussion.as_ref(), chart_context.as_ref(), reply_to) {
+                Ok(body) => body,
+                Err(error) => {
+                    s.error = Some(error);
+                    cx.notify();
+                    return;
+                }
+            };
         if chart_context.is_some()
             && s.draft_chart(cx)
                 .is_none_or(|chart| s.chart.as_ref() == Some(chart))
@@ -855,7 +872,12 @@ impl Session {
             .is_some_and(|(client, _)| client.personal)
     }
 
-    fn get_chart_context(&self, layout: Layout, cx: &App) -> Option<ChartContext> {
+    fn get_chart_context(
+        &self,
+        layout: Layout,
+        discussion: Option<&Discussion>,
+        cx: &App,
+    ) -> Option<ChartContext> {
         if self.is_personal()
             || self.remote.is_none()
             || self.history_chart.is_some()
@@ -865,14 +887,20 @@ impl Session {
             return None;
         }
         // A pending request leaves the previous chart visible. Bind the message to that chart.
-        let chart = if self.draft_discussion(cx).is_some() {
+        let chart = if discussion.is_some() {
             self.draft_chart(cx)?
         } else {
             self.chart.as_ref()?
         }
         .read(cx);
         let key = chart.market_key()?;
-        ChartContext::new(key, chart.as_of_ms, chart.visible_range_ms())
+        // Core echoes a discussion viewport only when its chart identity matches
+        // the attachment. A restored quoted draft can predate the latest candle.
+        let as_of_ms = self
+            .draft_reference()
+            .and(discussion)
+            .map_or(chart.as_of_ms, |discussion| discussion.as_of_ms);
+        ChartContext::new(key, as_of_ms, chart.visible_range_ms())
     }
 
     fn visible_chart(&self) -> Option<&Entity<Chart>> {
@@ -924,6 +952,9 @@ impl Session {
 window_replay_fixture!(Desktop);
 
 #[cfg(test)]
+mod quoted_discussion_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{ChartContext, ChartKey, Discussion, Interval, build_request};
     use crate::annotation::{Annotation, Direction, Instrument, Price};
@@ -938,7 +969,7 @@ mod tests {
             stop_loss: Price::from_dollars(95200),
         });
         let discussion = Discussion::btc(1_770_003_600_000, vec![mark]);
-        let body = build_request("分析", Some(&discussion), None).unwrap();
+        let body = build_request("分析", Some(&discussion), None, None).unwrap();
         let d = &body["discussion"];
         assert_eq!(d["venue"], "hyperliquid");
         assert_eq!(d["instrument"], "BTC");
@@ -948,9 +979,9 @@ mod tests {
         assert_eq!(d["annotations"][0]["take_profit"], "93100");
         assert_eq!(d["annotations"][0]["stop_loss"], "95200");
         let oversized = Discussion::btc(1, vec![mark; 9]);
-        assert!(build_request("讨论", Some(&oversized), None).is_err());
+        assert!(build_request("讨论", Some(&oversized), None, None).is_err());
         assert_eq!(
-            build_request("你好", None, None).unwrap(),
+            build_request("你好", None, None, None).unwrap(),
             serde_json::json!({"text":"你好"})
         );
     }
@@ -963,7 +994,7 @@ mod tests {
             (1_770_000_000_000, 1_770_004_500_000),
         )
         .unwrap();
-        let body = build_request("分析当前图", None, Some(&chart)).unwrap();
+        let body = build_request("分析当前图", None, Some(&chart), None).unwrap();
         assert_eq!(
             body,
             serde_json::json!({

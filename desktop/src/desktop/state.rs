@@ -62,6 +62,12 @@ pub(super) struct SubmittedMessage {
     pub discussion_only: bool,
 }
 
+impl SubmittedMessage {
+    pub fn is_quoted_discussion(&self) -> bool {
+        self.reply_to.is_some() && self.discussion.is_some()
+    }
+}
+
 impl PendingSend {
     pub fn message(&self) -> SubmittedMessage {
         let mut message: SubmittedMessage =
@@ -99,10 +105,14 @@ impl Default for SessionState {
 }
 
 impl SessionState {
-    pub fn has_pending_draft(&self) -> bool {
+    pub fn pending_draft(&self) -> Option<&PendingSend> {
         self.pending
             .iter()
-            .any(|pending| pending.draft_revision == Some(self.draft.revision))
+            .find(|pending| pending.draft_revision == Some(self.draft.revision))
+    }
+
+    pub fn has_pending_draft(&self) -> bool {
+        self.pending_draft().is_some()
     }
 
     pub fn queue_submission(&mut self, body: String) -> Option<PendingSend> {

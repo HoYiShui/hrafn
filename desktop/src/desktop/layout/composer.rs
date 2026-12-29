@@ -123,16 +123,14 @@ impl Desktop {
         let index = self.current;
         let discussion = s.draft_discussion(cx);
         let reference = s.draft_reference();
-        let quote_conflict = reference.is_some() && discussion.is_some();
+        let quoted_discussion_block = reference
+            .filter(|_| discussion.is_some())
+            .and_then(|target| s.get_quoted_discussion_block(target));
         if let Some(target) = reference {
             composer = composer.child(self.render_draft_reference(target, p, cx));
         }
-        if quote_conflict {
-            composer = composer.child(
-                div()
-                    .text_color(rgb(p.negative))
-                    .child(dialogue_reference::QUOTE_CONFLICT),
-            );
+        if let Some(reason) = quoted_discussion_block {
+            composer = composer.child(div().text_color(rgb(p.negative)).child(reason));
         }
         if let Some(discussion) = &discussion {
             let mut strip = row()
@@ -234,6 +232,7 @@ impl Desktop {
                     .rejection
                     .as_ref()
                     .or_else(|| state.send_errors.get(&request));
+                let quoted_discussion = submitted.is_quoted_discussion();
                 let receipt_status = match send_error {
                     Some(error) => format!("{error} · 请求 {request}"),
                     None => format!("请求 {request}"),
@@ -290,6 +289,13 @@ impl Desktop {
                             )
                         }),
                 );
+                if quoted_discussion && let Some(error) = &pending.rejection {
+                    pending_list = pending_list.child(
+                        div()
+                            .text_color(rgb(p.negative))
+                            .child(format!("{error} 原发送内容已保留。")),
+                    );
+                }
             }
             composer = composer.child(pending_list);
         }
@@ -311,14 +317,18 @@ impl Desktop {
             .is_some_and(|d| d.annotations.len() > MAX_ATTACHED);
         let blocked = if self.is_shared_personal_archive(index) {
             Some("将此会话恢复为主会话后即可发送草稿")
-        } else if quote_conflict {
-            Some("私下引用与图表标注须分开发送")
+        } else if quoted_discussion_block.is_some() {
+            quoted_discussion_block
         } else if over_limit {
             Some(ATTACHMENT_LIMIT)
         } else if !s.ready || !s.continuity.can_edit() {
             Some("会话尚未就绪")
-        } else if state.is_some_and(|state| state.data.has_pending_draft()) {
-            Some("正在核实上一条发送的收件状态")
+        } else if let Some(pending) = state.and_then(|state| state.data.pending_draft()) {
+            if pending.rejection.is_some() && pending.message().is_quoted_discussion() {
+                Some("草稿可继续编辑，也可重试原发送")
+            } else {
+                Some("正在核实上一条发送的收件状态")
+            }
         } else if field.edits().1 {
             Some("请先确认输入法候选文字")
         } else if s.attachment.is_full() && discussion.is_some() {

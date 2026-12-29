@@ -14,6 +14,12 @@ pub(super) enum Continuity {
 }
 
 impl Continuity {
+    #[cfg(all(test, feature = "replay-gpu"))]
+    pub fn open_online_for_tests(root: &std::path::Path, port: u16, session: Uuid) -> Self {
+        let (store, data) = StateStore::open(root, port, session).unwrap();
+        Self::Ready(Box::new(StoredDraft::new(store, data)))
+    }
+
     pub fn open_offline(key: &str) -> (Self, Option<String>) {
         match StateStore::open_offline(key) {
             Ok((store, data)) => (
@@ -511,7 +517,13 @@ impl Desktop {
         if self.current != index {
             return;
         }
-        let Some(state) = self.sessions[index].continuity.online_mut() else {
+        let session = &mut self.sessions[index];
+        if session.draft_reference() == target {
+            return;
+        }
+        session.capture_draft(cx);
+        session.capture_live_chart(cx);
+        let Some(state) = session.continuity.online_mut() else {
             return;
         };
         state.data.draft.set_reply_to(target);

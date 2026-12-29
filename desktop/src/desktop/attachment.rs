@@ -64,10 +64,7 @@ fn build_full_request(
     draft: &str,
     reply_to: Option<crate::api::DialogueReference>,
 ) -> Result<String, String> {
-    let mut value = build_request(draft.trim(), None, None)?;
-    if let Some(target) = reply_to {
-        value["reply_to"] = json!(target);
-    }
+    let mut value = build_request(draft.trim(), None, None, reply_to)?;
     value["attachment"] = json!({"name": name, "body": body});
     let encoded = value.to_string();
     if encoded.len() > MAX_MESSAGE_BYTES {

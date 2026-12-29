@@ -24,7 +24,7 @@ fn confirmation_applies_only_to_visible_text() {
     assert_eq!(text, format!("讨论\n\n{preview}"));
     assert!((4095..=4096).contains(&text.encode_utf16().count()));
     assert_eq!(
-        build_request(&text, None, None).unwrap(),
+        build_request(&text, None, None, None).unwrap(),
         json!({"text":text})
     );
 }
@@ -46,9 +46,9 @@ fn exact_limit_includes_filename_and_separators() {
     };
     assert!(attachment.append_confirmed(&mut text));
     assert_eq!(text.encode_utf16().count(), 4096);
-    assert!(build_request(&text, None, None).is_ok());
+    assert!(build_request(&text, None, None, None).is_ok());
     text.push('a');
-    assert!(build_request(&text, None, None).is_err());
+    assert!(build_request(&text, None, None, None).is_err());
     text.clear();
     assert!(attachment.append_confirmed(&mut text));
     assert_eq!(text, preview);
