@@ -598,9 +598,9 @@ impl Desktop {
             .rounded(px(24.))
             .rounded_tr(px(4.))
             .bg(rgb(p.subtle))
-            .px(px(16.))
-            .py(px(12.))
-            .gap(px(6.))
+            .px(px(13.))
+            .py(px(9.75))
+            .gap(px(4.875))
             .when(self.is_question_target(index, m.id()), |bubble| {
                 bubble.shadow(vec![
                     BoxShadow::new(px(0.), px(0.), rgb(p.focus).into()).spread_radius(px(1.)),
@@ -977,9 +977,17 @@ impl Render for Desktop {
         }
         let content_width = self.workspace.content_width(width);
         let gutter = match layout {
-            Layout::Single(Pane::Chat) if !docked => ((content_width - px(748.)) / 2.).max(px(24.)),
+            Layout::Single(Pane::Chat) => workspace::chat_gutter(
+                content_width
+                    - analysis
+                        .as_ref()
+                        .map_or(px(0.), |(_, width)| *width + DIVIDER),
+            ),
+            Layout::Split { chart_width } => {
+                workspace::chat_gutter(content_width - chart_width - DIVIDER)
+            }
             Layout::Single(Pane::Chart) if !self.workspace.is_composer_visible() => px(16.),
-            _ => px(24.),
+            Layout::Single(Pane::Chart) => px(24.),
         };
         self.fit_composer(window, cx);
         self.refresh_agent_layer(cx);
