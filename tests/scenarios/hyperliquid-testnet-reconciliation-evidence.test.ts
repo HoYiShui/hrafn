@@ -3265,6 +3265,8 @@ for (const source of ["OID preflight", "CLOID group", "CLOID cancel"] as const) 
     { name: "executions at both boundaries", first_offset: 0, last_offset: 10, status: "canceled", conflict: false },
   ] as const) {
     test(`Testnet v16 checks ${status} from ${source} with ${name}`, async t => {
+      // Use one clock for the synthetic evidence, history cursor and reconciliation reads.
+      t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
       const f = await create_fixture_for_tests(t, { grouped: true });
       const opened = f.sent_at + 20;
       const child = { identity: f.take_profit, oid: 43 };

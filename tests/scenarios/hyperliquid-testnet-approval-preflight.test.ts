@@ -1241,9 +1241,12 @@ test("Testnet bounded preflight postpones a unified approval that loses its sign
   assert.equal((await f.approve(proposal)).state, "approved");
   await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > 0, 18_000);
   assert.equal(f.delayed_reads.length, 8);
+  assert.ok(f.delayed_reads.every(read => read.sent), "all eight preflight responses must finish");
   assert.ok(f.peak_reads >= 2 && f.peak_reads <= 3);
-  assert.ok(Date.now() - info.clearinghouseState.time >= 9000);
   assert.equal(f.did_delay(ref), true);
+  // Core sets available_at two seconds after postponing the submission.
+  const postponed_at = z.int().parse(f.job(ref)?.available_at) - 2000;
+  assert.ok(postponed_at - info.clearinghouseState.time >= 9000);
   assert.equal(f.nonce(), undefined);
   assert.deepEqual(f.attempts(), []);
   assert.deepEqual(f.writes, []);
