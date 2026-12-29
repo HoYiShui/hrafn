@@ -47,6 +47,7 @@ struct GhostIconFace {
 }
 
 struct GhostIconFeedback {
+    hovered: bool,
     held: bool,
     hover: ScalarMotion,
     scale: ScalarMotion,
@@ -55,6 +56,7 @@ struct GhostIconFeedback {
 impl Default for GhostIconFeedback {
     fn default() -> Self {
         Self {
+            hovered: false,
             held: false,
             hover: ScalarMotion::new(0.),
             scale: ScalarMotion::new(1.),
@@ -89,6 +91,7 @@ impl RenderOnce for GhostIconFace {
         let feedback = window.use_state(cx, |window, cx: &mut Context<GhostIconFeedback>| {
             cx.observe_window_activation(window, |state, window, cx| {
                 if !window.is_window_active() {
+                    state.hovered = false;
                     state.held = false;
                     cx.notify();
                 }
@@ -101,10 +104,32 @@ impl RenderOnce for GhostIconFace {
         canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |bounds, hitbox, window, cx| {
-                let hovered = self.enabled && is_ghost_hovered(&hitbox, window, cx);
+                // Escape hides the tip without moving the pointer. The new hitbox
+                // can only be checked for occlusion once this frame is committed.
+                let keep_hover = self.enabled
+                    && feedback.read(cx).hovered
+                    && window.last_input_was_keyboard()
+                    && window.is_window_active()
+                    && window.is_window_hovered()
+                    && !cx.has_active_drag()
+                    && bounds.contains(&window.mouse_position());
+                if keep_hover {
+                    let face = feedback.clone();
+                    let target = hitbox.clone();
+                    window.defer(cx, move |window, cx| {
+                        if !target.is_hovered_at(window.mouse_position(), window) {
+                            face.update(cx, |state, cx| {
+                                state.hovered = false;
+                                cx.notify();
+                            });
+                        }
+                    });
+                }
+                let hovered = keep_hover || (self.enabled && is_ghost_hovered(&hitbox, window, cx));
                 let now = cx.background_executor().now();
                 let reduced = is_motion_reduced(cx);
                 let (opacity, scale) = feedback.update(cx, |state, _| {
+                    state.hovered = hovered;
                     state.held &= self.enabled;
                     state.sample(hovered, now, reduced)
                 });
