@@ -189,6 +189,15 @@ test("resume returns the exact persisted pre-projection request and keeps the ol
   assert.deepEqual(JSON.parse(get_session_tool_args_json("record_input_processing", old_args)), old_args);
 });
 
+test("Session distinguishes inline desktop excerpts from retained files when attachment reads are available", () => {
+  const tools = session_tools.filter(tool => tool.name === "read_attachment");
+  const input = { tools, mode: "answer" as const, preferences: undefined, has_discussion_history: false };
+  const system = build_session_prompt(input);
+  assert.match(system, /【附件引用[^\n]*〔摘录已截断〕[^\n]*Do not call read_attachment for an inline excerpt/u);
+  assert.match(system, /structured attachment metadata, use read_attachment with its original input_ref/u);
+  assert.doesNotMatch(build_session_prompt({ ...input, tools: [] }), /read_attachment/u);
+});
+
 test("the final catalog controls guidance for account facts and newly registered Memory and search fields", () => {
   const id = z.strictObject({ record_ref: z.uuid(), expected_revision: z.int().positive() });
   const current = z.strictObject({ sources: z.array(z.strictObject({ kind: z.literal("current_input") })).length(1), quote: z.string() });
