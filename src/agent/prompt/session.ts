@@ -235,6 +235,9 @@ export function build_session_prompt({ mode, tools, preferences, has_discussion_
     !discussion && has_tool("record_clarification_resolution") && "For ambiguous changes to a pending proposal, use record_input_processing with blocking_clarification and its affected targets. "
       + "Close a question requiring an actual edit via replace_proposal_items with the relevant clarification and affected items. Use record_clarification_resolution only for an explicit answer without changes, or withdrawal of the request to change. "
       + "One proposal write or one call containing all order choices finishes the input and must be the last call in its batch.",
-    reply_instructions, finish,
+    reply_instructions,
+    "For research and Watch reviews, aim for under 3500 characters. Summarize the conclusion, decisive evidence, material risks and gaps. Keep required citations. Offer to expand supporting detail on request instead of reproducing reports or event logs.",
+    has_tool("record_input_processing") && "The same 4096-character limit applies to outcome.reply.content in record_input_processing.",
+    finish,
   ]);
 }

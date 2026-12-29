@@ -237,6 +237,50 @@ function begin(response: ServerResponse) {
   response.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
 }
 
+for (const stream of [true, false]) {
+  test(`Session review rejects oversize output and accepts a shorter follow-up (stream=${stream})`, async t => {
+    const { app, create, next, requests } = await setup(t, stream, direct_role_entry);
+    const input = await create("Review", "review", { text: "结合之前的研究和盯盘结果复盘。" });
+    function respond(response: ServerResponse, text: string) {
+      if (stream) {
+        begin(response);
+        response.end(start_text() + text_delta(0, text) + block_stop(0) + stop());
+      } else {
+        response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+          id: randomUUID(), type: "message", role: "assistant", model, content: [{ type: "text", text }],
+          stop_reason: "end_turn", usage: { input_tokens: 8, output_tokens: 4 },
+        }));
+      }
+    }
+    respond(await next(0), "答".repeat(4097));
+    const failed = await wait_for_snapshot(input.read, row => row.state === "failed");
+    assert.equal(failed.text, undefined);
+    assert.equal(failed.progress.preview, undefined);
+    const { notice } = z.object({ notice: z.string() }).parse(await (await app.api(input.url)).json());
+    assert.match(notice, /withdraw_text/);
+    assert.equal(requests.length, 1);
+
+    const text = "只根据已有记录简述复盘结论和证据缺口。";
+    const sent = await app.api(`/v1/messages?scope=${input.scope}`, { method: "POST", id: "brief", body: { text } });
+    assert.equal(sent.status, 201);
+    const second = await next(1);
+    assert.ok(requests[1]!.request.includes(text));
+    const brief = "现有记录不足，无法确认触发条件。";
+    respond(second, brief);
+    const result = await wait_for_snapshot(async () => reply.parse(await (await app.api(
+      `/v1/results/brief?scope=${input.scope}&progress=1`)).json()), row => row.state === "reply");
+    assert.equal(result.text, brief);
+    assert.equal((await input.read()).state, "failed");
+    assert.equal(requests.length, 2);
+    for (const { request } of requests) {
+      const { system } = z.object({ system: z.string() }).parse(JSON.parse(request));
+      assert.ok(system.includes("research and Watch reviews") && system.includes("aim for under 3500 characters"));
+      assert.ok(system.includes("decisive evidence, material risks and gaps") && system.includes("Keep required citations"));
+      assert.ok(system.includes("4096-character limit applies to outcome.reply.content"));
+    }
+  });
+}
+
 test("Core diagnoses streamed model failures without logging provider data", { timeout: 30_000 }, async t => {
   const fixture = await setup(t, true, "src/bootstrap/role-process.ts", {}, 3000);
   const private_text = "private-stream-reply";
