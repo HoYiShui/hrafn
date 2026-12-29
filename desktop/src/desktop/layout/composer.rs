@@ -435,7 +435,7 @@ impl Desktop {
                                 app.toggle_composer_size(window, cx);
                                 cx.stop_propagation();
                             } else if app.can_edit_visible_composer()
-                                && app.stop_current_generation(cx)
+                                && app.stop_current_generation(window, cx)
                             {
                                 cx.stop_propagation();
                             }

@@ -68,26 +68,36 @@ impl Desktop {
                 .when(pending, |b| b.cursor(CursorStyle::Arrow).child(label))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .when(!pending, |control| {
-                    control.on_click(
-                        cx.listener(move |app, _, _, cx| app.stop_generation(index, event, cx)),
-                    )
+                    control.on_click(cx.listener(move |app, _, window, cx| {
+                        app.stop_generation(index, event, window, cx)
+                    }))
                 }),
         )
     }
 
-    pub(super) fn stop_current_generation(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn stop_current_generation(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let index = self.current;
         let s = &self.sessions[index];
         let Some(event) = s.stoppable_input().map(|target| target.event_ref) else {
             return false;
         };
         if s.generation_stop.pending.is_none() {
-            self.stop_generation(index, event, cx);
+            self.stop_generation(index, event, window, cx);
         }
         true
     }
 
-    fn stop_generation(&mut self, index: usize, event: Uuid, cx: &mut Context<Self>) {
+    fn stop_generation(
+        &mut self,
+        index: usize,
+        event: Uuid,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let session = &mut self.sessions[index];
         let Some(target) = session
             .stoppable_input()
@@ -115,9 +125,9 @@ impl Desktop {
             let read = client.get_session_result(session_ref, &request_for_task, &mut protocol)?;
             Ok::<_, String>((read, protocol))
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |app, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 let session = &mut app.sessions[index];
                 if session.result_poll.access_generation != access_generation {
                     return;
@@ -139,6 +149,8 @@ impl Desktop {
                         ) {
                             app.mark_timeline_content_changed(index, cx);
                         }
+                        // The clock represents all work in this session, not just this input.
+                        app.refresh_navigation_sessions(window, cx);
                     }
                     Err(error) => session.generation_stop.error = Some((event, error)),
                 }
