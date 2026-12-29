@@ -173,7 +173,10 @@ test("private chart replies stay out of ordinary model requests and shared Watch
   const later = await next_model();
   assert.partialDeepStrictEqual(read_request(later).inputs.find(input => input.active), { input_ref: later_ref, text: ordinary_text });
   assert.partialDeepStrictEqual(read_context(later), { history: [{ input_ref: authorized_ref, discussion: ordinary_discussion }] });
-  later.send([tool("regular-chart", "get_chart_context", { instrument: "ETH", interval: "1h", as_of_ms }),
+  const automatic_basis = z.object({ basis: z.object({ evidence_ref: z.uuid() }) })
+    .parse(JSON.parse(z.string().parse(later.body.messages[0]?.content))).basis;
+  later.send([tool("automatic-basis", "build_session_context", { source: { record_ref: automatic_basis.evidence_ref, revision: 1 } }),
+    tool("regular-chart", "get_chart_context", { instrument: "ETH", interval: "1h", as_of_ms }),
     tool("regular-context", "build_session_context", {}),
     tool("regular-search", "search_context", { query: "复查 ETH" })]);
   const later_tools = await next_model();
@@ -186,6 +189,13 @@ test("private chart replies stay out of ordinary model requests and shared Watch
   const search_result = later_results.find(result => result.tool_use_id === "regular-search");
   assert.ok(chart_result && context_result && search_result);
   assert.match(search_result.content, /十分钟后复查 ETH/);
+  const selected = later_results.find(result => result.tool_use_id === "automatic-basis");
+  assert.ok(selected);
+  t.diagnostic(JSON.stringify({ ordinary_basis: basis.record_ref, selected: automatic_basis.evidence_ref,
+    private_basis_content: private_content.test(selected.content) }));
+  assert.doesNotMatch(selected.content, private_content);
+  assert.equal(automatic_basis.evidence_ref, basis.record_ref);
+  assert.match(selected.content, /synthetic claim/);
   finish(later_tools);
   await wait_sent("http", "later-ordinary");
 

@@ -1162,7 +1162,7 @@ export function get_session_basis(db: DatabaseSync, session: string, active: str
       AND t.status='succeeded' AND json_extract(t.result_json,'$.record_ref')=r.id)
     ORDER BY r.rowid DESC`);
   const batch = call?.include_watch_cancellations ? { input_ref: active, model_call_ref: call.model_call_ref } : undefined;
-  const reader = create_session_context_reader(db, session);
+  const reader = create_session_context_reader(db, session, { memory_statuses: new Map(), automatic_records: true });
   for (const row of candidates.iterate(session, call?.model_call_ref ?? null)) {
     const ref = z.uuid().parse(row.record_ref);
     if (is_model_record_readable(db, session, reader, ref, active, batch)) return { ...version, evidence_ref: ref };
