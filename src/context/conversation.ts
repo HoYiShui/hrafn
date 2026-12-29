@@ -19,7 +19,7 @@ import { dialogue_parent, type PersonalBinding } from "../contracts/personal.js"
 import { can_read_paired_session_history } from "./paired-dialogue.js";
 import { personal_memory } from "../contracts/personal-memory.js";
 import { get_session_personal_memory, is_session_personal_memory_current } from "./personal-memory.js";
-import { chart_context, is_same_chart_market } from "../contracts/session-dialogue.js";
+import { chart_context, is_same_chart_identity } from "../contracts/session-dialogue.js";
 import { chart_context_result, chart_drawing, type ChartDrawing } from "../contracts/chart.js";
 import { get_owned_chart_drawing, has_original_chart_reply, list_input_chart_drawings } from "./chart-drawings.js";
 import { are_model_facts_current, build_episode_context, get_episode_evidence_content, get_episode_history_grants, get_recap_content,
@@ -1227,5 +1227,5 @@ export function get_session_input(db: DatabaseSync, scope: string, input_ref: st
   const discussion = hint && restore_user_message(text).discussion;
   return { ...origin, kind, actor: row.actor, channel: row.channel, text, reminder, proposal_reply,
     ...(parent && { reply_to: parent }),
-    ...(hint && (!discussion || is_same_chart_market(hint, discussion)) && { chart_context: hint }) };
+    ...(hint && (!discussion || is_same_chart_identity(hint, discussion)) && { chart_context: hint }) };
 }

@@ -145,7 +145,10 @@ const stop = (reason = "end_turn") => event("message_delta", { delta: { stop_rea
   usage: { output_tokens: 12 } }) + event("message_stop");
 const start_text = () => message_start() + block_start(0, { type: "text", text: "" });
 
-async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.ts", study_env: NodeJS.ProcessEnv | ((db: string) => NodeJS.ProcessEnv) = {}, timeout_ms = 6500) {
+async function setup(t: TestContext, stream = true, entry: string | { core: string; agent: string } = "src/bootstrap/main.ts",
+  core_overrides: NodeJS.ProcessEnv | ((db: string) => NodeJS.ProcessEnv) = {}, timeout_ms = 6500) {
+  const core_entry = typeof entry === "string" ? entry : entry.core;
+  const agent_entry = typeof entry === "string" ? entry : entry.agent;
   const app = await create_core_fixture_for_tests(t);
   const key = randomUUID();
   const requests: { response: ServerResponse; request: string; stream: unknown; received_at: number }[] = [];
@@ -172,14 +175,15 @@ async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.
     assert.deepEqual(errors, []);
   });
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const core_env = { ...tools, ...(typeof study_env === "function" ? study_env(app.db) : study_env), HRAFN_SESSION_MESSAGES_STREAM: String(stream) };
-  let core = await app.start(core_env, entry);
+  const core_env = { ...tools, ...(typeof core_overrides === "function" ? core_overrides(app.db) : core_overrides),
+    HRAFN_SESSION_MESSAGES_STREAM: String(stream) };
+  let core = await app.start(core_env, core_entry);
   const db = new DatabaseSync(app.db, { timeout: 1000 });
   t.after(() => db.close());
   const agent_env = { ...tools, HRAFN_DB_PATH: app.db, TEST_MODEL_KEY: key, TEST_MODEL: model,
     TEST_MODEL_URL: `http://127.0.0.1:${address.port}`, TEST_MODEL_TIMEOUT: String(timeout_ms) };
   function start_agent() {
-    const agent = run_entry_for_tests(entry, ["--roles=agent"], agent_env);
+    const agent = run_entry_for_tests(agent_entry, ["--roles=agent"], agent_env);
     t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
     return agent;
   }
@@ -218,7 +222,7 @@ async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.
   async function restart(signal: NodeJS.Signals = "SIGKILL") {
     core.child.kill(signal);
     await core.finished;
-    core = await app.start(core_env, entry);
+    core = await app.start(core_env, core_entry);
   }
   return { app, db, key, create, next, requests, restart, agent, start_agent, server, get core() { return core; } };
 }
@@ -592,6 +596,89 @@ test("Session chart tools through SSE persist scoped revisions and project reada
   assert.equal(fixture.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   assert.equal(fixture.db.prepare("SELECT count(*) n FROM proposal_decisions").get()?.n, 0);
   assert.equal(fixture.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+});
+
+test("Session BTC 15m chart uses the discussion cutoff with a later viewport", { timeout: 30_000 }, async t => {
+  const bar = 900_000;
+  const cutoff = Date.UTC(2025, 5, 1);
+  const later = cutoff + bar;
+  const market = { instrument: "BTC", interval: "15m" };
+  const candles = [cutoff, later].map(close => ({ s: market.instrument, i: market.interval, t: close - bar, T: close - 1,
+    o: "50000", h: "50500", l: "49500", c: "50200", v: "1" }));
+  const feed = createServer(async (req, res) => {
+    for await (const _ of req) { /* drain local fixture request */ }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(candles));
+  });
+  feed.listen(0, "127.0.0.1");
+  await once(feed, "listening");
+  t.after(async () => {
+    feed.closeAllConnections();
+    await new Promise<void>(resolve => feed.close(() => resolve()));
+  });
+  const address = feed.address();
+  assert.ok(address && typeof address !== "string");
+  const fixture = await setup(t, true, { core: "tests/scenarios/hl-market-core.ts", agent: direct_role_entry }, {
+    HRAFN_MARKET: "hyperliquid", HL_MARKET_FIXTURE_PORT: String(address.port),
+  });
+  const discussion = { venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", ...market, as_of_ms: cutoff,
+    annotations: [{ kind: "rectangle", start_ms: cutoff - bar, end_ms: cutoff, start_price: "49500", end_price: "50500" }] };
+  const viewport = { ...market, as_of_ms: later, visible_from_ms: cutoff - bar, visible_to_ms: later };
+  const matching = { ...viewport, as_of_ms: cutoff };
+  const request = z.object({ messages: z.array(z.object({ content: z.unknown() })) });
+  const model_inputs = z.object({ inputs: z.array(z.object({ active: z.boolean(), input_ref: z.uuid(), chart_context: z.unknown().optional() })) });
+  const tool_result = z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string() });
+  let turn = 0;
+  for (const [id, fields, expected_viewport, as_of_ms, close_times] of [
+    ["later viewport", { discussion, chart_context: viewport }, undefined, cutoff, [cutoff]],
+    ["matching viewport", { discussion, chart_context: matching }, matching, cutoff, [cutoff]],
+    ["viewport only", { chart_context: viewport }, viewport, later, [cutoff, later]],
+  ] as const) {
+    await t.test(id, async () => {
+      const input = await fixture.create(id, randomUUID(), { text: "查看 BTC 15m 图表", ...fields });
+      const first = await fixture.next(turn);
+      const initial = request.parse(JSON.parse(fixture.requests[turn++]!.request));
+      const active = model_inputs.parse(JSON.parse(z.string().parse(initial.messages[0]?.content))).inputs.find(row => row.active);
+      assert.equal(active?.input_ref, input.event_ref);
+      const chart_call = (index: number, id: string, args: object) =>
+        block_start(index, { type: "tool_use", id, name: "get_chart_context", input: {} })
+        + block_delta(index, { type: "input_json_delta", partial_json: JSON.stringify(args) }) + block_stop(index);
+      const explicit = id === "later viewport" ? chart_call(1, "explicit", { as_of_ms: later }) : "";
+      begin(first);
+      first.end(message_start() + chart_call(0, "default", {}) + explicit + stop("tool_use"));
+
+      const second = await fixture.next(turn);
+      const followup = request.parse(JSON.parse(fixture.requests[turn++]!.request));
+      const blocks = followup.messages.flatMap(message => Array.isArray(message.content) ? message.content : []);
+      const results = blocks.map(block => tool_result.safeParse(block).data);
+      function get_chart_for_tests(id: string) {
+        const result = results.find(block => block?.tool_use_id === id);
+        assert.ok(result, `Missing chart result for ${id}`);
+        return chart_context_result.parse(JSON.parse(result.content));
+      }
+      begin(second);
+      second.end(start_text() + text_delta(0, "已核对图表。") + block_stop(0) + stop());
+      await wait_for_snapshot(input.read, result => result.state === "reply");
+
+      function chart_times_for_tests({ chart_context, candles }: ReturnType<typeof get_chart_for_tests>) {
+        const { instrument, interval, as_of_ms } = chart_context;
+        assert.equal(candles.status, "current");
+        return { chart: { instrument, interval, as_of_ms }, candle_cutoff: candles.as_of_ms,
+          close_times: candles.candles.map(candle => candle.close_time_ms) };
+      }
+      if (explicit) {
+        const result = get_chart_for_tests("explicit");
+        assert.deepEqual(result.chart_context, viewport);
+        assert.deepEqual(chart_times_for_tests(result), {
+          chart: { ...market, as_of_ms: later }, candle_cutoff: later, close_times: [cutoff, later],
+        });
+      }
+      const chart = get_chart_for_tests("default");
+      assert.deepEqual({ model_viewport: active.chart_context, ...chart_times_for_tests(chart) }, {
+        model_viewport: expected_viewport, chart: { ...market, as_of_ms }, candle_cutoff: as_of_ms, close_times,
+      });
+      if (expected_viewport) assert.deepEqual(chart.chart_context, expected_viewport);
+    });
+  }
 });
 
 test("Agent chart annotations use exact positive prices, per-market precision and valid geometry", () => {

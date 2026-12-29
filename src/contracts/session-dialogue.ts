@@ -81,6 +81,11 @@ export const watch_layer = z.strictObject({ message_ref: z.uuid(), drawing_refs:
   .refine(refs => new Set(refs).size === refs.length, "Duplicate Watch drawing") });
 
 const chart_identity = chart_market.extend({ as_of_ms: timestamp_ms });
+type ChartIdentity = z.infer<typeof chart_identity>;
+export function is_same_chart_identity(a: ChartIdentity, b: ChartIdentity) {
+  return is_same_chart_market(a, b) && a.as_of_ms === b.as_of_ms;
+}
+
 export const chart_context = chart_identity.extend({ visible_from_ms: timestamp_ms, visible_to_ms: timestamp_ms })
   .refine(({ visible_from_ms, visible_to_ms }) => visible_from_ms < visible_to_ms, "Invalid chart viewport");
 export type ChartContext = z.infer<typeof chart_context>;

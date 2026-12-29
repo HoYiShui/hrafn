@@ -7,7 +7,7 @@ import { create_session_reply_reader, is_session_context_result_current } from "
 import { chart_context_result, type chart_catalog, type ChartDrawing } from "../contracts/chart.js";
 import type { SessionTool } from "../contracts/conversation.js";
 import { default_candle_count, get_candle_window, parse_market_result, type MarketTool } from "../contracts/market.js";
-import { is_annotation_price_valid, is_same_chart_market, type ChartContext } from "../contracts/session-dialogue.js";
+import { is_annotation_price_valid, is_same_chart_identity, is_same_chart_market, type ChartContext } from "../contracts/session-dialogue.js";
 import type { SessionInput } from "../contracts/session.js";
 import { get_watch_chart_market } from "../watch/chart-evidence.js";
 
@@ -40,7 +40,7 @@ function get_input_chart_hints(db: DatabaseSync, input: SessionInput) {
 
 export function get_chart_market_query(db: DatabaseSync, input: SessionInput, args: ReadChart["args"]) {
   const { received_at, viewport, discussion } = get_input_chart_hints(db, input);
-  const hint = viewport ?? discussion;
+  const hint = discussion ?? viewport;
   const instrument = args.instrument ?? hint?.instrument ?? "BTC";
   const interval = args.interval ?? hint?.interval ?? "1h";
   const market = { instrument, interval };
@@ -48,7 +48,7 @@ export function get_chart_market_query(db: DatabaseSync, input: SessionInput, ar
   const as_of_ms = args.as_of_ms ?? Math.min(hinted_cutoff, received_at);
   if (as_of_ms > input.now) return null;
   const window = get_candle_window(as_of_ms, interval, args.limit ?? default_candle_count);
-  const context: ChartContext = viewport && is_same_chart_market(viewport, market) && viewport.as_of_ms === as_of_ms ? viewport : {
+  const context: ChartContext = viewport && is_same_chart_identity(viewport, { ...market, as_of_ms }) ? viewport : {
     ...market, as_of_ms, visible_from_ms: Math.max(1, window.start), visible_to_ms: Math.max(2, as_of_ms),
   };
   const candle_cutoff = Math.min(as_of_ms, context.visible_to_ms);

@@ -10,7 +10,7 @@ import { order_intent } from "../contracts/order-proposals.js";
 import { list_order_reviews, get_order_position_basis } from "./order-review.js";
 import { list_order_item_reviews } from "./order-item-review.js";
 import { system_content } from "../contracts/session.js";
-import { chart_context, is_same_chart_market } from "../contracts/session-dialogue.js";
+import { chart_context, is_same_chart_identity } from "../contracts/session-dialogue.js";
 import { client_result_columns, client_result_input, client_result_joins } from "../runtime/client-scopes.js";
 import { define_operation } from "../store/db-operation.js";
 import type { DbValue } from "../store/db-protocol.js";
@@ -84,7 +84,7 @@ function list_review_dialogue({ db, session, cutoff, timeline }: Review, scope: 
     const { text, discussion } = restore_user_message(String(row.input_text));
     const attachment = row.chart_allowed && discussion && discussion.as_of_ms <= at_ms ? discussion : undefined;
     const viewport = typeof row.chart_json === "string" ? chart_context.safeParse(JSON.parse(row.chart_json)).data : undefined;
-    const chart = attachment && viewport && viewport.as_of_ms === attachment.as_of_ms && is_same_chart_market(viewport, attachment)
+    const chart = attachment && viewport && is_same_chart_identity(viewport, attachment)
       ? viewport : undefined;
     if (text) {
       // Desktop's Quote action puts the chart citation in the ordinary order request.
