@@ -4,7 +4,6 @@ use super::{
 };
 use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use ely_core::primitives::IconName;
-use gpui::prelude::FluentBuilder;
 use std::{path::PathBuf, sync::Arc};
 
 mod extract;
@@ -275,14 +274,17 @@ impl Desktop {
     pub(super) fn attachment_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         let index = self.current;
         let enabled = matches!(self.sessions[index].attachment, Attachment::Empty);
-        ghost_icon_button(cx, "attachment", IconName::Paperclip, enabled)
-            .when(!enabled, |button| {
-                button.bg(rgb(Palette::get(cx).accent_fill))
-            })
-            .aria_label("添加附件")
+        let button = ghost_icon_button(cx, "attachment", IconName::Paperclip, enabled)
+            .aria_label("添加附件");
+        if !enabled {
+            return button.bg(rgb(Palette::get(cx).accent_fill));
+        }
+        button
             .desktop_tip(Tooltip::text("添加文件"))
             .on_click(cx.listener(move |app, _, window, cx| {
-                if !matches!(app.sessions[index].attachment, Attachment::Empty) {
+                if index != app.current
+                    || !matches!(app.sessions[index].attachment, Attachment::Empty)
+                {
                     return;
                 }
                 let field =

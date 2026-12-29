@@ -17,11 +17,19 @@ pub(in crate::desktop) fn ghost_icon_button(
     enabled: bool,
 ) -> Stateful<Div> {
     let palette = Palette::get(cx);
-    focusable_button(palette, id)
+    let button = if enabled {
+        focusable_button(palette, id)
+    } else {
+        base_button(id)
+            .role(Role::Button)
+            .cursor_default()
+            .a11y_synthetic_children(|nodes| nodes.parent_node().set_disabled())
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+    };
+    button
         .size(BUTTON_SIZE)
         .rounded(CORNER_RADIUS)
         .px_0()
-        .when(!enabled, |button| button.cursor_default())
         .child(GhostIconFace {
             icon,
             enabled,
