@@ -3,7 +3,7 @@ import { z } from "zod";
 import { chart_drawing_result } from "../contracts/chart.js";
 import { market_watch_reply, market_watch_source } from "../contracts/watch.js";
 import { is_watch_chart_result_current } from "../watch/chart-evidence.js";
-import { current_market_watch } from "../watch/lifecycle.js";
+import { current_follow_up, current_market_watch } from "../watch/lifecycle.js";
 
 const published_market_reply = `(${current_market_watch}
   AND m.operation='send' AND m.view_id IS NULL AND m.health_revision IS NULL
@@ -22,6 +22,34 @@ export const readable_http_market_reply = `(${published_market_reply} AND m.deli
 export const delivered_topic_sample = `(${published_market_reply} AND m.delivery_result_json->>'kind'='sent'
   AND m.result_remote_message_id GLOB '[1-9]*' AND m.result_remote_message_id NOT GLOB '*[^0-9]*'
   AND s.route_json->>'channel'='telegram' AND s.route_json->>'$.topic.kind'='topic')`;
+
+export function get_delivered_topic_reminder(db: DatabaseSync, args: {
+  scope_id: string; source: string; target_json: string; remote_id: string;
+  before_seq?: number;
+}) {
+  const matches = db.prepare(`SELECT e.id input_ref,m.id message_ref,
+      coalesce(m.delivery_result_json->>'$.replacement_text',m.content_json->>'$.text') text,
+      CASE e.source WHEN 'core:follow' THEN (${current_follow_up}) ELSE 1 END applicable,
+      CASE e.source WHEN 'core:follow' THEN e.payload_json END payload_json
+    FROM outbox_messages m
+    JOIN inbox_events owner ON owner.scope_id=m.scope_id AND owner.seq=1 AND owner.source=?
+      AND owner.payload_json->'$.target'=m.target_snapshot_json
+    JOIN inbox_events e ON e.scope_id=m.scope_id AND e.kind='watch'
+      AND m.dedupe_key=(CASE e.source WHEN 'core:follow' THEN 'follow:'
+        WHEN '${market_watch_source}' THEN '${market_watch_reply}' END)||e.id
+    JOIN conversation_scopes c ON c.id=m.scope_id AND c.kind='session'
+    JOIN trading_sessions s ON s.id=c.session_id
+    WHERE m.scope_id=? AND m.target_snapshot_json=? AND m.result_remote_message_id=?
+      AND m.operation='send' AND m.health_revision IS NULL AND m.status='sent'
+      AND m.delivery_result_json->>'$.kind'='sent' AND (? IS NULL OR e.seq<?)
+      AND (e.source='core:follow' OR (s.status='active' AND ${delivered_topic_sample}
+        AND m.delivery_result_json->>'$.remote_id'=m.result_remote_message_id)) LIMIT 2`)
+    .all(Date.now(), args.source, args.scope_id, args.target_json, args.remote_id, args.before_seq ?? null, args.before_seq ?? null);
+  if (matches.length !== 1) return;
+  const { payload_json, ...reminder } = matches[0]!;
+  // Only the sent text and receipt identity from a market Watch belong in the forum quote.
+  return payload_json === null ? reminder : { ...reminder, payload_json };
+}
 
 export function list_watch_chart_drawings(db: DatabaseSync, session_ref: string, input_ref: string) {
   // A regenerated reply can omit earlier batches from this same run. Use only the terminal

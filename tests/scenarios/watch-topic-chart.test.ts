@@ -168,7 +168,7 @@ test("a paired Telegram Topic keeps its confirmed chart line through the first l
     assert.equal((await agent.finished).status, 0);
   }
   using db = new DatabaseSync(app.db, { readOnly: true, timeout: 2000 });
-  const inbound = db.prepare(`SELECT e.id event_ref,e.scope_id,c.session_id,e.seq,o.status,o.result_remote_message_id remote
+  const inbound = db.prepare(`SELECT e.id event_ref,e.scope_id,c.session_id,e.seq,e.payload_json,o.status,o.result_remote_message_id remote
     FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id LEFT JOIN outbox_messages o ON o.id=e.processing_json->>'message_ref'
     WHERE e.source=? AND e.source_event_id=?`);
   const events = () => db.prepare("SELECT id,scope_id,received_at,payload_json FROM inbox_events WHERE source=? ORDER BY seq").all(market_watch_source);
@@ -208,7 +208,7 @@ test("a paired Telegram Topic keeps its confirmed chart line through the first l
     return { ...row, step, remote: z.string().parse(inbound.get("telegram:781", key)?.remote) };
   }
   const topics = [topic_id, topic_id + 1] as const;
-  const open_updates = topics.map((thread, index) => telegram_message_for_tests(601 + index, "Synthetic Topic opening", { thread }));
+  const open_updates = topics.map((thread, index) => telegram_message_for_tests(591 + index, "Synthetic Topic opening", { thread }));
   async function prepare_topic_for_tests(index: number, update: typeof open_updates[number], other_line?: { event_ref: string; annotation_index: number }) {
     const first = await telegram_turn(update, "Synthetic Topic opened");
     const session = first.session_id;
@@ -377,13 +377,41 @@ test("a paired Telegram Topic keeps its confirmed chart line through the first l
   assert.doesNotMatch(trigger_request, private_text, "private reasons cannot enter the forum Watch request");
   assert.equal(trigger_request.includes(market.future.c), false, "the forming candle close cannot enter the trigger request");
   const reminder = "BTC 实时买一首次从上方触及观察线，当前 15 分钟 K 线尚未收盘。";
-  answer_for_tests(triggered, reminder);
   const delivery = db.prepare(`SELECT id,status,result_remote_message_id remote,delivery_result_json->>'$.kind' result
     FROM outbox_messages WHERE scope_id=? AND dedupe_key=?`);
   const receipt = () => delivery.get(revised.first.scope_id, `${market_watch_reply}${trigger_event_ref}`);
   const sent_receipt = z.object({ id, status: z.literal("sent"), result: z.literal("sent"), remote: z.string() });
+  // The loopback allocates consecutive IDs. Withhold its next send receipt until the unsent parent is rejected.
+  const parent_id = Number(revised.first.remote) + 1;
+  const parent = { message_id: parent_id, date: 1, chat: { id: chat_id }, from: { id: 781, is_bot: true },
+    is_topic_message: true, message_thread_id: topics[1], text: "synthetic-private-forged-parent" };
+  const as_reply_for_tests = (update_id: number, text: string, thread: number = topics[1], reply_to_message = parent) => {
+    const update = telegram_message_for_tests(update_id, text, { thread });
+    return { ...update, message: { ...update.message, reply_to_message, quote: { text: "synthetic-forged-quote", position: 0 } } };
+  };
+  const polled_through = (offset: number) => tg.calls.some(call => call.method === "getUpdates" && call.args.offset === offset);
+  const release_send = Promise.withResolvers<void>();
+  tg.hooks.set("sendMessage", async call => {
+    if (call.args.text === reminder) await release_send.promise;
+    return false;
+  });
+  answer_for_tests(triggered, reminder);
+  try {
+    await wait_for_for_tests(() => receipt()?.status === "sending"
+      && tg.calls.some(call => call.method === "sendMessage" && call.args.text === reminder), 8000);
+    assert.equal(receipt()?.remote, null);
+    tg.updates.push(as_reply_for_tests(600, "Synthetic unsent parent reply"));
+    await wait_for_for_tests(() => polled_through(601), 8000);
+    assert.equal(inbound.get("telegram:781", "600"), undefined);
+    assert.equal(model.requests.length, model_index);
+    t.diagnostic(JSON.stringify({ stage: "native-telegram-unsent-parent", update: 600, outbox_status: receipt()?.status, admitted: false }));
+  } finally {
+    release_send.resolve();
+    tg.hooks.delete("sendMessage");
+  }
   await wait_for_for_tests(() => receipt()?.status === "sent", 8000);
   const sent = sent_receipt.parse(receipt());
+  assert.equal(sent.remote, String(parent_id));
   assert.equal(tg.messages.size, 3, "only one Watch notification follows the two Topic opening replies");
   assert.deepEqual(tg.messages.get(Number(sent.remote)), { chat_id: String(chat_id), text: reminder, message_thread_id: topics[1] });
   assert.deepEqual((await original.history()).follow_up, []);
@@ -426,29 +454,46 @@ test("a paired Telegram Topic keeps its confirmed chart line through the first l
     original_drawing_visible: true, reason_visible: true, source_time_ms: sample.source_time_ms,
     trigger_bar_start_ms: bar_start, trigger_bar_close_ms: bar_close }));
 
-  const quote = telegram_message_for_tests(603, "Synthetic follow-up to the first touch", { thread: topics[1] });
-  const reply_to_message = { ...quote.message, from: { id: 781, is_bot: true }, message_id: Number(sent.remote),
-    text: "synthetic-private-forged-parent" };
-  const as_reply = { ...quote, message: { ...quote.message, reply_to_message } };
-  const polled_through = (offset: number) => tg.calls.some(call => call.method === "getUpdates" && call.args.offset === offset);
+  tg.updates.push(as_reply_for_tests(601, "Synthetic wrong bot reply", topics[1], { ...parent, from: { id: 782, is_bot: true } }),
+    as_reply_for_tests(602, "Synthetic wrong Topic reply", topics[0], { ...parent, message_thread_id: topics[0] }));
+  await wait_for_for_tests(() => polled_through(603), 8000);
+  assert.equal(inbound.get("telegram:781", "601"), undefined, "a different bot cannot supply this delivery's remote ID");
+  assert.equal(inbound.get("telegram:781", "602"), undefined, "the same user cannot quote this delivery in another Topic");
+  assert.equal(model.requests.length, model_index);
+  assert.equal(tg.messages.size, 3);
+  t.diagnostic(JSON.stringify({ stage: "native-telegram-rejected-parents", wrong_bot: 601, same_user_wrong_topic: 602, admitted: 0 }));
+
+  const as_reply = as_reply_for_tests(603, "Synthetic follow-up to the first touch");
   tg.updates.push(as_reply);
   await wait_for_for_tests(() => polled_through(604), 8000);
   const native_reply = inbound.get("telegram:781", "603");
-  if (native_reply) {
-    assert.equal(native_reply.session_id, revised.session);
-    const step = await next_model(id.parse(native_reply.event_ref));
-    assert.doesNotMatch(JSON.stringify(step.body), private_text);
-    answer_for_tests(step, "Synthetic follow-up acknowledged");
-    await wait_for_for_tests(() => inbound.get("telegram:781", "603")?.status === "sent", 8000);
-  }
-  t.diagnostic(JSON.stringify({ stage: "native-telegram-quote-probe", original_topic: true, admitted: !!native_reply }));
+  t.diagnostic(JSON.stringify({ stage: "native-telegram-quote-probe", update: 603, offset: 604, original_topic: true, admitted: !!native_reply }));
+  assert.ok(native_reply, "the original Topic reply to the sent market Watch must reach the Inbox");
+  assert.equal(native_reply.session_id, revised.session);
+  assert.equal(native_reply.scope_id, revised.first.scope_id);
+  assert.deepEqual(JSON.parse(z.string().parse(native_reply.payload_json)), {
+    text: as_reply.message.text, target: { channel: "telegram", chat_id: String(chat_id), topic: { kind: "topic", topic_id: String(topics[1]) } },
+    reply_to: sent.remote, message_id: String(as_reply.message.message_id),
+  });
+  const step = await next_model(id.parse(native_reply.event_ref));
+  const active_quote = get_snapshot_for_tests(step).active;
+  assert.equal(active_quote.text, as_reply.message.text);
+  assert.deepEqual(active_quote.reminder, {
+    input_ref: trigger_event_ref, message_ref: sent.id, text: tg.messages.get(parent_id)?.text, applicable: 1,
+  });
+  const quote_request = JSON.stringify(step.body);
+  assert.doesNotMatch(quote_request, private_text);
+  assert.doesNotMatch(quote_request, /synthetic-forged-quote/);
+  assert.equal(quote_request.includes(adjustment.drawing_ref), false);
+  const follow_up_answer = "Synthetic follow-up acknowledged";
+  answer_for_tests(step, follow_up_answer);
+  await wait_for_for_tests(() => inbound.get("telegram:781", "603")?.status === "sent", 8000);
+  const fulfilled_reply = inbound.get("telegram:781", "603");
+  assert.deepEqual(tg.messages.get(Number(fulfilled_reply?.remote)), { chat_id: String(chat_id), text: follow_up_answer, message_thread_id: topics[1] });
+  t.diagnostic(JSON.stringify({ stage: "native-telegram-model-and-reply", parent_input_ref: trigger_event_ref, parent_message_ref: sent.id,
+    parent_remote_id: sent.remote, parent_text: reminder, private_chart_visible: false, forged_text_visible: false, follow_up_delivery: "sent" }));
   await telegram_turn(telegram_message_for_tests(604, "Synthetic different Topic audience", { thread: topics[0], user: 43 }),
     "Synthetic different Topic answer");
-  const forged = telegram_message_for_tests(605, "Synthetic wrong Topic reply", { thread: topics[0], user: 43 });
-  const forged_reply = { ...forged, message: { ...forged.message, reply_to_message: { ...reply_to_message, message_thread_id: topics[0] } } };
-  tg.updates.push(forged_reply);
-  await wait_for_for_tests(() => polled_through(606), 8000);
-  assert.equal(inbound.get("telegram:781", "605"), undefined, "another Topic cannot quote this delivery using its remote ID");
   assert.equal(private_text.test(JSON.stringify([...tg.messages.values()])), false, "private text cannot reach any Telegram delivery");
   await request(`${revised.path}?limit=100&desktop=1`, 401, { authorized: false });
   await request(`${revised.path}/messages?limit=100`, 401, { authorized: false });
@@ -458,7 +503,7 @@ test("a paired Telegram Topic keeps its confirmed chart line through the first l
   await assert.rejects(app.api(`${revised.path}/messages?limit=100`));
   const total_sent = tg.messages.size;
   const polls_before_restart = tg.calls.length;
-  tg.updates.push(...open_updates, as_reply);
+  tg.updates.splice(0, tg.updates.length, as_reply);
   await start_core_for_tests();
   agent = await start_agent();
   const reconnected = await market.get_subscription(2);
@@ -466,7 +511,8 @@ test("a paired Telegram Topic keeps its confirmed chart line through the first l
   await market.send_bid(reconnected, "110309");
   await market.send_bid(reconnected, "110293");
   await wait_for_for_tests(() => watches.get(original.session)?.capability_status === "available");
-  await wait_for_for_tests(() => tg.calls.slice(polls_before_restart).some(call => call.method === "getUpdates" && call.args.offset === 606), 8000);
+  await wait_for_for_tests(() => tg.calls.slice(polls_before_restart).some(call => call.method === "getUpdates" && call.args.offset === 604), 8000);
+  assert.deepEqual(inbound.get("telegram:781", "603"), fulfilled_reply);
   const reopened = await revised.dialogue();
   assert.ok(reopened.binding_epoch && reopened.binding_epoch !== owner_dialogue.binding_epoch);
   assert.deepEqual((await revised.history()).follow_up, [alert]);
@@ -475,6 +521,8 @@ test("a paired Telegram Topic keeps its confirmed chart line through the first l
   assert.equal(model.requests.length, model_index);
   assert.deepEqual(sent_receipt.parse(receipt()), sent);
   assert.equal(orders(), 0);
+  t.diagnostic(JSON.stringify({ stage: "native-telegram-replay", update: 603, offset: 604, same_inbox_row: true,
+    extra_model_requests: 0, extra_deliveries: 0 }));
 
   await stop_agent();
   clock_offset = bar_close + 1 - wall_now();
@@ -503,11 +551,13 @@ test("a paired Telegram Topic keeps its confirmed chart line through the first l
   assert.doesNotMatch(JSON.stringify(other_page), /synthetic-private-drawing/);
   await stop_core();
   await start_core_for_tests(user_id, "43");
-  const revoked = telegram_message_for_tests(606, "Synthetic revoked speaker", { thread: topics[1] });
-  const revoked_reply = { ...revoked, message: { ...revoked.message, reply_to_message } };
-  tg.updates.push(revoked_reply);
+  tg.updates.push(as_reply_for_tests(606, "Synthetic revoked speaker"));
   await wait_for_for_tests(() => polled_through(607), 8000);
   assert.equal(inbound.get("telegram:781", "606"), undefined);
+  assert.equal(model.requests.length, model_index);
+  assert.equal(tg.messages.size, total_sent);
+  t.diagnostic(JSON.stringify({ stage: "native-telegram-revoked", update: 606, offset: 607, admitted: false,
+    extra_model_requests: 0, extra_deliveries: 0 }));
   assert.deepEqual((await revised.history()).follow_up, []);
   const revoked_page = await revised.dialogue();
   assert.equal(revoked_page.binding_epoch, undefined);

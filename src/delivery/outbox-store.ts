@@ -7,6 +7,7 @@ import { get_recap_command_receipt, read_telegram_recap_notice } from "../contex
 import { get_input_memory_failure, get_legacy_memory_clarification_reply, is_session_reply_current } from "../context/conversation.js";
 import { is_session_clarification_reply_current } from "../context/session-clarifications.js";
 import { get_legacy_memory_order_reply } from "../context/session-results.js";
+import { get_delivered_topic_reminder } from "../context/watch-charts.js";
 import { is_position_review_current, position_review_prefix } from "../context/position-review.js";
 import { testnet_grants, testnet_read_access } from "../contracts/hl-testnet.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
@@ -243,21 +244,6 @@ function is_general_model_pause_current(db: DatabaseSync, claim: z.infer<typeof 
   return typeof row?.user_id === "string" && claim.users.includes(row.user_id);
 }
 
-export function has_sent_topic_reminder(db: DatabaseSync, args: {
-  scope_id: string; source: string; target_json: string; remote_id: string;
-}): boolean {
-  // The fixed reminder's send gate authorizes the bot recorded on the original Session input.
-  const matches = db.prepare(`SELECT m.id FROM outbox_messages m
-    JOIN inbox_events owner ON owner.scope_id=m.scope_id AND owner.seq=1 AND owner.source=?
-      AND json_extract(owner.payload_json,'$.target')=m.target_snapshot_json
-    JOIN inbox_events e ON e.scope_id=m.scope_id AND e.source='core:follow' AND e.kind='watch' AND m.dedupe_key='follow:'||e.id
-    WHERE m.scope_id=? AND m.target_snapshot_json=? AND m.result_remote_message_id=?
-      AND m.operation='send' AND m.health_revision IS NULL AND m.status='sent'
-      AND json_extract(m.delivery_result_json,'$.kind')='sent' LIMIT 2`)
-    .all(args.source, args.scope_id, args.target_json, args.remote_id);
-  return matches.length === 1;
-}
-
 const claim_authorization = z.object({ id, owner: id, claim_generation: revision, source: id, users: z.array(id),
   personal: personal_binding.optional(),
   testnet_access: testnet_read_access.optional(), content_json: z.string().optional(),
@@ -367,7 +353,7 @@ export function is_telegram_session_reply_current(db: DatabaseSync, claim: Teleg
     if (row.reply_to === null) return true;
     const scope_ref = id.parse(row.scope_id);
     const reply = { source: claim.source, target_json: z.string().parse(row.target_snapshot_json), remote_id: id.parse(row.reply_to) };
-    return has_sent_topic_reminder(db, { scope_id: scope_ref, ...reply })
+    return !!get_delivered_topic_reminder(db, { scope_id: scope_ref, ...reply })
       || !!get_delivered_topic_proposal(db, { scope_ref, ...reply });
   }
   if (row.processing_kind !== "session_command") return false;

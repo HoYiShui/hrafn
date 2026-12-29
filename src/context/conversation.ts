@@ -9,7 +9,8 @@ import { market_studies_result, parse_session_reply, session_account_facts_resul
 import { episode_evidence_source } from "../contracts/session-history.js";
 import type { SessionHistoryQuery } from "../contracts/session-search.js";
 import { market_watch_source, watch_control_receipt } from "../contracts/watch.js";
-import { build_watch_sampling_status_sql, current_follow_up, current_watch_input, list_input_watch_controls } from "../watch/lifecycle.js";
+import { build_watch_sampling_status_sql, current_watch_input, list_input_watch_controls } from "../watch/lifecycle.js";
+import { can_accept_telegram } from "../store/telegram-config.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { list_attribution_facts } from "../trading/fact-attribution.js";
 import { source_version } from "../contracts/facts.js";
@@ -32,7 +33,7 @@ import { get_input_attribution_summary, list_input_watch_cancellations } from ".
 import { discussion_memory_copy, get_history_recall, get_recent_history, get_session_history_result,
   is_session_history_snapshot_current, list_input_watch_registrations, type HistoryReader, type WatchCancellationBatch } from "./session-search.js";
 import { get_reported_watch_layer } from "./watch-layer.js";
-import { get_previous_watch_chart } from "./watch-charts.js";
+import { get_delivered_topic_reminder, get_previous_watch_chart } from "./watch-charts.js";
 import { create_delivered_watch_close_reader, get_watch_request_contexts, type LegacyWatchBatch, type WatchReadReceipt } from "./watch-closes.js";
 import { build_watch_feedback_context, is_watch_feedback_context_current, type WatchFeedbackReader } from "./watch-feedback.js";
 import { list_watch_streak_closes } from "../watch/streak-receipts.js";
@@ -1205,10 +1206,11 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
 
 const input_row = z.object({ seq: z.int(), received_at_ms: z.int(), source: z.string(), payload_json: z.string() });
 const session_input = z.discriminatedUnion("kind", [input_row.extend({ kind: z.literal("watch") }),
-  input_row.extend({ kind: z.literal("user_message"), actor: z.string(), channel: z.enum(["http", "telegram"]) })]);
+  input_row.extend({ kind: z.literal("user_message"), actor: z.string(), user_id: z.string().nullable(), channel: z.enum(["http", "telegram"]) })]);
 
 export function get_session_input(db: DatabaseSync, scope: string, input_ref: string) {
-  const row = session_input.parse(db.prepare(`SELECT seq,kind,source,received_at received_at_ms,payload_json,${speaker_fields} FROM inbox_events e
+  const row = session_input.parse(db.prepare(`SELECT seq,kind,source,received_at received_at_ms,payload_json,
+    e.principal_json->>'$.id' user_id,${speaker_fields} FROM inbox_events e
     WHERE id=? AND scope_id=? AND semantic_status='pending' AND (kind<>'watch' OR ${current_watch_input})`)
     .get(input_ref, scope, Date.now()));
   const { seq, kind, received_at_ms } = row;
@@ -1222,16 +1224,12 @@ export function get_session_input(db: DatabaseSync, scope: string, input_ref: st
     chart_context: z.unknown().optional(), target: z.object({ channel: z.literal("telegram"), chat_id: z.string(), topic: z.object({
       kind: z.literal("topic"), topic_id: z.string(),
     }) }).optional() }).parse(JSON.parse(row.payload_json));
-  const delivered = reply_to && target && get_delivered_topic_proposal(db, { scope_ref: scope, source: row.source,
-    target_json: JSON.stringify(target), remote_id: reply_to });
+  const reply = reply_to && target && { source: row.source, target_json: JSON.stringify(target), remote_id: reply_to };
+  const delivered = reply && get_delivered_topic_proposal(db, { scope_ref: scope, ...reply });
   const proposal_reply = delivered && delivered.kind === "original" ? { view_ref: delivered.view_ref, message_ref: delivered.message_ref,
     original: JSON.parse(delivered.display_json) } : undefined;
-  const reminder = reply_to && db.prepare(`SELECT e.id input_ref,e.payload_json,m.id message_ref,
-      json_extract(m.content_json,'$.text') text,(${current_follow_up}) applicable
-    FROM inbox_events a JOIN inbox_events e ON e.scope_id=a.scope_id AND e.seq<a.seq AND e.source='core:follow'
-    JOIN outbox_messages m ON m.scope_id=e.scope_id AND m.dedupe_key='follow:'||e.id
-      AND m.status='sent' AND m.result_remote_message_id=? AND m.target_snapshot_json=json_extract(a.payload_json,'$.target')
-    WHERE a.id=? AND a.scope_id=?`).get(Date.now(), reply_to, input_ref, scope);
+  const reminder = reply && row.channel === "telegram" && row.user_id && can_accept_telegram(db, row.source, target.chat_id, row.user_id)
+    ? get_delivered_topic_reminder(db, { scope_id: scope, ...reply, before_seq: seq }) : undefined;
   const hint = row.channel === "http" ? chart_context.safeParse(viewport).data : undefined;
   const discussion = hint && restore_user_message(text).discussion;
   return { ...origin, kind, actor: row.actor, channel: row.channel, text, reminder, proposal_reply,

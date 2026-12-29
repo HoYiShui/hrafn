@@ -8,7 +8,8 @@ import { can_accept_telegram } from "../store/telegram-config.js";
 import { get_general_root, get_personal_main } from "../store/personal-conversations.js";
 import { regular_conversation } from "../store/side-chat-access.js";
 import { start_session } from "./start-session.js";
-import { enqueue_message, has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
+import { enqueue_message, outbox_status } from "../delivery/outbox-store.js";
+import { get_delivered_topic_reminder } from "../context/watch-charts.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "../context/active-recap.js";
 import { has_original_chart_reply, list_input_chart_drawings } from "../context/chart-drawings.js";
 import type { ChartDrawing } from "../contracts/chart.js";
@@ -232,7 +233,7 @@ export const client_scope_operations = {
     if (reply?.kind === "bot_message") {
       if (reply.bot_source !== source) return null;
       const remote_id = reply.message_id;
-      if (has_sent_topic_reminder(db, { scope_id: scope_ref, source, target_json, remote_id })
+      if (get_delivered_topic_reminder(db, { scope_id: scope_ref, source, target_json, remote_id })
         || get_delivered_topic_proposal(db, { scope_ref, source, target_json, remote_id })) {
         reply_to = remote_id;
       }
