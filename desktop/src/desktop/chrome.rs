@@ -1,6 +1,10 @@
 use super::{layout::*, *};
 use crate::desktop::tooltip::{Tooltip, TooltipExt};
-use ely_core::{overlays::Popover, primitives::FocusRing};
+use ely_core::{
+    overlays::Popover,
+    primitives::{FocusRing, Icon, IconName},
+    theme::IconSize,
+};
 use gpui::prelude::FluentBuilder;
 use std::{cell::Cell, rc::Rc};
 
@@ -374,7 +378,7 @@ impl Desktop {
         let mut bar = row()
             .group("workspace-header")
             .flex_shrink_0()
-            .h(px(44.))
+            .h(px(45.5))
             .border_b_1()
             .border_color(rgb(p.border));
         if self.initial_discovery {
@@ -415,7 +419,15 @@ impl Desktop {
                 ));
         }
         let title = self.navigation_title(self.current).to_owned();
-        bar = bar.pl(padding).gap(px(4.)).child(
+        let session = &self.sessions[self.current];
+        let (group, favorite, pinned) = self.get_title_marks();
+        let room = available - padding - panel.unwrap_or(px(360.));
+        let accessible = !self.is_navigation_revoked(self.current);
+        let group = group.filter(|_| room >= px(370.));
+        let show_marks = accessible && room >= px(245.);
+        let turns = session.conversation.messages.len();
+        let show_count = accessible && room >= px(350.) && turns > 0;
+        bar = bar.pl(padding).gap(px(3.25)).child(
             ely_core::shell::drag_region("header-drag", window, cx)
                 .flex_1()
                 .h_full()
@@ -425,6 +437,17 @@ impl Desktop {
                 .text_size(px(13.))
                 .line_height(px(18.2))
                 .font_weight(FontWeight::MEDIUM)
+                .gap(px(6.5))
+                .when_some(group, |row, name| {
+                    row.child(
+                        div()
+                            .max_w(px(124.))
+                            .truncate()
+                            .text_color(rgb(p.muted))
+                            .child(name.to_owned()),
+                    )
+                    .child(div().flex_shrink_0().text_color(rgb(p.muted)).child("/"))
+                })
                 .child(progress_replay!({
                     div()
                         .min_w_0()
@@ -437,6 +460,75 @@ impl Desktop {
                     div().min_w_0().truncate().child(title)
                 })),
         );
+        if show_marks {
+            let index = self.current;
+            let mark =
+                |id: &'static str, label: &'static str, key: &'static str, icon, selected| {
+                    button(p, id, false)
+                        .size(px(24.))
+                        .px_0()
+                        .focus_ring(cx)
+                        .aria_label(label)
+                        .aria_selected(selected)
+                        .desktop_tip(Tooltip::with_meta(label, key).below())
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .child(Icon::new(icon).size(IconSize::Sm).color(rgb(if selected {
+                            p.accent
+                        } else {
+                            p.muted
+                        })))
+                };
+            bar = bar.child(
+                mark(
+                    "title-favorite",
+                    if favorite { "取消收藏" } else { "收藏" },
+                    "⌘D",
+                    IconName::Star,
+                    favorite,
+                )
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if app.current == index && !app.is_navigation_revoked(index) {
+                        app.toggle_favorite(index, cx);
+                    }
+                })),
+            );
+            if !session.is_personal() {
+                bar = bar.child(
+                    mark(
+                        "title-pin",
+                        if pinned { "取消置顶" } else { "置顶" },
+                        "⇧⌘P",
+                        IconName::Pin,
+                        pinned,
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if app.current == index && !app.is_navigation_revoked(index) {
+                            app.toggle_pin(index, cx);
+                        }
+                    })),
+                );
+            }
+        }
+        if show_count {
+            let count = if session.conversation.next_before.is_some() {
+                format!("已加载 {turns} 轮")
+            } else {
+                format!("{turns} 轮对话")
+            };
+            bar = bar.child(
+                button(p, "title-history", false)
+                    .h(px(24.))
+                    .px(px(4.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::NORMAL)
+                    .aria_label(format!("历史问题，{count}"))
+                    .desktop_tip(Tooltip::text("历史问题").below())
+                    .child(count)
+                    .on_click(
+                        cx.listener(|app, _, window, cx| app.toggle_question_history(window, cx)),
+                    ),
+            );
+        }
         if panel.is_some() && !research && !self.sessions[self.current].is_personal() {
             bar = bar.child(
                 secondary(titlebar_button("hide-chat", "隐藏对话", false, cx))

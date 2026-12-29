@@ -422,6 +422,16 @@ impl Desktop {
         self.navigation.data.get(&self.navigation_key(index))
     }
 
+    pub(super) fn get_title_marks(&self) -> (Option<&str>, bool, bool) {
+        if self.is_navigation_revoked(self.current) {
+            return (None, false, false);
+        }
+        self.navigation_metadata(self.current)
+            .map_or((None, false, false), |entry| {
+                (entry.group.as_deref(), entry.favorite, entry.pinned)
+            })
+    }
+
     pub(super) fn navigation_title(&self, index: usize) -> &str {
         if self.is_navigation_revoked(index) {
             return "会话不可用";
@@ -1080,7 +1090,7 @@ impl Desktop {
             .or(visible.first().copied())
     }
 
-    fn toggle_favorite(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn toggle_favorite(&mut self, index: usize, cx: &mut Context<Self>) {
         let id = self.navigation_key(index).into_owned();
         self.navigation
             .update_session(&id, |entry| entry.favorite = !entry.favorite);
@@ -1099,7 +1109,7 @@ impl Desktop {
         }
     }
 
-    fn toggle_pin(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn toggle_pin(&mut self, index: usize, cx: &mut Context<Self>) {
         if !self.sessions[index].is_personal() {
             self.navigation
                 .update_session(&self.sessions[index].navigation_id, |entry| {
