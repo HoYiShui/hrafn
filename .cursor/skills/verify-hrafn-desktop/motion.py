@@ -34,9 +34,32 @@ def samples(trace, frames, times, fill):
     return observations
 
 
+def measure_rectangle(trace, bounds):
+    """Measure every RGBA pixel in the fill's bounding box, including glyphs and corners."""
+    left, top, right, bottom = bounds
+    rect = np.s_[top:bottom, left:right]
+
+    def endpoint(frames, times, target):
+        errors = [int(delta(frame[rect], target[rect]).sum()) for frame in frames]
+        last = max((i for i, error in enumerate(errors) if error), default=-1)
+        interval = None
+        if len(errors) - last - 1 >= 3:
+            interval = [times[last][0] if last >= 0 else 0, times[last + 1][1]]
+        return interval, errors
+
+    settled, enter = endpoint(trace.enter, trace.onset, trace.held)
+    gone, leave = endpoint(trace.leave, trace.departure, trace.before)
+    first = next((i for i, frame in enumerate(trace.enter)
+                  if np.any(delta(frame[rect], trace.before[rect]))), None)
+    changed = None if first is None else [trace.onset[first-1][0] if first else 0, trace.onset[first][1]]
+    return dict(bounds=bounds, first_change_ms=changed, settled_ms=settled, gone_ms=gone,
+                enter_diff_from_held_px=enter, exit_diff_from_before_px=leave)
+
+
 def describe(trace):
     timing, _, fill = observe_panel(trace)
-    return dict(timing=timing, reduced_motion=trace.meta['reduce_motion'],
+    return dict(timing=timing, rectangle=measure_rectangle(trace, timing['bounds']),
+                reduced_motion=trace.meta['reduce_motion'],
                 enter=samples(trace, trace.enter, trace.onset, fill),
                 exit=samples(trace, trace.leave, trace.departure, fill))
 
@@ -53,8 +76,16 @@ def compare_motion(source, case, repeat, expected):
         (lo, hi), (left, right) = a['timing'][key], b['timing'][key]
         if hi < left or right < lo:
             separated.append(key)
-    return dict(status='UNVERIFIED', separated_capture_intervals=separated, alma=a, preview=b,
-                limitation='Sampled bounds include unrelated changes and shadows. Capture time is not presentation time. '
+    rectangle_separated = []
+    for key in ('first_change_ms', 'settled_ms', 'gone_ms'):
+        ref_interval, target_interval = a['rectangle'][key], b['rectangle'][key]
+        if ref_interval and target_interval:
+            if ref_interval[1] < target_interval[0] or target_interval[1] < ref_interval[0]:
+                rectangle_separated.append(key)
+    return dict(status='UNVERIFIED', separated_capture_intervals=separated,
+                separated_rectangle_intervals=rectangle_separated, alma=a, preview=b,
+                limitation='Timing uses solid fill. Rectangle includes text but omits outer shadow. '
+                           'Sampled bounds include unrelated changes and shadows. Capture time is not presentation time. '
                            'Resolve overlap, interruption, handoff, frame pacing and reduce motion separately.')
 
 
