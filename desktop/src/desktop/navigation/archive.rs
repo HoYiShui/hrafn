@@ -23,6 +23,7 @@ impl Desktop {
             || !key.modifiers.secondary(cx)
             || !key.modifiers.shift
             || key.modifiers.alt
+            || self.sessions[self.current].is_personal()
             || self.is_session_navigation_open()
             || self.appearance_open
             || !self.can_navigate_sessions(cx)

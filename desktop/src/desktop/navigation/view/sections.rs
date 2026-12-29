@@ -53,6 +53,7 @@ pub(super) enum RowDepth {
 }
 
 const RECENT_LIMIT: usize = 5;
+pub(super) const GROUP_CHILD_INSET: Pixels = px(19.5);
 
 pub(super) enum NavigationItem<'a> {
     Personal(usize),
@@ -303,19 +304,9 @@ impl Desktop {
                 cx.notify();
             }));
         div()
-            .relative()
             .flex_shrink_0()
-            .pl(px(24.))
+            .pl(GROUP_CHILD_INSET)
             .pb(px(6.))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(16.))
-                    .top_0()
-                    .bottom(px(9.))
-                    .w(px(1.))
-                    .bg(rgb(p.border)),
-            )
             .child(control)
     }
 
@@ -364,7 +355,7 @@ impl Desktop {
         .h(px(if pinned { 22. } else { 30. }))
         .pl(px(if pinned { 8. } else { 6.5 }))
         .pr(px(7.))
-        .gap(px(if pinned { 4. } else { 9. }))
+        .gap(px(if pinned { 4. } else { 7. }))
         .justify_start()
         .rounded(px(6.))
         .focus_ring(cx)
@@ -433,40 +424,34 @@ impl Desktop {
             div()
                 .min_w_0()
                 .truncate()
-                .text_size(px(if pinned { 11. } else { 13. }))
-                .line_height(px(if pinned { 15.5 } else { 18.2 }))
-                .font_weight(if pinned {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(rgb(if pinned { p.muted } else { p.text }))
+                .text_size(px(if pinned { 11. } else { 12.5 }))
+                .line_height(px(if pinned { 15.5 } else { 16.25 }))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(if pinned { p.muted } else { p.prose }))
                 .child(name),
         )
-        .when(folded || pinned, |b| {
-            b.child(
-                row()
-                    .id("section-chevron")
-                    .flex_shrink_0()
-                    .when(!pinned, |r| r.ml(px(-4.)))
-                    .when(!folded, |r| {
-                        r.opacity(0.).group_hover(group, |s| s.opacity(1.))
-                    })
-                    .child(
-                        small_icon(
-                            if folded {
-                                IconName::ChevronRight
-                            } else {
-                                IconName::ChevronDown
-                            },
-                            p.muted,
-                        )
-                        .scale(0.75),
-                    ),
-            )
-        })
+        .child(
+            row()
+                .id("section-chevron")
+                .flex_shrink_0()
+                .when(!folded, |r| {
+                    r.opacity(0.).group_hover(group, |s| s.opacity(1.))
+                })
+                .child(
+                    small_icon(
+                        if folded {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        },
+                        p.muted,
+                    )
+                    .scale(0.75),
+                ),
+        )
         .child(div().flex_1())
         .child(status.marks(p, true))
+        .child(auxiliary_text(p.muted).child(count.to_string()))
         .when(!pinned && self.can_create_session(), |row| {
             let hint = self
                 .session_creation_status()

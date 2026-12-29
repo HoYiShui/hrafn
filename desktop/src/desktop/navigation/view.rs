@@ -320,33 +320,20 @@ impl Desktop {
                 .aria_label(format!("已归档 {archive_count}"))
                 .desktop_tip(Tooltip::detail("已归档", archive_count.to_string()))
                 .child(small_icon(IconName::Archive, p.muted))
+                .when(archive_count > 0, |b| {
+                    b.child(auxiliary_text(p.muted).child(archive_count.to_string()))
+                })
         };
         let mut footer = row()
             .gap(px(3.))
             .flex_shrink_0()
-            .mx(px(8.125))
-            .px(px(6.5))
+            .mx(px(14.5))
             .h(px(51.))
             .border_t_1()
             .border_color(rgb(p.border))
             .child(self.sidebar_more(window, cx))
-            .child(self.recent_menu(window, cx))
             .child(archive)
             .child(div().flex_1().min_w_0());
-        footer = footer.child(
-            button(p, "navigation-help", self.navigation.show_help)
-                .size(px(26.))
-                .px_0()
-                .rounded(px(6.))
-                .role(Role::Button)
-                .aria_label("会话快捷键")
-                .tab_index(0)
-                .focus_ring(cx)
-                .desktop_tip(Tooltip::with_meta("会话快捷键", "⌘/"))
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .on_click(cx.listener(|app, _, window, cx| app.toggle_navigation_help(window, cx)))
-                .child(icon(IconName::Keyboard, p.muted)),
-        );
         if self.discovery.is_some() {
             let label = if self.discovery_loading {
                 "正在读取会话"
@@ -445,36 +432,6 @@ impl Desktop {
                     )
                 },
             )
-            .when(
-                self.sessions[self.current]
-                    .remote
-                    .as_ref()
-                    .is_some_and(|(client, _)| client.personal_conversations)
-                    && !self.is_navigation_revoked(self.current)
-                    && self.personal.is_some(),
-                |body| {
-                    let label = if self.navigation.personal_change_pending {
-                        "正在更换主会话…"
-                    } else if all {
-                        "恢复为主会话"
-                    } else {
-                        "归档并新建主会话"
-                    };
-                    body.child(
-                        button(p, "personal-change-main", false)
-                            .mx(px(8.))
-                            .mb(px(4.))
-                            .role(Role::Button)
-                            .aria_label(label)
-                            .tab_index(0)
-                            .focus_ring(cx)
-                            .child(label)
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.change_personal_main(window, cx)
-                            })),
-                    )
-                },
-            )
             .child(footer)
     }
 
@@ -525,7 +482,6 @@ impl Desktop {
             .rounded(px(7.))
             .focus_ring(cx)
             .aria_label(format!("筛选会话，当前{}", active.label()))
-            .desktop_tip(Tooltip::text(format!("筛选会话 · {}", active.label())).below())
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .child(
                 div()
@@ -562,7 +518,9 @@ impl Desktop {
                 .focus_ring(cx)
                 .aria_label(name)
                 .aria_selected(selected)
-                .when(selected, |b| b.bg(rgb(p.hover)))
+                .when(selected, |b| {
+                    b.bg(rgb(p.selection)).hover(|s| s.bg(rgb(p.selection)))
+                })
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .child(small_icon(symbol, fg))
                 .child(
@@ -587,7 +545,20 @@ impl Desktop {
             .px(px(18.))
             .pb(px(9.))
             .gap(px(5.))
-            .child(row().child(picker))
+            .child(
+                row()
+                    .id("session-filter-row")
+                    .group("session-filter-row")
+                    .gap(px(8.))
+                    .child(picker.min_w_0().flex_shrink_1())
+                    .child(
+                        auxiliary_text(p.muted)
+                            .flex_shrink_0()
+                            .opacity(0.)
+                            .group_hover("session-filter-row", |s| s.opacity(1.))
+                            .child("筛选会话"),
+                    ),
+            )
             .child(
                 row()
                     .gap(px(3.25))
@@ -639,6 +610,7 @@ impl Desktop {
                         let _ = search.update(cx, |app, cx| app.open_session_search(w, cx));
                     }),
             )
+            .item(MenuItem::submenu("最近访问", self.recent_menu(cx)).icon(IconName::List))
             .item(
                 MenuItem::new("会话快捷键")
                     .keys("cmd-/")
@@ -676,23 +648,21 @@ impl Desktop {
         )
     }
 
-    fn recent_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let p = sidebar_palette(cx);
-        let mut menu = Menu::new();
-        let mut count = 0;
-        for &index in self
+    fn recent_menu(&self, cx: &Context<Self>) -> Menu {
+        let mut recent = self
             .navigation
             .recent
             .iter()
             .rev()
-            .filter(|&&i| {
-                i != self.current
-                    && !self.is_navigation_revoked(i)
-                    && !self.is_session_archived(i)
-                    && (!self.sessions[i].is_personal() || self.personal == Some(i))
-            })
+            .copied()
+            .filter(|&index| self.is_recent_session_available(index))
             .take(12)
-        {
+            .peekable();
+        if recent.peek().is_none() {
+            return Menu::new().item(MenuItem::new("暂无最近访问").disabled(true));
+        }
+        let mut menu = Menu::new();
+        for (position, index) in recent.enumerate() {
             let desktop = cx.weak_entity();
             let id = self.sessions[index].navigation_id.clone();
             let title = self.navigation_title(index);
@@ -701,51 +671,21 @@ impl Desktop {
                 short.push('…');
             }
             let mut item = MenuItem::new(short);
-            if count == 0 {
+            if position == 0 {
                 item = item.keys("ctrl-tab");
             }
-            count += 1;
             menu = menu.item(item.on_click(move |w, cx| {
                 let _ = desktop.update(cx, |app, cx| {
-                    if let Some(i) = app.sessions.iter().position(|s| s.navigation_id == id)
-                        && !app.is_navigation_revoked(i)
-                        && !app.is_session_archived(i)
-                        && (!app.sessions[i].is_personal() || app.personal == Some(i))
+                    if app.can_navigate_sessions(cx)
+                        && let Some(i) = app.sessions.iter().position(|s| s.navigation_id == id)
+                        && app.is_recent_session_available(i)
                     {
                         app.open_navigation_session(i, w, cx);
                     }
                 });
             }));
         }
-        let desktop = cx.weak_entity();
-        if count > 0 {
-            menu = menu.separator();
-        }
-        menu = menu.item(
-            MenuItem::new("搜索会话")
-                .keys("cmd-k")
-                .on_click(move |w, cx| {
-                    let _ = desktop.update(cx, |app, cx| app.open_session_search(w, cx));
-                }),
-        );
-        menu_under(
-            "recent-menu".into(),
-            &menu,
-            move |toggle| {
-                button(p, "sidebar-recent", false)
-                    .size(px(26.))
-                    .px_0()
-                    .rounded_full()
-                    .aria_label("最近访问")
-                    .bg(rgb(p.selection))
-                    .desktop_tip(Tooltip::detail("最近访问", "⌃Tab 切换到上次会话"))
-                    .child(small_icon(IconName::History, p.muted))
-                    .on_click(move |event, window, cx| toggle(event, window, cx))
-                    .into_any_element()
-            },
-            window,
-            cx,
-        )
+        menu
     }
 
     fn search_field(&self, cx: &Context<Self>) -> Div {
@@ -792,6 +732,33 @@ impl Desktop {
         let personal = self.sessions[index].is_personal();
         let starred = self.navigation_metadata(index).is_some_and(|e| e.favorite);
         let mut menu = Menu::new();
+        if let Some((_, change)) = self.get_personal_main_change(index) {
+            let desktop = cx.weak_entity();
+            let pending = self.navigation.personal_change_pending;
+            let (label, icon) = if change.restore.is_some() {
+                ("恢复为主会话", IconName::ArrowLeft)
+            } else {
+                ("归档并新建主会话", IconName::SquarePen)
+            };
+            let label = if pending {
+                "正在更换主会话…"
+            } else {
+                label
+            };
+            let change_main = move |window: &mut Window, cx: &mut App| {
+                let _ = desktop.update(cx, |app, cx| {
+                    app.change_personal_main(index, change, window, cx)
+                });
+            };
+            menu = menu
+                .item(
+                    MenuItem::new(label)
+                        .disabled(pending)
+                        .icon(icon)
+                        .on_click(change_main),
+                )
+                .separator();
+        }
         if !personal {
             menu = menu.item(
                 MenuItem::new(if pinned { "取消置顶" } else { "置顶" })

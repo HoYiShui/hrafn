@@ -90,6 +90,12 @@ impl Filter {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PersonalMainChange {
+    archive: uuid::Uuid,
+    restore: Option<uuid::Uuid>,
+}
+
 pub(super) struct Navigation {
     filter: Filter,
     creating_group: bool,
@@ -509,21 +515,51 @@ impl Desktop {
         }
     }
 
-    fn change_personal_main(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some((client, archive)) = self
-            .personal
-            .and_then(|index| self.sessions[index].remote.clone())
-        else {
+    fn get_personal_main_change(&self, index: usize) -> Option<(&Client, PersonalMainChange)> {
+        let main = self.personal?;
+        let (client, archive) = self.sessions[main].remote.as_ref()?;
+        if !client.personal_conversations
+            || self.is_navigation_revoked(main)
+            || self.is_navigation_revoked(index)
+        {
+            return None;
+        }
+        let restore = if index == main {
+            None
+        } else {
+            let (source, restore) = self.sessions[index].remote.as_ref()?;
+            if !source.personal
+                || source.port != client.port
+                || !self.is_shared_personal_archive(index)
+            {
+                return None;
+            }
+            Some(*restore)
+        };
+        Some((
+            client,
+            PersonalMainChange {
+                archive: *archive,
+                restore,
+            },
+        ))
+    }
+
+    fn change_personal_main(
+        &mut self,
+        index: usize,
+        change: PersonalMainChange,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((client, current_change)) = self.get_personal_main_change(index) else {
             return;
         };
-        if !client.personal_conversations || self.navigation.personal_change_pending {
+        if self.navigation.personal_change_pending || change != current_change {
             return;
         }
-        let restore = self.sessions[self.current]
-            .remote
-            .as_ref()
-            .map(|(_, id)| *id)
-            .filter(|id| *id != archive);
+        let client = client.clone();
+        let PersonalMainChange { archive, restore } = change;
         self.navigation.personal_change_pending = true;
         self.navigation.personal_change_error = None;
         let task =
@@ -532,6 +568,9 @@ impl Desktop {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.navigation.personal_change_pending = false;
+                if result.is_ok() && restore.is_some() && app.current == index {
+                    app.navigation.archived = false;
+                }
                 app.navigation.personal_change_error = result.err();
                 app.refresh_navigation_sessions(window, cx);
                 cx.notify();
@@ -805,16 +844,24 @@ impl Desktop {
         self.navigation.reveal_current.set(true);
     }
 
+    fn is_recent_session_available(&self, index: usize) -> bool {
+        index != self.current
+            && !self.is_navigation_revoked(index)
+            && !self.is_session_archived(index)
+            && (!self.sessions[index].is_personal() || self.personal == Some(index))
+    }
+
     fn switch_recent_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_navigate_sessions(cx) {
             return;
         }
-        if let Some(&index) = self.navigation.recent.iter().rev().find(|&&i| {
-            i != self.current
-                && !self.is_navigation_revoked(i)
-                && !self.is_session_archived(i)
-                && (!self.sessions[i].is_personal() || self.personal == Some(i))
-        }) {
+        if let Some(&index) = self
+            .navigation
+            .recent
+            .iter()
+            .rev()
+            .find(|&&index| self.is_recent_session_available(index))
+        {
             self.open_navigation_session(index, window, cx);
         }
     }

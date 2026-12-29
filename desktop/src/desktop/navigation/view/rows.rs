@@ -1,4 +1,4 @@
-use super::sections::RowDepth;
+use super::sections::{GROUP_CHILD_INSET, RowDepth};
 use super::*;
 use crate::desktop::tooltip::{Tooltip, TooltipExt};
 
@@ -185,8 +185,7 @@ impl Desktop {
         let more_focus = window.use_keyed_state(("session-more-focus", slot), cx, |_, cx| {
             cx.focus_handle().tab_stop(true)
         });
-        let reveal_actions = current
-            || cursor
+        let reveal_actions = cursor
             || row_focus.read(cx).is_focused(window)
             || more_focus.read(cx).is_focused(window);
         let menu = self.session_menu(index, pinned, archived, groups, cx);
@@ -313,6 +312,13 @@ impl Desktop {
                             cx.new(|_| DragLabel(title.clone()))
                         })
                     })
+                    .when(matches!(depth, RowDepth::Child { .. }) && !archived, |r| {
+                        r.child(
+                            div()
+                                .flex_shrink_0()
+                                .child(small_icon(IconName::GripVertical, p.muted)),
+                        )
+                    })
                     .when(pinned && matches!(depth, RowDepth::Plain), |r| {
                         r.child(small_icon(IconName::Pin, p.muted))
                     })
@@ -342,31 +348,16 @@ impl Desktop {
                     .child(state.marks(p, false)),
             )
             .child(tail);
+        let section_end = matches!(
+            depth,
+            RowDepth::Pinned { last: true } | RowDepth::Child { last: true }
+        );
         div()
-            .relative()
             .flex_shrink_0()
-            .pb(px(if matches!(depth, RowDepth::Pinned { last: true }) {
-                7.
-            } else {
-                1.
-            }))
-            .when_some(
-                match depth {
-                    RowDepth::Child { last } => Some(last),
-                    _ => None,
-                },
-                |r, last| {
-                    r.pl(px(24.)).when(last, |r| r.pb(px(7.))).child(
-                        div()
-                            .absolute()
-                            .left(px(16.))
-                            .top_0()
-                            .bottom(px(if last { 9. } else { 0. }))
-                            .w(px(1.))
-                            .bg(rgb(p.border)),
-                    )
-                },
-            )
+            .pb(px(if section_end { 7. } else { 1. }))
+            .when(matches!(depth, RowDepth::Child { .. }), |r| {
+                r.pl(GROUP_CHILD_INSET)
+            })
             .child(ContextMenu::new(("session-context", slot), menu).child(body))
     }
 }
