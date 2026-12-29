@@ -464,6 +464,9 @@ test("a paired Telegram Topic keeps its confirmed chart line through the first l
   t.diagnostic(JSON.stringify({ stage: "native-telegram-rejected-parents", wrong_bot: 601, same_user_wrong_topic: 602, admitted: 0 }));
 
   const as_reply = as_reply_for_tests(603, "Synthetic follow-up to the first touch");
+  as_reply.message.message_id = 7603;
+  const decisions = db.prepare("SELECT count(*) n FROM proposal_decisions");
+  const prior_decisions = decisions.get();
   tg.updates.push(as_reply);
   await wait_for_for_tests(() => polled_through(604), 8000);
   const native_reply = inbound.get("telegram:781", "603");
@@ -475,7 +478,8 @@ test("a paired Telegram Topic keeps its confirmed chart line through the first l
     text: as_reply.message.text, target: { channel: "telegram", chat_id: String(chat_id), topic: { kind: "topic", topic_id: String(topics[1]) } },
     reply_to: sent.remote, message_id: String(as_reply.message.message_id),
   });
-  const step = await next_model(id.parse(native_reply.event_ref));
+  const follow_up_ref = id.parse(native_reply.event_ref);
+  const step = await next_model(follow_up_ref);
   const active_quote = get_snapshot_for_tests(step).active;
   assert.equal(active_quote.text, as_reply.message.text);
   assert.deepEqual(active_quote.reminder, {
@@ -489,9 +493,18 @@ test("a paired Telegram Topic keeps its confirmed chart line through the first l
   answer_for_tests(step, follow_up_answer);
   await wait_for_for_tests(() => inbound.get("telegram:781", "603")?.status === "sent", 8000);
   const fulfilled_reply = inbound.get("telegram:781", "603");
-  assert.deepEqual(tg.messages.get(Number(fulfilled_reply?.remote)), { chat_id: String(chat_id), text: follow_up_answer, message_thread_id: topics[1] });
-  t.diagnostic(JSON.stringify({ stage: "native-telegram-model-and-reply", parent_input_ref: trigger_event_ref, parent_message_ref: sent.id,
-    parent_remote_id: sent.remote, parent_text: reminder, private_chart_visible: false, forged_text_visible: false, follow_up_delivery: "sent" }));
+  const follow_up_sends = () => tg.calls.filter(call => call.method === "sendMessage" && call.args.text === follow_up_answer);
+  const follow_up_args = { chat_id: String(chat_id), text: follow_up_answer, message_thread_id: topics[1],
+    reply_parameters: { message_id: as_reply.message.message_id, allow_sending_without_reply: true } };
+  const approvals = db.prepare("SELECT count(*) n FROM proposal_decisions WHERE input_id=?").get(follow_up_ref)?.n;
+  assert.equal(approvals, 0);
+  assert.deepEqual(decisions.get(), prior_decisions);
+  t.diagnostic(JSON.stringify({ stage: "native-telegram-model-and-reply", source: "telegram:781", update_id: as_reply.update_id,
+    message_id: as_reply.message.message_id, parent_input_ref: trigger_event_ref, parent_message_ref: sent.id,
+    parent_remote_id: sent.remote, parent_text: reminder, private_chart_visible: false, forged_text_visible: false, follow_up_delivery: "sent",
+    approvals, proactive_send: tg.calls.find(call => call.method === "sendMessage" && call.args.text === reminder), sends: follow_up_sends() }));
+  assert.deepEqual(follow_up_sends(), [{ method: "sendMessage", args: follow_up_args }]);
+  assert.deepEqual(tg.messages.get(Number(fulfilled_reply?.remote)), follow_up_args);
   await telegram_turn(telegram_message_for_tests(604, "Synthetic different Topic audience", { thread: topics[0], user: 43 }),
     "Synthetic different Topic answer");
   assert.equal(private_text.test(JSON.stringify([...tg.messages.values()])), false, "private text cannot reach any Telegram delivery");
@@ -518,6 +531,7 @@ test("a paired Telegram Topic keeps its confirmed chart line through the first l
   assert.deepEqual((await revised.history()).follow_up, [alert]);
   assert.deepEqual(events(), [event]);
   assert.equal(tg.messages.size, total_sent);
+  assert.deepEqual(follow_up_sends(), [{ method: "sendMessage", args: follow_up_args }]);
   assert.equal(model.requests.length, model_index);
   assert.deepEqual(sent_receipt.parse(receipt()), sent);
   assert.equal(orders(), 0);

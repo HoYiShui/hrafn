@@ -203,6 +203,7 @@ for (const general of [true, false]) {
       (await request_for_event(shared.event_ref)).send([{ type: "text", text: "shared-private-answer" }], "end_turn");
       await sent("http", "shared");
       const back = telegram_message_for_tests(604, "forum-continue", route);
+      back.message.message_id = 6604;
       const quoted = { ...back, message: { ...back.message, reply_to_message: { ...original.message,
         from: { id: 781, is_bot: true }, message_id: Number(first.record.remote), text: "fake-parent-body" } } };
       const last = await telegram_turn(quoted, "forum-continues: shared-question");
@@ -212,8 +213,19 @@ for (const general of [true, false]) {
       assert.match(last.raw, /forum-original-answer/);
       assert_no_private_forum_text_for_tests(last.raw);
       const delivery = tg.messages.get(Number(last.record.remote));
+      const final_send = () => tg.calls.filter(call => call.method === "sendMessage" && call.args.text === delivery?.text);
+      const deliveries = db.prepare(`SELECT id,status,attempts,result_remote_message_id FROM outbox_messages WHERE dedupe_key=?`);
+      const reply_key = `telegram:reply:${last.record.event_ref}`;
+      const sent_rows = deliveries.all(reply_key);
+      t.diagnostic(JSON.stringify({ source, update_id: quoted.update_id, message_id: quoted.message.message_id,
+        ancestor_message_id: quoted.message.reply_to_message.message_id, final_send: final_send(), sent_rows }));
       assert.deepEqual(delivery, { chat_id: String(chat_id), text: "forum-continues: shared-question",
-        ...(!general && { message_thread_id: topic_id }) });
+        ...(!general && { message_thread_id: topic_id }),
+        reply_parameters: { message_id: quoted.message.message_id, allow_sending_without_reply: true } });
+      assert.notEqual(quoted.message.message_id, quoted.message.reply_to_message.message_id);
+      assert.deepEqual(final_send(), [{ method: "sendMessage", args: delivery }]);
+      assert.equal(sent_rows.length, 1);
+      assert.partialDeepStrictEqual(sent_rows[0], { status: "sent", attempts: 1, result_remote_message_id: last.record.remote });
       expected_refs.push(shared.event_ref, last.record.event_ref);
       const before_restart = await history();
       assert_history_for_tests(before_restart.messages, expected_refs);
@@ -247,6 +259,10 @@ for (const general of [true, false]) {
       assert.equal(receipt.parse(await read_json_for_tests(await post("follow", follow), 201)).event_ref, accepted.event_ref);
       assert.equal(model.requests.length, index);
       assert.equal(tg.messages.size, sibling ? 4 : 3);
+      assert.deepEqual(final_send(), [{ method: "sendMessage", args: delivery }]);
+      assert.deepEqual(deliveries.all(reply_key), sent_rows);
+      t.diagnostic(JSON.stringify({ source, update_id: quoted.update_id, restart_send_count: final_send().length,
+        restart_outbox_rows: deliveries.all(reply_key) }));
       await stop(core);
       const prior_revocation_polls = tg.calls.length;
       const revoked_update = telegram_message_for_tests(605, "revoked-sender-old-reference", route);
@@ -255,6 +271,8 @@ for (const general of [true, false]) {
       await app.start({ ...paired, TELEGRAM_ALLOWED_USER_IDS: "43" });
       await wait_for_for_tests(() => tg.calls.slice(prior_revocation_polls).some(call => call.method === "getUpdates" && call.args.offset === 606));
       assert.equal(inbound.get(source, "605"), undefined);
+      assert.deepEqual(tg.calls.slice(prior_revocation_polls).filter(call => call.method === "sendMessage"), []);
+      t.diagnostic(JSON.stringify({ source, update_id: revoked_quote.update_id, allowed_user: 43, admitted: false, sends: 0 }));
       assert.equal(model.requests.length, index);
       assert.equal((await post("after-revoke-parent", follow)).status, 404);
       assert.equal((await post("after-revoke-share", shared_body)).status, 403);

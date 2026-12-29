@@ -494,9 +494,10 @@ function record_recall_observation_for_tests(f: ReturnType<typeof start_siblings
 const reminder_target_for_tests = { channel: "telegram" as const, chat_id, topic: { kind: "topic" as const, topic_id: "10" } };
 
 function reply_to_reminder_for_tests(f: ReturnType<typeof start_siblings_for_tests>, update = "603", actor = user_id,
-  topic_id = "10") {
+  topic_id = "10", message_id: string | null = "601") {
   return f.run(ops.record_telegram_topic_text, { source, user_id: actor, source_event_id: update, received_at: Date.now(),
-    message_id: "601", target: { ...reminder_target_for_tests, topic: { kind: "topic", topic_id } }, text: "这条提醒里的收盘是多少？",
+    ...(message_id !== null && { message_id }), target: { ...reminder_target_for_tests, topic: { kind: "topic", topic_id } },
+    text: "这条提醒里的收盘是多少？",
     reply: { kind: "bot_message", bot_source: source, message_id: "501" } });
 }
 
@@ -569,8 +570,13 @@ for (const revoke_at of ["before ingress", "before preparation", "after preparat
   });
 }
 
-for (const cancelled of ["BTC", "ETH", null]) {
-  test(`a native Topic Watch reply ${cancelled ? `still quotes the delivered mixed batch after cancelling ${cancelled}` : "does not use a newer brief's close"}`, t => {
+for (const [cancelled, message_id, behavior] of [
+  ["BTC", "601", "still quotes the delivered mixed batch after cancelling BTC"],
+  ["ETH", "601", "still quotes the delivered mixed batch after cancelling ETH"],
+  [null, "601", "does not use a newer brief's close"],
+  [null, null, "still answers the original brief when the new input has no native ID"],
+] as const) {
+  test(`a native Topic Watch reply ${behavior}`, t => {
     const f = start_siblings_for_tests(t);
     f.deliver_for_tests("500");
     f.sample_for_tests(f.slot, "101");
@@ -593,10 +599,10 @@ for (const cancelled of ["BTC", "ETH", null]) {
     if (cancelled_ref) f.cancel_for_tests(cancelled_ref);
     assert.equal(is_session_reply_current(f.db, parent.id), true);
     assert.equal(reply_to_reminder_for_tests(f, "601", user_id, "11"), null);
-    const admitted = reply_to_reminder_for_tests(f);
+    const admitted = reply_to_reminder_for_tests(f, "603", user_id, "10", message_id);
     t.diagnostic(`Cancelled ${cancelled}, original readable=true, admitted=${admitted}`);
     assert.equal(admitted, true);
-    assert.equal(reply_to_reminder_for_tests(f), null);
+    assert.equal(reply_to_reminder_for_tests(f, "603", user_id, "10", message_id), null);
     const follow = f.start_model_for_tests();
     const { inputs, context } = get_model_snapshot_for_tests(follow.step.model.request_json);
     assert.deepEqual(inputs[0].reminder, { input_ref: parent.id, message_ref: message.id, text: sent_text, applicable: cancelled_ref ? 0 : 1 });
@@ -605,9 +611,12 @@ for (const cancelled of ["BTC", "ETH", null]) {
     follow.complete_for_tests("Synthetic answer about the older brief");
     const reply = { ...f.claim_reply_for_tests(), source, users: [user_id] };
     assert.deepEqual(JSON.parse(reply.target_snapshot_json), reminder_target_for_tests);
+    assert.equal(reply.reply_to_message_id, message_id === null ? undefined : Number(message_id));
     assert.equal(f.run(ops.is_outbox_claim_current, reply), true);
+    t.diagnostic(JSON.stringify({ source, input_ref: follow.step.input.active_input_ref, native_message_id: message_id,
+      reminder_message_id: 501, claim_reply_to_message_id: reply.reply_to_message_id ?? null }));
     f.run(ops.record_outbox_outcome, { ...reply, now: Date.now(), outcome: { kind: "sent", remote_id: "503" } });
-    assert.equal(reply_to_reminder_for_tests(f), null);
+    assert.equal(reply_to_reminder_for_tests(f, "603", user_id, "10", message_id), null);
     assert.equal(f.db.prepare("SELECT count(*) n FROM inbox_events WHERE source=? AND source_event_id='603'").get(source)?.n, 1);
     assert.equal(f.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?")
       .get(`telegram:reply:${follow.step.input.active_input_ref}`)?.n, 1);
