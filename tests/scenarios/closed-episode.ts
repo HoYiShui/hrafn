@@ -20,7 +20,7 @@ export function create_episode_fixture_for_tests(db: DatabaseSync, tick: () => n
   const binding = { session_ref, account_ref, binding_ref, generation: 1 };
   const impacts: SimulatedOrderImpact[] = [];
   function account(): SimulatorAccount {
-    const positions: SimulatorAccount["positions"] = impacts.length === 1
+    const positions: SimulatorAccount["positions"] = impacts.at(-1)?.trade.position_effect === "increase"
       ? [{ market: "BTC", side: "short", quantity: "0.02" }] : [];
     return build_simulated_account_for_tests(account_id, tick(), positions, impacts);
   }
@@ -48,7 +48,7 @@ export function create_episode_fixture_for_tests(db: DatabaseSync, tick: () => n
   refresh();
   function close() {
     const closing_attempt = fill_order_for_tests("reduce");
-    const ended = episode.parse(db.prepare("SELECT * FROM trading_episodes WHERE session_id=?").get(session_ref));
+    const ended = episode.parse(db.prepare("SELECT * FROM trading_episodes WHERE session_id=? ORDER BY started_at DESC LIMIT 1").get(session_ref));
     return { closing_attempt, ended };
   }
   return { session_ref, scope_ref, version_ref, binding_ref, binding, run, post, fill_order_for_tests, close };

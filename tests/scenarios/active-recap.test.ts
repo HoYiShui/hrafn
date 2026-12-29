@@ -1,10 +1,16 @@
 import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
+import { stored_recap_authorization } from "../../src/contracts/recap.js";
+import { read_session_recap } from "../../src/context/active-recap.js";
 import { build_session_context, get_readable_record, is_model_session_context_current } from "../../src/context/conversation.js";
+import { build_recap_result, recap_operations } from "../../src/context/recap.js";
+import { run_transaction } from "../../src/store/db-connection.js";
+import { create_episode_fixture_for_tests } from "./closed-episode.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
 
@@ -27,9 +33,13 @@ async function confirm_system(f: Core, session: string) {
   assert.equal((await post(f, session, command)).state, "confirmed");
 }
 
+type Episode = { id: string; session: string; at: number; authorization: {
+  episode_refs: string[]; sources: { record_ref: string; revision: number }[]; target: { kind: "create" };
+} };
+
 // Start at the persisted boundary supplied by the Episode and recap workers.
 function store_episode_for_tests(db: DatabaseSync, session: string, at: number, ended = true,
-  binding?: { binding_ref: string; generation: number; read_grant_revision: number; quantity: string; price: string }) {
+  binding?: { binding_ref: string; generation: number; read_grant_revision: number; quantity: string; price: string }): Episode {
   const id = randomUUID();
   const participation = randomUUID();
   const closure = ended ? randomUUID() : null;
@@ -45,8 +55,6 @@ function store_episode_for_tests(db: DatabaseSync, session: string, at: number, 
   const sources = [closure, participation].filter(ref => ref !== null).map(record_ref => ({ record_ref, revision: 1 }));
   return { id, session, at, authorization: { episode_refs: [id], sources, target: { kind: "create" } } };
 }
-
-type Episode = ReturnType<typeof store_episode_for_tests>;
 
 function store_recap_job_for_tests(db: DatabaseSync, episode: Episode, status: "queued" | "running" | "succeeded" | "cancelled") {
   const running = status === "running";
@@ -447,6 +455,85 @@ test("HTTP combines requested recaps in order and retains the original receipt",
   assert.ok(!fresh.text.includes(historical_text));
   assert.equal((await request("combined", { ...command, episode_refs: [...command.episode_refs].reverse() })).status, 409);
   assert.deepEqual(protected_state(audit), completed);
+});
+
+test("combined recap fees come from current authorized fills on new reads and receipt replay", t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  using db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
+  const tick = () => { t.mock.timers.tick(1); return Date.now(); };
+  const { session_ref, scope_ref, fill_order_for_tests, close, post, run } = create_episode_fixture_for_tests(db, tick, { channel: "http" });
+  // Attach fees before the Episode worker freezes the simulated fills as participation records.
+  db.exec(`CREATE TEMP TRIGGER record_fixture_fee AFTER INSERT ON main.fills
+    WHEN NEW.exchange_fill_id IN ('fill-1','fill-3','fill-4') BEGIN
+      UPDATE fills SET fee=CASE NEW.exchange_fill_id WHEN 'fill-1' THEN '0.003125' WHEN 'fill-3' THEN '-0.0005' ELSE '0.00001' END,
+        fee_asset=CASE NEW.exchange_fill_id WHEN 'fill-4' THEN 'BTC' ELSE 'USDC' END,revision=revision+1 WHERE id=NEW.id;
+    END;`);
+  const owner = randomUUID();
+  const close_and_publish_for_tests = () => {
+    fill_order_for_tests("increase");
+    const { ended } = close();
+    const claim = run(recap_operations.claim_recap_work, owner);
+    assert.equal(claim?.authorized.episode_refs[0], ended.id);
+    assert.ok(claim);
+    const product = build_recap_result(claim);
+    const published = run(recap_operations.submit_background_result, { owner, request: product });
+    assert.ok(published);
+    return { ended, published, product };
+  };
+  const first = close_and_publish_for_tests();
+  const second = close_and_publish_for_tests();
+  const request_id = randomUUID();
+  const command = { kind: "read_recap" as const, episode_refs: [first.ended.id, second.ended.id] };
+  const read_for_tests = (id = randomUUID(), selection: object = command) =>
+    post({ kind: "command", session_ref, command: selection }, undefined, id);
+  const combined = combined_schema.parse(read_for_tests(request_id));
+  const fees = /累计成交费（依据第 1、2 项）0\.002625 USDC、0\.00001 BTC（3\/4 笔有记录）。缺失金额未知。资金费及净损益未核实。/u;
+  assert.match(combined.text, fees);
+  assert.deepEqual(combined.recaps.map(item => item.record_ref), [first.published.record_ref, second.published.record_ref]);
+  assert.match(combined.recaps[1]!.text, /成交费 -0\.0005 USDC、0\.00001 BTC/u);
+  const single = result_schema.parse(read_for_tests(randomUUID(), { kind: "read_recap", episode_ref: first.ended.id }));
+  assert.equal(single.text, first.product.payload.content);
+  assert.doesNotMatch(single.text, /累计成交费/u);
+  assert.match(single.text, /成交费 0\.003125 USDC（1\/2 笔有记录）/u);
+  assert.deepEqual(combined_schema.parse(read_for_tests(request_id)), combined);
+  const partial = combined_schema.parse(read_for_tests(randomUUID(), { ...command, episode_refs: [randomUUID(), first.ended.id] }));
+  assert.match(partial.text, /累计成交费（依据第 2 项）0\.003125 USDC（1\/2 笔有记录）/u);
+
+  const input_ref = z.uuid().parse(combined.input_ref);
+  const old_text = combined.text.slice(combined.text.indexOf("\n\n") + 2);
+  assert.equal(db.prepare("UPDATE inbox_events SET processing_json=json_set(processing_json,'$.result.text',?) WHERE id=?")
+    .run(old_text, input_ref).changes, 1);
+  assert.deepEqual(combined_schema.parse(read_for_tests(request_id)), combined);
+  assert.equal(db.prepare(`UPDATE inbox_events SET processing_json=json_insert(processing_json,'$.result.recaps[#]',
+    json_extract(processing_json,'$.result.recaps[0]')) WHERE id=?`).run(input_ref).changes, 1);
+  const duplicate = combined_schema.parse(read_for_tests(request_id));
+  assert.equal(duplicate.recaps.length, 3);
+  assert.match(duplicate.text, fees);
+
+  const authorization = stored_recap_authorization.parse(JSON.parse(z.string().parse(db.prepare(
+    "SELECT payload_json FROM jobs WHERE kind='recap' AND dedupe_key=?").get(`recap:${second.ended.id}`)?.payload_json))).authorized;
+  const episode = { id: second.ended.id, session: session_ref, at: tick(), authorization };
+  const telegram = () => run_transaction(db, "read", 1, undefined,
+    () => combined_schema.parse(read_session_recap(db, { session_ref, scope_ref, channel: "telegram" }, command)));
+  const exact = second.product.payload.content + "合".repeat(4096 - combined.text.length);
+  store_recap_for_tests(db, episode, { text: exact });
+  assert.equal(telegram().text.length, 4096);
+  store_recap_for_tests(db, { ...episode, at: tick() }, { text: `${exact}。` });
+  const compact = telegram();
+  assert.equal(compact.text_omitted, true);
+  assert.ok(compact.text.length < 4096);
+  assert.match(compact.text, fees);
+  assert.ok(compact.text.includes(first.published.record_ref));
+  assert.doesNotMatch(compact.text, /事前依据/u);
+  assert.ok(read_for_tests(request_id).text === duplicate.text);
+
+  assert.equal(db.prepare(`UPDATE accounts SET read_authorization_json='{"account_facts":false,"revision":2}' WHERE id='demo-empty'`)
+    .run().changes, 1);
+  for (const output of [read_for_tests(), read_for_tests(request_id), telegram()]) {
+    assert.match(JSON.stringify(output), /当前只能查看回顾摘要和可读的依据/u);
+    assert.doesNotMatch(JSON.stringify(output), /累计成交费|成本口径|0\.002625|0\.003125|0\.00001/u);
+  }
 });
 
 test("Telegram Topic replies use the current authorized user and replay the original receipt", async t => {

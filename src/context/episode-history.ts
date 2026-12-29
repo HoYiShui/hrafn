@@ -8,7 +8,7 @@ import { episode_evidence_source, history_episode, history_episode_closure, hist
   history_fill, history_order, max_episode_participation_refs } from "../contracts/session-history.js";
 import { get_available_read_grant_revision } from "../trading/account-read.js";
 import { has_demo_account } from "../trading/bindings.js";
-import { get_current_recap_evidence, get_episode_order_trace } from "./recap-evidence.js";
+import { get_current_recap_evidence, get_episode_order_trace, type RecapFill } from "./recap-evidence.js";
 
 type Row = Record<string, SQLOutputValue>;
 
@@ -316,9 +316,9 @@ const recap_source = z.object({ session_id: z.uuid().nullable(), account_id: z.s
   episode_ref: z.uuid().nullable(), native_participation: z.literal([0, 1]),
   trade: z.literal([0, 1]), superseded: z.literal([0, 1]), matching_scope: z.literal([0, 1]) });
 
-function can_read_recap_body(db: DatabaseSync, session: string, record_ref: string, grants: string,
-  { episode_refs, sources }: z.output<typeof recap_product>) {
-  if (db.prepare("SELECT 1 FROM context_records WHERE supersedes_id=?").get(record_ref) || !sources.length) return false;
+function get_readable_recap_basis(db: DatabaseSync, session: string, record_ref: string, grants: string,
+  { episode_refs, sources }: z.output<typeof recap_product>, include_fees = false): { fills: RecapFill[] | undefined } | null {
+  if (db.prepare("SELECT 1 FROM context_records WHERE supersedes_id=?").get(record_ref) || !sources.length) return null;
   const binding = db.prepare(`SELECT b.id,b.account_id,b.binding_generation,g.value grant_revision
     FROM account_bindings b JOIN json_each(?) g ON g.key=b.account_id
     WHERE b.session_id=? AND b.status='active' AND b.closed_at IS NULL`).get(grants, session);
@@ -339,27 +339,28 @@ function can_read_recap_body(db: DatabaseSync, session: string, record_ref: stri
     .all(session, JSON.stringify(episode_refs)).map(row => source_version.extend({ episode_ref: z.uuid() }).parse(row));
   const pending = [...sources, ...anchors];
   const seen = new Map<string, number>();
-  let verified_participation = false;
+  let fills: RecapFill[] | undefined;
   let account_scoped = false;
   let grant_attested = false;
   for (const { record_ref, revision } of pending) {
     const prior = seen.get(record_ref);
     if (prior !== undefined) {
-      if (prior !== revision) return false;
+      if (prior !== revision) return null;
       continue;
     }
     const found = recap_source.safeParse(lookup.get(record_ref, revision));
-    if (!found.success) return false;
+    if (!found.success) return null;
     seen.set(record_ref, revision);
     const source = found.data;
     if (source.superseded || !source.matching_scope
-      || (source.session_id !== session && (source.session_id !== null || source.account_id === null))) return false;
+      || (source.session_id !== session && (source.session_id !== null || source.account_id === null))) return null;
     if (source.native_participation) {
       const episode_ref = source.episode_ref;
-      if (!episode_ref || episode_refs.length !== 1 || episode_refs[0] !== episode_ref) return false;
-      if (!verified_participation) {
-        if (!get_current_recap_evidence(db, { session_ref: session, episode_ref, sources })) return false;
-        verified_participation = true;
+      if (!episode_ref || episode_refs.length !== 1 || episode_refs[0] !== episode_ref) return null;
+      if (!fills) {
+        const evidence = get_current_recap_evidence(db, { session_ref: session, episode_ref, sources, include_fees });
+        if (!evidence) return null;
+        fills = evidence.trades;
       }
     }
     const { binding_ref, generation, binding_generation, read_grant_revision } = source;
@@ -370,33 +371,33 @@ function can_read_recap_body(db: DatabaseSync, session: string, record_ref: stri
         || (binding_ref !== null && binding_ref !== binding.id)
         || (generation !== null && generation !== binding.binding_generation)
         || (binding_generation !== null && binding_generation !== binding.binding_generation)
-        || (read_grant_revision !== null && read_grant_revision !== binding.grant_revision)) return false;
-      if (source.trade && (binding_ref === null || (generation ?? binding_generation) === null)) return false;
+        || (read_grant_revision !== null && read_grant_revision !== binding.grant_revision)) return null;
+      if (source.trade && (binding_ref === null || (generation ?? binding_generation) === null)) return null;
       grant_attested ||= read_grant_revision !== null;
     }
     if (source.dependencies !== null) {
       const dependencies = z.array(source_version).safeParse(JSON.parse(source.dependencies));
-      if (!dependencies.success) return false;
+      if (!dependencies.success) return null;
       for (const dependency of dependencies.data) pending.push(dependency);
     }
   }
-  if (!account_scoped) return true;
+  if (!account_scoped) return { fills: undefined };
   // Bind the account-scoped sources to the Episode itself. A source without a binding cannot establish its generation.
-  if (!binding || (binding.grant_revision !== null && !grant_attested)) return false;
+  if (!binding || (binding.grant_revision !== null && !grant_attested)) return null;
   const bound_episodes = new Set(anchors.filter(anchor => {
     const source = lookup.get(anchor.record_ref, anchor.revision);
     return source?.binding_ref === binding.id && (source?.generation ?? source?.binding_generation) === binding.binding_generation;
   }).map(anchor => anchor.episode_ref));
-  return episode_refs.every(ref => bound_episodes.has(ref));
+  return episode_refs.every(ref => bound_episodes.has(ref)) ? { fills } : null;
 }
 
 export function has_readable_recap_body(db: DatabaseSync, session: string, grants: string, record_ref: string, json: string) {
   const recap = get_recap_product(db, session, record_ref, json);
-  return recap !== null && can_read_recap_body(db, session, record_ref, grants, recap.product);
+  return recap !== null && get_readable_recap_basis(db, session, record_ref, grants, recap.product) !== null;
 }
 
 export function get_recap_content(db: DatabaseSync, session: string, grants: string | undefined, record_ref: string, json: string,
-  model = false) {
+  model = false, include_fees = false) {
   const recap = get_recap_product(db, session, record_ref, json);
   if (!recap) return null;
   const { format, product } = recap;
@@ -408,9 +409,9 @@ export function get_recap_content(db: DatabaseSync, session: string, grants: str
     AND (r.account_id IS NULL OR ${is_readable_account_attribution("r")})
     AND NOT EXISTS (SELECT 1 FROM context_records successor WHERE successor.supersedes_id=r.id)`);
   const visible = sources.filter(source => readable.get(session, account_grants, source.record_ref, source.revision));
-  const body = can_read_recap_body(db, session, record_ref, account_grants, product) ? content
-    : "交易轮次已结束。当前只能查看回顾摘要和可读的依据。余单和观察安排独立跟进。";
-  if (!model) return { ...product, sources: visible, content: body };
+  const basis = get_readable_recap_basis(db, session, record_ref, account_grants, product, include_fees);
+  const body = basis ? content : "交易轮次已结束。当前只能查看回顾摘要和可读的依据。余单和观察安排独立跟进。";
+  if (!model) return { ...product, sources: visible, content: body, ...(include_fees && basis?.fills && { fills: basis.fills }) };
   // The brief model excerpt keeps execution facts within its existing budget. Direct reads retain sections in full.
   const execution = "\n执行事实\n";
   const start = format === "episode_review" ? body.indexOf(execution) : -1;
