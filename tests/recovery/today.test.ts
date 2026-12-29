@@ -109,6 +109,26 @@ test("only matching authorized evidence survives restart, expiry, replacement an
   assert.match(get_briefing_inbox(restored, view, [null, event]).notices.at(-1)!.summary, /历史通知/);
 });
 
+test("legacy briefings retain identified Watch evidence and hide unbound Watch snapshots", () => {
+  const settings = { ...create_briefing_state().settings, enabled: true };
+  const at = sunday + 510 * minute;
+  const waiting = { kind: "watch", session_ref: "A", watch_ref: "waiting", watch_revision: 2,
+    title: "Daily close", detail: "No sample" };
+  const triggered = { ...waiting, watch_ref: "triggered", detail: "Close: 101" };
+  const event = update("original Watch sample");
+  const legacy_source = (item: typeof waiting, receipt: string | null) =>
+    update(JSON.stringify([receipt, item.kind, item.session_ref, null, null, item.title, item.detail]));
+  const state = briefing_state.parse({ ...create_briefing_state(), settings, checked_at_ms: at, latest: 2, through: 2,
+    notices: [{ id: 1, kind: "morning", created_at_ms: at, sources: [legacy_source(waiting, null), legacy_source(triggered, event)],
+      feedback: "useful", feedback_revision: 1 },
+    { id: 2, kind: "update", created_at_ms: at, sources: [legacy_source(triggered, event)], feedback: "useful", feedback_revision: 1 }] });
+  const restored = get_briefing_inbox(state, { items: [waiting, triggered], more: false }, [null, event]);
+  assert.equal(restored.through, 2);
+  assert.partialDeepStrictEqual(restored.notices, [{ id: 2, source_indices: [1], feedback: "useful", feedback_available: true },
+    { id: 1, source_indices: [1], feedback: "useful" }]);
+  assert.match(restored.notices[1]!.summary, /仅部分来源可复核/);
+});
+
 test("frequency feedback respects scope, revocation and importance without duplicating backlog", () => {
   const state = create_briefing_state();
   state.settings.enabled = true;

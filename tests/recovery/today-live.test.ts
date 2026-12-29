@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
@@ -29,14 +30,15 @@ test("Core Today recovers two missed briefings on the natural clock", { skip, ti
   const until = async (at: number) => { await setTimeout(Math.max(0, at - Date.now())); };
 
   async function start_core_for_tests() {
-    const proc = await f.start({}, "src/bootstrap/role-process.ts");
+    const proc = f.launch({}, "src/bootstrap/role-process.ts");
+    await wait_for_for_tests(() => proc.stdout.includes('"kind":"core_ready"'), 20_000);
     log("core_ready", { pid: proc.child.pid, port: f.port, stdout: proc.stdout });
-    return async () => {
+    return async (sent: "SIGTERM" | "SIGKILL" = "SIGTERM") => {
       const pid = proc.child.pid;
-      assert.equal(proc.child.kill("SIGTERM"), true);
+      assert.equal(proc.child.kill(sent), true);
       const { status, signal, stderr } = await proc.finished;
-      log("core_stopped", { pid, sent: "SIGTERM", status, signal, stderr });
-      assert.deepEqual({ status, signal }, { status: 0, signal: null });
+      log("core_stopped", { pid, sent, status, signal, stderr });
+      assert.deepEqual({ status, signal }, sent === "SIGKILL" ? { status: null, signal: sent } : { status: 0, signal: null });
     };
   }
 
@@ -85,7 +87,20 @@ test("Core Today recovers two missed briefings on the natural clock", { skip, ti
   assert.partialDeepStrictEqual(before.items, [{ kind: "approval", view_ref: approve.args.view_ref, stage: "due", deadline_at_ms: due_at_ms }]);
   assert.partialDeepStrictEqual(before.notices, [{ id: 1, kind: "update", important: true, source_index: 0 }]);
   await request_for_tests(today, { action: "read", through: 1 });
-  await stop();
+  const frames = process.env.HRAFN_LIVE_TODAY_FRAMES;
+  let closed_desktop_pid: number | undefined;
+  if (frames) {
+    const desktop = start_watch_today_native_for_tests(t, f, join(frames, "before-core-stop"));
+    const screen = await desktop.open_today();
+    assert.deepEqual(screen.today.notices, [[1, null, [0]]]);
+    assert.equal(screen.today.through, 1);
+    closed_desktop_pid = desktop.pid;
+    assert.ok(closed_desktop_pid && screen.window_id > 0);
+    await desktop.inspect("shot,before-core-stop");
+    await desktop.stop();
+    log("metal_closed_before_core_stop", { pid: closed_desktop_pid, window_id: screen.window_id, status: 0, today: screen.today });
+  }
+  await stop("SIGKILL");
   const stopped = saved();
   log("stopped_state", { checked_at_ms: stopped.checked_at_ms, through: stopped.through, latest: stopped.latest });
   assert.ok(Date.now() < morning && stopped.checked_at_ms !== null && stopped.checked_at_ms < morning);
@@ -112,10 +127,10 @@ test("Core Today recovers two missed briefings on the natural clock", { skip, ti
   await request_for_tests(today, { action: "feedback", id: 1, feedback: "irrelevant" }, 409);
   await request_for_tests(today, { action: "feedback", id: 2, feedback: "irrelevant" });
 
-  const frames = process.env.HRAFN_LIVE_TODAY_FRAMES;
   const native = frames ? start_watch_today_native_for_tests(t, f, frames) : undefined;
   let idle: { pid: number | undefined; window_id: number; since: number } | undefined;
   if (native) {
+    assert.notEqual(native.pid, closed_desktop_pid);
     if (process.env.HRAFN_LIVE_TODAY_CU === "1") {
       await native.until(s => s.ready && s.personal !== null, "Native window ready for Computer Use");
       const snapshot = spawnSync("alma", ["cu", "get_app_state", String(native.pid)], { encoding: "utf8", timeout: 8000 });
@@ -149,6 +164,7 @@ test("Core Today recovers two missed briefings on the natural clock", { skip, ti
   assert.deepEqual(saved_release.deferred, []);
   if (native) {
     assert.ok(idle);
+    await setTimeout(Math.max(0, 30_001 - (performance.now() - idle.since)));
     const idle_ms = performance.now() - idle.since;
     assert.ok(idle_ms > 30_000, `Native window must be idle longer than one Core heartbeat (${idle_ms}ms)`);
     const screen = await native.until(s => s.today.open && s.today.notices?.[0]?.[0] === 3 &&

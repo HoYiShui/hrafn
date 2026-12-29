@@ -275,8 +275,9 @@ async function create_http_watch_fixture_for_tests(t: TestContext, options: { ac
   missing_at?: (close: number) => boolean;
   candles_at?: (req: z.infer<typeof candle_request>["req"]) => object[];
   best_bid_at?: (now: number) => { time: number; price: string; size?: string; ask?: string; ask_size?: string };
-  replay_only?: boolean } = {}) {
-  const { account_ref, best_bid_at } = options;
+  replay_only?: boolean;
+  core_ready_ms?: number } = {}) {
+  const { account_ref, best_bid_at, core_ready_ms = 7000 } = options;
   if (options.replay_only) {
     const disabled = new HyperliquidLiveMarket(false);
     t.mock.method(HyperliquidLiveMarket.prototype, "read_live_candle", disabled.read_live_candle.bind(disabled));
@@ -335,14 +336,14 @@ async function create_http_watch_fixture_for_tests(t: TestContext, options: { ac
     for (;;) {
       const response = await f.api(wait_for_today ? "/v1/personal/today" : "/v1/health").catch(() => null);
       if (response?.ok && (!wait_for_today || z.object({ checked_at_ms: z.int().nullable() }).parse(await response.json()).checked_at_ms === now)) break;
-      assert.ok(performance.now() - started < 7000, "Core did not become ready after restart");
+      assert.ok(performance.now() - started < core_ready_ms, "Core did not become ready after restart");
       await new Promise<void>(resolve => setTimeout(resolve, 20));
     }
   }
   const started = performance.now();
   while (!(await f.api("/v1/health").catch(() => null))?.ok) {
     if (startup_error) throw startup_error;
-    assert.ok(performance.now() - started < 7000, "core did not open the API");
+    assert.ok(performance.now() - started < core_ready_ms, "core did not open the API");
     await new Promise<void>(resolve => setTimeout(resolve, 20));
   }
   async function post_for_tests(path: string, body: object) {
@@ -871,6 +872,63 @@ test("Core Today merges only new conclusions into a cross-week recovery", { time
     recovered: catchup.summary, source_samples: sources.map(row => row.watch_sample), after_revocation: historical.notices[0]!.summary,
     reduced: empty.notices[0]!.summary, important: quiet.notices.length, read_through, latest: empty.notices[0]!.id,
     order_attempts: 0, non_http_outbox: 0 }));
+});
+
+test("Core Today does not substitute a lookalike Watch in a recovered briefing", { timeout: 60000 }, async t => {
+  const fixture = await create_http_watch_fixture_for_tests(t, { close_at_ms: Date.UTC(2026, 4, 4, 20),
+    start_before_ms: 20 * 60000, core_ready_ms: 20000 });
+  const { close, db, f, post_for_tests, restart_core_for_tests } = fixture;
+  const { path, register_watch_for_tests } = await create_chart_watch_session_for_tests(fixture);
+  const today = "/v1/personal/today";
+  const history = async () => {
+    const res = await f.api(`${path}?desktop=1&limit=100`);
+    assert.equal(res.status, 200);
+    return z.object({ watches: z.array(z.object({ watch_ref: z.uuid(), purpose: z.string(), condition: z.string() })) })
+      .parse(await res.json()).watches;
+  };
+  const shape = z.object({ through: z.int(), items: z.array(z.object({ watch_ref: z.uuid(), title: z.string(), detail: z.string() })),
+    notices: z.array(z.object({ id: z.int(), kind: z.string(), summary: z.string(), source_indices: z.array(z.int()).optional(),
+      feedback: z.string().optional() })) });
+  const get = async () => {
+    const res = await f.api(today);
+    assert.equal(res.status, 200);
+    return shape.parse(await res.json());
+  };
+  const sources = (inbox: z.infer<typeof shape>) => inbox.notices[0]?.source_indices?.map(i => inbox.items[i]!.watch_ref);
+  const settings = { enabled: true, proactive: true, updates: true, system: false, quiet_important: true,
+    morning: "19:46", evening: "20:30", weekly_day: 7, quiet_start: "19:45", quiet_end: "19:50", utc_offset: 0 };
+  const trigger = { kind: "candle_close", instrument: "BTC", interval: "1d" };
+  const first = await register_watch_for_tests("Original daily close", trigger, "Review the original thesis");
+  const sibling = await register_watch_for_tests("Second daily close", trigger, "Review an independent thesis");
+  assert.deepEqual(shape.parse(await post_for_tests(today, { action: "configure", settings, revision: 0 })).notices, []);
+  await restart_core_for_tests(close - 13 * 60000);
+  assert.deepEqual((await get()).notices, []);
+  await restart_core_for_tests(close - 10 * 60000);
+  const released = await get();
+  assert.deepEqual(released.notices.map(({ id, kind }) => [id, kind]), [[1, "morning"]]);
+  assert.deepEqual(new Set(sources(released)), new Set([first, sibling]));
+  const [a, b] = released.items;
+  assert.deepEqual([a?.title, a?.detail], [b?.title, b?.detail]);
+  await post_for_tests(today, { action: "feedback", id: 1, feedback: "useful" });
+  await post_for_tests(today, { action: "read", through: 1 });
+  await post_for_tests(path, { kind: "cancel_watch", args: { kind: "observation", watch_ref: first,
+    expected_revision: db.prepare("SELECT revision FROM watches WHERE id=?").get(first)?.revision, reason: "Source withdrawn" } });
+  const replacement = await register_watch_for_tests("Replacement daily close", trigger, "Review a new thesis");
+  await restart_core_for_tests(close - 9 * 60000);
+  const restored = await get();
+  assert.deepEqual(new Set(restored.items.map(row => row.watch_ref)), new Set([sibling, replacement]));
+  const original = (await history()).find(row => row.watch_ref === sibling);
+  assert.deepEqual(original, { watch_ref: sibling, purpose: "Second daily close", condition: "Review an independent thesis" });
+  t.diagnostic(JSON.stringify({ clock: "controlled Core Date", original_sources: sources(released), withdrawn: first, sibling,
+    replacement, restored_sources: sources(restored), original, notices: restored.notices, through: restored.through,
+    order_attempts: db.prepare("SELECT count(*) n FROM order_attempts").get()?.n,
+    non_http_outbox: db.prepare(`SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json<>'{"channel":"http"}'`).get()?.n }));
+  assert.deepEqual(sources(restored), [sibling]);
+  assert.match(restored.notices[0]!.summary, /仅部分来源可复核/);
+  assert.deepEqual(restored.notices.map(({ id, kind, feedback }) => [id, kind, feedback]), [[1, "morning", "useful"]]);
+  assert.equal(restored.through, 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  assert.equal(db.prepare(`SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json<>'{"channel":"http"}'`).get()?.n, 0);
 });
 
 test("Core Today widens repeated feedback across restart while keeping important and scheduled changes visible", { timeout: 30000 }, async t => {

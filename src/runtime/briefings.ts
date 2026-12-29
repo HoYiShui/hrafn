@@ -69,8 +69,11 @@ export function is_briefing_active(config: State["settings"]) {
   return config.enabled || are_progress_reminders_enabled(config);
 }
 function get_source_key(item: TodayItem, event: string | null | undefined) {
-  return createHash("sha256").update(JSON.stringify([event, item.kind, item.session_ref, item.task_ref,
-    item.revision, item.title, item.detail])).digest("hex");
+  const source = [event, item.kind, item.session_ref, item.task_ref, item.revision, item.title, item.detail];
+  // Watch events already bind the registration and its evidence. Without an
+  // event, identical snapshot text can belong to a different registration.
+  if (event == null && item.kind === "watch" && item.watch_ref) source.push(item.watch_ref, item.watch_revision);
+  return createHash("sha256").update(JSON.stringify(source)).digest("hex");
 }
 
 function is_important(item: TodayItem) {
