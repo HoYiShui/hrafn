@@ -10,6 +10,7 @@ import { chart_context_result, chart_drawing_result } from "../../src/contracts/
 import type { Evidence } from "../../src/contracts/evidence.js";
 import { entry_review, order_item_review } from "../../src/contracts/entry-review.js";
 import { order_publication } from "../../src/contracts/order-proposals.js";
+import { get_active_envelope } from "../../src/contracts/personal.js";
 import { session_facts, source_version } from "../../src/contracts/facts.js";
 import { discussion_attachment } from "../../src/contracts/session-dialogue.js";
 import { history_fill } from "../../src/contracts/session-history.js";
@@ -789,6 +790,10 @@ test("decision cutoff keeps the complete review at approval across execution and
 test("Personal entry review separates approval from simulated execution and excludes evidence added between them", async t => {
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
   const f = await create_market_session_for_tests(t, { core_env: tools });
+  const planned = f.order("ETH", "0.1", "increase");
+  const [approved_only] = z.tuple([z.uuid()]).parse((await f.confirm({ ...planned,
+    items: [{ ...planned.items[0]!, decision_plan: { objective: "按本次计划增加 ETH 空头敞口" } }],
+  })).item_refs);
   const close = Date.now() + 60000;
   const order = f.order("BTC", "0.02", "increase");
   order.items[0]!.account_impact = `等 ${new Date(close).toISOString()} 收盘确认再进场做空`;
@@ -841,15 +846,36 @@ test("Personal entry review separates approval from simulated execution and excl
     TEST_MODEL: "synthetic-review", TEST_MODEL_KEY: randomUUID(), TEST_MODEL_URL: `http://127.0.0.1:${address.port}` });
   t.after(async () => { agent.child.kill("SIGTERM"); model.close(); model.closeAllConnections(); await agent.finished; });
   await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
-  const response = await f.app.api("/v1/messages?scope=general", { method: "POST", id: randomUUID(),
-    body: { text: "最近成交与事前计划有什么偏差？" } });
-  assert.equal(response.status, 201);
-  await wait_for_for_tests(() => requests.length > 0, 8000);
-  const request = requests[0]!;
-  assert.ok(request.includes(episode_ref) && request.includes(entry.executions[0].refs.fill_ref!));
-  assert.match(request, /反证原话/);
-  assert.match(request, /decision_minus_close_ms/);
-  assert.doesNotMatch(request, /事后追加/);
+  async function ask_for_tests(text: string) {
+    const index = requests.length;
+    const response = await f.app.api("/v1/messages?scope=general", { method: "POST", id: randomUUID(), body: { text } });
+    assert.equal(response.status, 201);
+    await wait_for_for_tests(() => requests.length > index, 8000);
+    const request = requests[index]!;
+    const { system } = z.object({ system: z.string() }).parse(JSON.parse(request));
+    const { personal_memory: { entry_review: review } } = z.object({ text: z.literal(text),
+      personal_memory: z.object({ entry_review }) }).parse(get_active_envelope(request));
+    return { request, system, review };
+  }
+  const deviation = await ask_for_tests("最近成交与事前计划有什么偏差？");
+  assert.ok(deviation.request.includes(episode_ref) && deviation.request.includes(entry.executions[0].refs.fill_ref!));
+  assert.match(deviation.request, /反证原话/);
+  assert.match(deviation.request, /decision_minus_close_ms/);
+  assert.doesNotMatch(deviation.request, /事后追加/);
+  assert.doesNotMatch(deviation.system, /For early-entry frequency/);
+
+  const frequency = await ask_for_tests("我常提前入场吗？");
+  assert.match(frequency.system, /For early-entry frequency/);
+  assert.deepEqual(frequency.review.counts, deviation.review.counts);
+  assert.partialDeepStrictEqual(frequency.review, { evaluated: 0, counts: { early: 0, simulated: 1 } });
+  const approval_only = frequency.review.order_reviews?.find(row => row.refs.item_ref === approved_only);
+  assert.ok(approval_only);
+  assert.partialDeepStrictEqual(approval_only, { plan: { position_effect: "increase" }, executions: [], visible_base_quantity: null });
+  assert.ok(!frequency.review.comparisons.some(row => row.executions.some(fill => fill.refs.item_ref === approved_only)));
+  const source = await f.app.api(approval_only.review_url);
+  assert.equal(source.status, 200);
+  const { order_reviews } = z.object({ order_reviews: entry_review.shape.order_reviews.unwrap() }).parse(await source.json());
+  assert.deepEqual(order_reviews.find(row => row.refs.item_ref === approved_only), approval_only);
 });
 
 test("decision-aware review links a natural-language multi-market reduction to each simulated execution", { timeout: 65_000 }, async t => {
