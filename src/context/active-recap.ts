@@ -6,7 +6,7 @@ import { combined_recap_result, recap_result, type CombinedRecapResult, type Rea
 import { get_recap_content } from "./episode-history.js";
 import type { RecapFill } from "./recap-evidence.js";
 
-const telegram_text_limit = 4096;
+export const telegram_text_limit = 4096;
 const episode = z.object({ id: z.uuid(), status: z.enum(["ongoing", "ended"]), pinned_version_id: z.uuid(),
   attribution_record_id: z.uuid(), closure_record_id: z.uuid().nullable() });
 type Episode = z.output<typeof episode>;
@@ -87,43 +87,64 @@ function format_combined_recap(recaps: RecapResult[], omit_body = false) {
   }).join("\n\n");
 }
 
-function limit_recap_text(recap: RecapResult, limit: number): RecapResult {
-  return recap.text.length <= limit ? recap : { ...recap,
-    text: `${format_recap_reference(recap)}\n这份回顾太长，可以分开问入场、出场或风险。` };
-}
-
-function format_combined_recap_fees(reads: RecapRead[]) {
+function format_recap_fees(reads: RecapRead[], combined: boolean) {
   const fees = new Map<string, InstanceType<typeof Finance>>();
-  const episodes = new Set<string>();
+  // Each verified native participation record identifies exactly one fill, even across receipt replays.
+  const seen = new Set<string>();
   const items: number[] = [];
-  let fill_count = 0;
   let reported_fees = 0;
   for (const [index, { recap, fills }] of reads.entries()) {
-    if (recap.state !== "recap_available" || !fills?.length || episodes.has(recap.episode_ref)) continue;
-    episodes.add(recap.episode_ref);
-    items.push(index + 1);
-    fill_count += fills.length;
-    for (const { fee } of fills) {
+    if (recap.state !== "recap_available" || !fills?.length) continue;
+    const previous = seen.size;
+    for (const { source, fee } of fills) {
+      if (seen.has(source.record_ref)) continue;
+      seen.add(source.record_ref);
       if (!fee) continue;
       const { fee_asset, fee: amount } = fee;
       fees.set(fee_asset, (fees.get(fee_asset) ?? new Finance(0)).plus(amount));
       reported_fees++;
     }
+    if (seen.size > previous) items.push(index + 1);
   }
-  if (fill_count === 0) return "";
+  if (!seen.size) return { full: "", omitted: "" };
   const amounts = [...fees].map(([asset, fee]) => `${fee.toFixed()} ${asset}`).join("、") || "未报告";
-  const basis = `累计成交费（依据第 ${items.join("、")} 项）${amounts}（${reported_fees}/${fill_count} 笔有记录）。`;
-  return basis + (reported_fees < fill_count ? "缺失金额未知。" : "") + "资金费及净损益未核实。\n\n";
+  const label = combined ? `累计成交费（依据第 ${items.join("、")} 项）` : "成交费 ";
+  const coverage = `（${reported_fees}/${seen.size} 笔有记录）。`;
+  const gap = reported_fees < seen.size ? "缺失金额未知。" : "";
+  const suffix = "资金费及净损益未核实。";
+  return { full: label + amounts + coverage + (combined || !reported_fees ? gap : "") + suffix,
+    omitted: label + "明细超出消息长度上限，金额未展示" + coverage + gap + suffix };
+}
+
+function single_recap(read: RecapRead, limit: number): RecapResult {
+  const { recap } = read;
+  const fees = format_recap_fees([read], false);
+  // Keep the stored review intact. Older products can lack a cost section or a coverage count.
+  const text = !fees.full || recap.text.includes(fees.full) ? recap.text
+    : recap.text.includes("成交费 未报告。资金费及净损益未核实。")
+      ? recap.text.replace("成交费 未报告。资金费及净损益未核实。", fees.full)
+      : `${fees.full}\n\n${recap.text}`;
+  if (text.length <= limit) return { ...recap, text };
+  const compact = `${format_recap_reference(recap)}\n这份回顾太长，可以分开问入场、出场或风险。`;
+  const summary = fees.full.length + 1 + compact.length <= limit ? fees.full : fees.omitted;
+  return { ...recap, text: summary ? `${summary}\n${compact}` : compact };
+}
+
+// Existing short notices must still compare byte for byte with the stored product at dispatch.
+export function read_telegram_recap_notice(db: DatabaseSync, scope: RecapScope, episode_ref: string) {
+  const read = get_episode_recap(db, scope, episode_ref, undefined, true);
+  return read.recap.text.length <= telegram_text_limit ? read.recap : single_recap(read, telegram_text_limit);
 }
 
 function combine_recaps(reads: RecapRead[], limit: number, omit_body = false): CombinedRecapResult {
   const recaps = reads.map(({ recap }) => recap);
-  const fees = format_combined_recap_fees(reads);
-  const full_text = fees + format_combined_recap(recaps);
+  const fees = format_recap_fees(reads, true);
+  const prefix = fees.full ? `${fees.full}\n\n` : "";
+  const full_text = prefix + format_combined_recap(recaps);
   const text_omitted = omit_body || full_text.length > limit;
   if (!text_omitted) return { state: "recap_combined", recaps, text_omitted, text: full_text };
   const compact = `一次放不下所有回顾。可以直接说「展开第 1 项」。\n\n${format_combined_recap(recaps, true)}`;
-  const text = fees.length + compact.length <= limit ? fees + compact : `累计成交费明细超出消息长度上限。\n\n${compact}`;
+  const text = prefix.length + compact.length <= limit ? prefix + compact : `${fees.omitted}\n\n${compact}`;
   return { state: "recap_combined", recaps, text_omitted, text };
 }
 
@@ -131,7 +152,7 @@ export function read_session_recap(db: DatabaseSync, input: RecapReader, command
   const limit = input.channel === "telegram" ? telegram_text_limit : Infinity;
   return "episode_refs" in command
     ? combine_recaps(command.episode_refs.map(ref => get_episode_recap(db, input, ref, undefined, true)), limit)
-    : limit_recap_text(read_episode_recap(db, input, command.episode_ref), limit);
+    : single_recap(get_episode_recap(db, input, command.episode_ref, undefined, true), limit);
 }
 
 const recap_receipt = z.object({ kind: z.literal("session_command"), message_ref: z.uuid(), result: z.intersection(
@@ -153,11 +174,11 @@ export function get_recap_command_receipt(db: DatabaseSync, input_ref: string) {
   if (!saved.success || saved.data.result.input_ref !== input_ref || saved.data.result.session_ref !== row.session_ref) return null;
   const scope = { session_ref: saved.data.result.session_ref, scope_ref: z.uuid().parse(row.scope_ref) };
   const limit = row.is_http === 1 ? Infinity : telegram_text_limit;
-  const refresh = (recap: RecapResult, include_fees: boolean): RecapRead => recap.state === "recap_available"
-    ? get_episode_recap(db, scope, recap.episode_ref, recap.record_ref, include_fees) : { recap };
+  const refresh = (recap: RecapResult): RecapRead => recap.state === "recap_available"
+    ? get_episode_recap(db, scope, recap.episode_ref, recap.record_ref, true) : { recap };
   const { session_ref, system_ref, ...recap } = saved.data.result;
   const visible = recap.state === "recap_combined"
-    ? combine_recaps(recap.recaps.map(item => refresh(item, true)), limit, recap.text_omitted)
-    : limit_recap_text(refresh(recap, false).recap, limit);
+    ? combine_recaps(recap.recaps.map(refresh), limit, recap.text_omitted)
+    : single_recap(refresh(recap), limit);
   return { ...saved.data, result: { session_ref, system_ref, input_ref, ...visible } };
 }

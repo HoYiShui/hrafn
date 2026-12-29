@@ -27,7 +27,7 @@ export function create_episode_fixture_for_tests(db: DatabaseSync, tick: () => n
   function refresh() {
     assert.equal(run(execution_operations.record_simulated_account, { binding, account: account() }), true);
   }
-  function fill_order_for_tests(position_effect: "increase" | "reduce", advance = true) {
+  function fill_order_for_tests(position_effect: "increase" | "reduce", advance = true, split?: string[]) {
     const quantity = "0.02";
     const trade: SimulatedOrderImpact["trade"] = { market: "BTC", side: position_effect === "increase" ? "sell" : "buy", position_effect };
     const claim = prepare_order(binding, trade, quantity, account);
@@ -40,7 +40,8 @@ export function create_episode_fixture_for_tests(db: DatabaseSync, tick: () => n
     const generation = claim_order_reconciliation_for_tests(db, attempt_ref, tick());
     const now = tick();
     record_order_history_for_tests(db, { attempt_ref, generation, now }, { account_id, order_id, quantity }, impact,
-      [{ fill_id: `fill-${order_id}`, quantity, price: "99.01", executed_at_ms }]);
+      (split ?? [quantity]).map((part, index) => ({ fill_id: `fill-${order_id}${split ? `-${index}` : ""}`,
+        quantity: part, price: "99.01", executed_at_ms })));
     refresh();
     if (advance) while (run(episode_operations.has_episode_work, Date.now())) run(episode_operations.advance_episodes, undefined);
     return attempt_ref;

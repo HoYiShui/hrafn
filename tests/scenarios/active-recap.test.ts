@@ -9,6 +9,7 @@ import { stored_recap_authorization } from "../../src/contracts/recap.js";
 import { read_session_recap } from "../../src/context/active-recap.js";
 import { build_session_context, get_readable_record, is_model_session_context_current } from "../../src/context/conversation.js";
 import { build_recap_result, recap_operations } from "../../src/context/recap.js";
+import { outbox_operations, type OutboxClaim } from "../../src/delivery/outbox-store.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { create_episode_fixture_for_tests } from "./closed-episode.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
@@ -462,7 +463,9 @@ test("combined recap fees come from current authorized fills on new reads and re
   using db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
   const tick = () => { t.mock.timers.tick(1); return Date.now(); };
-  const { session_ref, scope_ref, fill_order_for_tests, close, post, run } = create_episode_fixture_for_tests(db, tick, { channel: "http" });
+  const origin = { channel: "telegram", source: "telegram:7", user_id: "8", raw: "synthetic",
+    target: { channel: "telegram", chat_id: "-9", topic: { kind: "topic", topic_id: "10" } } } as const;
+  const { session_ref, scope_ref, fill_order_for_tests, close, post, run } = create_episode_fixture_for_tests(db, tick, origin);
   // Attach fees before the Episode worker freezes the simulated fills as participation records.
   db.exec(`CREATE TEMP TRIGGER record_fixture_fee AFTER INSERT ON main.fills
     WHEN NEW.exchange_fill_id IN ('fill-1','fill-3','fill-4') BEGIN
@@ -470,8 +473,8 @@ test("combined recap fees come from current authorized fills on new reads and re
         fee_asset=CASE NEW.exchange_fill_id WHEN 'fill-4' THEN 'BTC' ELSE 'USDC' END,revision=revision+1 WHERE id=NEW.id;
     END;`);
   const owner = randomUUID();
-  const close_and_publish_for_tests = () => {
-    fill_order_for_tests("increase");
+  const close_and_publish_for_tests = (split?: string[]) => {
+    fill_order_for_tests("increase", true, split);
     const { ended } = close();
     const claim = run(recap_operations.claim_recap_work, owner);
     assert.equal(claim?.authorized.episode_refs[0], ended.id);
@@ -516,9 +519,24 @@ test("combined recap fees come from current authorized fills on new reads and re
   const episode = { id: second.ended.id, session: session_ref, at: tick(), authorization };
   const telegram = () => run_transaction(db, "read", 1, undefined,
     () => combined_schema.parse(read_session_recap(db, { session_ref, scope_ref, channel: "telegram" }, command)));
-  const exact = second.product.payload.content + "合".repeat(4096 - combined.text.length);
+  const queued = (selection: object) => {
+    const id = randomUUID();
+    const read = () => result_schema.parse(post({ kind: "command", session_ref, command: selection }, origin, id));
+    const result = read();
+    const row = db.prepare(`SELECT id,content_json->>'text' text FROM outbox_messages
+      WHERE dedupe_key='telegram:reply:'||? AND status='queued' AND target_snapshot_json->>'channel'='telegram'`)
+      .get(z.uuid().parse(result.input_ref));
+    assert.equal(row?.text, result.text);
+    assert.ok(result.text.length <= 4096);
+    assert.deepEqual(read(), result);
+    t.diagnostic(JSON.stringify({ queued: row?.id, units: result.text.length, text: result.text.slice(0, 240) }));
+    return { ...result, message: row?.id, read };
+  };
+  t.diagnostic(JSON.stringify({ duplicate_items: duplicate.recaps.length, fees: duplicate.text.split("\n")[0] }));
+  const exact = second.product.payload.content + "合".repeat(4096 - combined.text.length - 2) + "📖";
   store_recap_for_tests(db, episode, { text: exact });
   assert.equal(telegram().text.length, 4096);
+  assert.equal(queued(command).text, telegram().text);
   store_recap_for_tests(db, { ...episode, at: tick() }, { text: `${exact}。` });
   const compact = telegram();
   assert.equal(compact.text_omitted, true);
@@ -527,10 +545,66 @@ test("combined recap fees come from current authorized fills on new reads and re
   assert.ok(compact.text.includes(first.published.record_ref));
   assert.doesNotMatch(compact.text, /事前依据/u);
   assert.ok(read_for_tests(request_id).text === duplicate.text);
+  const grouped = queued(command);
+  assert.equal(grouped.text, compact.text);
+  const selection = { kind: "read_recap", episode_ref: second.ended.id };
+  const single_fees = /成交费 -0\.0005 USDC、0\.00001 BTC（2\/2 笔有记录）。资金费及净损益未核实。/u;
+  const legacy = "旧版回顾正文。";
+  store_recap_for_tests(db, { ...episode, at: tick() }, { text: legacy });
+  const legacy_read = queued(selection);
+  assert.match(legacy_read.text, single_fees);
+  assert.ok(legacy_read.text.includes(legacy));
+  const padded = legacy + "合".repeat(4096 - legacy_read.text.length - 2) + "📖";
+  store_recap_for_tests(db, { ...episode, at: tick() }, { text: padded });
+  const full = queued(selection);
+  assert.equal(full.text.length, 4096);
+  assert.match(full.text, single_fees);
+  store_recap_for_tests(db, { ...episode, at: tick() }, { text: padded + "。" });
+  const shortened = queued(selection);
+  assert.match(shortened.text, /回顾太长/u);
+  assert.match(shortened.text, single_fees);
+  const http = result_schema.parse(read_for_tests(randomUUID(), selection));
+  assert.equal(http.text.length, 4097);
+  assert.match(http.text, single_fees);
+  // Equal fees on distinct fills of one order must both count. Other assets overflow even without the body.
+  const amount = "1".repeat(64) + "." + "2".repeat(64);
+  db.exec(`CREATE TEMP TRIGGER split_fees AFTER INSERT ON main.fills WHEN NEW.exchange_fill_id LIKE 'fill-5-%' BEGIN
+    UPDATE fills SET fee=CASE WHEN NEW.exchange_fill_id IN ('fill-5-0','fill-5-1') THEN '0.25' ELSE '${amount}' END,
+      fee_asset=CASE WHEN NEW.exchange_fill_id IN ('fill-5-0','fill-5-1') THEN 'USDC' ELSE NEW.exchange_fill_id END,
+      revision=revision+1 WHERE id=NEW.id;
+    END;`);
+  const large = close_and_publish_for_tests(Array.from({ length: 40 }, () => "0.0005"));
+  const one = { kind: "read_recap", episode_ref: large.ended.id };
+  const many = { kind: "read_recap", episode_refs: [large.ended.id, first.ended.id] };
+  for (const [query, total, coverage] of [[one, "0.5 USDC", "40/41"], [many, "0.503125 USDC", "41/43"]] as const) {
+    const unbounded = result_schema.parse(read_for_tests(randomUUID(), query));
+    assert.ok(unbounded.text.length > 4096 && unbounded.text.includes(total) && unbounded.text.includes(coverage));
+    const reply = queued(query);
+    assert.match(reply.text, /明细超出消息长度上限.*缺失金额未知。资金费及净损益未核实/u);
+    assert.ok(reply.text.includes(coverage) && !reply.text.includes(amount));
+    t.diagnostic(JSON.stringify({ http_units: unbounded.text.length, total, coverage }));
+  }
+  const notice = z.string().parse(db.prepare("SELECT content_json->>'text' text FROM outbox_messages WHERE id=?")
+    .get(large.published.message_ref)?.text);
+  t.diagnostic(JSON.stringify({ notice_units: notice.length, notice: notice.slice(0, 180) }));
+  assert.ok(notice.length <= 4096);
+  assert.match(notice, /明细超出消息长度上限.*40\/41/u);
+  const claims: OutboxClaim[] = [];
+  for (;;) {
+    const claim = run(outbox_operations.claim_outbox_message, { owner, now: tick(), simulate: true });
+    if (!claim) break;
+    if (claim.id === grouped.message || claim.id === shortened.message || claim.id === large.published.message_ref) claims.push(claim);
+  }
+  const current = () => claims.map(claim => run(outbox_operations.is_outbox_claim_current,
+    { ...claim, owner, source: origin.source, users: [origin.user_id], simulate: true }));
+  assert.deepEqual(current(), [true, true, true]);
 
   assert.equal(db.prepare(`UPDATE accounts SET read_authorization_json='{"account_facts":false,"revision":2}' WHERE id='demo-empty'`)
     .run().changes, 1);
-  for (const output of [read_for_tests(), read_for_tests(request_id), telegram()]) {
+  assert.deepEqual(current(), [false, false, false]);
+  t.diagnostic(JSON.stringify({ http_units: http.text.length, revoked_claims_current: current(), replay: shortened.read().text }));
+  for (const output of [read_for_tests(), read_for_tests(request_id), telegram(), grouped.read(), shortened.read(),
+    legacy_read.read(), queued(selection).read()]) {
     assert.match(JSON.stringify(output), /当前只能查看回顾摘要和可读的依据/u);
     assert.doesNotMatch(JSON.stringify(output), /累计成交费|成本口径|0\.002625|0\.003125|0\.00001/u);
   }

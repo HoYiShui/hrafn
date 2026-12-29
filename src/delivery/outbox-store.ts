@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
-import { get_recap_command_receipt, read_episode_recap } from "../context/active-recap.js";
+import { get_recap_command_receipt, read_telegram_recap_notice } from "../context/active-recap.js";
 import { get_input_memory_failure, get_legacy_memory_clarification_reply, is_session_reply_current } from "../context/conversation.js";
 import { is_session_clarification_reply_current } from "../context/session-clarifications.js";
 import { get_legacy_memory_order_reply } from "../context/session-results.js";
@@ -286,7 +286,7 @@ function is_topic_notice_current(db: DatabaseSync, claim: z.infer<typeof claim_a
   if (key.startsWith(position_review_prefix)) {
     return is_position_review_current(db, { session_ref, record_ref: key.slice(position_review_prefix.length), text });
   }
-  const recap = read_episode_recap(db, origin.data, key.slice(recap_prefix.length));
+  const recap = read_telegram_recap_notice(db, origin.data, key.slice(recap_prefix.length));
   if (recap.state !== "recap_available" || recap.text !== text) return false;
   return !!db.prepare(`SELECT 1 FROM jobs j
     JOIN agent_steps step ON step.background_job_id=j.id AND step.kind='tool' AND step.status='succeeded'

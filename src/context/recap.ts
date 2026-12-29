@@ -8,6 +8,7 @@ import type { BackgroundResultRequest, ClaimGeneration, ToolCallRef, WorkRef } f
 import { recap_basis, stored_recap_authorization } from "../contracts/recap.js";
 import { insert_outbox_message } from "../delivery/outbox-message.js";
 import { define_operation } from "../store/db-operation.js";
+import { read_telegram_recap_notice, telegram_text_limit } from "./active-recap.js";
 import { get_current_recap_evidence, type RecapFill, type RecapTrade } from "./recap-evidence.js";
 
 const instant = z.int().min(0).max(8_640_000_000_000_000);
@@ -52,7 +53,7 @@ function summarize_order_traces(trades: RecapFill[], started_at_ms: number) {
     during: summarize(during, during.find(order => order.effect === "reduce")) };
 }
 
-function summarize_costs(trades: RecapFill[], fill_count: number) {
+function summarize_costs(trades: RecapFill[], fill_count: number, previous_args: unknown) {
   const markets = new Map<string, { quantity: InstanceType<typeof Finance>; difference: InstanceType<typeof Finance> }>();
   const incomplete = new Set<string>();
   const fees = new Map<string, InstanceType<typeof Finance>>();
@@ -78,7 +79,9 @@ function summarize_costs(trades: RecapFill[], fill_count: number) {
   const differences = trades.length === fill_count ? [...markets].flatMap(([key, group]) =>
     group.quantity.isZero() && !incomplete.has(key) ? [`${key} ${group.difference.toFixed()}`] : []) : [];
   const amounts = [...fees].map(([asset, fee]) => `${fee.toFixed()} ${asset}`);
-  const fees_text = reported_fees === 0 ? "未报告" : `${amounts.join("、")}（${reported_fees}/${fill_count} 笔有记录）`;
+  const legacy = typeof previous_args === "string" && previous_args.includes("成交费 未报告。资金费及净损益未核实。");
+  const fees_text = !reported_fees && legacy ? "未报告"
+    : `${amounts.join("、") || "未报告"}（${reported_fees}/${fill_count} 笔有记录）${reported_fees ? "" : "。缺失金额未知"}`;
   return `平衡成交毛价差（卖出额减买入额，按市场及方向计，价格单位 × 基础数量）${differences.join("、") || "未知"}。`
     + `成交费 ${fees_text}。资金费及净损益未核实。`;
 }
@@ -102,7 +105,7 @@ const due = `kind='recap' AND ((status='queued' AND available_at<=:now) OR (stat
 const job_fields = `SELECT j.id work_ref,j.scope_id,c.session_id,j.dedupe_key,j.payload_json,j.claim_generation,j.lease_owner owner
   FROM jobs j JOIN conversation_scopes c ON c.id=j.scope_id AND c.kind='session'`;
 
-function get_basis(db: DatabaseSync, row: Job): Basis | null {
+function get_basis(db: DatabaseSync, row: Job, previous_args: unknown): Basis | null {
   const parsed = stored_recap_authorization.safeParse(JSON.parse(row.payload_json));
   if (!parsed.success) return null;
   const { authorized, format } = parsed.data;
@@ -115,7 +118,7 @@ function get_basis(db: DatabaseSync, row: Job): Basis | null {
   if (!evidence) return null;
   const { trades, ...basis } = evidence;
   const review = include_review ? { ...summarize_order_traces(trades, basis.started_at_ms),
-    costs: summarize_costs(trades, authorized.sources.length - 1) } : undefined;
+    costs: summarize_costs(trades, authorized.sources.length - 1, previous_args) } : undefined;
   return { ...basis, authorized, ...(trades.length ? { activity: summarize_trades(trades) } : {}), ...(review && { review }) };
 }
 
@@ -154,7 +157,7 @@ function claim_recap_work(db: DatabaseSync, owner: string): RecapClaim | null {
   db.prepare(`UPDATE jobs SET status='running',claim_generation=claim_generation+1,attempts=attempts+1,
     lease_owner=?,lease_expires_at=? WHERE id=?`).run(owner, now + 15_000, id);
   const row = job.parse(db.prepare(`${job_fields} WHERE j.id=?`).get(id));
-  const basis = get_basis(db, row);
+  const basis = get_basis(db, row, previous?.args_json);
   if (!basis) {
     close_failed_work(db, id, now, "source_changed");
     return null;
@@ -194,7 +197,7 @@ function submit_background_result(db: DatabaseSync, { owner, request }: z.output
   if (!call) return null;
   if (call.status === "succeeded") return receipt.parse(JSON.parse(z.string().parse(call.result_json)));
   const row = job.parse(db.prepare(`${job_fields} WHERE j.id=?`).get(host.work_ref));
-  const basis = get_basis(db, row);
+  const basis = get_basis(db, row, call.args_json);
   if (!basis || JSON.stringify(build_recap_result({ ...basis, ...host, owner }).payload) !== args) {
     close_failed_work(db, row.work_ref, now, "source_changed");
     return null;
@@ -217,8 +220,6 @@ function submit_background_result(db: DatabaseSync, { owner, request }: z.output
   for (const source of basis.authorized.sources) link.run(randomUUID(), result.record_ref, source.record_ref, now);
   db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_episode_id,created_at)
     VALUES (?,?,'derived_from',?,?)`).run(randomUUID(), result.record_ref, scope.episode_ref, now);
-  insert_outbox_message(db, { id: result.message_ref, scope_id: row.scope_id, key: row.dedupe_key, target_json: JSON.stringify(target),
-    content_json: JSON.stringify({ text: payload.content }), delivery: target.channel, now });
   db.prepare("UPDATE tool_calls SET status='succeeded',result_json=?,finished_at=? WHERE id=?")
     .run(JSON.stringify(result), now, host.tool_call_ref);
   db.prepare("UPDATE agent_steps SET status='succeeded',finished_at=? WHERE id=?").run(now, z.uuid().parse(call.step_id));
@@ -226,6 +227,13 @@ function submit_background_result(db: DatabaseSync, { owner, request }: z.output
     WHERE id=? AND status='running' AND lease_owner=? AND claim_generation=? AND lease_expires_at>?`)
     .run(now, host.work_ref, owner, host.claim_generation, Date.now());
   if (finished.changes !== 1) db.exec("ROLLBACK TO recap_result");
+  else {
+    const text = target.channel === "telegram" && payload.content.length > telegram_text_limit
+      ? read_telegram_recap_notice(db, { session_ref: row.session_id, scope_ref: row.scope_id }, scope.episode_ref).text
+      : payload.content;
+    insert_outbox_message(db, { id: result.message_ref, scope_id: row.scope_id, key: row.dedupe_key, target_json: JSON.stringify(target),
+      content_json: JSON.stringify({ text }), delivery: target.channel, now });
+  }
   db.exec("RELEASE recap_result");
   return finished.changes === 1 ? result : null;
 }
