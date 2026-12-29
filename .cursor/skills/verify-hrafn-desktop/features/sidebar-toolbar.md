@@ -1,55 +1,46 @@
 # 侧边栏顶栏
 
-在会话导航顶栏验证搜索、收起侧边栏、前进和新建入口的悬停提示。搜索和收起提示可以按相同文案配对。搜索后打开的界面各有功能范围，Alma 打开命令面板，Hrafn 打开会话搜索。
+在普通会话的展开侧栏验证搜索、收起侧栏、前进和新建。搜索和收起可按相同提示文案配对。Alma 的搜索动作打开命令面板，Hrafn 的搜索动作打开会话搜索。
 
 ## Sub-features
 
-| 用例 | 可比条件与可观察结果 | 当前结果 |
+| 用例 | 可比条件与可观察结果 | Phase 0 证据 |
 | --- | --- | --- |
-| `search` | 侧边栏展开，搜索关闭。悬停显示 **搜索会话 ⌘K**，移出后消失。 | `BLOCKED`。Alma 五次有提示像素变化。Preview 无稳定的本地悬停见证。 |
-| `toggle` | 侧边栏展开。悬停显示 **收起侧边栏 ⌘B**，不点击按钮。 | `BLOCKED`。Alma 五次有提示像素变化。Preview 部分试次无局部悬停见证。 |
-| `forward` | 两侧均无可前进历史。整段悬停和移出都应无提示，同时要求同轮搜索正例成功。 | `BLOCKED`。Alma 五次未检出提示像素。Preview 的局部变化与无变化均缺可比输入条件。 |
-| `inside`、`outside` | 在搜索按钮中心左移 `12 pt` 和 `14 pt`，分别验证热区内显示、热区外不显示。 | `BLOCKED`。Alma 分别有提示和无提示，双侧正式对照受阻。 |
-| `inside-right`、`outside-right` | 从搜索按钮中心向右 `12 pt`、`14 pt`。 | `BLOCKED`。活动 Alma 内点显示、外点未显示，缺 Preview 配对。 |
-| `inside-top`、`outside-top` | 从中心向上 `12 pt`、`14 pt`。 | `BLOCKED`。活动 Alma 内点显示、外点未显示，缺 Preview 配对。 |
-| `inside-bottom`、`outside-bottom` | 从中心向下 `12 pt`、`14 pt`。 | `BLOCKED`。活动 Alma 内点显示、外点未显示，缺 Preview 配对。 |
-| `new` | 两侧处于可新建的同类会话状态。核实新建动作和 `⌘N`，单独记录文案差异。 | `UNVERIFIED`。活动 Alma 在切换后显示 **新建聊天**。历史 Preview 调查未证实对应提示。 |
-| `adjacent` | 从搜索移到相邻的新建按钮，再移出。搜索提示应退场，检查新提示、重叠与时间间隔。 | `BLOCKED`。活动 Alma 已见搜索、新建短暂重叠和随后退出。失焦配对五轮均未走出有效转换，Preview 第二锚点与等效性待证。 |
-| `drag-toggle` | 失焦时在中性点按住左键，拖过侧栏收起开关，拖回起点再释放。 | `FAIL`，五轮均复现。Preview 主体填色中心相对锚点右偏 107 物理像素，每轮在独立匹配底图上确认 13,388 个填色差异像素。Alma 退出有 5–7 个填色中间帧，Preview 采样未见中间帧。 |
+| `search` | 侧栏展开、搜索关闭。悬停显示 **搜索会话 ⌘K**，移出后消失。 | 0.4.3188 `probe05` 双侧均见提示与退出。Alma 有居中面板、边框和独立键帽，Preview 面板偏右且使用行内快捷键。底图不同，整块配对 `BLOCKED`。见 [Alma 稳态](../../../../.local/tooltip-parity/evidence/probe05/search-0-alma/0082.png)及 [Preview 稳态](../../../../.local/tooltip-parity/evidence/probe05/search-0-preview/0080.png)。 |
+| `toggle` | 侧栏展开。悬停显示 **收起侧边栏 ⌘B**。 | 0.4.3188 五轮局部 FAIL。每轮右偏 107 物理像素，确认 13,118 个差异像素。[局部差分](../../../../.local/tooltip-parity/evidence/review.ytCJ2e/monitored-fill/report.json) |
+| `forward` | 两侧均无可前进历史。整段悬停和移出应无提示，同轮需要有效搜索正例与独立禁用见证。 | 0.4.3155 Alma 五次未检出提示，旧配对 `BLOCKED`。3188 五轮 Alma 进入和退出末帧与初始帧相同。Preview 每轮均差 109,062 px，缺独立禁用状态见证，仍为 `BLOCKED`。 |
+| `inside`、`outside` | 搜索按钮中心向左 12、14 pt，分别采热区内、外。 | 连续监听版左内五轮各 9,045 px 不同。早期两轮全幅漂移仍保留。外点须结合对应正例判定。 |
+| `inside-right`、`outside-right` | 从中心向右 12、14 pt。 | 3188 内点五轮局部 FAIL，外点见[重复性分析](../results.md)。 |
+| `inside-top`、`outside-top` | 从中心向上 12、14 pt。 | 3188 内点五轮局部 FAIL，外点见[重复性分析](../results.md)。 |
+| `inside-bottom`、`outside-bottom` | 从中心向下 12、14 pt。 | 3188 内点五轮局部 FAIL，外点见[重复性分析](../results.md)。 |
+| `new` | 两侧处于可新建的同类状态，核实动作及 `⌘N`。当前调查选择器是 Alma **新建聊天 ⌘N** 和隔离 Preview **连接 Hrafn 后可新建会话 ⌘N**。 | 0.4.3155 Alma 切换后见 **新建聊天**。3188 已录启用与离线两种对照，动作状态和文案需分开。 |
+| `adjacent` | 搜索移至右侧新建，再移出。记录两提示出现、退出与重叠。 | 0.4.3155 活动 Alma 见两个提示短暂重叠且最终退出。历史失焦配对缺有效转换。3188 复采已核第二锚点。`online-new` 与 `online-adjacent` 使用启用的新建会话按钮。[在线五轮](../../../../.local/tooltip-parity/evidence/review.ytCJ2e/events-switch/report.json)均见新建动作的提示，文案不同。 |
+| `drag-toggle` | 在中性点按住左键，拖过收起开关、返回、释放。采集与普通悬停独立。 | 0.4.3155 历史五轮 `FAIL`。Preview 主体右偏 107 物理像素，每轮有 13,388 个经匹配底图确认的填色差异像素。Alma 退出采到 5–7 个填色中间帧，Preview 未采到。3188 [连通填色复算](../../../../.local/tooltip-parity/evidence/review.ytCJ2e/drag-ax2/report.json)五轮各 13,118 px 不同。[历史拖动报告](../../../../../hrafn/.local/tooltip-parity/evidence/gesture-diff02/report.json) |
 
 ## How to get to it (user POV)
 
-进入普通会话，展开侧边栏并关闭搜索。依次找到左上方的侧边栏收起、前进、搜索和新建按钮。测相邻切换时从搜索划向右侧的新建按钮。记录前进箭头是否禁用，以及新建入口是否可用。`forward` 属于会话导航。搜索按钮四向的 12 pt 内点与 14 pt 外点只约束采样位置，恰在边界处仍待测。
+进入普通会话，展开侧栏并关闭搜索。找到左上方收起、前进、搜索和新建。记录前进箭头是否禁用、新建入口是否可用。相邻切换从搜索划向右侧新建。四向 12 pt 和 14 pt 只定义现有采样点，`boundary-left`、`boundary-right`、`boundary-top`、`boundary-bottom` 分别测距中心 13 pt 处的行为。
 
 ## Driving it with verify
 
-按[地图首页](README.md)准备窗口。先确认搜索和收起按钮的 AX 名称及矩形。确认 `forward` 与 `new` 的实际锚点后再采集对应行。需要复跑右、上、下热区时，在同一 `capture` 命令的 `--cases` 传入对应的 `inside-*` 和 `outside-*` ID。顶栏正例须单独看到控件响应、提示出现和干净的退出画面。
+按[地图首页](README.md)准备窗口和变量。搜索、收起及四向内外点使用 `label` 核对 AX 矩形。`new` 用当前实际 AX 选择器。`forward` 需要禁用状态证据。`adjacent` 切换前解析新建选择器，核对 `next_anchor` 内实际响应。先复现搜索正例，再批量采集。每次输出目录取新名。
 
 ```sh
-"$V/verify" capture --driver "$RUN/capture" --out "$RUN/toolbar-paired" \
-  --alma "$AP" "$AW" --preview "$HP" "$HW" \
-  --cases search,toggle,forward,inside,outside --repeat 5
-"$V/verify" capture --driver "$RUN/capture" --out "$RUN/toolbar-journeys" \
-  --alma "$AP" "$AW" --preview "$HP" "$HW" --cases new,adjacent
+HRAFN_ACTIVE_HOVER=1 "$V/verify" capture --driver "$RUN/capture" \
+  --out "$RUN/toolbar-paired" --alma "$AP" "$AW" --preview "$HP" "$HW" \
+  --cases search,toggle,outside,outside-right,outside-top,outside-bottom,forward,inside,inside-right,inside-top,inside-bottom --repeat 5
+HRAFN_ACTIVE_HOVER=1 "$V/verify" capture --driver "$RUN/capture" \
+  --out "$RUN/toolbar-journeys" --alma "$AP" "$AW" --preview "$HP" "$HW" \
+  --cases new,adjacent
 "$V/compare.py" "$RUN/toolbar-paired" "$RUN/toolbar-paired" "$RUN/toolbar-compare" \
-  --release "$V/../../../desktop/target/release/hrafn-desktop"
+  --release "$PWD/.local/tooltip-parity/Hrafn Preview.app/Contents/MacOS/Hrafn"
 ```
 
-候选和参考可以来自同一个配对目录。当前 `compare.py` 读取候选用例集及可用试次。示例目录只包含五个普通悬停用例的五轮数据，其余样本缺失需保留。`--release` 用于核对本轮已验证的 Preview 构建。省略它时脚本核对原始 Preview。脚本输出 `report.json` 和可读取样本的原图、差分图。当前 `forward` 缺少独立 AX 匹配，比较器会记为 `BLOCKED`。`new`、`adjacent` 由人工检查。对照[配对轨迹](../../../../../tooltip-parity/evidence/paired/)、[新建调查](../../../../../tooltip-parity/evidence/journeys/new-0-preview/)和[比较报告](../../../../../tooltip-parity/evidence/compare01/report.json)。
+同一个目录可同时提供参考与候选。`--release` 的校验对象是轨迹记录的已签名 Preview 可执行文件，省略时使用 `cases.json` 固定的 Preview 校验值。比较器输出原图、差分和报告，默认遍历全部用例并检查每项正式试次，示例没采的用例会缺证。动态状态、不同文案和单侧入口用各页的可观察断言复核。当前离线局部取证可通过 `"$V/witness.py" "$RUN/toolbar-paired" "$RUN/toolbar-fill"` 补充匹配底图下的主体填色和相对锚点几何。当前五轮局部差异及滚轮实测见[实测记录](../results.md)。
 
-活动 Alma 切换的 0065、0070、0092 帧分别显示搜索、短暂重叠和新建。退出后顶部还原。参考 [四向热区采集](../../../../../tooltip-parity/evidence/active-alma/)及[相邻切换帧](../../../../../tooltip-parity/evidence/active-alma/adjacent-0-alma/0070.png)。
-
-可离线重算历史拖动差分。输出目录须为新目录。`FAIL` 是这批样本的预期差分结论。获准实机复跑时可用上面的 `capture` 形式指定 `--cases drag-toggle --repeat 5`，并使用新输出目录。
-
-```sh
-"$V/gestures.py" "$V/../../../../tooltip-parity/evidence/gesture04" "$RUN/toolbar-drag-diff" \
-  --case drag-toggle --repeat 5
-```
-
-见 [拖动原始轨迹](../../../../../tooltip-parity/evidence/gesture04/)及[五轮差分报告](../../../../../tooltip-parity/evidence/gesture-diff02/report.json)。
+单独采集拖动时使用 `env -u HRAFN_ACTIVE_HOVER "$V/verify" capture --driver "$RUN/capture" --out "$RUN/toolbar-drag" --alma "$AP" "$AW" --preview "$HP" "$HW" --cases drag-toggle --repeat 5`。用 `"$V/gestures.py" "$RUN/toolbar-drag" "$RUN/toolbar-drag-diff" --case drag-toggle --repeat 5` 复算本轮。核对两侧窗口失焦与落点暴露条件；历史数据用同版工具。见 [0.4.3155 原始拖动](../../../../../hrafn/.local/tooltip-parity/evidence/gesture04/)。
 
 ## Gotchas
 
-- 历史正式配对的两侧 `active` 不同，部分还存在不同底图和缺少本地悬停见证。报告中的像素或位置差异只是诊断线索。
-- `forward` 的 `label` 为空，`adjacent` 的下一锚点也来自空 `label` 的 `new`。负例须核实前进的禁用状态和输入到达。源代码入口见 [Alma 顶栏](../../../../../tooltip-parity/source/desktop-native/internal/app/sidebar_layer.go)、[Alma 前进按钮](../../../../../tooltip-parity/source/desktop-native/internal/app/chatview_title.go)及 [Hrafn 顶栏](../../../../desktop/src/desktop/navigation/toolbar.rs)。
-- 侧栏收起后的 **展开侧边栏**、搜索打开后的 **关闭搜索**、可前进历史、快捷键实际动作、窗口重新激活和浅色主题尚未验收。
+- 0.4.3155 活动切换帧 0065、0070、0092 分别见搜索、短暂重叠和新建。历史普通配对的两侧存在不同激活状态、不同底图和局部悬停见证缺失。见 [历史四向调查](../../../../../hrafn/.local/tooltip-parity/evidence/active-alma/)及 [相邻切换帧](../../../../../hrafn/.local/tooltip-parity/evidence/active-alma/adjacent-0-alma/0070.png)。
+- ⌘K 在 Alma 打开命令面板，在 Preview 打开会话搜索。Esc 后两端重新悬停可见。展开侧栏、可前进历史、浅色主题与再激活瞬态仍需复核。见 [Alma 顶栏](../../../../.local/tooltip-parity/source/desktop-native/internal/app/sidebar_layer.go)、[Alma 前进按钮](../../../../.local/tooltip-parity/source/desktop-native/internal/app/chatview_title.go)及 [Hrafn 顶栏](../../../../desktop/src/desktop/navigation/toolbar.rs)。

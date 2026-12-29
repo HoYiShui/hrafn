@@ -1,18 +1,25 @@
 # Alma Desktop Tooltip 参考规格与状态清单
 
-本次要让 Hrafn Desktop 在相同动作、文案和环境下复现 Alma 的提示。以下规格对应本机运行版 0.4.3155，当前仍待完成开发准入。源码中的配置值和屏幕上的物理像素分别记录。
+Phase 0 的参考是本机 Alma Desktop 0.4.3188，Go + MyGo。目标是当前 Hrafn Desktop 工作树的 Rust + GPUI/Ely 独立 Preview。源码配置和物理像素分别记录。参考基准与判据尚待冻结，产品开发准入尚未完成。
 
 ## 来源和复查方式
 
-运行版 Go 构建修订为 `33f2be8e8e49b757c16cc49e7852f2dab109e00c`。以下 Go 文件相对[该修订的归档](../../../../tooltip-parity/source/desktop-native/)，短文件名相对 `internal/app/`。旧检出 0.4.3056 未动。[静态清单](../../../../tooltip-parity/evidence/inventory.tsv)收录 422 个 Alma 候选，其中 304 个 `.Tooltip`。同一个入口可能经过多个 helper，一行也可能服务多个状态。扫描器按符号提取，不能证明动态入口穷尽。Hrafn 的 74 个调用和 1 个延迟覆盖见[逐位置映射](locations.tsv)。
+Alma 运行二进制的 Go 修订为 `bbcf82136e91e4529b954decbfc8a78fbe6058a4`。本页 Go 文件对应[该修订的源码归档](../../../.local/tooltip-parity/source/desktop-native/)，短文件名相对 `internal/app/`。Hrafn 的当前独立包是 [Hrafn Preview.app](../../../.local/tooltip-parity/Hrafn%20Preview.app/)，与工作树的 `desktop/target/release/hrafn-desktop` 通过重签名校验关联。实测 PID、窗口、缩放、系统、色彩配置与签名前后构建身份的核对入口见 [Alma doctor](../../../.local/tooltip-parity/evidence/doctor02/alma.json)、[Preview doctor](../../../.local/tooltip-parity/evidence/doctor02/preview.json)和[验证地图](features/README.md)。
+
+[当前源码清单](../../../.local/tooltip-parity/evidence/inventory.tsv)有 416 条 Alma 匹配，其中 297 条是 `.Tooltip`。Hrafn 有 74 个调用和 1 个延迟覆盖，详见[逐位置映射](locations.tsv)。扫描记录包含 helper、调用与配置，同一个入口可能有多个记录，一行也可能服务多个状态。清单的 `UNVERIFIED` 是源码发现状态，行为结论见下文及入口页。Alma 0.4.3155 的 Go 修订为 `33f2be8e8e49b757c16cc49e7852f2dab109e00c`，其[历史归档](../../../../hrafn/.local/tooltip-parity/source/desktop-native/)与[历史清单](../../../../hrafn/.local/tooltip-parity/evidence/inventory.tsv)包含 422 条 Alma 匹配，其中 304 条是 `.Tooltip`。
+
+## 0.4.3155 → 0.4.3188 源码差异
+
+- 两版归档的 `a1_main.go`、`mr_tips.go`、`tip_theme.go` 和 MyGo 的 `tooltip.go`、`layout.go`、`motion.go` 内容一致。顶栏绑定仍使用 `a1KbdTip`。3188 调整了折叠侧栏的对话框分支与未读标记用色，标记和周围底图仍需按本轮状态核对。见 [顶栏调用](../../../.local/tooltip-parity/source/desktop-native/internal/app/sidebar_layer.go)、[快捷键提示](../../../.local/tooltip-parity/source/desktop-native/internal/app/a1_main.go)及 [MyGo 提示](../../../.local/tooltip-parity/source/desktop-native/third_party/mygo/ui/tooltip.go)。
+- 3188 在普通 Composer 的工具分支加入权限操作提示，使用 `mrTooltip`。房间成员提示的扫描命中移到新的房间顶栏，顶栏另有两处使用 `tbTip` 的纯文案入口。用量区仍有左侧提示，周／日图表重排后清单中的 `chart-tip` 命中少一条，`heat-tip` 仍在。见 [Composer 权限](../../../.local/tooltip-parity/source/desktop-native/internal/app/composer_perm.go)、[房间顶栏](../../../.local/tooltip-parity/source/desktop-native/internal/app/bots_room_header.go)、[用量图](../../../.local/tooltip-parity/source/desktop-native/internal/app/settings_usage_charts.go)。这些差异按源码记录，运行状态待验。
 
 ## 顶栏带快捷键的提示
 
-`sidebar_layer.go:310` 根据按钮状态绑定提示。`a1_main.go:732` 的 `a1KbdTip` 把正文与按键写入无障碍描述。默认朝下居中，按钮下缘到面板上缘的声明间隔为 6。外框使用 Popover、1 单位 Border、圆角 7、垂直内边距 4.875、水平内边距 9.75。正文和键帽水平居中排列，间隔 6.5，均不折行。该入口没有另加图标或分隔线。
+`sidebar_layer.go:316–318` 根据是否有快捷键绑定自绘提示或 `.Tooltip`。`a1_main.go:732` 的 `a1KbdTip` 把正文与按键写入无障碍描述。默认朝下居中，按钮下缘到面板上缘的声明间隔为 6。外框使用 Popover、1 单位 Border、圆角 7、垂直内边距 4.875、水平内边距 9.75。正文和键帽水平居中排列，间隔 6.5，均不折行。该入口没有另加图标或分隔线。
 
 正文沿用窗口字体，字号 11，行高 15.5，颜色 PopoverForeground。此路径未单独设字重或字间距。`settings_ui_apply.go` 按用户的 `ui.fontFamily` 和基于 13 的字号缩放设置窗口。实际中文回退字形及其字重尚未逐字核实。键帽用 `internal/theme/assets.go:32` 的 Ioskeley Mono，字号为 13 × 2/3，行高参数 1.3。上下内边距 1.625，左右 4.875，圆角 4，Muted 背景乘 0.5 透明度，文字用 MutedForeground。缺字时需复核系统回退，不能按字体名推断 ⌘ 的实际轮廓。
 
-`hover_fill.go:56` 的两层暗色阴影依次为 `(x, y, blur, spread) = (0, 2, 6, -1)` 和 `(0, 1, 2, 0)`，黑色透明度 0.25、0.18。浅色阴影用 RGB 20/22/30，透明度 0.12、0.06，FlatShadows 会影响模糊。当前深色原图抽样的 RGB 为底色 23/24/33、主体 28/29/41、描边 64/68/88、键帽 38/40/55、正文实色 196/205/241。屏幕合成后的 Alpha 与绘制层参数分开看。
+`hover_fill.go:56` 的两层暗色阴影依次为 `(x, y, blur, spread) = (0, 2, 6, -1)` 和 `(0, 1, 2, 0)`，黑色透明度 0.25、0.18。浅色阴影用 RGB 20/22/30，透明度 0.12、0.06，FlatShadows 会影响模糊。0.4.3155 深色原图抽样的 RGB 为底色 23/24/33、主体 28/29/41、描边 64/68/88、键帽 38/40/55、正文实色 196/205/241。屏幕合成后的 Alpha 与绘制层参数分开看。
 
 ## 时序和输入
 
@@ -25,30 +32,35 @@
 
 | 文件与行 | 内容、方向和状态 | 实机范围 |
 | --- | --- | --- |
-| `tip_theme.go:15`、`internal/theme/theme.go:188` | 通用文本走主题钩子，默认上方居中、间距 6、最大宽度 320，允许布局换行。 | 头像和底栏已见短文本及计数。长混排未验。 |
-| `tb_strip.go:437`、`artifacts_rail.go:302` | 带按键的工具条向下，侧轨向左，间距 6.2。 | 已见工作区顶部路径提示。侧轨方向未验。 |
-| `chatview_route.go:155`、`ap_panel.go:535` | 会话区可限制宽度、下方显示。审批提示向上，标签单行。 | 审批未验。 |
-| `composer.go:580`、`model_tip.go:13` | 编辑区支持富内容。模型提示在菜单关闭、有有效模型时向上，最大宽 420，标题字重 500，可加供应商和等宽模型 ID，允许换行。 | 当前编辑器位置随内容变化，状态配对未验。 |
-| `ux29_hovercard.go:89`、`bots_room_create.go:171` | 会话动态卡片向右，间距 8，最大宽 320，标题 500、最多三行、省略号。房间成员说明最大宽 280，描述最多三行。 | 会话行采集未确认命中操作按钮。成员卡片未验。 |
-| `sz_handoff.go:40`、`z6_herdrtips.go:18`、`ux9_elapsed.go:25` | 仿系统标题的独立路径，起始边对齐。截断标题 helper 只在截断时补全。此次搜索仅发现该 helper 的定义和测试，未确认生产调用。 | 60 个系统标题类候选均需按实际入口复核。 |
-| `gwlive_window.go:649`、`speech.go:474`、`prompt_optimize.go:461`、`settings_about_support.go:200` | 独立 hover 状态。直播窗口按位置选上、下，语音与优化使用单行文本，支持面板向下。 | 未验。 |
-| `settings_usage.go:618`、`lz_gwcap.go:74`、`menus_tray.go:154` | 用量图侧向展示并计算宽度，捕获框依主题空间定位，托盘使用原生系统提示。 | 未验。托盘和普通窗口需分开。 |
+| `tip_theme.go:15`、`internal/theme/theme.go` | 通用文本走主题钩子，默认上方居中、间距 6、最大宽度 320，允许布局换行。 | 0.4.3155 头像和底栏见短文本及计数。3188 头像实拍显示 Alma。已有 Preview 四行长标题，缺同文参考。 |
+| `tb_strip.go:434–441`、`artifacts_rail.go:302`、`bots_room_header.go:327,354` | 工具条向下，侧轨富提示向左，间距 6.2。工具条可以省略快捷键。 | 0.4.3155 见顶部路径提示。3188 房间顶栏与侧轨方向待验。 |
+| `chatview_route.go:155`、`ap_panel.go:535` | 会话区可限制宽度、下方显示。审批提示向上，标签单行。 | 待验。 |
+| `composer.go:583,603`、`composer_perm.go:106`、`model_tip.go:13` | 编辑区富内容、提交状态及权限提示。模型提示在菜单关闭、有有效模型时向上，最大宽 420，标题字重 500，可加供应商和等宽模型 ID，允许换行。 | 附件已核对，模型入口已采到高亮，未确认富提示。权限与提交状态未配对。 |
+| `ux29_hovercard.go:89`、`bots_room_header.go`、`bots_room_create.go:171` | 会话动态卡片向右，间距 8，最大宽 320，标题 500、最多三行、省略号。房间成员说明最大宽 280，描述最多三行。 | 会话行历史采集未确认命中操作按钮。成员卡片待验。 |
+| `sz_handoff.go:40`、`z6_herdrtips.go:18`、`ux9_elapsed.go:25` | 仿系统标题的独立路径，起始边对齐。标题截断 helper 只在截断时补全，当前归档仅发现定义和测试。 | 59 条系统标题类扫描匹配需到实际入口复核。 |
+| `gwlive_window.go`、`speech.go`、`prompt_optimize.go`、`settings_about_support.go` | 独立 hover 状态。直播窗口按位置选上、下，语音与优化使用单行文本，支持面板向下。 | 待验。 |
+| `settings_usage.go:526`、`lz_gwcap.go:74`、`menus_tray.go:154` | 用量图侧向展示并计算宽度，捕获框依主题空间定位，托盘使用原生系统提示。 | 待验，托盘与普通窗口分别取证。 |
 
-## 已观察状态与缺口
+## 0.4.3188 已观察状态与缺口
 
-证据根目录为 [evidence](../../../../tooltip-parity/evidence/)。环境为同一台 LG ULTRAFINE、2×、深色、窗口 1658 × 962 pt、系统 Reduce Motion 关闭。两端窗口在显示器中的原点各自记录，位置按实际锚点计算，保留半像素。下表中仅一侧有结果时，双端仍无通过结论。
+`probe05` 两侧均在 LG ULTRAFINE、2×、深色、1658 × 962 pt 窗口及 Reduce Motion 关闭的条件下录制。各自处于活动窗口。三相位的 `mouseMoved` 都见证无按钮、落点可见且事件送达。两侧搜索图标均进入悬停，显示提示，移开后消失。Alma 的提示居于搜索图标下方，带边框和独立键帽。Preview 的提示向右偏，快捷键与正文同排且没有独立键帽。见 [Alma 稳态](../../../.local/tooltip-parity/evidence/probe05/search-0-alma/0082.png)、[Preview 稳态](../../../.local/tooltip-parity/evidence/probe05/search-0-preview/0080.png)、[Alma 轨迹](../../../.local/tooltip-parity/evidence/probe05/search-0-alma/trace.json)及 [Preview 轨迹](../../../.local/tooltip-parity/evidence/probe05/search-0-preview/trace.json)。
+
+离线复算这对样本时，Alma 稳态在触发控件外变化 13,182 个物理像素。以事件与采样时间估算，首次变化约 29–60 ms，稳定约 159–193 ms，移出后完全消失约 166–207 ms，期间采到 5 个退出中间帧。Preview 末帧也已消失，本次采样未检出退出中间帧。两端初始内容不同，比较器计到 72,908 个底图差异像素，配对状态为 `BLOCKED`。整块采样区的差分含底图与其他控件变化，组件像素差分须用可比底图复核。定量位置须相对实际锚点计算，保留亚像素。
+
+[五轮实测与对照](results.md)按批次记录搜索、收起、内外点、滚轮与拖动。批次间不合并进程。参考版的局部面板可重复，仍存在原始窗口按钮和头像区域未还原的样本。旧 `paired02` 混入跨进程链接，不用于冻结。各变体的未验状态见[验证地图](features/README.md)。
+
+## 0.4.3155 历史运行证据
 
 | 场景 | 实际结果与证据 |
 | --- | --- |
-| 活动窗口的搜索 | `paired/search-*-alma` 五次稳定后提示变化 13,182 px。进入第一处可见变化约 40–61 ms，稳定约 200 ms。该数包含输入到绘制和取帧等待。 |
-| 热区 | `active-alma` 中左、右、上、下各测试两点，距 26 pt 方形控件中心 12 pt 时出现，14 pt 时不出现。未推断恰在边界处的归属。 |
-| 切到相邻按钮 | `active-alma/adjacent-0-alma` 的 0065、0070、0092 帧依次为搜索会话、两层短暂叠现、新建聊天。退出后顶部还原。`paired` 中失焦的五轮均没有这条有效转换。 |
-| 失焦拖过收起开关 | `gesture04` 两端各五次。详见 `gesture-diff02/report.json`。参考主体填色中心与按钮中心重合，原 Preview 向右偏 107 个物理像素。每轮均有 13,388 个填色差异像素可由匹配底图独立证明。参考退出有 5–7 个填色中间帧，Preview 采样未见中间帧。普通悬停另验。 |
-| 失焦普通悬停 | `gesture03/toggle-*` 两端未见有效悬停，双空图记 BLOCKED。不能外推为真实用户在后台移动鼠标一定没有提示。 |
-| 底栏与头像 | `active-alma2/activity-0-alma/0071.png` 显示后台任务和动态计数。`avatar-0-alma/0072.png` 显示头像上方的名称。计数变化过程未验。Hrafn 最近访问独立记录。 |
-| 工作区及右边缘 | `active-alma2/dock-0-alma/0073.png` 显示路径。`edge-0-alma/0072.png` 显示 Outputs & Sources，面板右缘贴近窗口内边距。未验证强制四向翻转或嵌套父容器裁剪。 |
-| 其他入口 | 会话行、编辑区发生变化但目标锚点未确认。未覆盖所有禁用、选中、按下、键盘焦点、快捷键、滚轮、菜单、Popover、Modal、动态更新、重新激活轨迹。浅色、异屏 DPI 和 Reduce Motion 开启均缺匹配实拍。 |
+| 活动窗口搜索与热区 | 历史五次搜索稳态变化均为 13,182 px。首次可见变化约 40–61 ms，稳定约 200 ms。四向距 26 pt 方形控件中心 12 pt 时显示，14 pt 时未显示。恰在边界的归属待测。[搜索轨迹](../../../../hrafn/.local/tooltip-parity/evidence/paired/) · [四向轨迹](../../../../hrafn/.local/tooltip-parity/evidence/active-alma/) |
+| 活动窗口相邻切换 | 0065、0070、0092 帧依次显示搜索、两层短暂叠现、新建聊天，退出后顶部还原。失焦配对五轮未获得可比转换。[相邻切换轨迹](../../../../hrafn/.local/tooltip-parity/evidence/active-alma/adjacent-0-alma/) |
+| 失焦拖过收起开关 | 历史双侧各五次均 `FAIL`。Preview 主体相对锚点右偏 107 物理像素，每轮确认 13,388 个填色差异像素。Alma 退出采到 5–7 个填色中间帧。Preview 未采到中间帧。[五轮拖动报告](../../../../hrafn/.local/tooltip-parity/evidence/gesture-diff02/report.json) |
+| 失焦普通悬停 | 两端未见有效悬停，历史记录为 `BLOCKED`，实际后台悬停行为仍待确认。[原始轨迹](../../../../hrafn/.local/tooltip-parity/evidence/gesture03/) |
+| 底栏、头像、工作区 | Alma 单侧见后台任务与计数、头像名称、顶部路径及靠近窗口右缘的 **Outputs & Sources**。会话行和编辑区调查未确认目标锚点。[历史活动窗口调查](../../../../hrafn/.local/tooltip-parity/evidence/active-alma2/) |
 
-## 对 Hrafn 的影响
+## Hrafn 调用与验证范围
 
-`desktop/src/desktop/navigation/toolbar.rs:183–184` 顶栏使用 Ely `Tooltip::with_meta` 和零等待。其他调用还有文本、底栏包装、自定义闭包和四个浏览器字符串入口。当前 Ely 参考修订 `fa389be224ac769db763c24557c936ddc38cb555`。GPUI 默认按鼠标定位，当前实现的布局、键帽、填色、退出阶段已有可见差异。字体、栅格化、混色和绘制参数对剩余像素的贡献尚未隔离，现有结果不能证明两种渲染器无法达到零差。
+Hrafn 顶栏使用 Ely `Tooltip::with_meta` 和零等待。其余调用使用文本、底栏包装、自定义闭包或四个浏览器字符串入口。当前 Ely 修订为 `fa389be224ac769db763c24557c936ddc38cb555`。以下路径相对于该依赖修订。`vendor/gpui-pre/src/window.rs:4267–4295` 按指针右下各 1 pt 确定起点，越界时再尝试翻转。`capture.swift:265` 已经把真实光标换算成窗口内坐标。未翻转时，用 `(光标横坐标 − AX 中心横坐标 + 1 pt) × 缩放倍数 + 实色面板宽度 / 2` 预测相对控件的水平偏移。对[六个落点各五轮](../../../.local/tooltip-parity/evidence/review.ytCJ2e/monitored-fill/report.json)逐次代入，30 次预测与实际偏移的差均为 0 px。搜索左内、中心、右内的实测偏移依次为 70、94、118 px。Alma 同三点均为 0 px。这里的预测误差为零，产品位置仍为 FAIL。
+
+`crates/ely-core/src/primitives/tooltip.rs:20–39,96–101` 使用主题字体、小号字、浮层阴影和独立的进场动画。`meta_row` 以 0.6 倍文字透明度绘制同行快捷键，没有键帽背景。`motion/curve.rs:8,17` 声明 120 ms 和 4 pt，进入时按三次缓出改变透明度和上边距。Alma 顶栏的键帽、缩放及退出层另见上文。字体、栅格化、混色与绘制参数各自造成多少像素差异仍待隔离。零像素差异仍是判定标准。见 [顶栏源码](../../../desktop/src/desktop/navigation/toolbar.rs)与 [Cargo 依赖](../../../desktop/Cargo.toml)。

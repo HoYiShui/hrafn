@@ -1,28 +1,29 @@
 # 会话行
 
-进入会话列表后，先验证行操作按钮可见，再验证悬停提示。行级提示、状态标记和操作按钮可能落在同一小块区域。
+验证具体行操作、行级提示和状态标记。先确认行操作显现，再悬停该按钮。
 
 ## Sub-features
 
-- `row` 验证真实会话行上的具体操作。匹配会话类型、选中状态、置顶和归档状态、运行状态、可见行、动作及文案后，才做像素配对。
-- 行本身的标题或状态提示、置顶快捷行、归档行、右键菜单和焦点显隐各自保留，当前为 `UNVERIFIED`。
+- `row` 记录真实行操作。固定会话类型、选中、置顶、归档、运行状态及可见行。3188 当前计划的 Alma 侧是待目视确认的坐标，Preview 侧使用本轮行操作的 AX 名称。Alma 行归档和 Hrafn **更多操作** 分别描述实际动作。
+- 行标题、状态、置顶快捷行、归档行、右键菜单、滚动和焦点显隐仍为 `UNVERIFIED`。
 
 ## How to get to it (user POV)
 
-在两边打开侧边栏并找到同类型的已有会话。记录目标行是否为当前会话。先将指针移到行内让操作按钮显现，再悬停具体按钮。Hrafn 的省略号提示是 **更多操作**。Alma 的归档按钮有自己的提示，动作与 Hrafn 的菜单不同。Hrafn 整行打开控件还有会话名称与状态提示，置顶快捷行的取消置顶也有独立入口。
+打开侧栏并找到同类型的已有会话，记录双侧目标是否为当前会话。先移到行内让操作按钮显现，再悬停具体按钮。Hrafn 还有整行的名称与状态提示，以及置顶快捷行的取消置顶入口。
 
 ## Driving it with verify
 
-按[地图首页](README.md)准备窗口。核对两侧目标行的标题和操作名称，记录控制显现前后的画面。`row` 的计划直接进入坐标，不能编排先悬停行再悬停按钮。只有当前布局下确认按钮热区可达时才运行坐标调查。
+按[地图首页](README.md)准备窗口。Preview 的选择器是当前被测行的「会话标题 + 的操作」，换行时复核实际 AX 名称与操作。Alma 需核对落点。本用例直接从中性区进入目标，若按钮要先由行悬停显现，分相位见证该过程再运行或编排相应轨迹。
 
 ```sh
-"$V/verify" capture --driver "$RUN/capture" --out "$RUN/session-row" \
-  --alma "$AP" "$AW" --preview "$HP" "$HW" --cases row
+HRAFN_ACTIVE_HOVER=1 "$V/verify" capture --driver "$RUN/capture" \
+  --out "$RUN/session-row" --alma "$AP" "$AW" --preview "$HP" "$HW" --cases row
 ```
 
-保留操作显现、悬停提示和退出证据。人工确认进入点命中了具体按钮，并检查光标经过相邻行时旧提示是否退出。[Alma 调查帧](../../../../../tooltip-parity/evidence/journeys/row-0-alma/0044.png)可见会话列表，未证实进入点是操作按钮。[Preview 轨迹](../../../../../tooltip-parity/evidence/journeys/row-0-preview/)的 ROI 从进入到离开均未出现像素变化。活动 Alma 复采有画面变化，仍未确认命中具体行操作。`row` 的锚点和可比提示为 `UNVERIFIED`，正式 Preview 输入仍 `BLOCKED`。见 [活动 Alma 会话行调查](../../../../../tooltip-parity/evidence/active-alma2/row-0-alma/)。
+保存行操作显现、进入、悬停、相邻行切换和退出证据。3188 已收录双侧输入见证，提示归属与状态等效仍待逐帧复核。0.4.3155 的 Alma 调查见会话列表和画面变化，未确认命中行操作。旧 Preview ROI 未变。见 [3188 Alma 轨迹](../../../../.local/tooltip-parity/evidence/entries01/row-0-alma/trace.json)、[3188 Preview 轨迹](../../../../.local/tooltip-parity/evidence/entries01/row-0-preview/trace.json)、[历史 Alma 行调查](../../../../../hrafn/.local/tooltip-parity/evidence/active-alma2/row-0-alma/)及[历史 Preview 轨迹](../../../../../hrafn/.local/tooltip-parity/evidence/journeys/row-0-preview/)。
+
+`online-row` 使用[真实临时 Core](../SKILL.md#isolated-core)的隔离复盘行。选中和未选中时都能观察到更多操作。点击后菜单出现五项，Esc 后消失。这条会话因行情禁用带有错误标记。另录的无错误标志行来自 [Desktop 内建的离线会话](../../../../desktop/src/desktop.rs)，正常在线行仍未验。混排四行提示和置顶快捷行仅验证了 Preview 一侧。见[实测记录](../results.md#真实隔离-core)。
 
 ## Gotchas
 
-- `row` 的 `label` 为空。标题截断、行高亮和时间文字变化不能证明按键悬停。不同动作或文案按各自入口记录。见 [Alma 会话行](../../../../../tooltip-parity/source/desktop-native/internal/app/sidebar.go)、[Alma 行归档按钮](../../../../../tooltip-parity/source/desktop-native/internal/app/ux38_archive.go)和 [Hrafn 行操作](../../../../desktop/src/desktop/navigation/view/rows.rs)。
-- Hrafn 的 **更多操作** 会开菜单。后台不点击。行滚动、未选中行显隐、置顶行、键盘焦点和菜单互斥需人工复核。
+- 标题截断、行高亮和时间文字变化分别记录。按实际动作和文案判断是否可比。滚动、选中与未选中状态、置顶行、键盘焦点和菜单互斥分别复核。见 [Alma 会话行](../../../../.local/tooltip-parity/source/desktop-native/internal/app/sidebar.go)、[Alma 行归档](../../../../.local/tooltip-parity/source/desktop-native/internal/app/ux38_archive.go)及 [Hrafn 行操作](../../../../desktop/src/desktop/navigation/view/rows.rs)。
