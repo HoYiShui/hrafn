@@ -127,7 +127,10 @@ export function build_session_model_tools(mode: SessionPromptMode, has_chart_evi
     const guidance = [];
     if (mode === "http" && can_offer_workspace_action && tool.name === "record_input_processing") {
       guidance.push("For an explicit Desktop workspace request in the active user message, finish with kind done, outcome.kind reply and outcome.workflow.workspace_action. "
-        + "For example, ‘切到4h’ means {kind: 'set_chart_interval', interval: '4h'}. Use the supplied enum for tabs and indicators. "
+        + "For example, ‘切到4h’ means {kind: 'set_chart_interval', interval: '4h'}. For ‘切换到 ETH’ use {kind: 'set_chart_instrument', instrument: 'ETH'} to keep the chart interval. Use the supplied enum for tabs and indicators. "
+        + "For a specific record in this Session use open_watch with watch_ref and expected_revision from list_watches, open_plan with view_ref from context.workspace_plans (current_system=true identifies the confirmed default, kind=arrangement identifies arrangements, check status and time), or open_decision_review with episode_ref from list_episodes. "
+        + "For ‘打开当前已生效的交易系统计划详情’ copy the current_system=true row's view_ref into {kind: 'open_plan', view_ref: ...}, never version_ref. Repeat the action on each explicit new request, even if the previous reply requested it. "
+        + "Never substitute a tab for a record, guess a reference, or issue a control or confirmation to locate it. Ask if ambiguous. "
         + "To reveal a specific research reply with its source use open_research_report. To open its original page in the built-in browser use open_browser_page. "
         + "For both, copy source_input_ref from context.history[].input_ref and url exactly from that same turn's web_source_urls. Never use arbitrary links or substitute a generic tab for a missing source. "
         + "Use a viewport only when its start and end can be determined in UTC epoch milliseconds. Ask for clarification when the action or target is unclear. "

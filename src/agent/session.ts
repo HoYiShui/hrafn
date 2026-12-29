@@ -10,6 +10,7 @@ import { create_dialogue_web_source_reader } from "../context/dialogue-web-sourc
 import { get_discussion_fibonacci_levels, get_discussion_position_metrics, get_verified_adjustments } from "../context/chart-drawings.js";
 import { build_session_context, can_reference_current_record, create_session_reply_reader, get_input_memory_failure, get_session_basis, get_session_input,
   is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
+import { list_workspace_plans } from "../context/session-plans.js";
 import { list_input_watch_cancellations } from "../context/session-results.js";
 import { is_session_account_read_current } from "../context/facts.js";
 import { list_input_watch_registrations } from "../context/session-search.js";
@@ -106,7 +107,9 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     return { ...turn, ...(levels.length && { fibonacci_levels: levels }),
       ...(urls.size && { web_source_urls: [...urls].slice(-10) }) };
   });
+  const workspace_plans = can_offer_workspace_action ? list_workspace_plans(db, session_ref) : [];
   const context = { ...projection, history,
+    ...(workspace_plans.length && { workspace_plans }),
     ...(fibonacci_levels.length && { fibonacci_levels }),
     ...(research_tools.length && { research_tools }),
     ...(watch_streak_closes.length && { watch_streak_closes }),

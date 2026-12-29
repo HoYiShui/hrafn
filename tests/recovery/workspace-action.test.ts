@@ -10,6 +10,7 @@ import { workspace_action, type WorkspaceAction } from "../../src/contracts/work
 import { create_core_fixture_for_tests, reserve_port_for_tests, start_agent_for_tests } from "../scenarios/core-fixture.js";
 import { start_model_for_tests, tool } from "../scenarios/watch-model-fixture.js";
 
+const instrument = { kind: "set_chart_instrument", instrument: "ETH" } as const;
 const interval = { kind: "set_chart_interval", interval: "4h" } as const;
 const open = { kind: "open_workspace", tab: "research" } as const;
 const viewport = { kind: "set_chart_viewport", start_ms: 1_800_000_000_000, end_ms: 1_800_086_400_000 } as const;
@@ -28,6 +29,102 @@ const result_schema = z.looseObject({ event_ref: z.uuid(), state: z.string(), te
 function assert_no_action(body: unknown) {
   assert.doesNotMatch(JSON.stringify(body), /"workspace_(epoch|action)"\s*:/);
 }
+
+test("record actions bind the original session, Watch revision and authorized episode cutoff", { timeout: 35_000 }, async t => {
+  const app = await create_core_fixture_for_tests(t);
+  const model = await start_model_for_tests(t);
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  await app.start(tools);
+  const db = new DatabaseSync(app.db, { timeout: 1000 });
+  t.after(() => db.close());
+  async function post(path: string, body: object) {
+    const response = await app.api(`/v1/sessions${path}`, { method: "POST", id: randomUUID(), body });
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  const create = async (name: string) => z.object({ session_ref: z.uuid() }).parse(await post("", { name })).session_ref;
+  const session = await create("Record navigation");
+  const other = await create("Unrelated");
+  const plan = z.object({ approve: z.looseObject({ args: z.looseObject({ view_ref: z.uuid() }) }) }).parse(
+    await post(`/${session}`, { kind: "system_version", content: {
+      trading_logic: "趋势", entry_exit_conditions: "等待", position_management: "分批",
+    } }));
+  await post(`/${session}`, plan.approve);
+  const view_ref = plan.approve.args.view_ref;
+  const arrangement = z.object({ approve: z.object({ args: z.object({ view_ref: z.uuid() }) }) }).parse(
+    await post(`/${session}`, { kind: "arrangement", arrangement: { judgment: "等待", capital: "保留", risk: "暂停" } }));
+  const arrangement_ref = arrangement.approve.args.view_ref;
+  const [watch_ref, episode_ref, record] = [randomUUID(), randomUUID(), randomUUID()];
+  const at = Date.now();
+  db.prepare(`INSERT INTO watches (id,session_id,system_id,pinned_version_id,kind,intent_json,scope_json,registration_json,
+    capability_status,status,schema_version,created_at,finished_at) SELECT ?,id,system_id,default_version_id,'observation','{}','{}','{}',
+    'available','completed',1,?,? FROM trading_sessions WHERE id=?`).run(watch_ref, at, at, session);
+  db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+    VALUES (?,'attribution',?,'{}','synthetic',1,'{}',1,?)`).run(record, session, at);
+  db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,started_at)
+    SELECT ?,id,system_id,default_version_id,'ongoing',?,? FROM trading_sessions WHERE id=?`).run(episode_ref, record, at, session);
+  await start_agent_for_tests(t, { ...tools, ...model.env, HRAFN_DB_PATH: app.db });
+  const result = (id: string, ref = session) => app.api(`/v1/results/${id}?scope=session:${ref}&progress=1`);
+  const actions = [{ kind: "open_watch", watch_ref, expected_revision: 1 }, { kind: "open_plan", view_ref },
+    { kind: "open_decision_review", episode_ref }] as const;
+  let turn = 0;
+  for (const action of [...actions, actions[1], { kind: "open_plan", view_ref: arrangement_ref } as const]) {
+    assert.equal(workspace_action.safeParse({ ...action, session_ref: other }).success, false);
+    const arrangement = action.kind === "open_plan" && action.view_ref === arrangement_ref;
+    const id = arrangement ? "arrangement" : turn === actions.length ? "repeat-plan" : action.kind;
+    const text = action.kind === "open_plan" ? arrangement ? "打开最新安排"
+      : "在工作区打开这个会话当前已生效的交易系统计划详情，定位到具体记录，别打开空白列表。"
+      : `打开记录 ${JSON.stringify(action)}`;
+    const receipt = receipt_schema.parse(await (await app.api(`/v1/messages?scope=session:${session}`, {
+      method: "POST", id, body: { text },
+    })).json());
+    const request = await model.next(turn++);
+    assert.match(JSON.stringify(request.body.tools), new RegExp(action.kind));
+    if (action.kind === "open_plan") {
+      const payload = JSON.parse(z.string().parse(request.body.messages[0]?.content));
+      const plans = z.array(z.object({ view_ref: z.uuid(), kind: z.string(), current_system: z.boolean() }))
+        .parse(payload.context.workspace_plans);
+      assert.deepEqual(plans, [
+        { view_ref: arrangement_ref, kind: "arrangement", current_system: false },
+        { view_ref, kind: "system_version", current_system: true },
+      ]);
+      const target = plans.find(plan => arrangement ? plan.kind === "arrangement" : plan.current_system);
+      assert.ok(target);
+      request.send([completion({ kind: "open_plan", view_ref: target.view_ref })]);
+    } else request.send([completion(action)]);
+    const read = async () => z.looseObject({ progress: z.object({ stage: z.string() }) })
+      .parse(await (await result(id)).json());
+    let reply = await read();
+    const deadline = performance.now() + 5000;
+    while (reply.progress.stage !== "completed" && performance.now() < deadline) {
+      assert.notEqual(reply.progress.stage, "failed");
+      await delay(20);
+      reply = await read();
+    }
+    assert.equal(reply.progress.stage, "completed");
+    assert.deepEqual(db.prepare("SELECT revision,status FROM watches WHERE id=?").get(watch_ref)?.revision, 1);
+    assert.equal(db.prepare("SELECT processing_json->>'$.workspace_action.kind' kind FROM inbox_events WHERE id=?")
+      .get(receipt.event_ref)?.kind, action.kind);
+    assert.equal(reply.workspace_epoch, receipt.workspace_epoch, action.kind);
+    const cutoff = db.prepare("SELECT received_at FROM inbox_events WHERE id=?").get(receipt.event_ref)?.received_at;
+    assert.deepEqual(reply.workspace_action, action.kind === "open_decision_review" ? { ...action, as_of_ms: cutoff } : action);
+    assert.equal((await result(id, other)).status, 404);
+  }
+  const foreign = receipt_schema.parse(await (await app.api(`/v1/messages?scope=session:${other}`, {
+    method: "POST", id: "foreign", body: { text: "打开计划" },
+  })).json());
+  const unrelated = await model.next(turn);
+  assert.doesNotMatch(JSON.stringify(unrelated.body.messages), /workspace_plans/);
+  const { get_workspace_target } = await import("../../src/context/dialogue-web-sources.js");
+  for (const action of actions) {
+    assert.equal(get_workspace_target(db, other, foreign.event_ref, JSON.stringify(unrelated.body), action), undefined);
+  }
+  unrelated.send([{ type: "text", text: "本会话没有计划。" }], "end_turn");
+  db.prepare("UPDATE watches SET revision=revision+1 WHERE id=?").run(watch_ref);
+  assert_no_action(await (await result("open_watch")).json());
+  db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), session);
+  for (const action of actions) assert.equal((await result(action.kind)).status, 404);
+});
 
 test("research actions bind a delivered HTTP reply and its exact WebFetch receipt", { timeout: 35_000 }, async t => {
   const app = await create_core_fixture_for_tests(t);
@@ -110,8 +207,8 @@ test("research actions bind a delivered HTTP reply and its exact WebFetch receip
 
 test("workspace completion accepts strict actions on a reply and advertises them only on eligible HTTP turns", () => {
   const parse = (input: object) => JSON.parse(get_session_tool_args_json("record_input_processing", input));
-  for (const action of [interval, open, viewport, indicator]) assert.deepEqual(parse(done(action)), done(action));
-  for (const invalid of [{ ...interval, interval: "2h" }, { ...open, tab: "settings" },
+  for (const action of [interval, open, viewport, indicator, instrument]) assert.deepEqual(parse(done(action)), done(action));
+  for (const invalid of [{ ...instrument, instrument: "XYZ" }, { ...interval, interval: "2h" }, { ...open, tab: "settings" },
     { ...indicator, enabled: "false" }, { ...viewport, start_ms: viewport.end_ms }, { ...viewport, start_ms: 0.1 },
     { ...interval, irrelevant: true }]) assert.equal(workspace_action.safeParse(invalid).success, false);
   assert.throws(() => parse({ ...done(interval), outcome: { ...done(interval).outcome, kind: "no_reply",
@@ -236,14 +333,14 @@ test("only a current authorized HTTP Session reply projects its model workspace 
   await start_agent_for_tests(t, env);
   (await model.next(6)).send([completion(interval)]);
   assert_no_action(await read_reply("old-pending", other));
-  const fresh = await send("fresh", "切到4h", other);
+  const fresh = await send("fresh", "切换到 ETH", other);
   const fresh_epoch = receipt_schema.parse(await fresh.json()).workspace_epoch;
   assert.ok(fresh_epoch);
   assert.notEqual(fresh_epoch, workspace_epoch);
-  (await model.next(7)).send([completion(interval)]);
+  (await model.next(7)).send([completion(instrument)]);
   const fresh_reply = await read_reply("fresh", other);
   assert.equal(fresh_reply.workspace_epoch, fresh_epoch);
-  assert.deepEqual(fresh_reply.workspace_action, interval);
+  assert.deepEqual(fresh_reply.workspace_action, instrument);
 
   db.prepare("UPDATE trading_sessions SET status='archived',archived_at=max(created_at,?) WHERE id=?").run(Date.now(), other);
   const revoked = await app.api(`${path("fresh", other)}&progress=1`);

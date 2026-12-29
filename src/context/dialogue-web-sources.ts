@@ -7,6 +7,9 @@ import { type DialogueWebCall, web_fetch_page, web_source_labels, web_source_res
 import { get_visible_web_fetch_result } from "../tool_runtime/public-research.js";
 import type { PersonalBinding } from "../contracts/personal.js";
 import { get_reply_request, is_session_reply_current } from "./conversation.js";
+import { can_read_client_session } from "./dialogue-access.js";
+import { episode_history_query, get_episode_history_grants } from "./episode-history.js";
+import { list_session_plans } from "./session-plans.js";
 import { get_recent_history } from "./session-search.js";
 
 const source_tool = z.enum(["web_search", "web_fetch", "read_web_fetch", ...bitcoin_tool.options]);
@@ -142,6 +145,24 @@ function get_delivered_web_sources(db: DatabaseSync, session_ref: string, input_
 
 export function get_workspace_target(db: DatabaseSync, session_ref: string, input_ref: string, request_json: string,
   action: import("../contracts/workspace-action.js").WorkspaceAction, personal?: PersonalBinding) {
+  if (action.kind === "open_plan") {
+    return list_session_plans.run(db, session_ref)?.plans.some(plan => plan.view_ref === action.view_ref) ? action : undefined;
+  }
+  if (action.kind === "open_watch" || action.kind === "open_decision_review") {
+    if (!can_read_client_session(db, session_ref)) return;
+    const input = db.prepare(`SELECT i.received_at FROM inbox_events i JOIN conversation_scopes c ON c.id=i.scope_id
+      JOIN trading_sessions s ON s.id=c.session_id JOIN trading_systems t ON t.id=s.system_id
+      WHERE i.id=? AND s.id=? AND s.status='active' AND t.status<>'archived'`).get(input_ref, session_ref);
+    if (typeof input?.received_at !== "number") return;
+    if (action.kind === "open_watch") {
+      return db.prepare("SELECT 1 FROM watches WHERE session_id=? AND id=? AND revision=?")
+        .get(session_ref, action.watch_ref, action.expected_revision) ? action : undefined;
+    }
+    const visible = db.prepare(`SELECT 1 ${episode_history_query.scope} AND e.id=?3
+      AND max(e.started_at,a.created_at,coalesce(a.observed_at,0))<=?4`)
+      .get(session_ref, get_episode_history_grants(db, session_ref), action.episode_ref, input.received_at);
+    return visible ? { ...action, as_of_ms: input.received_at } : undefined;
+  }
   if (!("source_input_ref" in action)) return action;
   const { kind, source_input_ref, url } = action;
   const source = get_delivered_web_sources(db, session_ref, input_ref, request_json, source_input_ref, url, personal);
