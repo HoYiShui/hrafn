@@ -144,6 +144,9 @@ for (const read_only of [false, true]) {
       "record_clarification_resolution", "get_account_facts"]) assert.ok(!names.includes(name), name);
     assert.doesNotMatch(request.system, /record_order_confirmation|blocking_clarification|replace_proposal_items|get_account_facts/);
     assert.match(request.system, /user annotations for discussion only/);
+    assert.match(request.system, /start_ms <= open_time_ms <= end_ms/);
+    assert.match(request.system, /close_time_ms <= discussion\.as_of_ms/);
+    assert.match(request.system, /Include the bar opening at end_ms if closed/);
     assert.equal(names.includes("draw_chart"), !read_only);
     assert.equal(names.includes("register_watch"), !read_only);
     assert.equal(names.includes("record_memory"), !read_only);
