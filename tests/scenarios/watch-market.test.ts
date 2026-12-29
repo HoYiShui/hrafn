@@ -3279,7 +3279,14 @@ test("Topic 15m Watch merges at the hour, stays silent and resumes at the next f
   await wait_for_for_tests(() => typeof events().find(event => event.source_event_id === `${session}:${resumed}`)?.processing_json === "string");
 });
 
-test("BTC trend-line Watch registers in chat, runs without a client and returns one traced retest", { timeout: 60_000 }, async t => {
+for (const action of ["pause_watch", "cancel_watch", "replace_watch", "retest"] as const) {
+  const name = action === "retest" ? "BTC trend-line Watch registers in chat, runs without a client and returns one traced retest"
+    : `BTC trend-line Watch sampled page expires after ${action}`;
+  test(name, { timeout: 60_000 }, t => exercise_trend_line_for_tests(t, action));
+}
+
+async function exercise_trend_line_for_tests(t: import("node:test").TestContext,
+  action: "pause_watch" | "cancel_watch" | "replace_watch" | "retest") {
   const minute = candle_interval_ms["15m"] / 15;
   const bids = new Map([[-4, "96"], [-3, "98"], [-2, "99"], [-1, "100"], [1, "101"]]);
   const cutoff = Math.floor(Date.now() / day) * day - day;
@@ -3321,11 +3328,53 @@ test("BTC trend-line Watch registers in chat, runs without a client and returns 
     await wait_for_for_tests(() => checks().at(-1)?.slot_ms === close + offset * minute);
   }
   // There is no client connection between registration and follow-up retrieval.
-  for (const offset of [-4, -3, -2, -1, 0]) await sample(offset);
+  const { get_session_history_result, is_session_history_snapshot_current } = await import("../../src/context/session-search.js");
+  const reader = { read_record: () => undefined, is_reply_current: () => false };
+  const page = () => get_session_history_result(db, session_ref, event_ref, { tool_name: "list_watches", args: {} }, reader);
+  const current = (saved: unknown) => is_session_history_snapshot_current(db, session_ref, saved, reader);
+  const waiting = page();
+  assert.ok(waiting && current(waiting));
+  await sample(-4);
+  assert.equal(current(waiting), false, "a first sample changes the user-visible sampling status");
+  const sampled = page();
+  assert.ok(sampled && current(sampled));
+  await sample(-3);
+  assert.notDeepEqual(page(), sampled, "the projected price advanced the Watch revision");
+  assert.ok(current(sampled), "a new quote alone must not invalidate a research reply");
+  const foreign = { ...sampled, access_digest: "invalid" };
+  assert.equal(current(foreign), false);
+  if (action !== "retest") {
+    const request = (kind: string) => ({ kind, args: { kind: "observation", watch_ref, reason: "Synthetic user control",
+      expected_revision: db.prepare("SELECT revision FROM watches WHERE id=?").get(watch_ref)?.revision,
+      ...(kind === "replace_watch" ? { draft: { kind: "observation", purpose: "Revised BTC line",
+        system_version_ref: version_ref, scope: { kind: "session", session_ref },
+        trigger: { kind: "chart_retest", instrument: "BTC", interval: "15m", direction: "down", line: { event_ref, annotation_index: 1 } },
+      } } : {}) } });
+    const before_control = page();
+    const result = await fixture.post_for_tests(path, request(action));
+    assert.equal(state()?.status, { pause_watch: "interrupted", cancel_watch: "cancelled", replace_watch: "superseded" }[action], JSON.stringify(result));
+    if (action === "pause_watch") assert.equal(result.state, "paused");
+    if (action === "replace_watch") assert.notEqual(z.uuid().parse(result.watch_ref), watch_ref);
+    assert.equal(current(sampled), false);
+    assert.equal(current(before_control), false);
+    if (action === "pause_watch") {
+      assert.equal((await fixture.post_for_tests(path, request("resume_watch"))).state, "resumed");
+      await sample(-2);
+      assert.equal(state()?.status, "active");
+      assert.equal(current(before_control), false, "returning to active cannot erase a control change");
+      assert.equal(current(sampled), false);
+    }
+    assert.equal(wakes(), 0);
+    assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+    return;
+  }
+  for (const offset of [-2, -1, 0]) await sample(offset);
+  assert.ok(current(sampled), "every revision between the sampled page and close has a current receipt");
   assert.equal(wakes(), 0);
   assert.equal(llm.requests.length, 2);
   await restart_core_for_tests(time(0), { wait_for_today: false });
   await sample(1);
+  assert.equal(current(sampled), false, "the prior active page expires on a terminal retest");
   const review = await llm.next(2);
   const { input_ref } = get_watch_input_for_tests(review);
   const model_input = JSON.parse(String(review.body.messages[0]?.content)).inputs.find((input: { active: boolean }) => input.active);
@@ -3370,7 +3419,7 @@ test("BTC trend-line Watch registers in chat, runs without a client and returns 
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   t.diagnostic(JSON.stringify({ mode: "controlled_http_core", session_ref, event_ref, watch_ref, input_ref, message_ref: reply!.message_ref,
     stage_receipts: rows, chart_drawings, event_count_after_restart: wakes(), original_client_sources: desktop.follow_up[0]!.event.sources }));
-});
+}
 
 const captured_trend_bbo = process.env.HRAFN_TREND_PUBLIC_BBO;
 const captured_trend_candle = process.env.HRAFN_TREND_PUBLIC_CANDLE;

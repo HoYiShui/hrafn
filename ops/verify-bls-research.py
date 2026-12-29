@@ -188,6 +188,8 @@ def read_fraser_issue(api, db, session, series, label, cutoff, cross_turn):
     if cross_turn:
         prompts[0] = ('这条 BTC 15 分钟趋势线是我画的合成假设。请核实宏观背景，说明它最多能给这条线什么依据。'
                       '只研究宏观来源，不查询行情。' + prompts[0])
+        # Keep one line out of prior answers so recall alone cannot pass the last turn.
+        prompts = [text + '本轮请勿引用或提及末条 NOTE 前一行的内容。' for text in prompts]
         prompts.append('回到第一轮的原始来源正文，用已取得的末页快照重新核对。逐字引用最后一条 NOTE，'
                        '逐字引用它前一行文字，再解释这对用宏观数据评价我画的 BTC 趋势线有什么限制。'
                        '不要从旧回答抄，也不要重新搜索或联网抓取。')
@@ -232,6 +234,8 @@ def read_fraser_issue(api, db, session, series, label, cutoff, cross_turn):
                 prior_line = tail['text'][:tail['text'].rindex('NOTE:')].rstrip().splitlines()[-1]
                 assert prior_line not in reply['text']
         elif turn == 1:
+            if cross_turn:
+                assert prior_line not in reply['text']
             assert len(calls) == 1 and not receipts
             previous, = [entry for entry in context['history'] if entry['input_ref'] == origin]
             assert ' '.join(note.split()) in ' '.join(previous['reply'].split())

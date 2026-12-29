@@ -21,7 +21,8 @@ const readable_origin = `origin.kind='user_message' AND origin.source='http'
 export const trend_line_origin = `FROM inbox_events origin JOIN conversation_scopes c ON c.id=origin.scope_id AND c.kind='session'
   JOIN trading_sessions session ON session.id=c.session_id AND session.route_json='{"channel":"http"}'
   WHERE c.session_id=w.session_id AND origin.id=w.intent_json->>'$.trigger.line.event_ref' AND ${readable_origin}`;
-export const is_trend_line_watch = `(w.intent_json->>'$.trigger.kind'='chart_retest' AND json_type(w.intent_json,'$.trigger.price') IS NULL)`;
+// Discussion timers have no trigger. SQLite IS keeps NOT is_trend_line_watch true for them.
+export const is_trend_line_watch = `(w.intent_json->>'$.trigger.kind' IS 'chart_retest' AND json_type(w.intent_json,'$.trigger.price') IS NULL)`;
 
 export function get_submitted_trend_line(input_text: string, trigger: ChartRetest): SubmittedTrendLine | undefined {
   const { line, price, instrument } = trigger;
