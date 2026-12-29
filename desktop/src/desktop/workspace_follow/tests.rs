@@ -155,6 +155,71 @@ fn a_nonmatching_or_revoked_epoch_cannot_be_replaced_by_an_old_result() {
 }
 
 #[test]
+fn research_actions_require_bound_receipts_and_lose_authority_during_refresh() {
+    let source = Uuid::from_u128(4);
+    let call = Uuid::from_u128(5);
+    let request = REQUEST.to_string();
+    for kind in ["open_research_report", "open_browser_page"] {
+        let wire = json!({"kind":kind,"source_input_ref":source,"seq":7,"tool_call_ref":call});
+        let read = ResultRead::Found(Box::new(build_result_for_tests(
+            EVENT,
+            json!("current epoch"),
+            wire.clone(),
+        )));
+        for invalid in [
+            json!({"kind":kind,"source_input_ref":source,"url":"https://example.org"}),
+            json!({"kind":kind,"source_input_ref":source,"seq":0,"tool_call_ref":call}),
+            json!({"kind":kind,"source_input_ref":source,"seq":7,"tool_call_ref":call,"url":"https://example.org"}),
+        ] {
+            assert!(
+                build_result_for_tests(EVENT, json!("current epoch"), invalid)
+                    .workspace_action
+                    .is_none()
+            );
+        }
+        for scenario in ["current", "takeover", "new_request"] {
+            let mut authority = WorkspaceAuthority::default();
+            authority.start_submission(SESSION, REQUEST);
+            bind_workspace_for_tests(&mut authority, REQUEST, EVENT);
+            assert!(
+                authority
+                    .claim_action_if_current(source, &request, EVENT, &read)
+                    .is_none()
+            );
+            let (binding, action) = authority
+                .claim_action_if_current(SESSION, &request, EVENT, &read)
+                .unwrap();
+            let target = match action {
+                WorkspaceAction::OpenResearchReport(target) if kind == "open_research_report" => {
+                    target
+                }
+                WorkspaceAction::OpenBrowserPage(target) if kind == "open_browser_page" => target,
+                _ => panic!("wrong destination"),
+            };
+            assert_eq!(
+                (target.source_input_ref, target.seq, target.tool_call_ref),
+                (source, 7, call)
+            );
+            match scenario {
+                "takeover" => assert!(authority.revoke()),
+                "new_request" => authority.start_submission(SESSION, source),
+                _ => {}
+            }
+            assert_eq!(
+                authority.consume_action_if_current(&binding),
+                scenario == "current"
+            );
+            assert!(!authority.consume_action_if_current(&binding));
+            assert!(
+                authority
+                    .claim_action_if_current(SESSION, &request, EVENT, &read)
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
 fn valid_workspace_actions_parse_and_malformed_extensions_leave_the_reply_visible() {
     let epoch = json!("current epoch");
     for (wire, expected) in [

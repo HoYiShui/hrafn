@@ -26,23 +26,35 @@ mod smoke {
         tabs: [Rc<NativeTab>; 3],
         active: Option<usize>,
         popup: bool,
+        offset: Pixels,
         focus: FocusHandle,
     }
 
     impl Render for Harness {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let focus = self.focus.clone();
             div()
                 .size_full()
                 .relative()
                 .flex()
                 .flex_col()
                 .bg(rgb(0x183059))
-                .child(div().h(px(50.)).track_focus(&self.focus).child("GPUI host"))
-                .child(div().relative().flex_1().min_h_0().children(
-                    self.active.filter(|_| !self.popup).map(|index| Surface {
-                        id: ("native-smoke-page", index).into(),
-                        tab: self.tabs[index].clone(),
-                    }),
+                .child(
+                    div()
+                        .h(px(50.))
+                        .track_focus(&self.focus)
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            window.focus(&focus, cx);
+                        })
+                        .child("GPUI host"),
+                )
+                .child(div().relative().flex_1().min_h_0().overflow_hidden().child(
+                    div().absolute().size_full().left(self.offset).children(
+                        self.active.filter(|_| !self.popup).map(|index| Surface {
+                            id: ("native-smoke-page", index).into(),
+                            tab: self.tabs[index].clone(),
+                        }),
+                    ),
                 ))
                 .when(self.popup, |root| {
                     root.child(deferred(
@@ -90,6 +102,7 @@ mod smoke {
                                 ],
                                 active: Some(0),
                                 popup: false,
+                                offset: px(0.),
                                 focus: cx.focus_handle(),
                             }
                         })
@@ -157,19 +170,18 @@ mod smoke {
                     }),
                     cx,
                 );
-                window.focus(&harness.focus, cx);
                 assert!(harness.focus.is_focused(window));
             })
             .unwrap();
         assert!(!page_has_focus(&views[0]));
-        println!("PASS AppKit WebKit responder and GPUI host focus return");
+        println!("PASS GPUI host click returns the WebKit responder and focuses the host");
 
-        eval(&views[0], "document.querySelector('input').value='retained'; window.scrollTo(0, 500); localStorage.setItem('browser-smoke', 'session-a'); 'ok'", cx).await;
-        let toggle = |cx: &mut AsyncApp, active, popup| {
+        let show = |cx: &mut AsyncApp, active, popup, offset| {
             handle
                 .update(cx, |harness, _, cx| {
                     harness.active = active;
                     harness.popup = popup;
+                    harness.offset = px(offset);
                     cx.notify();
                 })
                 .unwrap();
@@ -181,6 +193,27 @@ mod smoke {
                 })
                 .unwrap()
         };
+        let move_page = |cx: &mut AsyncApp, offset| show(cx, Some(0), false, offset);
+        let full = views[0].frame();
+        move_page(cx, 90.);
+        wait(cx, || {
+            (views[0].frame().size.width - full.size.width + 90.).abs() < 1.
+        })
+        .await;
+        assert!((views[0].frame().origin.x - full.origin.x - 90.).abs() < 1.);
+        assert!(native_window.makeFirstResponder(Some(&views[0])));
+        assert!(page_has_focus(&views[0]));
+        move_page(cx, full.size.width as f32 + 1.);
+        wait(cx, || views[0].isHidden()).await;
+        assert!(!page_has_focus(&views[0]));
+        move_page(cx, 0.);
+        wait(cx, || !views[0].isHidden() && views[0].frame() == full).await;
+        assert!(!page_has_focus(&views[0]));
+        assert_eq!(tabs[0].page().title, "Page A");
+        println!("PASS partial clip, full clip releases focus, reveal preserves the page");
+
+        eval(&views[0], "document.querySelector('input').value='retained'; window.scrollTo(0, 500); localStorage.setItem('browser-smoke', 'session-a'); 'ok'", cx).await;
+        let toggle = |cx: &mut AsyncApp, active, popup| show(cx, active, popup, 0.);
         let width = eval(&views[0], "String(innerWidth)", cx)
             .await
             .parse::<f64>()

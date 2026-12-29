@@ -251,15 +251,30 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let WorkspaceAction::SetChartInterval { interval } = action {
-            if self.can_apply_workspace_action(index, &binding, window) {
-                self.load_workspace_interval(index, binding, interval, window, cx);
-            } else {
-                self.sessions[index]
-                    .workspace_authority
-                    .consume_action_if_current(&binding);
-            }
+        if !self.can_apply_workspace_action(index, &binding, window) {
+            self.sessions[index]
+                .workspace_authority
+                .consume_action_if_current(&binding);
             return;
+        }
+        match action {
+            WorkspaceAction::SetChartInterval { interval } => {
+                return self.load_workspace_interval(index, binding, interval, window, cx);
+            }
+            WorkspaceAction::OpenResearchReport(target)
+            | WorkspaceAction::OpenBrowserPage(target) => {
+                let source = crate::api::DialogueSource {
+                    event_ref: target.source_input_ref,
+                    seq: target.seq,
+                };
+                let kind = if matches!(action, WorkspaceAction::OpenBrowserPage(_)) {
+                    resources::MessageResource::Browser(target.tool_call_ref)
+                } else {
+                    resources::MessageResource::Web(target.tool_call_ref)
+                };
+                return self.load_message_resource(index, source, kind, Some(binding), window, cx);
+            }
+            _ => {}
         }
         if !self.consume_workspace_action_if_current(index, &binding, window) {
             return;

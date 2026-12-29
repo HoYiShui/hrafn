@@ -322,9 +322,8 @@ impl Desktop {
 fn portrait(size: f32, dark: bool, pose: &Pose) -> Div {
     let unit = size / 64.;
     let disc = if dark { 0x2d2d33 } else { 0xe9e9ee };
-    let plumage = if dark { 0xdadbe1 } else { 0x36363f };
+    let bubble = if dark { 0xdadbe1 } else { 0x36363f };
     let eye = if dark { 0x353540 } else { 0xf3f2f6 };
-    let beak = if dark { 0x666678 } else { 0xb3b3c0 };
     div()
         .relative()
         .size(px(size))
@@ -339,9 +338,9 @@ fn portrait(size: f32, dark: bool, pose: &Pose) -> Div {
                 .child(glyph(
                     include_bytes!("../../../../assets/personal-avatar.svg"),
                     size,
-                    plumage,
+                    bubble,
                 ))
-                .children([23., 39.].into_iter().map(|x| {
+                .children([22., 37.].into_iter().map(|x| {
                     div()
                         .absolute()
                         .left(px(x * unit))
@@ -351,16 +350,18 @@ fn portrait(size: f32, dark: bool, pose: &Pose) -> Div {
                         .rounded_full()
                         .bg(rgb(eye))
                 }))
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(29. * unit))
-                        .top(px(36. * unit))
-                        .w(px(9. * unit))
-                        .h(px(if pose.smile { 4. } else { 6. } * unit))
-                        .rounded_full()
-                        .bg(rgb(beak)),
-                ),
+                .when(pose.smile, |face| {
+                    face.child(
+                        div()
+                            .absolute()
+                            .left(px(26. * unit))
+                            .top(px(37. * unit))
+                            .w(px(12. * unit))
+                            .h(px(5. * unit))
+                            .rounded_b(px(6. * unit))
+                            .bg(rgb(eye)),
+                    )
+                }),
         )
 }
 

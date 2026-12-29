@@ -85,6 +85,16 @@ await replay('01-wide', [
   'key,cmd-k', 'nav,focus,search',
   'commit,趋势', 'nav,rows,趋势讨论', 'shot,search', 'key,enter',
   'nav,active,趋势讨论', 'click,325,703', 'commit,趋势草稿保留',
+  'key,cmd-k', 'stroke,cmd-shift-backspace', 'nav,focus,search', 'key,escape',
+  'nav,active,趋势讨论', 'stroke,cmd-shift-backspace', 'nav,rows,BTC 复盘',
+  'nav,active,BTC 复盘', 'nav,draft,BTC 草稿保留', 'shot,undo-archive',
+  // Center of the upper toast in the 1184 pt window. Hover pauses its four-second timer.
+  'move,592,52', 'wait,4250', 'has-button,undo-archive', 'shot,undo-hover',
+  'button,undo-archive', 'no-button,undo-archive', 'nav,rows,BTC 复盘/趋势讨论', 'nav,active,BTC 复盘',
+  'button,session-open-1', 'nav,draft,趋势草稿保留', 'stroke,cmd-shift-backspace',
+  'button,session-archive-list', 'nav,rows,趋势讨论', 'button,session-open-1',
+  'nav,active,趋势讨论', 'stroke,cmd-shift-backspace', 'nav,rows,BTC 复盘/趋势讨论',
+  'nav,draft,趋势草稿保留',
   'click,90,94', 'assert,draft,0,committed,BTC 草稿保留',
   // Cross the bottom of the favorites row on the way to the submenu. A premature
   // close would make the final click miss the group editor.
@@ -103,7 +113,7 @@ await replay('01-wide', [
   'nav,focus,composer', 'click,90,94', 'assert,draft,1,committed,趋势草稿保留',
   'right,90,94', 'wait,180', 'click,135,177',
   'nav,rows,BTC 复盘', 'nav,active,BTC 复盘', 'nav,focus,composer',
-  'move,32,758', 'wait,1000', 'shot,archive-one',
+  'move,32,758', 'wait,1000', 'shot,archive-one', 'wait,3250', 'no-button,undo-archive',
   'button,session-archive-list', 'nav,rows,趋势跟踪', 'shot,archived',
   'button,session-archive-list', 'nav,rows,BTC 复盘',
 ]);
@@ -236,6 +246,8 @@ try {
     'button,session-filter', ...Array(4).fill('stroke,down'), 'stroke,enter', 'nav,rows,隔离确认', 'shot,unread',
     'button,session-filter', ...Array(5).fill('stroke,down'), 'stroke,enter', 'nav,rows,隔离复盘', 'shot,running',
     'key,cmd-k', 'key,enter', 'nav,active,隔离复盘', 'nav,focus,composer', 'commit,隔离草稿',
+    'stroke,cmd-shift-backspace', 'no-button,undo-archive', 'nav,active,隔离复盘',
+    'nav,rows,隔离复盘', 'nav,draft,隔离草稿',
     'button,session-filter', 'stroke,down', 'stroke,enter',
     'nav,rows,趋势跟踪/隔离复盘/隔离确认/样本 1/样本 2/样本 3/BTC 复盘', 'shot,recent-five',
     'down,83,214', 'drag,87,248', 'drag,85,323', 'wait,150', 'shot,group-over', 'up,85,323',

@@ -1,6 +1,7 @@
 use super::*;
 use std::cmp::Reverse;
 
+mod archive;
 mod create;
 mod resize;
 mod store;
@@ -104,6 +105,7 @@ pub(super) struct Navigation {
     rename_field: Entity<TextInput>,
     searching: bool,
     archived: bool,
+    notices: archive::ArchiveNotices,
     cursor: Option<usize>,
     recent: Vec<usize>,
     expanded_sections: std::collections::HashSet<String>,
@@ -182,6 +184,7 @@ impl Navigation {
             filter: Filter::All,
             creating_group: false,
             pending_personal: None,
+            notices: archive::ArchiveNotices::default(),
             personal_change_pending: false,
             personal_change_error: None,
             revoked: Default::default(),
@@ -907,11 +910,25 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = &self.sessions[index].navigation_id;
+        let session = &self.sessions[index];
+        if session.is_personal()
+            || self.is_navigation_revoked(index)
+            || self.is_session_archived(index) == archived
+            || (archived
+                && (session.navigation_activity.running
+                    || session
+                        .conversation
+                        .messages
+                        .iter()
+                        .any(|m| m.state.is_pending())))
+        {
+            return;
+        }
         if self
             .navigation
-            .update_session(id, |entry| entry.archived = archived)
+            .update_session(&session.navigation_id, |entry| entry.archived = archived)
         {
+            self.update_archive_notices(index, archived, cx);
             self.invalidate_source(window, cx);
             if archived && index == self.current {
                 if let Some(next) = self

@@ -1,6 +1,49 @@
 mod accounts;
 mod study_compare;
 
+#[cfg(test)]
+mod workspace_source_tests {
+    use super::{Message, MessageResource, Uuid};
+
+    #[test]
+    fn workspace_source_requires_the_current_successful_fetch() {
+        use serde_json::json;
+        let call = Uuid::from_u128(5);
+        let url = "https://example.org/report";
+        let mut wire = json!({
+            "session_ref": Uuid::from_u128(1), "event_ref": Uuid::from_u128(2), "seq": 7,
+            "request_id": "report", "text": "research", "result": {"state":"reply", "text":"report"},
+            "evidence": {"reply_ref": Uuid::from_u128(3), "web_sources": [{
+                "tool_call_ref": call, "tool_name":"web_fetch", "label":"核对公开来源原文",
+                "status":"succeeded", "started_at_ms":1, "finished_at_ms":2,
+                "receipt":{"source":"fed", "feed_url":"https://example.org/feed", "retrieved_at_ms":2,
+                    "observed_after_cutoff":false, "characters_read":3,
+                    "item":{"title":"report", "url":url, "publication":"unknown", "latest_update":"unknown"},
+                    "coverage":{"start":0,"end":3,"total":3,"unit":"utf16_code_units","ranges":[[0,3]],"complete":true}}
+            }]}
+        });
+        let read = |wire: &serde_json::Value| {
+            Message::from_history(serde_json::from_value(wire.clone()).unwrap(), 1)
+        };
+        let message = read(&wire);
+        assert_eq!(
+            MessageResource::Web(call).get_source_url(&message),
+            Some(url)
+        );
+        let browser = MessageResource::Browser(call);
+        assert_eq!(browser.get_source_url(&message), Some(url));
+        assert_eq!(
+            MessageResource::Browser(Uuid::from_u128(6)).get_source_url(&message),
+            None
+        );
+        wire["evidence"]["web_sources"][0]["status"] = json!("failed");
+        assert_eq!(browser.get_source_url(&read(&wire)), None);
+        wire["evidence"]["web_sources"][0]["status"] = json!("succeeded");
+        wire["evidence"]["reply_ref"] = json!(null);
+        assert_eq!(browser.get_source_url(&read(&wire)), None);
+    }
+}
+
 use super::{
     layout::{button, row},
     *,
@@ -35,14 +78,40 @@ impl StudyExport {
 }
 
 #[derive(Clone, Copy)]
-enum MessageResource {
+pub(super) enum MessageResource {
     Reply,
     File,
     Chart,
     Web(Uuid),
+    Browser(Uuid),
 }
 
 impl MessageResource {
+    fn get_source_url(self, message: &Message) -> Option<&str> {
+        let (Self::Web(id) | Self::Browser(id)) = self else {
+            return None;
+        };
+        if !Self::Reply.is_visible(message) {
+            return None;
+        }
+        message
+            .web_sources()
+            .iter()
+            .find_map(|call| match &call.receipt {
+                WebSourceReceipt::Fetch {
+                    item,
+                    coverage: Some(_),
+                    ..
+                } if call.tool.tool_call_ref == id
+                    && call.tool.status == crate::api::ToolStatus::Succeeded
+                    && (item.url.starts_with("https://") || item.url.starts_with("http://")) =>
+                {
+                    Some(item.url.as_str())
+                }
+                _ => None,
+            })
+    }
+
     fn is_visible(self, message: &Message) -> bool {
         match self {
             Self::Reply => {
@@ -51,6 +120,7 @@ impl MessageResource {
             }
             Self::File => message.attachment.is_some(),
             Self::Chart => message.discussion.is_some(),
+            Self::Browser(_) => self.get_source_url(message).is_some(),
             Self::Web(id) => {
                 !message.has_hidden_reply()
                     && message.web_sources().iter().any(|call| {
@@ -571,7 +641,7 @@ impl Desktop {
             MessageResource::Reply => "reply".into(),
             MessageResource::File => "file".into(),
             MessageResource::Chart => "chart".into(),
-            MessageResource::Web(call) => call.to_string(),
+            MessageResource::Web(call) | MessageResource::Browser(call) => call.to_string(),
         };
         card(p)
             .child(note(p, label))
@@ -600,18 +670,35 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.take_over_workspace(cx);
+        self.load_message_resource(index, source, kind, None, window, cx);
+    }
+
+    pub(super) fn load_message_resource(
+        &mut self,
+        index: usize,
+        source: DialogueSource,
+        kind: MessageResource,
+        workspace: Option<workspace_follow::WorkspaceBinding>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.current != index || !self.has_resource_access(index) {
+            if let Some(binding) = workspace {
+                self.consume_workspace_action_if_current(index, &binding, window);
+            }
             return;
         }
         let Some(before) = source.seq.checked_add(1) else {
             return;
         };
         let session = &mut self.sessions[index];
-        if !session
-            .conversation
-            .messages
-            .iter()
-            .any(|message| message.id() == source.event_ref && kind.is_visible(message))
+        if workspace.is_none()
+            && !session
+                .conversation
+                .messages
+                .iter()
+                .any(|message| message.id() == source.event_ref && kind.is_visible(message))
         {
             return;
         }
@@ -625,6 +712,11 @@ impl Desktop {
         cx.spawn_in(window, async move |this, cx| {
             let response = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
+                if let Some(binding) = &workspace
+                    && !app.consume_workspace_action_if_current(index, binding, window)
+                {
+                    return;
+                }
                 if app.resource_read != Some(token)
                     || app.current != index
                     || !app.has_resource_access(index)
@@ -648,10 +740,36 @@ impl Desktop {
                     app.load_history(index, None, cx);
                     return;
                 };
-                session
-                    .conversation
-                    .merge(Message::from_history(original, observation));
+                let original = Message::from_history(original, observation);
+                let fresh_url = workspace
+                    .as_ref()
+                    .and_then(|_| kind.get_source_url(&original))
+                    .map(str::to_owned);
+                session.conversation.merge(original);
                 app.invalidate_timeline(index, cx);
+                if workspace.is_some() {
+                    let Some(url) = fresh_url else { return };
+                    let current =
+                        app.sessions[index]
+                            .conversation
+                            .messages
+                            .iter()
+                            .find(|message| {
+                                message.http_identity().is_some_and(|id| {
+                                    id.event_ref == source.event_ref && id.seq == source.seq
+                                })
+                            });
+                    if current.and_then(|message| kind.get_source_url(message))
+                        != Some(url.as_str())
+                    {
+                        return;
+                    }
+                    if matches!(kind, MessageResource::Browser(_)) {
+                        app.open_workspace_dock(dock::Tab::Browser, window, cx);
+                        app.open_browser_url(url, window, cx);
+                        return;
+                    }
+                }
                 app.reveal_message_resource(index, source, kind, window, cx);
                 cx.notify();
             });

@@ -188,6 +188,7 @@ pub(in crate::desktop) fn web_source_button(
                 }
                 message.select_web_source(selected.filter(|_| message.web_source_open != selected));
                 conversation.scroll.remeasure_items(row..row + 1);
+                app.take_over_workspace(cx);
                 app.invalidate_timeline(index, cx);
             });
         })

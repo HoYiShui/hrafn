@@ -9,6 +9,8 @@ pub(crate) enum WorkspaceAction {
         #[serde(deserialize_with = "read_interval")]
         interval: Interval,
     },
+    OpenResearchReport(ResearchTarget),
+    OpenBrowserPage(ResearchTarget),
     OpenWorkspace {
         tab: WorkspaceTab,
     },
@@ -20,6 +22,14 @@ pub(crate) enum WorkspaceAction {
         indicator: WorkspaceIndicator,
         enabled: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResearchTarget {
+    pub source_input_ref: uuid::Uuid,
+    pub seq: i64,
+    pub tool_call_ref: uuid::Uuid,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -62,6 +72,13 @@ pub(super) fn read_workspace_action<'de, D: Deserializer<'de>>(
         .filter(|action| match *action {
             WorkspaceAction::SetChartViewport { start_ms, end_ms } => {
                 is_timestamp_ms(start_ms) && is_timestamp_ms(end_ms) && start_ms < end_ms
+            }
+            WorkspaceAction::OpenResearchReport(target)
+            | WorkspaceAction::OpenBrowserPage(target) => {
+                target.seq > 0
+                    && target.seq < i64::MAX
+                    && !target.source_input_ref.is_nil()
+                    && !target.tool_call_ref.is_nil()
             }
             _ => true,
         }))

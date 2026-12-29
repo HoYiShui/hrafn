@@ -304,6 +304,7 @@ impl Desktop {
                             .child(shortcut_row("翻页", "PgUp / PgDn", p))
                             .child(shortcut_row("打开 / 退出", "↵ / Esc", p))
                             .child(shortcut_row("收藏 / 置顶", "⌘D / ⇧⌘P", p))
+                            .child(shortcut_row("归档 / 恢复", "⇧⌘⌫", p))
                             .child(shortcut_row("改名 / 输入框", "⇧⌘R / ⌘L", p))
                             .child(shortcut_row("查找消息", "⌘F", p))
                             .child(shortcut_row("发送 / 换行", "↵ / ⇧↵", p))
@@ -673,6 +674,7 @@ impl Desktop {
                 } else {
                     "归档到本机"
                 })
+                .keys("cmd-shift-backspace")
                 .icon(if archived {
                     IconName::ArrowLeft
                 } else {
@@ -878,7 +880,7 @@ impl Desktop {
                 .child(picker);
             return Some(deferred(backdrop).with_priority(1).into_any_element());
         }
-        None
+        self.archive_overlay(window, cx)
     }
 }
 

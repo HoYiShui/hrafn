@@ -1109,7 +1109,8 @@ impl Render for Desktop {
                 cx.listener(|app, _: &appearance::OpenAppearance, _, cx| app.open_appearance(cx)),
             )
             .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
-                if app.prompt_stash_shortcut(event, window, cx)
+                if app.archive_shortcut(event, window, cx)
+                    || app.prompt_stash_shortcut(event, window, cx)
                     || app.redirect_composer_input(event, window, cx)
                     || (event.keystroke.key == "escape"
                         && !app.sessions[app.current].find.open
