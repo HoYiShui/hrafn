@@ -122,7 +122,8 @@ function get_basis(db: DatabaseSync, row: Job, previous_args: unknown): Basis | 
   return { ...basis, authorized, ...(trades.length ? { activity: summarize_trades(trades) } : {}), ...(review && { review }) };
 }
 
-const recap_call = `SELECT j.status,t.result_json,s.id step_id,t.id tool_call_ref,t.args_json FROM jobs j
+const recap_call = `SELECT j.status,j.lease_expires_at,t.result_json,s.id step_id,t.id tool_call_ref,t.args_json
+  FROM jobs j
   JOIN agent_steps s ON s.background_job_id=j.id AND s.step_index=0 AND s.kind='tool' AND s.status=j.status
   JOIN checkpoints p ON p.background_job_id=j.id AND p.step_id=s.id AND p.sequence=j.claim_generation
   JOIN tool_calls t ON t.step_id=s.id AND t.status=j.status AND t.claim_generation=j.claim_generation
@@ -196,6 +197,7 @@ function submit_background_result(db: DatabaseSync, { owner, request }: z.output
     .get(host.work_ref, host.claim_generation, host.tool_call_ref, args, owner, now);
   if (!call) return null;
   if (call.status === "succeeded") return receipt.parse(JSON.parse(z.string().parse(call.result_json)));
+  const lease_expires_at = z.int().parse(call.lease_expires_at);
   const row = job.parse(db.prepare(`${job_fields} WHERE j.id=?`).get(host.work_ref));
   const basis = get_basis(db, row, call.args_json);
   if (!basis || JSON.stringify(build_recap_result({ ...basis, ...host, owner }).payload) !== args) {
@@ -226,16 +228,18 @@ function submit_background_result(db: DatabaseSync, { owner, request }: z.output
   const finished = db.prepare(`UPDATE jobs SET status='succeeded',finished_at=?,lease_owner=NULL,lease_expires_at=NULL
     WHERE id=? AND status='running' AND lease_owner=? AND claim_generation=? AND lease_expires_at>?`)
     .run(now, host.work_ref, owner, host.claim_generation, Date.now());
-  if (finished.changes !== 1) db.exec("ROLLBACK TO recap_result");
-  else {
+  if (finished.changes === 1) {
     const text = target.channel === "telegram" && payload.content.length > telegram_text_limit
       ? read_telegram_recap_notice(db, { session_ref: row.session_id, scope_ref: row.scope_id }, scope.episode_ref).text
       : payload.content;
     insert_outbox_message(db, { id: result.message_ref, scope_id: row.scope_id, key: row.dedupe_key, target_json: JSON.stringify(target),
       content_json: JSON.stringify({ text }), delivery: target.channel, now });
   }
+  // The Job completion required by the long notice clears the lease before the Outbox write.
+  const completed = finished.changes === 1 && Date.now() < lease_expires_at;
+  if (!completed) db.exec("ROLLBACK TO recap_result");
   db.exec("RELEASE recap_result");
-  return finished.changes === 1 ? result : null;
+  return completed ? result : null;
 }
 
 export const recap_operations = {
