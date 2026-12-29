@@ -12,7 +12,7 @@ import { get_entry_review, get_entry_window } from "../../src/context/entry-revi
 import { build_entry_periods, type EntryPeriodSample } from "../../src/context/entry-periods.js";
 import { can_read_personal_memory, get_personal_memory, get_session_personal_memory, is_session_personal_memory_current } from "../../src/context/personal-memory.js";
 import { entry_review } from "../../src/contracts/entry-review.js";
-import { personal_memory } from "../../src/contracts/personal-memory.js";
+import { personal_memory, personal_recall } from "../../src/contracts/personal-memory.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { create_core_fixture_for_tests, reserve_port_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
@@ -270,6 +270,73 @@ test("private entry review compares confirmed plans with attributed episode star
   assert.equal((await app.api(direct.review_url)).status, 404);
   assert.ok(!JSON.stringify(await query()).includes(later.fill));
   assert.ok(!JSON.stringify(await query()).includes(early.fill));
+});
+
+test("Personal entry timing retains the corrected judgment under synonymous wording", async t => {
+  const app = await create_core_fixture_for_tests(t);
+  await app.start();
+  using db = new DatabaseSync(app.db, { timeout: 2000 });
+  const { post, record_original_for_tests } = create_entries_for_tests(app, db);
+  async function source_for_tests(text: string) {
+    const session_ref = z.uuid().parse((await post("/v1/sessions", { name: randomUUID() })).session_ref);
+    const scope = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+    return { event_ref: record_original_for_tests(scope, text), text };
+  }
+  const support = await source_for_tests("BTC 昨天收盘前抢跑了。");
+  const counterexample = await source_for_tests("BTC 今天按时开仓。");
+  const note = "/v1/personal/memory";
+  const first = await post(note, { action: "create", kind: "inference", text: "推测提前入场源于追涨",
+    source_refs: [support.event_ref], counterexample_refs: [counterexample.event_ref] });
+  const judgment = "BTC 抢跑是一次性小额试单，与追涨无关。";
+  const revised = await post(note, { action: "replace", record_ref: first.record_ref, expected_revision: 1, kind: "judgment", text: judgment });
+  for (const topic of ["周报", "图标", "净值", "费用", "对账", "日历"]) {
+    await post(note, { action: "create", kind: "preference", text: `${topic}用中文` });
+  }
+  async function recall_for_tests(q: string) {
+    const response = await app.api(`/v1/personal/recall?q=${encodeURIComponent(q)}`);
+    assert.equal(response.status, 200);
+    return personal_recall.extend({ schema_version: z.literal(1) }).parse(await response.json());
+  }
+  const literal = await recall_for_tests("抢跑");
+  assert.equal(literal.retrieval, "literal");
+  assert.deepEqual(literal.memories.map(item => item.record_ref), [revised.record_ref]);
+  const synonym = await recall_for_tests("提前入场");
+  assert.equal(synonym.retrieval, "literal");
+  assert.deepEqual(synonym.memories, []);
+  assert.deepEqual(synonym.records, []);
+
+  async function ask_for_tests(text: string) {
+    const event = z.uuid().parse((await post("/v1/messages?scope=general", { text })).event_ref);
+    const memory = get_personal_memory(db, event);
+    assert.ok(memory);
+    return memory;
+  }
+  const question = "我常提前入场吗？";
+  const memory = await ask_for_tests(question);
+  assert.equal(memory.entry_review?.evaluated, 0);
+  const corrected = memory.memories.find(item => item.record_ref === revised.record_ref);
+  assert.ok(corrected, "corrected judgment missing in Personal");
+  assert.partialDeepStrictEqual(corrected, { revision: 2, kind: "judgment", text: judgment });
+  assert.deepEqual(corrected.sources.map(({ event_ref, text }) => ({ event_ref, text })), [support]);
+  assert.deepEqual(corrected.counterexamples.map(({ event_ref, text }) => ({ event_ref, text })), [counterexample]);
+  assert.ok(memory.memories.every(item => item.record_ref !== first.record_ref));
+  assert.ok(can_read_personal_memory(db, memory));
+  const unrelated = await ask_for_tests("周报用什么语言？");
+  assert.equal(unrelated.memories[0]?.text, "周报用中文");
+  assert.ok(unrelated.memories.every(item => item.kind === "preference"));
+  assert.deepEqual(unrelated.records, []);
+
+  db.prepare("UPDATE inbox_events SET processing_json=json_set(processing_json,'$.resolution.kind','withdrawn_text') WHERE id=?")
+    .run(support.event_ref);
+  assert.equal(can_read_personal_memory(db, memory), false);
+  const withdrawn = await ask_for_tests(question);
+  assert.ok(withdrawn.memories.every(item => item.kind === "preference"));
+  assert.deepEqual(withdrawn.records.map(({ event_ref, text }) => ({ event_ref, text })), [counterexample]);
+  const after = await recall_for_tests("抢跑");
+  assert.deepEqual(after.memories, []);
+  assert.deepEqual(after.records, []);
+  assert.equal((await app.api(`${note}/source?event_ref=${support.event_ref}`)).status, 404);
+  assert.equal((await app.api(`${note}/source?event_ref=${counterexample.event_ref}`)).status, 200);
 });
 
 test("private session entry timing survives interpretation changes and rechecks grants", async t => {
