@@ -109,37 +109,33 @@ impl Desktop {
         let Some((_, change)) = self.get_personal_main_change(index) else {
             return Menu::new();
         };
+        if change.restore.is_some() {
+            return Menu::new();
+        }
         let desktop = cx.weak_entity();
-        let (label, icon) = if change.restore.is_some() {
-            ("设为主对话", IconName::ArrowLeft)
-        } else {
-            ("新对话", IconName::SquarePen)
-        };
         let mut menu = Menu::new().item(
-            MenuItem::new(label)
+            MenuItem::new("新对话")
                 .disabled(self.navigation.personal_change_pending)
-                .icon(icon)
+                .icon(IconName::SquarePen)
                 .on_click(move |w, cx| {
                     let _ = desktop
                         .update(cx, |app, cx| app.change_personal_main(index, change, w, cx));
                 }),
         );
-        if change.restore.is_none() {
-            let mut history = self.list_personal_history().peekable();
-            if history.peek().is_some() {
-                let items = history.map(|(past, target)| {
-                    let desktop = cx.weak_entity();
-                    MenuItem::new(self.navigation_title(past).to_owned()).on_click(move |w, cx| {
-                        let _ = desktop.update(cx, |app, cx| {
-                            if app.can_open_personal_history(past, target, cx) {
-                                app.open_navigation_session(past, w, cx);
-                            }
-                        });
-                    })
-                });
-                let history = items.fold(Menu::new(), Menu::item);
-                menu = menu.item(MenuItem::submenu("历史对话", history).icon(IconName::History));
-            }
+        let mut history = self.list_personal_history().peekable();
+        if history.peek().is_some() {
+            let items = history.map(|(past, target)| {
+                let desktop = cx.weak_entity();
+                MenuItem::new(self.navigation_title(past).to_owned()).on_click(move |w, cx| {
+                    let _ = desktop.update(cx, |app, cx| {
+                        if app.can_open_personal_history(past, target, cx) {
+                            app.open_navigation_session(past, w, cx);
+                        }
+                    });
+                })
+            });
+            let history = items.fold(Menu::new(), Menu::item);
+            menu = menu.item(MenuItem::submenu("历史对话", history).icon(IconName::History));
         }
         menu.separator()
     }
@@ -187,22 +183,6 @@ impl Desktop {
                 .child(div().flex_1().min_w_0().truncate().child(title.to_owned()))
                 .child(window_button_probe!(
                     div().flex_shrink_0().child(
-                        Button::new(("open", index), "打开")
-                            .name(format!("打开{title}"))
-                            .size(ControlSize::Sm)
-                            .on_click(move |_, w, cx| {
-                                let _ = open.update(cx, |app, cx| {
-                                    if app.can_open_personal_history(index, target, cx) {
-                                        app.close_settings(&open_focus, w, cx);
-                                        app.open_navigation_session(index, w, cx);
-                                    }
-                                });
-                            }),
-                    ),
-                    format!("personal-history-open-{index}")
-                ))
-                .child(window_button_probe!(
-                    div().flex_shrink_0().child(
                         Button::new(("make-main", index), "设为主对话")
                             .name(format!("将{title}设为主对话"))
                             .variant(ButtonVariant::Ghost)
@@ -217,6 +197,22 @@ impl Desktop {
                             }),
                     ),
                     format!("personal-history-make-main-{index}")
+                ))
+                .child(window_button_probe!(
+                    div().flex_shrink_0().child(
+                        Button::new(("open", index), "打开")
+                            .name(format!("打开{title}"))
+                            .size(ControlSize::Sm)
+                            .on_click(move |_, w, cx| {
+                                let _ = open.update(cx, |app, cx| {
+                                    if app.can_open_personal_history(index, target, cx) {
+                                        app.close_settings(&open_focus, w, cx);
+                                        app.open_navigation_session(index, w, cx);
+                                    }
+                                });
+                            }),
+                    ),
+                    format!("personal-history-open-{index}")
                 ))
         });
         vec![
