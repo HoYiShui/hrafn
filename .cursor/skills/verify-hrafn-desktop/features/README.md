@@ -21,7 +21,7 @@ Phase 0 以运行中的 Alma 0.4.3188 为参考。连续事件监听版录制 14
 
 ## How to get to it (user POV)
 
-使用 `/Applications/Alma.app` 和本工作树的 [Hrafn Preview.app](../../../../.local/tooltip-parity/Hrafn%20Preview.app/)。当前 Alma 的 Go 修订是 `bbcf82136e91e4529b954decbfc8a78fbe6058a4`。独立 Preview 由工作树的 `desktop/target/release/hrafn-desktop` 打包，现有 [launch 记录](../../../../.local/tooltip-parity/evidence/launch02/launch.json)和两侧 [doctor 记录](../../../../.local/tooltip-parity/evidence/doctor02/)可用于追溯该次运行。
+使用 `/Applications/Alma.app` 和按[隔离启动步骤](../SKILL.md#launch)从当前版本打包的独立 Preview。[试点归档](../../../../.local/tooltip-parity/evidence/drift01/Hrafn%20Preview.app/)仅对应早期运行记录。当前 Alma 的 Go 修订是 `bbcf82136e91e4529b954decbfc8a78fbe6058a4`。独立 Preview 由工作树的 `desktop/target/release/hrafn-desktop` 打包，现有 [launch 记录](../../../../.local/tooltip-parity/evidence/launch02/launch.json)和两侧 [doctor 记录](../../../../.local/tooltip-parity/evidence/doctor02/)可用于追溯该次运行。
 
 两侧匹配显示器、色彩配置、系统版本、主题、语言、窗口几何、文案、背景、控件状态、窗口激活状态和 Reduce Motion。现有正式用例预期窗口 1658 × 962 pt、2×。按功能页准备控件并核实中性起点、移出点和锚点。以本轮的应用、PID、窗口号和可见内容选定窗口。若同时使用两个应用，将实际输入串行执行，保留各自激活状态和桌面遮挡记录。需要定位时可用 `--survey` 收集诊断，正式像素比较仍需匹配条件。
 

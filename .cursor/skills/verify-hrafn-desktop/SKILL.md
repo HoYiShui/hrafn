@@ -15,7 +15,9 @@ description: Drive real macOS Alma and signed Hrafn Desktop Preview windows for 
 - Interaction Parity 验功能、触发条件、操作反馈和状态变化，保留命中及消失证据。禁用、错误状态和合法操作均要验证。
 - Motion Parity 验实际时机、时长、缓动、轨迹、连续切换、中断恢复、流畅度和减少动态效果。中间帧用于测量变化，不要求逐像素相等。缺中间帧、无法区分掉帧与采样稀疏时单列，不能凭起终点放行。
 
-九维保留所有入口、可达状态与边界，真实双窗与独立复核不减。Phase 0 只交付 Tooltip 与工作流复用评估。后续按 Design System、Sidebar、Title Strip & Layout、Chat View、Composer、Workspace Dock 十个既定标签与联动、Chart 顺序由 Product 复核后续派。路线已确认，无需再找用户批准路线。Personal 摘要只由 Product 发送。
+九维保留所有入口、可达状态与边界，真实双窗与独立复核不减。2026-12-29 23:19:58 北京时间起，Phase 0 试点以 FAIL 交接，Tooltip 作为各模块回归样本。Design System 统一处理排版、字形、主题、配色、阴影、按钮和动效。入口问题由所属模块修复，按 Sidebar、Title Strip & Layout、Chat View、Composer、Workspace Dock 十标签与联动、Chart 的顺序推进并联合复验。局部差异和独立复核与后续工作并行。Personal 摘要只由 Product 发送。
+
+[原始位置](locations.tsv)保留试点时的 75 项。使用[迁移表](migration.tsv)核对本次代码，`old_line` 为 `—` 表示新增。`zero-default` 表示原延时覆盖已归入同一调用，`menu-item`、`submenu` 和 `inline-label` 记录转移到菜单和行内的说明。逐条核对这些目标的操作与提示，不计入静态 Tooltip 调用数。
 
 ## Launch
 
@@ -139,7 +141,19 @@ python3 "$V/motion.py" "$RUN/toolbar-paired" "$RUN/motion.json" \
   --release "$PWD/.local/tooltip-parity/Hrafn Preview.app/Contents/MacOS/Hrafn"
 ```
 
-按事件原始时间给出首次变化、稳定、完全退出区间和最大采样间隔。逐样本记录原位变化外接矩形、相邻采集是否相同及最终连通实色范围上的颜色响应。颜色响应是前后差向量上的投影，不等于物理透明度。其他画面变化也会改变外接矩形。时间区间分离提示复查，重叠不证明相等。截屏间隔不是呈现间隔，重复截图也不等于掉帧。需要另查连续移入、退出中重入、焦点中断、实际呈现节拍和减少动态效果。该工具只给 `BLOCKED` 或 `UNVERIFIED`。不要用动画中间帧不同否决稳定画面。
+`timing` 按事件原始时间给出连通实色区首次变化、稳定、退出区间和最大采样间隔。`rectangle` 另算实色区外接矩形的全部 RGBA，包含正文、键帽及圆角附近的背景。逐帧记录与同侧悬停或初始端点的不同像素数，末尾不足三次连续相同则对应时间记为 `null`。两个字段都不证明整个外框、阴影或按钮已经恢复。实测[第九版上内点](../../../.local/tooltip-parity/evidence/anchor09/rectangle-motion.json)的实色已经相同而矩形仍差 2,632 px。`separated_capture_intervals` 和 `separated_rectangle_intervals` 各自表示两端区间分离的字段，空数组也可能有缺测。逐样本记录原位变化外接矩形、相邻采集是否相同及最终连通实色范围上的颜色响应。颜色响应是前后差向量上的投影，不等于物理透明度。其他画面变化也会改变外接矩形。时间区间分离提示复查，重叠不证明相等。截屏间隔不是呈现间隔，重复截图也不等于掉帧。需要另查连续移入、退出中重入、焦点中断、实际呈现节拍和减少动态效果。该工具只给 `BLOCKED` 或 `UNVERIFIED`。不要用动画中间帧不同否决稳定画面。
+
+## Escape recovery
+
+使用本轮 `doctor`、`native/search-0-{alma,preview}` 和 `click`，对照[固定区域](baselines.md#第七版返回复核--按钮和禁用浏览器)及原始全窗。先用 Computer Use 核实热区、前窗及中性点。两端均在普通会话，搜索已关闭。新采集目录不得存在。
+
+```sh
+{ sed '$d' "$V/capture.swift"; cat "$V/recovery.swift"; } | xcrun swiftc - -o "$RUN/recovery-button"
+"$RUN/recovery-button" "$RUN/doctor" "$RUN/click"
+python3 -B "$V/recovery.py" "$RUN" "$RUN/recovery-review"
+```
+
+新驱动按角色及标签要求唯一 AXButton，避免悬停出现的同名 AXHelpTag 混入。保留运行文件、窗口、控件位置、焦点角色及 PNG 摘要。仅对 `$D/evidence/return07` 和 `$D/evidence/anchor08` 的[历史点击驱动](../../../.local/tooltip-parity/evidence/anchor05/replay-click.swift)录制，加 `--legacy` 复算旧图片。旧驱动仅记录带标记的输入，缺逐图摘要，不能据此推断没有干扰。每端依序悬停、按下释放、原地 Esc、移出重入、移出并留存五张全窗 PNG。检查真实弹层打开和关闭，核对焦点和正文，区分 Alma 命令面板与 Hrafn 会话搜索。`recovery.py` 复核各次事件前缀、时钟顺序、锚点、窗口及图片，分别输出按钮、提示、扩展区、正文和整窗差。它可以暴露局部失败，不能证明没有外部输入、像素变化一定源于提示、显示时机同步或跨端一致。零差仍为 `UNVERIFIED`。按住移动须另核按压起点实际命中的控件、释放位置及前次按压历史。
 
 ## Evidence
 

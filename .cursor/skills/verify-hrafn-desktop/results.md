@@ -137,7 +137,7 @@ Desktop 自带 Core 的 404 原因是 `src/adapters/http/api.ts` 没有导航 GE
 
 ## 构建与检查
 
-在 `test/desktop-tooltip-parity` 上，产品源代码沿用 `dev/desktop` 的 `ea5be225`。`59f7b41d` 修改验证工具。在 `desktop` 下执行 `mise exec -- cargo build --release --locked --bin hrafn-desktop --quiet` 成功。`codesign --verify --deep --strict` 通过。[可试用的独立包](../../../.local/tooltip-parity/Hrafn%20Preview.app/)保留的是修复前实现。使用 [Skill 的启动与核验步骤](SKILL.md#launch)运行，避免读入日用状态。构建与验签不代表视觉通过。
+在 `test/desktop-tooltip-parity` 上，产品源代码沿用 `dev/desktop` 的 `ea5be225`。`59f7b41d` 修改验证工具。在 `desktop` 下执行 `mise exec -- cargo build --release --locked --bin hrafn-desktop --quiet` 成功。`codesign --verify --deep --strict` 通过。[试点归档包](../../../.local/tooltip-parity/evidence/drift01/Hrafn%20Preview.app/)保留的是修复前实现。使用 [Skill 的启动与核验步骤](SKILL.md#launch)运行，避免读入日用状态。构建与验签不代表视觉通过。
 
 `mise exec -- pnpm check` 第四轮六组共 2,043 项通过。停止采集后第五轮退出 1。前五组通过 604 项，场景组输出 1,438 项通过、`fail 0`，同时列出 `tests/scenarios/core-telegram.test.ts:263` 的健康消息置顶场景未通过。该轮输出过滤没有保留取消数和完整错误栈。按名称单跑该项通过，`mise exec -- node --import tsx --test tests/scenarios/core-telegram.test.ts` 全文件 27 项通过，零取消。更早的恢复组和模拟审批预检也出现过失败，分别串行重测 14 项和单跑 1 项通过。未证实这些问题的成因，未改测试、后端或超时设置。单跑结果不覆盖最后一次全仓退出码。
 
