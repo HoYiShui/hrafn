@@ -156,7 +156,10 @@ fn control(
         .whitespace_nowrap()
         .text_color(rgb(if active { p.accent } else { p.text }))
         .when(active, |b| b.bg(rgb(p.accent_fill)))
-        .when(!enabled, |b| b.opacity(0.42))
+        .when(!enabled, |b| {
+            b.opacity(0.42)
+                .a11y_synthetic_children(|nodes| nodes.parent_node().set_disabled())
+        })
         .when(enabled, |b| {
             b.cursor_pointer()
                 .hover(|s| s.bg(rgb(p.hover)))
