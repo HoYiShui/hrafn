@@ -1523,9 +1523,10 @@ fn follow_up_details(item: &FollowUp) -> Vec<String> {
     ids
 }
 
-fn render_watch(p: &'static Palette, watch: &Watch, today_source: Option<&TodaySource>) -> Div {
-    let source = watch_source(watch);
-    let (status, warning) = match (watch.status.as_str(), watch.stage.as_deref()) {
+fn watch_status(watch: &Watch) -> (&str, bool) {
+    match (watch.status.as_str(), watch.stage.as_deref()) {
+        ("completed", Some("invalidated")) => ("条件已失效", false),
+        ("completed", Some("retested")) => ("已回踩", false),
         (_, Some("paused")) => ("用户已暂停", false),
         (_, Some("expired")) => ("已到期", false),
         ("active", Some("interrupted")) => ("采样中断", true),
@@ -1550,7 +1551,12 @@ fn render_watch(p: &'static Palette, watch: &Watch, today_source: Option<&TodayS
         ("cancelled", _) => ("已取消", false),
         ("superseded", _) => ("已替换", false),
         (raw, _) => (raw, false),
-    };
+    }
+}
+
+fn render_watch(p: &'static Palette, watch: &Watch, today_source: Option<&TodaySource>) -> Div {
+    let source = watch_source(watch);
+    let (status, warning) = watch_status(watch);
     let capability = match watch.capability_status.as_deref() {
         Some("degraded") if !warning => None,
         Some("degraded") => Some("行情能力受限"),
@@ -1618,6 +1624,23 @@ mod tests {
         delivery_status, follow_up_details, follow_up_times,
     };
     use serde_json::json;
+
+    #[test]
+    fn completed_watch_shows_the_market_outcome_without_implying_delivery() {
+        for (state, stage, label) in [
+            ("completed", Some("invalidated"), "条件已失效"),
+            ("completed", Some("retested"), "已回踩"),
+            ("completed", None, "已完成"),
+            ("cancelled", Some("invalidated"), "已取消"),
+        ] {
+            let watch = serde_json::from_value(json!({
+                "watch_ref": Uuid::new_v4(), "revision": 1, "kind": "observation",
+                "status": state, "stage": stage, "trigger": "chart_retest"
+            }))
+            .unwrap();
+            assert_eq!(super::watch_status(&watch), (label, false));
+        }
+    }
 
     #[test]
     fn workspace_watch_expands_and_scrolls_only_to_the_exact_revision() {

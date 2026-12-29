@@ -4,6 +4,36 @@ use ely_core::primitives::Tooltip;
 use gpui::prelude::FluentBuilder;
 use std::collections::HashSet;
 
+fn drawing_link_text<'a>(label: &'a str, market: &str) -> &'a str {
+    let text = label.trim();
+    match text.strip_prefix(market) {
+        Some("") => "",
+        Some(rest) if rest.starts_with([' ', '·', '｜', '|', '：', ':']) => {
+            rest.trim_start_matches([' ', '·', '｜', '|', '：', ':'])
+        }
+        _ => text,
+    }
+}
+
+#[cfg(test)]
+mod drawing_link_tests {
+    use super::drawing_link_text;
+
+    #[test]
+    fn only_remove_a_complete_repeated_market_label() {
+        for (text, expected) in [
+            ("BTC 15m 观察线复绘", "观察线复绘"),
+            ("BTC 15m · 回踩", "回踩"),
+            ("BTC 15m", ""),
+            ("BTC 15min", "BTC 15min"),
+            ("ETH 15m 对比", "ETH 15m 对比"),
+            ("BTC 15m -1.3%", "-1.3%"),
+        ] {
+            assert_eq!(drawing_link_text(text, "BTC 15m"), expected);
+        }
+    }
+}
+
 pub(super) struct SourcedDrawing {
     pub snapshot: ChartDrawing,
     pub seq: i64,
@@ -528,7 +558,12 @@ impl Desktop {
         drawings.into_iter().map(move |draw| {
             let desktop = desktop.clone();
             let key = draw.key(source);
-            let label = draw.snapshot.label.clone();
+            let market = format!(
+                "{} {}",
+                key.chart.instrument.label(),
+                key.chart.interval.label()
+            );
+            let label = drawing_link_text(&draw.snapshot.label, &market).to_owned();
             let id = match source {
                 DrawingSource::Dialogue => format!(
                     "agent-locate-{}-{}-{}",
@@ -551,12 +586,12 @@ impl Desktop {
                 .justify_start()
                 .text_color(rgb(p.accent))
                 .tooltip(Tooltip::text("在图表中定位并查看完整理由"))
-                .child(div().flex_shrink_0().whitespace_nowrap().child(format!(
-                    "{} · {} {}",
-                    source.label(),
-                    key.chart.instrument.label(),
-                    key.chart.interval.label()
-                )))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .child(format!("{} · {market}", source.label())),
+                )
                 .child(div().min_w_0().flex_1().truncate().child(label))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(move |_, window, cx| {
