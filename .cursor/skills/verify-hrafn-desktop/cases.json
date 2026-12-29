@@ -1,0 +1,32 @@
+{
+  "window_pt": [1658,962], "scale": 2, "reference_version": "0.4.3155",
+  "reference_sha256": "ecb69d36c8bca53b37e6232f1ef51254fa4928e7a15461fcd7016e577e9957d0",
+  "original_sha256": "c9ece0d9a2809015b9d53c2660efdc0dc8cc6d853cffe0b52aaac99e7590d0ee",
+  "moving_avatar_px": [228,228,73,28],
+  "cases": {
+    "search": {"label":"搜索会话 ⌘K", "anchors":[[194.5,9.75,26,26],[194.5,9.5,26,26]], "roi":[160,0,640,256],"expected":"present", "zone":[0,74,640,256]},
+    "toggle": {"label":"收起侧边栏 ⌘B", "anchors":[[106.75,9.75,26,26],[107.5,9.5,26,26]],"roi":[0,0,640,256],"expected":"present", "zone":[0,74,640,256]},
+    "forward": {"label":"", "anchors":[[165.25,9.75,26,26],[165.5,9.5,26,26]], "roi":[100,0,640,256],"expected":"absent","zone":[0,74,640,256]},
+    "new": {"label":"", "anchors":[[223.75,9.75,26,26],[223.5,9.5,26,26]],"roi":[160,0,700,260],"expected":"different-copy"},
+    "archive": {"label":"", "anchors":[[73.75,925.125,23.375,18.5],[72.5,924,24,26]],"roi":[0,1560,670,364],"expected":"dynamic-count"},
+    "more": {"label":"", "anchors":[[14.625,921.375,26,26],[14.5,924,26,26]], "roi":[0,1560,580,364],"expected":"inspect"},
+    "activity": {"label":"", "anchors":[[45.5,925.125,23.375,18.5],null],"roi":[0,1550,700,374],"expected":"reference-only"},
+    "recent": {"label":"", "anchors":[null,[43.5,924,26,26]],"roi":[0,1550,700,374],"expected":"target-only"},
+    "avatar": {"label":"", "anchors":[[122,110,22,26],[112,124,42,54]],"roi":[0,90,620,372],"expected":"inspect"},
+    "row": {"label":"", "anchors":[[225,365,21,22],[225,227,22,22]],"roi":[100,250,620,630],"expected":"inspect"},
+    "attachment": {"label":"", "anchors":[[280.05,918.725,29.3,29.3],[595,913.5,29,29]],"roi":[280,1510,1280,414],"expected":"different-copy"},
+    "send": {"label":"", "anchors":[[785.1,920.375,26,26],[1303,915,26,26]],"roi":[1250,1500,1690,424],"expected":"different-state"},
+    "dock": {"label":"", "anchors":[[1147,10,74,25],[1521,9.5,24,24]],"roi":[2050,0,1266,288],"expected":"inspect"},
+    "edge": {"label":"", "anchors":[[1625.5,10.875,22.75,22.75],[1625.5,10,22.5,22.5]],"roi":[2630,0,686,306],"expected":"different-action"},
+    "drag-toggle": {"label":"收起侧边栏 ⌘B", "anchors":[[106.75,9.75,26,26],[107.5,9.5,26,26]],"roi":[0,0,640,256],"expected":"drag", "zone":[0,74,640,256]},
+    "adjacent": {"label":"搜索会话 ⌘K", "anchors":[[194.5,9.75,26,26],[194.5,9.5,26,26]],"roi":[0,0,780,266],"expected":"transition", "next":"new", "zone":[0,74,780,266]},
+    "inside-right": {"label":"搜索会话 ⌘K", "anchors":[[194.5,9.75,26,26],[194.5,9.5,26,26]], "roi":[160,0,640,256],"expected":"present", "zone":[0,74,640,256],"move":[12,0]},
+    "outside-right": {"label":"搜索会话 ⌘K", "anchors":[[194.5,9.75,26,26],[194.5,9.5,26,26]], "roi":[160,0,640,256],"expected":"absent", "zone":[0,74,640,256],"move":[14,0]},
+    "inside-top": {"label":"搜索会话 ⌘K", "anchors":[[194.5,9.75,26,26],[194.5,9.5,26,26]], "roi":[160,0,640,256],"expected":"present", "zone":[0,74,640,256],"move":[0,-12]},
+    "outside-top": {"label":"搜索会话 ⌘K", "anchors":[[194.5,9.75,26,26],[194.5,9.5,26,26]], "roi":[160,0,640,256],"expected":"absent", "zone":[0,74,640,256],"move":[0,-14]},
+    "inside-bottom": {"label":"搜索会话 ⌘K", "anchors":[[194.5,9.75,26,26],[194.5,9.5,26,26]], "roi":[160,0,640,256],"expected":"present", "zone":[0,74,640,256],"move":[0,12]},
+    "outside-bottom": {"label":"搜索会话 ⌘K", "anchors":[[194.5,9.75,26,26],[194.5,9.5,26,26]], "roi":[160,0,640,256],"expected":"absent", "zone":[0,74,640,256],"move":[0,14]},
+    "inside": {"label":"搜索会话 ⌘K", "anchors":[[194.5,9.75,26,26],[194.5,9.5,26,26]], "roi":[160,0,640,256],"expected":"present", "zone":[0,74,640,256],"move":[-12,0]},
+    "outside": {"label":"搜索会话 ⌘K", "anchors":[[194.5,9.75,26,26],[194.5,9.5,26,26]], "roi":[160,0,640,256],"expected":"absent", "zone":[0,74,640,256],"move":[-14,0]}
+  }
+}
