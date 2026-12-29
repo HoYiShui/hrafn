@@ -7,33 +7,66 @@ pub(super) struct SessionDrag {
     pub(super) group: Option<String>,
 }
 
+fn session_title(title: String, current: bool, p: &Palette) -> Div {
+    div()
+        .truncate()
+        .text_size(px(12.5))
+        .line_height(px(16.25))
+        .text_color(rgb(if current { p.text } else { p.prose }))
+        .font_weight(if current {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .child(title)
+}
+
+fn session_grip(p: &Palette) -> Div {
+    div()
+        .flex_shrink_0()
+        .child(small_icon(IconName::GripVertical, p.muted))
+}
+
+fn session_label_row(pinned_shortcut: bool) -> Div {
+    row()
+        .gap(px(5.))
+        .pl(px(if pinned_shortcut { 4. } else { 9. }))
+}
+
 struct DragLabel {
     title: String,
     first_move: Point<Pixels>,
+    width: Pixels,
+    current: bool,
+    pinned_shortcut: bool,
+    status: RowStatus,
 }
 
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = sidebar_palette(cx);
         div().child(
-            row()
+            session_label_row(self.pinned_shortcut)
                 .relative()
                 .left(self.first_move.x)
                 .top(self.first_move.y)
                 .opacity(0.75)
-                .px(px(10.))
+                .w(self.width)
                 .h(px(28.))
-                .max_w(px(236.))
                 .rounded(px(6.))
-                .bg(rgb(p.selection))
-                .text_color(rgb(p.text))
-                .text_size(px(12.5))
-                .child(div().min_w_0().truncate().child(self.title.clone())),
+                .when(self.current, |r| r.bg(rgb(p.selection)))
+                .when(!self.pinned_shortcut, |r| r.child(session_grip(p)))
+                .child(div().min_w_0().flex_1().child(session_title(
+                    self.title.clone(),
+                    self.current,
+                    p,
+                )))
+                .child(self.status.marks(p, false)),
         )
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct RowStatus {
     pub(super) running: bool,
     draft: bool,
@@ -251,7 +284,7 @@ impl Desktop {
             .child(div().absolute().right_0().top_0().child(dots));
         let show_category = category.filter(|_| matches!(depth, RowDepth::Plain));
         let open = window_button_probe!(
-            row(),
+            session_label_row(pin_row),
             if pin_row {
                 format!("pinned-open-{index}")
             } else {
@@ -289,9 +322,6 @@ impl Desktop {
                 open.min_w_0()
                     .flex_1()
                     .h_full()
-                    .gap(px(5.))
-                    .px_0()
-                    .pl(px(if pin_row { 4. } else { 9. }))
                     .track_focus(row_focus.read(cx))
                     .rounded(px(6.))
                     .role(Role::ListItem)
@@ -323,7 +353,17 @@ impl Desktop {
                             std::cell::Cell::new(Point::<Pixels>::default())
                         });
                         let start = grab.clone();
-                        r.on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                        let width = std::rc::Rc::new(std::cell::Cell::new(px(0.)));
+                        let measured = width.clone();
+                        r.child(
+                            canvas(
+                                move |bounds, _, _| measured.set(bounds.size.width),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .on_mouse_down(MouseButton::Left, move |event, _, cx| {
                             start.read(cx).set(event.position);
                         })
                         .on_drag(drag, move |_, _, window, cx| {
@@ -331,15 +371,15 @@ impl Desktop {
                             cx.new(|_| DragLabel {
                                 title: title.clone(),
                                 first_move,
+                                width: width.get(),
+                                current,
+                                pinned_shortcut: pin_row,
+                                status: state,
                             })
                         })
                     })
                     .when(matches!(depth, RowDepth::Child { .. }) && !archived, |r| {
-                        r.child(
-                            div()
-                                .flex_shrink_0()
-                                .child(small_icon(IconName::GripVertical, p.muted)),
-                        )
+                        r.child(session_grip(p))
                     })
                     .when(pinned && matches!(depth, RowDepth::Plain), |r| {
                         r.child(small_icon(IconName::Pin, p.muted))
@@ -349,19 +389,9 @@ impl Desktop {
                             .min_w_0()
                             .flex_1()
                             .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .line_height(px(16.25))
-                                    .text_color(rgb(if current { p.text } else { p.prose }))
+                                session_title(name, current, p)
                                     .id(("session-title", slot))
-                                    .group_hover(group, |s| s.text_color(rgb(p.text)))
-                                    .font_weight(if current {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .child(name),
+                                    .group_hover(group, |s| s.text_color(rgb(p.text))),
                             )
                             .when_some(show_category, |d, category| {
                                 d.child(auxiliary_text(p.muted).truncate().child(category.clone()))

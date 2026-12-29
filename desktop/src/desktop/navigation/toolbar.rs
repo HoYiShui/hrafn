@@ -211,7 +211,8 @@ impl Desktop {
             let hover_opacity = feedback.opacity(id, now, reduced);
             let press_scale = feedback.scale(id, now, reduced);
             let opacity = if !enabled {
-                if history { 0.2 } else { 0.35 }
+                // History uses 20% icon opacity with a further 50% disabled dim.
+                if history { 0.1 } else { 0.35 }
             } else if tracking {
                 hover_opacity
             } else {
