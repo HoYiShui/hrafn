@@ -11,6 +11,7 @@ import { get_discussion_fibonacci_levels, get_discussion_position_metrics, get_v
 import { build_session_context, can_reference_current_record, create_session_reply_reader, get_input_memory_failure, get_session_basis, get_session_input,
   is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { list_workspace_plans } from "../context/session-plans.js";
+import { build_fill_replay_context, fill_replay_instructions, get_fill_replay_input, is_fill_replay_text } from "../context/fill-replay.js";
 import { list_input_watch_cancellations } from "../context/session-results.js";
 import { is_session_account_read_current } from "../context/facts.js";
 import { list_input_watch_registrations } from "../context/session-search.js";
@@ -49,6 +50,14 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   max_tokens?: number, preferences?: ModelPreferences, paired_history?: PersonalTurns, paired = false, personal?: PersonalBinding) {
   if (claim.scope.kind !== "session") throw new Error("Expected Session scope");
   const { session_ref, scope_ref } = claim.scope;
+  const replay = get_fill_replay_input(db, session_ref, active);
+  if (replay) {
+    const context = build_fill_replay_context(db, session_ref, active, replay, create_session_reply_reader(db, session_ref, personal));
+    const request: MessagesRequest = { model, system: fill_replay_instructions, tools: [], stream: false,
+      messages: [{ role: "user", content: JSON.stringify({ context }) }],
+      ...(max_tokens === undefined ? {} : { max_tokens }) };
+    return { request_json: JSON.stringify(request), watch_replay_refs: undefined };
+  }
   const study_analysis = get_study_analysis_input(db, active, session_ref);
   if (study_analysis) {
     const request: MessagesRequest = { model, system: study_script_instructions, tools: [], stream: false,
@@ -241,7 +250,8 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     WHERE event_ref IN (SELECT value FROM json_each(?))`).all(JSON.stringify(visible)).map(row => row.event_ref) : []);
   const audience = inputs.filter(input => {
     if (input.active) return true;
-    if (internal.has(active) || internal.has(input.input_ref)) return false;
+    if (internal.has(active) || internal.has(input.input_ref)
+      || (input.kind === "user_message" && input.channel === "http" && is_fill_replay_text(input.text))) return false;
     if (input.kind === "user_message" && active_input?.kind === "user_message") {
       return input.channel === active_input.channel && (!paired || input.actor === active_input.actor);
     }

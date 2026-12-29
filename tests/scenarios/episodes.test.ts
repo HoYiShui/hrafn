@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { chart_context_result, chart_drawing_result } from "../../src/contracts/chart.js";
+import type { Evidence } from "../../src/contracts/evidence.js";
 import { entry_review, order_item_review } from "../../src/contracts/entry-review.js";
 import { order_publication } from "../../src/contracts/order-proposals.js";
-import { session_facts } from "../../src/contracts/facts.js";
+import { session_facts, source_version } from "../../src/contracts/facts.js";
+import { discussion_attachment } from "../../src/contracts/session-dialogue.js";
 import { history_fill } from "../../src/contracts/session-history.js";
 import { create_core_fixture_for_tests, replay_order_review_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { replay_order_item_review_for_tests } from "./order-item-review-desktop.js";
@@ -16,6 +19,7 @@ import { replay_decision_chart_for_tests } from "./decision-chart-desktop.js";
 import { create_simulator_for_tests } from "./simulator/fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
 import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
+import { tool } from "./watch-model-fixture.js";
 
 const system = { kind: "system_version", content: { trading_logic: "synthetic shorts",
   entry_exit_conditions: "explicit orders", position_management: "take half, then close" } };
@@ -143,7 +147,11 @@ async function create_market_session_for_tests(t: TestContext, options: { entry?
     assert.equal(request.quantity, quantity);
     const ref = { account_id: request.account_id, client_order_id: request.client_order_id };
     const fills: Awaited<ReturnType<typeof simulator.fill_next>>[] = [];
-    for (const [index, part] of parts.entries()) fills.push(await simulator.fill_next(ref, { sequence: index + 1, quantity: part }));
+    for (const [index, part] of parts.entries()) {
+      const previous = fills.at(-1);
+      if (previous) await wait_for_for_tests(() => Date.now() > previous.executed_at_ms);
+      fills.push(await simulator.fill_next(ref, { sequence: index + 1, quantity: part }));
+    }
     await wait_for_for_tests(() => fills.every(fill => !!stored_fill.get(fill.fill_id)));
     const positions = await refresh();
     await wait_for_for_tests(() => fills.every(fill => stored_fill.get(fill.fill_id)?.episode_id != null));
@@ -274,6 +282,508 @@ test("decision chart restores the Personal episode's approved source across Core
   assert.equal(f.db.prepare("SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json->>'$.channel' <> 'http'").get()?.n, 0);
   t.diagnostic(JSON.stringify({ session_ref: f.session_ref, event_ref, decision_ref, version_ref: f.version_ref,
     episode_ref, fill_ref: fill.refs.fill_ref, chart_at, approval_ms, through_ms, core_pids: [f.core.child.pid, restarted.child.pid] }));
+});
+
+test("decision cutoff keeps the complete review at approval across execution and a confirmed upgrade", { timeout: 65_000 }, async t => {
+  const t0 = 1798401600000;
+  const interval = 14_400_000;
+  const t1 = t0 + interval;
+  // Hyperliquid MAINNET BTC perpetual, four closed trade candles from the frozen sample.
+  const bars = [
+    ["49584.0", "50185.0", "49527.0", "49995.0", "5689.48536", 49583],
+    ["49995.0", "50124.0", "49265.0", "49914.0", "8607.50334", 59972],
+    ["49919.0", "50381.0", "49827.0", "50181.0", "5578.95927", 51990],
+    ["50181.0", "50300.0", "48899.0", "49260.0", "14466.23229", 97236],
+  ].map(([o, h, l, c, v, n], index) => ({ s: "BTC", i: "4h", t: t0 + (index - 3) * interval,
+    T: t0 + (index - 2) * interval - 1, o, h, l, c, v, n }));
+  let revealed = false;
+  const model_name = "synthetic-decision-cutoff";
+  const captured: { body: unknown; response: ServerResponse }[] = [];
+  const local = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const body: unknown = JSON.parse(Buffer.concat(chunks).toString());
+    if (req.url === "/v1/messages") { captured.push({ body, response: res }); return; }
+    const query = z.object({ type: z.literal("candleSnapshot"), req: z.object({ coin: z.literal("BTC"),
+      interval: z.literal("4h"), startTime: z.int(), endTime: z.int() }) }).safeParse(body);
+    if (!query.success) { res.writeHead(400).end(); return; }
+    const { startTime, endTime } = query.data.req;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(bars.filter(bar => bar.t >= startTime && bar.T <= endTime && (revealed || bar.T < t0))));
+  });
+  local.listen(0, "127.0.0.1");
+  await once(local, "listening");
+  t.after(() => { local.close(); local.closeAllConnections(); });
+  const address = local.address();
+  assert.ok(address && typeof address !== "string");
+  const preload = `const fetch = globalThis.fetch;
+    globalThis.fetch = (url, init) => {
+      if (String(url) === 'https://api.hyperliquid.xyz/info') return fetch('http://127.0.0.1:${address.port}', init);
+      if (new URL(url instanceof Request ? url.url : url).hostname === '127.0.0.1') return fetch(url, init);
+      throw new Error('Unexpected external fetch');
+    };
+    globalThis.WebSocket = class { constructor() { throw new Error('Unexpected external WebSocket'); } };`;
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const core_env = { ...tools, HRAFN_MARKET: "hyperliquid", NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}` };
+  const entry = "src/bootstrap/role-process.ts";
+  const f = await create_market_session_for_tests(t, { entry, core_env });
+  const agent = f.app.launch({ ...tools, TEST_MODEL: model_name, TEST_MODEL_KEY: randomUUID(),
+    TEST_MODEL_URL: `http://127.0.0.1:${address.port}` }, entry, "agent");
+  await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
+  let step_index = 0;
+  const model_body = z.object({ messages: z.array(z.object({ content: z.unknown() })) });
+  async function next() {
+    await wait_for_for_tests(() => captured.length > step_index, 8000);
+    const { body: raw, response } = captured[step_index++]!;
+    return { raw, body: model_body.parse(raw), send(content: object[], stop_reason = "tool_use") {
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model: model_name,
+        content, stop_reason, usage: { input_tokens: 10, output_tokens: 8 } }));
+    } };
+  }
+  const path = `/v1/sessions/${f.session_ref}`;
+  const review_page = z.object({ timeline: z.array(z.looseObject({ kind: z.string(), text: z.string(),
+    refs: z.record(z.string(), z.string()), known_at_ms: z.int() })), episodes: z.array(z.unknown()), unknown: z.array(z.string()),
+    order_reviews: z.array(z.unknown()), order_item_reviews: z.array(z.unknown()) });
+  async function review(query = "") {
+    const response = await f.app.api(`${path}/review${query}`);
+    const body: unknown = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    return { body, ...review_page.parse(body) };
+  }
+  async function message(body: object, session_ref = f.session_ref, id = randomUUID()) {
+    const response = await f.app.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id, body });
+    assert.equal(response.status, 201, await response.clone().text());
+    return z.object({ event_ref: z.uuid() }).parse(await response.json()).event_ref;
+  }
+  function mark_nested_withdrawal(event_ref: string) {
+    // Exercise the persisted stopped-text resolution after an effect has been saved.
+    using db = new DatabaseSync(f.app.db, { timeout: 1500 });
+    const result = db.prepare(`UPDATE inbox_events SET processing_json=json_set(coalesce(processing_json,'{}'),
+      '$.kind','generation_stopped','$.resolution',json_object('kind','withdrawn_text')) WHERE id=?`).run(event_ref);
+    assert.equal(result.changes, 1);
+  }
+  function record_origin(record_ref: string) {
+    return z.uuid().parse(f.db.prepare("SELECT content_json->>'$.input_ref' input_ref FROM context_records WHERE id=?").get(record_ref)?.input_ref);
+  }
+  function receipt(event_ref: string, name: string) {
+    const row = f.db.prepare(`SELECT result_json FROM tool_calls WHERE input_id=? AND tool_name=? AND status='succeeded'`)
+      .get(event_ref, name);
+    return JSON.parse(z.string().parse(row?.result_json)) as unknown;
+  }
+  async function reply(event_ref: string, step?: Awaited<ReturnType<typeof next>>, text = "已记录本次原话。") {
+    (step ?? await next()).send([{ type: "text", text }], "end_turn");
+    const output = f.db.prepare(`SELECT o.status,e.processing_json,r.status run_status,r.error_json FROM inbox_events e
+      LEFT JOIN outbox_messages o ON o.dedupe_key='http:reply:'||e.id LEFT JOIN agent_runs r ON r.id=e.run_id WHERE e.id=?`);
+    await wait_for_for_tests(() => output.get(event_ref)?.status === "sent", 8000)
+      .catch(cause => { throw new Error(JSON.stringify(output.get(event_ref)), { cause }); });
+  }
+  async function read_result(id: string, session_ref = f.session_ref) {
+    const response = await f.app.api(`/v1/results/${id}?scope=session:${session_ref}`);
+    assert.equal(response.status, 200);
+    return z.object({ state: z.literal("reply"), text: z.string() }).parse(await response.json()).text;
+  }
+  async function ask_replay(stage: "replay" | "reveal", fill_ref: string, text: string, session_ref = f.session_ref) {
+    const id = randomUUID();
+    const event_ref = await message({ text: `${stage === "replay" ? "回放成交" : "揭晓成交"} ${fill_ref}` }, session_ref, id);
+    const step = await next();
+    t.diagnostic(JSON.stringify({ stage, session_ref, event_ref, id, request: step.raw, scripted_reply: text }));
+    const request = z.object({ tools: z.tuple([]), messages: z.tuple([z.object({ role: z.literal("user"), content: z.string() })]) }).parse(step.raw);
+    const { context } = z.strictObject({ context: z.looseObject({ kind: z.literal("fill_replay"), stage: z.literal(stage), status: z.string() }) })
+      .parse(JSON.parse(request.messages[0].content));
+    await reply(event_ref, step, text);
+    assert.equal(await read_result(id, session_ref), text);
+    return { id, event_ref, raw: step.raw, context };
+  }
+  async function record(claim: string, at_ms: number, relation: "supports" | "contradicts", version = f.version_ref) {
+    const time = { kind: "known", at_ms };
+    const outcome = await f.command({ kind: "record_evidence", args: { kind: "evidence", content: {
+      claim, sources: [{ kind: "current_input" }], event_time: time, published_time: time, acquired_time: time,
+      market: { kind: "not_applicable", reason: "原始行情的用户判断" }, verification: { kind: "unverified", limitations: "用户记录" },
+      assessments: [{ relation, target: { kind: "system_version", system_version_ref: version } }], dependents: [],
+    } } });
+    assert.equal(outcome.state, "recorded");
+    return z.uuid().parse(outcome.record_ref);
+  }
+  const identity = { instrument: "BTC", interval: "4h", as_of_ms: t0 };
+  const viewport = { ...identity, visible_from_ms: t0 - 3 * interval, visible_to_ms: t0 };
+  const chart = { ...identity, venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual" };
+  const original = { kind: "horizontal_line", start_ms: t0 - interval, price: "50381" };
+  const adjusted = { ...original, price: "50181" };
+  const original_ref = await message({ text: "请在最后一根已收盘 K 线的最高影线画阻力。", chart_context: viewport,
+    discussion: { ...chart, annotations: [{ kind: "rectangle", start_ms: t0 - interval, end_ms: t0,
+      start_price: "49919", end_price: "50181" }] } });
+  (await next()).send([tool("original-chart", "get_chart_context", { ...identity, limit: 3 })]);
+  const draw = await next();
+  const original_chart = chart_context_result.parse(receipt(original_ref, "get_chart_context"));
+  assert.equal(original_chart.candles.status, "current");
+  assert.deepEqual(original_chart.candles.candles.map(bar => [bar.close_time_ms, bar.high]),
+    [[t0 - 2 * interval, "50185.0"], [t0 - interval, "50124.0"], [t0, "50381.0"]]);
+  draw.send([tool("original-line", "draw_chart", { context_ref: original_chart.context_ref,
+    drawings: [{ annotation: original, label: "原影线阻力" }] })]);
+  await reply(original_ref);
+  const drawing = chart_drawing_result.parse(receipt(original_ref, "draw_chart")).chart_drawings[0]!;
+  assert.deepEqual(drawing.annotation, original);
+  const revision_text = "影线试探不算有效站上，以实体上沿为准";
+  const attachment = { ...chart, annotations: [adjusted], adjustments: [{ annotation_index: 0, drawing_ref: drawing.drawing_ref, revision: 1 }] };
+  const revision_ref = await message({ text: revision_text, discussion: attachment, chart_context: viewport });
+  function adjustments(step: Awaited<ReturnType<typeof next>>) {
+    const first = z.string().parse(step.body.messages[0]?.content);
+    return z.object({ context: z.object({ verified_adjustments: z.array(z.unknown()).optional() }) })
+      .parse(JSON.parse(first)).context.verified_adjustments ?? [];
+  }
+  const revision_step = await next();
+  assert.partialDeepStrictEqual(adjustments(revision_step), [{ original: drawing, adjusted, price_delta: { price: "-200" } }]);
+  await reply(revision_ref, revision_step);
+  const hypothesis = "假设：冲高受阻，按修订线观察";
+  const counter = "反证：最后收盘 50181 仍高于前一根高点 50124";
+  const hypothesis_ref = await record(hypothesis, t0, "supports");
+  const counter_ref = await record(counter, t0, "contradicts");
+  async function record_revision(claim: string, correction: Extract<Evidence, { kind: "correction" }>["correction"],
+    sources: Evidence["content"]["sources"] = [{ kind: "current_input" }]) {
+    const time = { kind: "known", at_ms: t0 };
+    const outcome = await f.command({ kind: "record_evidence", args: { kind: "correction", correction,
+      reason: "保留判断变更", content: { claim, sources, event_time: time, published_time: time, acquired_time: time,
+        market: { kind: "not_applicable", reason: "本会话判断" },
+        verification: { kind: "unverified", limitations: "用户记录" }, assessments: [], dependents: [] },
+    } });
+    assert.equal(outcome.state, "recorded");
+    return z.uuid().parse(outcome.record_ref);
+  }
+  const cited_record = (record_ref: string) => source_version.parse({ record_ref, revision: 1 });
+  const unrelated = "无关更正：另一观察方向";
+  const time = { kind: "known", at_ms: t0 };
+  const unrelated_anchor = await f.command({ kind: "record_evidence", args: { kind: "evidence", content: {
+    claim: "无关依据", sources: [{ kind: "current_input" }], event_time: time, published_time: time, acquired_time: time,
+    market: { kind: "not_applicable", reason: "另一观察" }, verification: { kind: "unverified", limitations: "用户记录" },
+    assessments: [], dependents: [],
+  } } });
+  assert.equal(unrelated_anchor.state, "recorded");
+  const unrelated_anchor_ref = z.uuid().parse(unrelated_anchor.record_ref);
+  const unrelated_ref = await record_revision(unrelated, { kind: "counterevidence", against: cited_record(unrelated_anchor_ref) });
+  const quote = `按修订线模拟开 BTC 空仓，请展示订单。\n\n> ${revision_text}\n> 原图引用 ${revision_ref}`;
+  const proposal_source = await message({ text: quote });
+  const { account_ref: _account, binding_ref: _binding, ...intent } = f.order("BTC", "0.02", "increase").items[0]!;
+  (await next()).send([tool("chart-order", "create_proposal", { items: [{ kind: "order", intent: { ...intent,
+    account_impact: hypothesis, decision_plan: { objective: hypothesis, invalidation: counter } } }] })]);
+  const calls = f.db.prepare("SELECT tool_name,status,error_json FROM tool_calls WHERE input_id=?");
+  await wait_for_for_tests(() => calls.all(proposal_source).some(call => call.tool_name === "create_proposal" && call.status === "succeeded"))
+    .catch(cause => { throw new Error(JSON.stringify(calls.all(proposal_source)), { cause }); });
+  const publication = z.object(order_publication.shape).parse(receipt(proposal_source, "create_proposal"));
+  const view_ref = publication.approve.args.view_ref;
+  const native_counter = "原生反证：冲高仍可能延续";
+  const native_counter_ref = await record_revision(native_counter, { kind: "counterevidence", against: cited_record(hypothesis_ref) });
+  const corrected = "批准前更正：仅在修订线确认受阻后使用假设";
+  const corrected_ref = await record_revision(corrected, { kind: "replace", record_ref: hypothesis_ref, expected_revision: 1 });
+  const withdrawn_claim = "已撤回的观察材料";
+  const withdrawn_record_ref = await record(withdrawn_claim, t0, "supports");
+  const dependent_claim = "依赖已撤回材料的反证";
+  const dependent_ref = await record_revision(dependent_claim, { kind: "counterevidence", against: cited_record(hypothesis_ref) },
+    [{ kind: "current_input" }, { kind: "record", source: cited_record(withdrawn_record_ref) }]);
+  mark_nested_withdrawal(record_origin(withdrawn_record_ref));
+  const approval = await f.command(publication.approve);
+  assert.equal(approval.state, "approved");
+  const decision_ref = z.uuid().parse(approval.decision_ref);
+  const [item_ref] = z.tuple([z.uuid()]).parse(approval.item_refs);
+  const approval_ms = z.int().parse(f.db.prepare("SELECT created_at FROM proposal_decisions WHERE id=?").get(decision_ref)?.created_at);
+  const cutoff = `?as_of_ms=${approval_ms}`;
+  const before = await review(cutoff);
+  assert.deepEqual(before.episodes, []);
+  assert.ok(before.unknown.includes("fill"));
+  assert.equal(before.order_reviews.length, 1);
+  assert.equal(before.order_item_reviews.length, 1);
+  assert.partialDeepStrictEqual(before.timeline.find(row => row.refs.record_ref === hypothesis_ref), { text: hypothesis, original: hypothesis });
+  assert.partialDeepStrictEqual(before.timeline.find(row => row.refs.record_ref === counter_ref), { text: counter, original: counter, relation: "contradicts" });
+  assert.ok(!JSON.stringify(before.body).includes(withdrawn_record_ref));
+  assert.ok(before.timeline.every(row => row.text !== withdrawn_claim && row.original !== withdrawn_claim));
+  assert.ok(before.timeline.some(row => row.kind === "decision" && row.refs.decision_ref === decision_ref && row.known_at_ms === approval_ms));
+
+  await wait_for_for_tests(() => Date.now() > approval_ms);
+  const late = "事后解释：次日收盘 49260，不能倒写入场理由";
+  const late_ref = await record(late, t0, "supports");
+  const late_correction = "批准后更正：更新原假设的使用边界";
+  const late_correction_ref = await record_revision(late_correction, { kind: "replace", record_ref: corrected_ref, expected_revision: 2 });
+  const opened = await f.fill_approved(item_ref, "BTC", "0.02", "increase", ["0.008", "0.012"]);
+  const fill_refs = opened.fills.map(fill => z.uuid().parse(f.db.prepare("SELECT id FROM fills WHERE exchange_fill_id=?").get(fill.fill_id)?.id));
+  assert.deepEqual(opened.fills.map(fill => [fill.quantity, fill.price]), [["0.008", "100.00"], ["0.012", "101.00"]]);
+  const episode_query = `?episode_ref=${opened.episode_ref}`;
+  const after_fills = await review(cutoff);
+  assert.equal((await f.app.api(`${path}/review${cutoff}&episode_ref=${opened.episode_ref}`)).status, 404);
+  const first_ref = fill_refs[0]!;
+  const blind_reply = "脚本化批准截面答复：影线 50381，修订线 50181。";
+  const replay_before_upgrade = await ask_replay("replay", first_ref, blind_reply);
+  assert.equal(replay_before_upgrade.context.status, "available");
+  const close = await f.trade("BTC", "0.02", "reduce", f.version_ref, ["0.002", "0.018"]);
+  assert.equal(close.episode_ref, opened.episode_ref);
+  await wait_for_for_tests(() => f.episodes()[0]?.status === "ended");
+  const v2_text = "后验升级：下一轮使用新版退出规则";
+  const v2 = z.uuid().parse((await f.confirm({ ...system, completed_episode_refs: [opened.episode_ref],
+    content: { ...system.content, entry_exit_conditions: v2_text } })).version_ref);
+  revealed = true;
+  const later_chart = chart_context_result.shape.candles.parse(await (await f.app.api(`/v1/market/candles?instrument=BTC&interval=4h&limit=1&as_of_ms=${t1}`)).json());
+  assert.equal(later_chart.status, "current");
+  assert.partialDeepStrictEqual(later_chart.candles, [{ close_time_ms: t1, open: "50181.0", high: "50300.0", low: "48899.0", close: "49260.0" }]);
+  const future_chart = { ...chart, as_of_ms: t1 };
+  const future_viewport = { ...viewport, as_of_ms: t1, visible_to_ms: t1 };
+  const future_line = { ...original, price: "50300" };
+  const draw_update_ref = await message({ text: "后段另行更新 Agent 的图层", chart_context: future_viewport,
+    discussion: { ...future_chart, annotations: [future_line] } });
+  (await next()).send([tool("future-chart", "get_chart_context", { ...identity, as_of_ms: t1, limit: 4 })]);
+  const update = await next();
+  const { context_ref } = chart_context_result.parse(receipt(draw_update_ref, "get_chart_context"));
+  update.send([tool("future-line", "update_drawing", { context_ref, drawing_ref: drawing.drawing_ref, expected_revision: 1,
+    annotation: future_line, label: "事后 Agent 标注" })]);
+  await reply(draw_update_ref);
+  const drawing_v2 = chart_drawing_result.parse(receipt(draw_update_ref, "update_drawing")).chart_drawings[0]!;
+  assert.partialDeepStrictEqual(drawing_v2, { drawing_ref: drawing.drawing_ref, revision: 2, annotation: future_line, as_of_ms: t1 });
+  const history = await f.app.api(`${path}/messages?limit=60`);
+  assert.equal(history.status, 200);
+  const { messages } = z.object({ messages: z.array(z.object({ event_ref: z.uuid(), result: z.looseObject({}) })) }).parse(await history.json());
+  for (const [ref, expected] of [[original_ref, drawing], [draw_update_ref, drawing_v2]] as const) {
+    assert.partialDeepStrictEqual(messages.find(row => row.event_ref === ref)?.result, { chart_drawings: [expected] });
+  }
+
+  const missing = randomUUID();
+  const wrong_viewport = { ...viewport, as_of_ms: t0 - interval, visible_to_ms: t0 - interval };
+  const wrong_cutoff = await message({ text: "同图的旧截面使用后来标注", chart_context: wrong_viewport,
+    discussion: { ...attachment, as_of_ms: wrong_viewport.as_of_ms,
+      adjustments: [{ annotation_index: 0, drawing_ref: drawing.drawing_ref, revision: 2 }] } });
+  const wrong_step = await next();
+  const wrong_adjustments = adjustments(wrong_step);
+  await reply(wrong_cutoff, wrong_step);
+  const unknown_ref = await message({ text: "未知标注来源", chart_context: viewport,
+    discussion: { ...attachment, ...future_chart, adjustments: [{ annotation_index: 0, drawing_ref: missing, revision: 1 }] } });
+  const unknown_step = await next();
+  assert.deepEqual(adjustments(unknown_step), []);
+  await reply(unknown_ref, unknown_step);
+  const stale_ref = await message({ text: "旧 revision 被错用为当前标注", chart_context: future_viewport,
+    discussion: { ...attachment, ...future_chart } });
+  const stale_step = await next();
+  assert.deepEqual(adjustments(stale_step), []);
+  await reply(stale_ref, stale_step);
+
+  const profit = await f.trade("BTC", "0.02", "increase", v2, ["0.008", "0.012"]);
+  const cover = await f.trade("BTC", "0.02", "reduce", v2);
+  assert.equal(profit.episode_ref, cover.episode_ref);
+  assert.notEqual(profit.episode_ref, opened.episode_ref);
+  await wait_for_for_tests(() => f.episodes().at(-1)?.status === "ended");
+  // The recorded simulator amounts are exact to cents and thousandths of BTC in this sample.
+  const value = (fills: typeof opened.fills) => fills.reduce((sum, fill) =>
+    sum + BigInt(fill.price.replace(".", "")) * BigInt(fill.quantity.padEnd(5, "0").replace(".", "")), 0n);
+  assert.equal(value(opened.fills), 201200n);
+  assert.equal(value(opened.fills) - value(close.fills), -600n);
+  assert.equal(value(profit.fills) - value(cover.fills), 1200n);
+  const after_upgrade = await review(cutoff);
+  const full = await review();
+  const unknown_source = full.timeline.find(row => row.refs.event_ref === unknown_ref && row.text === "未知标注来源");
+  assert.ok(unknown_source);
+  assert.equal(unknown_source.chart_viewport, undefined);
+  assert.equal(unknown_source.refs.chart_source_ref, undefined);
+  assert.equal(unknown_source.verified_adjustments, undefined);
+  const episode_path = await review(episode_query);
+  const first_fill = episode_path.timeline.find(row => row.refs.fill_ref === fill_refs[0]);
+  assert.ok(first_fill);
+  assert.partialDeepStrictEqual(first_fill.refs, { item_ref, decision_ref, view_ref, proposal_ref: publication.proposal_ref });
+  assert.deepEqual(fill_refs.map(ref => episode_path.timeline.find(row => row.refs.fill_ref === ref)?.quantity_delta), ["-0.012", "0"]);
+  const proposal = episode_path.timeline.find(row => row.kind === "proposal" && row.refs.item_ref === item_ref);
+  assert.equal(proposal?.refs.source_event_ref, proposal_source);
+  assert.equal(episode_path.timeline.find(row => row.refs.event_ref === proposal_source && row.text === quote)?.refs.chart_source_ref, revision_ref);
+  const revision = episode_path.timeline.find(row => row.refs.event_ref === revision_ref && row.text === revision_text);
+  assert.partialDeepStrictEqual(revision, { discussion: attachment, chart_viewport: viewport });
+  const [origin] = discussion_attachment.parse(revision?.discussion).adjustments ?? [];
+  assert.ok(origin);
+  const original_versions = messages.flatMap(({ event_ref, result }) =>
+    (z.object(chart_drawing_result.shape).safeParse(result).data?.chart_drawings ?? [])
+      .filter(mark => mark.drawing_ref === origin.drawing_ref && mark.revision === origin.revision)
+      .map(mark => ({ event_ref, mark })));
+  assert.deepEqual(original_versions, [{ event_ref: original_ref, mark: drawing }]);
+  assert.partialDeepStrictEqual(episode_path.episodes, [{ episode_ref: opened.episode_ref, pinned_version_ref: f.version_ref,
+    system_version: { content: system.content } }]);
+  const comparison = entry_review.shape.order_reviews.unwrap().parse(episode_path.order_reviews).find(row => row.refs.item_ref === item_ref);
+  assert.ok(comparison);
+  assert.partialDeepStrictEqual(comparison.execution_comparison, { visible_average: "100.6", planned_limit: null, adverse_delta: null });
+  assert.ok(comparison.unknown.includes("slippage"));
+  for (const [ref, text] of [[hypothesis_ref, hypothesis], [counter_ref, counter]]) {
+    assert.ok(comparison.known_at_approval.some(row => row.refs.record_ref === ref && row.original === text));
+  }
+  assert.ok(comparison.known_at_approval.every(row => row.known_at_ms <= approval_ms));
+  assert.ok(episode_path.timeline.filter(row => row.kind === "fill").every(row => row.fee === null && row.fee_asset === null));
+  assert.partialDeepStrictEqual((await review(`?episode_ref=${profit.episode_ref}`)).episodes, [{ pinned_version_ref: v2 }]);
+  assert.ok(full.timeline.some(row => row.refs.version_ref === v2 && row.text.includes(v2_text)));
+  assert.ok(full.timeline.some(row => row.refs.record_ref === late_ref && row.text === late && row.known_at_ms > approval_ms));
+  const future_markers = [opened.episode_ref, profit.episode_ref, ...fill_refs, late_ref, late, late_correction_ref, late_correction, v2, v2_text, draw_update_ref,
+    wrong_cutoff, unknown_ref, stale_ref, "49260", "事后 Agent 标注"];
+  function assert_blind(body: unknown) {
+    const serialized = JSON.stringify(body);
+    for (const value of future_markers) assert.ok(!serialized.includes(value), `Future value in complete /review response: ${value}`);
+    assert.deepEqual(body, before.body);
+  }
+  t.diagnostic(JSON.stringify({ session_ref: f.session_ref, item_ref, view_ref, decision_ref, approval_ms,
+    proposal_source, original_ref, revision_ref, drawing, hypothesis_ref, counter_ref, episode_ref: opened.episode_ref, fill_refs,
+    late_ref, version_ref: f.version_ref, v2, t0, t1, fills: opened.fills, drawing_v2, wrong_cutoff, wrong_adjustments,
+    original_in_episode: JSON.stringify(episode_path.body).includes(original_ref), unknown_ref, stale_ref,
+    gross_pnl: ["-0.006", "0.012"], sealed_body_keys: Object.keys(before.body as object) }));
+  assert.throws(() => assert_blind(full.body), /Future value/);
+  assert_blind(after_fills.body);
+  assert_blind(after_upgrade.body);
+
+  const reveal_reply = "脚本化揭晓答复：均价 100.60，后续收盘 49260。";
+  const disclosed = await ask_replay("reveal", first_ref, reveal_reply);
+  const replay_after_reveal = await ask_replay("replay", first_ref, blind_reply);
+  const blind = replay_after_reveal.context;
+  assert.equal(blind.status, "available");
+  assert.equal(blind.approved_at_ms, approval_ms);
+  assert.equal(blind.reveal, undefined);
+  assert.partialDeepStrictEqual(blind.original_discussion, [{ event_ref: revision_ref, text: revision_text,
+    verified_adjustments: [{ original: drawing, adjusted, source_event_refs: [original_ref], price_delta: { price: "-200" } }] }]);
+  assert.partialDeepStrictEqual(blind.original_chart, { event_ref: original_ref, receipt_ref: original_chart.context_ref, chart_context: viewport });
+  const original_candles = z.object({ bars: z.array(z.object({ close_time_ms: z.int(), close: z.string() })) }).parse(blind.original_chart).bars;
+  assert.deepEqual(original_candles.map(bar => bar.close_time_ms), [t0 - 2 * interval, t0 - interval, t0]);
+  assert.equal(original_candles.at(-1)?.close, "50181.0");
+  assert.deepEqual(replay_after_reveal.raw, replay_before_upgrade.raw);
+  function assert_no_future_in_model_request(raw: unknown) {
+    const wire = JSON.stringify(raw);
+    for (const marker of [...future_markers, drawing_v2.label, "100.00", "101.00", reveal_reply]) {
+      assert.ok(!wire.includes(marker), `Future value in model request: ${marker}`);
+    }
+  }
+  assert_no_future_in_model_request(replay_before_upgrade.raw);
+  assert_no_future_in_model_request(replay_after_reveal.raw);
+  assert.throws(() => assert_no_future_in_model_request(disclosed.raw), /Future value in model request/);
+  const blind_wire = JSON.stringify(replay_after_reveal.raw);
+  for (const marker of [hypothesis, counter, f.version_ref, decision_ref, view_ref]) assert.ok(blind_wire.includes(marker), marker);
+  assert.equal(disclosed.context.status, "available");
+  const { stage: _stage, reveal: revealed_evidence, ...disclosed_prior } = disclosed.context;
+  const { stage: _replay_stage, ...blind_prior } = blind;
+  assert.deepEqual(disclosed_prior, blind_prior);
+  assert.partialDeepStrictEqual(revealed_evidence, { selected_fill_ref: first_ref,
+    episode: { episode_ref: opened.episode_ref, pinned_version_ref: f.version_ref },
+    execution_summary: { approved_base_quantity: "0.02", visible_base_quantity: "0.02", quantity_minus_approved: "0",
+      visible_weighted_average_price: "100.6", observed_fees: [], fills_missing_fees: 2, market_slippage: null },
+    later_market: { event_ref: draw_update_ref, receipt_ref: context_ref, bars: [{ close_time_ms: t1, close: "49260.0" }] } });
+  const reveal_wire = JSON.stringify(disclosed.raw);
+  for (const marker of [...fill_refs, late_ref, late, v2, v2_text]) assert.ok(reveal_wire.includes(marker), marker);
+  await t.test("native counterevidence and replacements preserve the approved evidence chain", () => {
+    const records = z.array(review_page.shape.timeline.element).parse(blind.approval_evidence);
+    const known_at = (ref: string) => z.int().parse(f.db.prepare("SELECT created_at FROM context_records WHERE id=?").get(ref)?.created_at);
+    const expected = [
+      { ref: hypothesis_ref, text: hypothesis, revision: 1, relation: "supports", refs: { version_ref: f.version_ref } },
+      { ref: native_counter_ref, text: native_counter, revision: 1, relation: "contradicts", refs: { target_record_ref: hypothesis_ref } },
+      { ref: corrected_ref, text: corrected, revision: 2, relation: null, refs: { supersedes_ref: hypothesis_ref } },
+    ];
+    for (const { ref, text, revision, relation, refs } of expected) {
+      assert.partialDeepStrictEqual(records.find(row => row.refs.record_ref === ref), { kind: "basis", text, original: text,
+        revision, relation, refs: { record_ref: ref, event_ref: record_origin(ref), ...refs }, known_at_ms: known_at(ref) }, `record ${text}`);
+      assert.ok(known_at(ref) <= approval_ms);
+    }
+    const updates = z.object({ later_updates: review_page.shape.timeline }).parse(revealed_evidence).later_updates;
+    assert.partialDeepStrictEqual(updates.find(row => row.refs.record_ref === late_correction_ref), {
+      text: late_correction, original: late_correction, revision: 3, relation: null, known_at_ms: known_at(late_correction_ref),
+      refs: { record_ref: late_correction_ref, event_ref: record_origin(late_correction_ref), supersedes_ref: corrected_ref },
+    });
+    assert.ok(known_at(late_correction_ref) > approval_ms);
+    for (const marker of [unrelated_anchor_ref, unrelated_ref, unrelated, withdrawn_record_ref, withdrawn_claim, dependent_ref, dependent_claim]) {
+      assert.ok(!blind_wire.includes(marker), marker);
+      assert.ok(!reveal_wire.includes(marker), marker);
+    }
+  });
+  const other = await f.app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "Wrong replay session" } });
+  assert.equal(other.status, 200);
+  const other_ref = z.object({ session_ref: z.uuid() }).parse(await other.json()).session_ref;
+  async function assert_replay_unavailable(stage: "replay" | "reveal", session: string) {
+    const denied = await ask_replay(stage, first_ref, "脚本化不可读答复。", session);
+    assert.deepEqual(Object.keys(denied.context).sort(), ["kind", "message", "stage", "status"]);
+    assert.equal(denied.context.status, "unavailable");
+    const wire = JSON.stringify(denied.raw);
+    for (const marker of [first_ref, opened.episode_ref, original_ref, revision_text, late, f.version_ref, "49260", "100.60"]) {
+      assert.ok(!wire.includes(marker), marker);
+    }
+  }
+  for (const stage of ["replay", "reveal"] as const) await assert_replay_unavailable(stage, other_ref);
+
+  f.core.child.kill("SIGTERM");
+  assert.equal((await f.core.finished).status, 0);
+  await f.app.start({ ...f.send, ...core_env }, entry);
+  assert_blind((await review(cutoff)).body);
+  assert.deepEqual((await review(episode_query)).body, episode_path.body);
+  assert.equal((await f.app.api(`${path}/review${cutoff}`, { authorized: false })).status, 401);
+  const rebound_replies: Awaited<ReturnType<typeof ask_replay>>[] = [];
+  await t.test("rebinding preserves authorized replay in the original session only", async () => {
+    const old_binding = z.uuid().parse(f.db.prepare("SELECT id FROM account_bindings WHERE session_id=? AND status='active'").get(f.session_ref)?.id);
+    assert.equal((await f.confirm({ kind: "account_unbind", binding_ref: old_binding })).state, "closing");
+    await wait_for_for_tests(() => f.db.prepare("SELECT status FROM account_bindings WHERE id=?").get(old_binding)?.status === "closed");
+    const binding = await f.app.api(`/v1/sessions/${other_ref}`, {
+      method: "POST", id: randomUUID(), body: { kind: "account_bind", account_ref: "demo-empty" },
+    });
+    assert.equal(binding.status, 200);
+    const { approve } = display.parse(await binding.json());
+    const confirmation = await f.app.api(`/v1/sessions/${other_ref}`, { method: "POST", id: randomUUID(), body: approve });
+    assert.equal(confirmation.status, 200);
+    assert.partialDeepStrictEqual(await confirmation.json(), { state: "active", generation: 2 });
+    for (const stage of ["replay", "reveal"] as const) await assert_replay_unavailable(stage, other_ref);
+    const rebound_replay = await ask_replay("replay", first_ref, "脚本化换绑后原会话回放。");
+    const rebound_reveal = await ask_replay("reveal", first_ref, "脚本化换绑后原会话揭晓。");
+    rebound_replies.push(rebound_replay, rebound_reveal);
+    assert.equal(rebound_replay.context.status, "available");
+    assert.deepEqual(rebound_replay.raw, replay_after_reveal.raw);
+    assert.deepEqual(rebound_reveal.raw, disclosed.raw);
+  });
+  using sql = new DatabaseSync(f.app.db, { timeout: 1500 });
+  assert.equal(sql.prepare(`UPDATE accounts SET read_authorization_json='{"account_facts":false,"revision":1}' WHERE id='demo-empty'`).run().changes, 1);
+  const revoked = await review();
+  const revoked_episode = await review(episode_query);
+  const saved_replays = [replay_before_upgrade, disclosed, replay_after_reveal, ...rebound_replies];
+  const replay_inputs = new Map(saved_replays.map(({ event_ref, context }) =>
+    [event_ref, `${context.stage === "replay" ? "回放成交" : "揭晓成交"} ${first_ref}`]));
+  for (const page of [revoked, revoked_episode]) {
+    assert.ok(page.unknown.includes("fill"));
+    assert.ok(page.timeline.every(row => row.kind !== "fill"));
+    const timeline = page.timeline.map(row => row.role === "user" && row.text === replay_inputs.get(row.refs.event_ref ?? "")
+      ? { ...row, text: "" } : row);
+    const body = JSON.stringify({ ...(page.body as object), timeline });
+    for (const marker of [...fill_refs, blind_reply, reveal_reply]) assert.ok(!body.includes(marker), marker);
+  }
+  const revoked_item = z.array(order_item_review).parse(revoked.order_item_reviews).find(row => row.refs.item_ref === item_ref);
+  assert.partialDeepStrictEqual(revoked_item, { account_access: "revoked", submission: { state: "unavailable", refs: {} },
+    actual_base_quantity: null, terminal_order: null, executions: [] });
+  const hidden_reply = "当前无法查看这条回复。请重新查询。";
+  for (const saved of saved_replays) assert.equal(await read_result(saved.id), hidden_reply);
+  const refused = await f.app.api(`${path}/messages?limit=60`);
+  assert.equal(refused.status, 200);
+  const refused_payload = z.object({ messages: z.array(z.object({ event_ref: z.uuid(), result: z.looseObject({}) })) }).parse(await refused.json());
+  for (const saved of [disclosed, replay_after_reveal]) {
+    assert.partialDeepStrictEqual(refused_payload.messages.find(row => row.event_ref === saved.event_ref)?.result,
+      { state: "reply", text: hidden_reply });
+  }
+  t.diagnostic(JSON.stringify({ revoked_saved_replies: [replay_before_upgrade.id, disclosed.id, replay_after_reveal.id], replacement: hidden_reply }));
+  for (const stage of ["replay", "reveal"] as const) await assert_replay_unavailable(stage, f.session_ref);
+  agent.child.kill("SIGTERM");
+  assert.equal((await agent.finished).status, 0);
+  const pending = await message({ text: "将放弃的临时选区", discussion: attachment, chart_context: viewport });
+  const pending_quote = `引用临时选区\n\n> 原图引用 ${pending}`;
+  const pending_citation = await message({ text: pending_quote });
+  assert.equal((await review()).timeline.find(row => row.refs.event_ref === pending_citation)?.refs.chart_source_ref, pending);
+  assert.equal((await f.command({ kind: "withdraw_text", input_ref: pending })).state, "withdrawn");
+  const after_withdrawal = await review();
+  const withdrawn_input = after_withdrawal.timeline.find(row => row.refs.event_ref === pending);
+  assert.equal(withdrawn_input?.text, "将放弃的临时选区");
+  assert.equal(withdrawn_input.discussion, undefined);
+  assert.equal(after_withdrawal.timeline.find(row => row.refs.event_ref === pending_citation)?.refs.chart_source_ref, undefined);
+  const stopped = await message({ text: "停止后撤回的临时选区", discussion: attachment, chart_context: viewport });
+  const stopped_citation = await message({ text: `引用停止的选区\n\n> 原图引用 ${stopped}` });
+  assert.equal((await review()).timeline.find(row => row.refs.event_ref === stopped_citation)?.refs.chart_source_ref, stopped);
+  mark_nested_withdrawal(stopped);
+  const after_stopped_withdrawal = await review();
+  assert.ok(after_stopped_withdrawal.timeline.every(row => row.refs.event_ref !== stopped));
+  assert.equal(after_stopped_withdrawal.timeline.find(row => row.refs.event_ref === stopped_citation)?.refs.chart_source_ref, undefined);
+  t.diagnostic(JSON.stringify({ revoked_episode_http: 200, revoked_account_access: revoked_item?.account_access,
+    pending, pending_citation, withdrawn_chart_available: false }));
+  assert.equal((await f.simulator.inspect()).receipts.length, 4);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json->>'$.channel' <> 'http'").get()?.n, 0);
+
+  await t.test("a same-market attachment cannot verify a drawing from a later chart cutoff", () => {
+    assert.deepEqual(wrong_adjustments, []);
+  });
 });
 
 test("Personal entry review separates approval from simulated execution and excludes evidence added between them", async t => {

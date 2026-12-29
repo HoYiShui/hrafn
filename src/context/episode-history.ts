@@ -15,9 +15,10 @@ type Row = Record<string, SQLOutputValue>;
 const read_account = z.object({ account_ref: z.string(), exchange: read_account_identity.shape.exchange, credential_config_ref: z.string(),
   capabilities_json: z.string(), read_authorization_json: z.string() });
 
-export function get_episode_history_grants(db: DatabaseSync, session: string) {
+export function get_episode_history_grants(db: DatabaseSync, session: string, account_ref?: string) {
   const accounts = db.prepare(`SELECT a.id account_ref,a.exchange,a.credential_config_ref,a.capabilities_json,a.read_authorization_json
-    FROM accounts a WHERE a.id IN (SELECT account_id FROM account_bindings WHERE session_id=?)`).all(session);
+    FROM accounts a WHERE a.id IN (SELECT account_id FROM account_bindings WHERE session_id=?1) AND (?2 IS NULL OR a.id=?2)`)
+    .all(session, account_ref ?? null);
   const grants: Record<string, number | null> = {};
   for (const row of accounts) {
     const account = read_account.parse(row);

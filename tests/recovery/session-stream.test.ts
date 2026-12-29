@@ -2178,6 +2178,31 @@ test("Personal limits readable watches and revokes live text when the source Ses
   assert.equal(requests.length, 3);
 });
 
+test("Session fill replay publishes only terminal text with HTTP previews enabled", async t => {
+  const { create, requests } = await setup(t);
+  const fill_ref = randomUUID();
+  const input = await create("Replay without preview", "fill-replay-terminal", { text: `回放成交 ${fill_ref}` });
+  await wait_for_for_tests(() => requests.length === 1, 10_000);
+  const { response, request, stream } = requests[0]!;
+  assert.equal(stream, false);
+  assert.doesNotMatch(request, new RegExp(fill_ref));
+  assert.deepEqual(JSON.parse(request).tools, []);
+  const text = "本会话没有可核对的成交与批准。";
+  const body = JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model,
+    content: [{ type: "text", text }], stop_reason: "end_turn", usage: { input_tokens: 8, output_tokens: 4 } });
+  response.writeHead(200, { "content-type": "application/json" });
+  response.write(body.slice(0, body.length - 1));
+  const pending = await input.read();
+  assert.equal(pending.state, "pending");
+  assert.equal(pending.progress.preview, undefined);
+  assert.equal(pending.text, undefined);
+  response.end(body.slice(-1));
+  const completed = await wait_for_snapshot(input.read, snapshot => snapshot.state === "reply");
+  assert.equal(completed.text, text);
+  assert.equal(completed.progress.preview, undefined);
+  assert.deepEqual(completed.progress.tools, []);
+});
+
 test("tool input fragments never become preview or visible tool progress for internal completion", async t => {
   const { create, next } = await setup(t);
   const input = await create("Streaming tools", "stream-tools");

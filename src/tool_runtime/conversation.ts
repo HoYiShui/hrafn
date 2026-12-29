@@ -15,6 +15,7 @@ import { get_latest_model, get_pending_tool_batch, is_tool_finished, type ToolBa
 import { can_reference_current_record, get_session_basis, is_input_memory_current, is_model_session_context_current,
   is_session_context_result_current } from "../context/conversation.js";
 import { is_chart_tool } from "../contracts/chart.js";
+import { get_fill_replay_input } from "../context/fill-replay.js";
 import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, is_telegram_session_tool, parse_session_reply, requires_http_input, session_access, session_access_request, session_receipt,
   session_account_facts_result, session_request, session_work, type SessionTool } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result, public_market_result } from "../contracts/market.js";
@@ -243,7 +244,8 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
   const active = get_session_active(candidates, previous, readable);
   return session_access.parse({ ...access, input_ref: active?.id ?? null, allowed: !!active && readable.has(active.id),
     ...(args.personal && { paired: true }),
-    ...(active && readable.has(active.id) && args.personal && { paired_history: get_paired_session_turns(db, active.id, args.personal) }),
+    ...(active && readable.has(active.id) && args.personal && !get_fill_replay_input(db, work.scope.session_ref, active.id)
+      && { paired_history: get_paired_session_turns(db, active.id, args.personal) }),
     candidate_input_refs: candidates.map(row => row.id), visible_input_refs: [...readable], receipts: [] });
 }
 
@@ -255,6 +257,15 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
   const completion_blocked = tool_name === "record_input_processing" && (failed || following.some(t => t.tool_name !== tool_name));
   const finish_order_input = !failed && !following.length;
   const origin = get_origin(db, args, host, host.input_ref, host.run_ref, now);
+  const replay = get_fill_replay_input(db, host.scope.session_ref, host.input_ref);
+  if (replay) {
+    const response_json = db.prepare("SELECT response_json FROM model_calls WHERE id=?").get(model_call_ref)?.response_json;
+    // The parser creates the sole disposition from terminal text. Even a model-supplied disposition is a tool call.
+    if (origin?.input.channel !== "http" || tool_name !== "record_input_processing" || preceding.length || following.length
+      || typeof response_json !== "string" || parse_session_reply(response_json).content.some(block => block.type === "tool_use")) {
+      throw new Error("Fill replay only accepts a final text reply");
+    }
+  }
   if (origin?.kind === "user") {
     const call = db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(host.model_call_ref);
     if (!is_paired_history_current(db, host.input_ref, z.string().parse(call?.request_json), args.personal)) {
@@ -274,7 +285,7 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
       || (args.request.tool_name === "record_input_processing" && args.request.args.kind === "blocking_clarification")))) {
     throw new Error("Ineligible Session input");
   }
-  return { claim, now, step, origin, completion_blocked, finish_order_input, model_call_ref, visible_input_refs };
+  return { claim, now, step, origin, replay, completion_blocked, finish_order_input, model_call_ref, visible_input_refs };
 }
 
 function register_session_tool(db: DatabaseSync, args: Invocation) {
@@ -295,7 +306,7 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
 function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_request>) {
   const { request } = args;
   const { host, tool_name } = request;
-  const { step, origin, now, claim, completion_blocked, finish_order_input, model_call_ref, visible_input_refs } = verify_invocation(db, args);
+  const { step, origin, now, claim, replay, completion_blocked, finish_order_input, model_call_ref, visible_input_refs } = verify_invocation(db, args);
   const state = get_tool_state(db, request, step);
   const saved = restore_tool_receipt(db, request, state, args.personal);
   const saved_context_write_ineligible = (tool_name === "record_memory" || tool_name === "record_evidence")
@@ -318,10 +329,10 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
       .get(host.input_ref, host.model_call_ref);
     const snapshot = JSON.parse(z.string().parse(row?.snapshot));
     const include_watch_cancellations = tool_name === "cancel_watch";
-    const study_analysis = get_study_analysis_input(db, host.input_ref, host.scope.session_ref);
-    const basis_current = study_analysis && Object.hasOwn(snapshot, "study_analysis")
+    const study_analysis = replay ? undefined : get_study_analysis_input(db, host.input_ref, host.scope.session_ref);
+    const basis_current = replay || (study_analysis && Object.hasOwn(snapshot, "study_analysis")
       ? isDeepStrictEqual(study_analysis, snapshot.study_analysis)
-      : isDeepStrictEqual(get_session_basis(db, host.scope.session_ref, host.input_ref, { model_call_ref, include_watch_cancellations }), snapshot.basis);
+      : isDeepStrictEqual(get_session_basis(db, host.scope.session_ref, host.input_ref, { model_call_ref, include_watch_cancellations }), snapshot.basis));
     const stale = !basis_current
       || ((tool_name === "record_memory" || tool_name === "record_evidence" || tool_name === "read_web_fetch")
         && !visible_input_refs.every(ref => get_origin(db, args, host, ref, host.run_ref, now)))

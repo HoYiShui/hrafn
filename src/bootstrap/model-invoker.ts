@@ -1,4 +1,5 @@
 import { is_side_chat_context_current } from "../context/side-chat.js";
+import { get_fill_replay_input } from "../context/fill-replay.js";
 import { http_personal_input_owner, personal_context_current, resolve_personal_binding } from "../context/personal.js";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -95,6 +96,7 @@ export async function route_model_invocation(db: DatabaseSync, directory: string
           reason, outcome, upstream_status }) + "\n");
       }
       const input_ref = access.input_ref;
+      const can_preview = previews && !(scope.kind === "session" && get_fill_replay_input(db, scope.session_ref, input_ref));
       const owner = scope.kind === "session" ? http_session_input_owner : http_personal_input_owner;
       if ((scope.kind === "session" || previews) && api_enabled && db.prepare(`SELECT 1 ${owner}
         AND e.id=? AND e.scope_id=? AND e.run_id=? AND e.semantic_status='pending'`)
@@ -107,11 +109,13 @@ export async function route_model_invocation(db: DatabaseSync, directory: string
           return unavailable;
         }
         if (!target) return unavailable;
-        if (previews) http.signal.throwIfAborted();
-        if (previews) record_model_stream_dispatch(db, run_ref, call.step_ref, model_call_ref, now);
+        if (can_preview) {
+          http.signal.throwIfAborted();
+          record_model_stream_dispatch(db, run_ref, call.step_ref, model_call_ref, now);
+        }
         record_model_core_dispatch_if_non_trading(db, claim, call.step_ref, model_call_ref, input_ref, instance, now);
         return () => generations.run(input_ref, async stop => {
-          const preview = previews?.start(input_ref, { claim: { ...claim, scope }, model_call_ref });
+          const preview = can_preview ? previews.start(input_ref, { claim: { ...claim, scope }, model_call_ref }) : undefined;
           const signal = AbortSignal.any([http.signal, stop]);
           try { return await send_messages(target, selection, call.request_json, scope.kind, signal, preview?.publish, report_failure); }
           finally { preview?.close(); }
