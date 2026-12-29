@@ -508,7 +508,9 @@ impl Desktop {
         let favorites = *active == Filter::Favorites;
         let tab = |id: &'static str, name: &'static str, symbol, selected, target: Filter| {
             let fg = if selected { p.text } else { p.prose };
-            button(p, id, false)
+            focusable_button(p, id)
+                .hover(move |s| s.bg(rgb(if selected { p.selection } else { p.hover })))
+                .active(move |s| s.bg(rgb(p.pressed)))
                 .flex_1()
                 .min_w_0()
                 .h(px(24.))
@@ -519,9 +521,7 @@ impl Desktop {
                 .focus_ring(cx)
                 .aria_label(name)
                 .aria_selected(selected)
-                .when(selected, |b| {
-                    b.bg(rgb(p.selection)).hover(|s| s.bg(rgb(p.selection)))
-                })
+                .when(selected, |b| b.bg(rgb(p.selection)))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .child(small_icon(symbol, fg))
                 .child(
