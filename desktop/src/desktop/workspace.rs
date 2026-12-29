@@ -6,7 +6,10 @@ mod sidebar_motion;
 
 use sidebar_motion::SidebarTransition;
 
-pub(super) const SIDEBAR: Pixels = px(256.);
+// The saved width is the content width. The main column also makes room
+// for the outer reveal and the separator.
+pub(super) const SIDEBAR_EDGE: Pixels = px(10.);
+pub(super) const SIDEBAR: Pixels = px(256. + 10.);
 pub(super) const DIVIDER: Pixels = px(8.);
 const CHAT_MIN: Pixels = px(368.);
 const CHART_MIN: Pixels = px(416.);
@@ -106,7 +109,9 @@ impl Workspace {
     }
 
     pub(super) fn set_sidebar_width(&mut self, width: Pixels) {
-        self.sidebar_width = width.clamp(px(240.), px(500.));
+        self.sidebar_width = // Traffic lights end at 75.75. Add 13 before the five controls,
+        // their 143 pt span and the 16.25 pt trailing inset.
+        width.clamp(px(248.) + SIDEBAR_EDGE, px(500.) + SIDEBAR_EDGE);
     }
 
     pub(super) fn sidebar_width(&self) -> Pixels {
@@ -333,8 +338,12 @@ mod tests {
     fn sidebar_tracks_space_without_persisting_an_automatic_collapse() {
         let now = Instant::now();
         let mut w = Workspace::default();
-        let wide = px(1048.);
-        let narrow = px(1047.);
+        let wide = px(1058.);
+        assert_eq!(SIDEBAR, px(266.));
+        assert_eq!(wide, SIDEBAR + CHAT_MIN + DIVIDER + CHART_MIN);
+        w.fit_sidebar(wide + px(1.), false, false, now);
+        assert!(w.sidebar_visible());
+        let narrow = px(1057.);
         w.fit_sidebar(wide, false, false, now);
         assert!(w.sidebar_visible());
         w.fit_sidebar(narrow, false, false, now);
@@ -366,11 +375,11 @@ mod tests {
         w.toggle_sidebar_with_motion(start, false);
         assert!(w.update_sidebar_transition(start + half, false));
         let extent = w.sidebar_extent();
-        assert!((f32::from(extent) - 128.).abs() < 0.01);
+        assert!((f32::from(extent) - 133.).abs() < 0.01);
         w.toggle_sidebar_with_motion(start + half, false);
         assert_eq!(w.sidebar_extent(), extent);
         assert!(w.update_sidebar_transition(start + half * 2, false));
-        assert!((f32::from(w.sidebar_extent()) - 192.).abs() < 0.01);
+        assert!((f32::from(w.sidebar_extent()) - 199.5).abs() < 0.01);
         assert!(!w.update_sidebar_transition(start + half * 3, false));
         assert!(w.is_sidebar_settled_open());
         w.toggle_sidebar_with_motion(start, false);
@@ -492,7 +501,7 @@ mod tests {
     #[test]
     fn returning_to_chat_reveals_it_at_the_restored_sidebar_boundary() {
         let mut workspace = Workspace::default();
-        let narrow = px(1047.);
+        let narrow = px(1057.);
         workspace.select_pane(Pane::Chart);
         workspace.focus_chart();
         assert!(workspace.is_wide(narrow));
@@ -501,7 +510,7 @@ mod tests {
         assert!(!workspace.is_chart_focused());
         assert_eq!(workspace.layout(narrow), Layout::Single(Pane::Chat));
         assert_eq!(
-            workspace.layout(px(1048.)),
+            workspace.layout(px(1058.)),
             Layout::Split {
                 chart_width: CHART_MIN
             }
@@ -621,25 +630,25 @@ mod tests {
         assert_eq!(
             workspace.layout(wide),
             Layout::Split {
-                chart_width: px(552.)
+                chart_width: px(542.)
             }
         );
         workspace.end_resize();
         assert!(!workspace.resize_chart(wide, px(900.)));
         assert_eq!(
-            workspace.layout(px(1048.)),
+            workspace.layout(px(1058.)),
             Layout::Split {
                 chart_width: CHART_MIN
             }
         );
-        assert_eq!(workspace.layout(px(1047.)), Layout::Single(Pane::Chat));
+        assert_eq!(workspace.layout(px(1057.)), Layout::Single(Pane::Chat));
         assert_eq!(
             workspace.layout(wide),
             Layout::Split {
-                chart_width: px(552.)
+                chart_width: px(542.)
             }
         );
-        workspace.start_resize(wide, px(588.));
+        workspace.start_resize(wide, px(598.));
         assert!(workspace.resize_chart(wide, px(1000.)));
         assert_eq!(
             workspace.layout(wide),

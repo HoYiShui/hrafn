@@ -51,6 +51,15 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.create_session_in_group(None, window, cx);
+    }
+
+    pub(super) fn create_session_in_group(
+        &mut self,
+        target: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_create_session() {
             return;
         }
@@ -60,7 +69,10 @@ impl Desktop {
                 retry: Some(request),
                 ..
             } => request,
-            _ => Request::Create(Uuid::new_v4()),
+            _ => {
+                self.navigation.creation_group = target;
+                Request::Create(Uuid::new_v4())
+            }
         };
         self.navigation.creation = Creation::Pending {
             request,
@@ -143,6 +155,9 @@ impl Desktop {
             return;
         };
         self.navigation.creation = Creation::Idle;
+        if let Some(group) = self.navigation.creation_group.take() {
+            self.move_session_to_group(index, Some(group), cx);
+        }
         if open_from == Some(self.current) {
             self.open_navigation_session(index, window, cx);
             self.return_to_chat(window, cx);

@@ -107,7 +107,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = Palette::get(cx);
+        let p = sidebar_palette(cx);
         let dark = cx.global::<Theme>().mode() == Mode::Dark;
         let active = self.current == index;
         let status = self.navigation_row_status(index, cx);

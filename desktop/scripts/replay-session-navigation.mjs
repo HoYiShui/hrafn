@@ -44,33 +44,33 @@ async function readMetadata() {
 await replay('00-toolbar', [
   'wait,260', 'shot,toolbar', 'key,cmd-k', 'nav,focus,search', 'key,cmd-k', 'nav,sidebar,visible', 'button,session-back', 'nav,active,BTC 复盘',
   'button,session-open-1', 'nav,active,趋势讨论',
-  'move,151,30', 'wait,800', 'shot,back-hint',
+  'move,148,22', 'wait,800', 'shot,back-hint',
   'button,session-back', 'nav,active,BTC 复盘', 'stroke,cmd-]', 'nav,active,趋势讨论',
   'stroke,cmd-[', 'nav,active,BTC 复盘', 'button,session-forward', 'nav,active,趋势讨论',
   'button,toggle-sidebar', 'nav,sidebar,hidden', 'wait,125', 'shot,collapse-mid', 'wait,360', 'shot,collapsed',
   'stroke,cmd-b', 'wait,125', 'shot,expand-mid', 'wait,360', 'nav,sidebar,visible',
   'stroke,cmd-b', 'wait,105', 'stroke,cmd-b', 'wait,380', 'nav,sidebar,visible', 'shot,reversed',
-  'resize,1047,650', 'wait,380', 'nav,sidebar,hidden', 'shot,auto-hidden',
-  'resize,1048,650', 'wait,380', 'nav,sidebar,visible', 'shot,auto-restored',
+  'resize,1057,650', 'wait,380', 'nav,sidebar,hidden', 'shot,auto-hidden',
+  'resize,1058,650', 'wait,380', 'nav,sidebar,visible', 'shot,auto-restored',
   'stroke,cmd-b', 'wait,380', 'resize,912,650', 'resize,1184,784', 'wait,380', 'nav,sidebar,hidden',
   'stroke,cmd-b', 'wait,380', 'nav,sidebar,visible', 'button,session-back', 'nav,active,BTC 复盘',
   'button,session-open-1', 'button,session-forward', 'nav,active,趋势讨论',
   'stroke,cmd-[', 'nav,active,BTC 复盘', 'nav,rows,BTC 复盘/趋势讨论',
-  'click,74,64', 'nav,rows,BTC 复盘', 'shot,folded-current',
-  'down,255,270', 'drag,303,270', 'up,303,270', 'shot,expanded',
+  'click,74,128', 'nav,rows,BTC 复盘', 'shot,folded-current',
+  'down,265,270', 'drag,313,270', 'up,313,270', 'shot,expanded',
 ]);
 assert.equal(JSON.parse(await readFile(join(state, 'session-navigation.json'), 'utf8')).sidebar_width, 304);
 await replay('00-width', [
-  'wait,240', 'nav,rows,BTC 复盘', 'shot,restored-width', 'click,74,64', 'nav,rows,BTC 复盘/趋势讨论',
-  'resize,912,624', 'wait,380', 'nav,sidebar,hidden', 'stroke,cmd-b', 'wait,380', 'nav,sidebar,visible', 'down,303,270', 'drag,610,270', 'up,610,270', 'shot,max-width',
+  'wait,240', 'nav,rows,BTC 复盘', 'shot,restored-width', 'click,74,128', 'nav,rows,BTC 复盘/趋势讨论',
+  'resize,912,624', 'wait,380', 'nav,sidebar,hidden', 'stroke,cmd-b', 'wait,380', 'nav,sidebar,visible', 'down,313,270', 'drag,610,270', 'up,610,270', 'shot,max-width',
 ]);
 assert.equal(JSON.parse(await readFile(join(state, 'session-navigation.json'), 'utf8')).sidebar_width, 500);
 await replay('00-width-min', [
-  'resize,1350,784', 'wait,380', 'nav,sidebar,visible', 'down,499,270', 'drag,150,270', 'up,150,270', 'shot,min-width',
+  'resize,1350,784', 'wait,380', 'nav,sidebar,visible', 'down,509,270', 'drag,150,270', 'up,150,270', 'shot,min-width',
 ]);
-assert.equal(JSON.parse(await readFile(join(state, 'session-navigation.json'), 'utf8')).sidebar_width, 240);
+assert.equal(JSON.parse(await readFile(join(state, 'session-navigation.json'), 'utf8')).sidebar_width, 248);
 await replay('00-width-reset', [
-  'wait,240', 'double,239,270', 'shot,default-width',
+  'wait,240', 'double,257,270', 'shot,default-width',
 ]);
 assert.equal(JSON.parse(await readFile(join(state, 'session-navigation.json'), 'utf8')).sidebar_width, 256);
 
@@ -79,7 +79,7 @@ await replay('01-wide', [
   'click,325,703', 'commit,BTC 草稿保留',
   'key,cmd-k', 'stroke,cmd-shift-r', 'nav,focus,rename', 'key,cmd-k', 'nav,focus,rename',
   'key,escape', 'nav,focus,search', 'key,escape', 'nav,focus,composer', 'nav,draft,BTC 草稿保留',
-  'move,32,758', 'wait,1000', 'shot,archive-zero', 'move,210,30', 'wait,1000', 'shot,search-hint',
+  'move,84,758', 'wait,1000', 'shot,archive-zero', 'move,206,22', 'wait,1000', 'shot,search-hint',
   'button,search-sessions', 'nav,focus,search', 'commit,趋势', 'nav,rows,趋势讨论',
   'button,search-sessions', 'nav,focus,composer', 'nav,rows,BTC 复盘/趋势讨论', 'nav,draft,BTC 草稿保留',
   'key,cmd-k', 'nav,focus,search',
@@ -95,25 +95,26 @@ await replay('01-wide', [
   'button,session-archive-list', 'nav,rows,趋势讨论', 'button,session-open-1',
   'nav,active,趋势讨论', 'stroke,cmd-shift-backspace', 'nav,rows,BTC 复盘/趋势讨论',
   'nav,draft,趋势草稿保留',
-  'click,90,94', 'assert,draft,0,committed,BTC 草稿保留',
+  'button,session-open-0', 'assert,draft,0,committed,BTC 草稿保留',
   // Cross the bottom of the favorites row on the way to the submenu. A premature
   // close would make the final click miss the group editor.
-  'nav,focus,composer', 'right,90,94', 'wait,230', 'move,158,244', 'shot,group-enter',
-  'wait,250', 'shot,group-open', 'move,135,184', 'wait,400', 'shot,group-away',
-  'move,158,244', 'wait,240',
-  'move,282,228', 'move,312,237', 'move,350,244', 'wait,365', 'shot,group-aim',
-  'click,350,244', 'nav,focus,rename', 'key,escape', 'nav,focus,composer',
+  'nav,focus,composer', 'right,90,159', 'wait,230', 'move,158,309', 'shot,group-enter',
+  'wait,250', 'shot,group-open', 'move,135,249', 'wait,400', 'shot,group-away',
+  'move,158,309', 'wait,240',
+  'move,282,293', 'move,312,302', 'move,350,309', 'wait,365', 'shot,group-aim',
+  'click,350,309', 'nav,focus,rename', 'key,escape', 'nav,focus,composer',
   'nav,draft,BTC 草稿保留', 'nav,group,BTC 复盘,',
-  'move,92,122', 'wait,150', 'shot,hover',
-  'click,229,119', 'wait,180', 'shot,action-menu', 'key,escape', 'nav,focus,composer',
-  'right,90,122', 'wait,180', 'shot,context-menu', 'click,135,141',
+  'move,92,188', 'wait,150', 'shot,hover',
+  'click,233,188', 'wait,180', 'shot,action-menu', 'key,escape', 'nav,focus,composer',
+  'right,90,188', 'wait,180', 'shot,context-menu', 'click,135,207',
   'nav,rows,趋势讨论/BTC 复盘', 'nav,focus,composer',
-  'right,90,94', 'wait,180', 'click,135,141', 'nav,focus,rename',
+  'has-button,session-open-1', 'has-button,pinned-open-1', 'shot,pinned',
+  'right,90,150', 'wait,180', 'click,135,197', 'nav,focus,rename',
   'shot,rename', 'commit,趋势跟踪', 'key,enter', 'nav,rows,趋势跟踪/BTC 复盘',
-  'nav,focus,composer', 'click,90,94', 'assert,draft,1,committed,趋势草稿保留',
-  'right,90,94', 'wait,180', 'click,135,177',
+  'nav,focus,composer', 'click,90,150', 'assert,draft,1,committed,趋势草稿保留',
+  'right,90,150', 'wait,180', 'click,135,233',
   'nav,rows,BTC 复盘', 'nav,active,BTC 复盘', 'nav,focus,composer',
-  'move,32,758', 'wait,1000', 'shot,archive-one', 'wait,3250', 'no-button,undo-archive',
+  'move,84,758', 'wait,1000', 'shot,archive-one', 'wait,3250', 'no-button,undo-archive',
   'button,session-archive-list', 'nav,rows,趋势跟踪', 'shot,archived',
   'button,session-archive-list', 'nav,rows,BTC 复盘',
 ]);
@@ -123,23 +124,23 @@ assert.deepEqual((await readMetadata())['offline:trend-discussion'], {
 
 await replay('02-restart', [
   'nav,rows,BTC 复盘', 'button,session-archive-list', 'nav,rows,趋势跟踪',
-  'right,90,75', 'wait,180', 'click,135,158', 'nav,rows,趋势跟踪/BTC 复盘',
+  'right,90,127', 'wait,180', 'click,135,210', 'nav,rows,趋势跟踪/BTC 复盘',
   'nav,active,BTC 复盘', 'nav,draft,BTC 草稿保留',
-  'move,32,758', 'wait,1000', 'shot,archive-restored',
-  'right,90,94', 'stroke,up', 'stroke,right', 'shot,group-menu', 'stroke,down', 'stroke,enter',
+  'move,84,758', 'wait,1000', 'shot,archive-restored',
+  'right,90,150', 'stroke,up', 'stroke,right', 'shot,group-menu', 'stroke,down', 'stroke,enter',
   'nav,focus,rename', 'commit,研究', 'key,enter', 'nav,group,趋势跟踪,研究',
   'button,session-filter', 'stroke,up', 'stroke,enter', 'nav,rows,趋势跟踪',
   'button,session-filter', 'stroke,down', 'stroke,enter',
-  'right,90,157', 'stroke,up', 'stroke,right', 'stroke,enter', 'nav,group,BTC 复盘,研究',
-  'right,90,157', 'stroke,up', 'stroke,right', 'stroke,up', 'stroke,enter', 'nav,group,BTC 复盘,',
-  'right,90,157', 'stroke,up', 'stroke,right', 'stroke,enter',
+  'pointer-at,right,session-open-0', 'stroke,up', 'stroke,right', 'stroke,enter', 'nav,group,BTC 复盘,研究',
+  'pointer-at,right,session-open-0', 'stroke,up', 'stroke,right', 'stroke,up', 'stroke,enter', 'nav,group,BTC 复盘,',
+  'pointer-at,right,session-open-0', 'stroke,up', 'stroke,right', 'stroke,enter',
   'nav,group,BTC 复盘,研究', 'button,session-filter', 'stroke,up', 'stroke,enter',
   'nav,rows,趋势跟踪/BTC 复盘', 'shot,group-filter',
   'button,session-filter', 'stroke,down', 'stroke,enter',
   'shot,restored', 'resize,912,650', 'wait,380', 'nav,sidebar,hidden', 'stroke,cmd-b', 'wait,380', 'shot,narrow',
-  'click,122,30', 'nav,sidebar,hidden', 'resize,760,650', 'wait,380', 'shot,compact',
+  'button,toggle-sidebar', 'nav,sidebar,hidden', 'resize,760,650', 'wait,380', 'shot,compact',
   'key,cmd-l', 'nav,focus,composer',
-  'click,176,30', 'nav,focus,search', 'shot,compact-picker',
+  'button,search-sessions', 'nav,focus,search', 'shot,compact-picker',
   'key,down', 'key,enter', 'nav,active,BTC 复盘', 'nav,focus,composer',
   'key,cmd-k', 'commit,趋势跟踪', 'nav,rows,趋势跟踪', 'key,enter',
   'nav,active,趋势跟踪', 'nav,sidebar,hidden', 'key,cmd-l', 'nav,focus,composer',
@@ -221,7 +222,7 @@ try {
     'button,toggle-chart', 'shot,status-active', 'nav,rows,趋势跟踪/隔离确认/隔离复盘/BTC 复盘',
     'wait,7000', 'nav,status,0,false,false,0', 'nav,status,1,false,false,0',
     'nav,rows,趋势跟踪/隔离复盘/隔离确认/BTC 复盘', 'shot,status-settled',
-    'right,90,157', 'wait,180', 'click,135,240',
+    'pointer-at,right,session-open-0', 'wait,180', 'shot,status-menu', 'stroke,down', 'stroke,down', 'stroke,down', 'stroke,enter',
     'nav,rows,趋势跟踪/隔离确认/BTC 复盘',
   ], online, line => {
     if (line === 'nav,rows,趋势跟踪/隔离确认/隔离复盘/BTC 复盘: ok') settled = true;
@@ -231,7 +232,7 @@ try {
   await replay('04-session-identity', [
     'wait,700', 'nav,active,隔离确认', 'nav,rows,趋势跟踪/隔离确认/BTC 复盘',
     'button,session-archive-list', 'nav,rows,隔离复盘',
-    'right,90,75', 'wait,180', 'click,135,158',
+    'right,90,127', 'wait,180', 'click,135,210',
     'nav,rows,趋势跟踪/隔离复盘/隔离确认/BTC 复盘', 'shot,restored-online',
   ], { ...online, HRAFN_DESKTOP_SESSIONS: `${sessionB},${sessionA}` });
   assert.equal((await readMetadata())[`session:${sessionA}`].archived, false);
@@ -250,12 +251,12 @@ try {
     'nav,rows,隔离复盘', 'nav,draft,隔离草稿',
     'button,session-filter', 'stroke,down', 'stroke,enter',
     'nav,rows,趋势跟踪/隔离复盘/隔离确认/样本 1/样本 2/样本 3/BTC 复盘', 'shot,recent-five',
-    'down,83,214', 'drag,87,248', 'drag,85,323', 'wait,150', 'shot,group-over', 'up,85,323',
+    'pointer-at,down,session-open-4', 'pointer-at,drag,session-open-5', 'pointer-at,drag,session-section-group:研究-', 'wait,150', 'shot,group-over', 'pointer-at,up,session-section-group:研究-',
     'nav,group,样本 1,研究', 'nav,active,隔离复盘', 'nav,draft,隔离草稿', 'shot,group-moved',
-    'move,90,323', 'wait,850', 'shot,group-count',
-    'down,83,348', 'drag,87,300', 'drag,85,136', 'up,85,136', 'nav,group,样本 1,',
-    'down,83,214', 'drag,87,176', 'drag,85,136', 'up,85,136', 'nav,group,样本 1,',
-    'down,83,214', 'drag,87,244', 'drag,85,422', 'up,85,422', 'nav,group,样本 1,',
+    'pointer-at,move,session-section-group:研究-', 'wait,850', 'shot,group-count',
+    'pointer-at,down,session-open-4', 'pointer-at,drag,session-open-5', 'pointer-at,drag,session-section-ungrouped-', 'pointer-at,up,session-section-ungrouped-', 'nav,group,样本 1,',
+    'pointer-at,down,session-open-4', 'pointer-at,drag,session-open-3', 'pointer-at,drag,session-section-ungrouped-', 'pointer-at,up,session-section-ungrouped-', 'nav,group,样本 1,',
+    'pointer-at,down,session-open-4', 'pointer-at,drag,session-open-5', 'drag,85,546', 'up,85,546', 'nav,group,样本 1,',
     'nav,active,隔离复盘', 'nav,focus,composer', 'nav,draft,隔离草稿',
     'key,cmd-k', 'commit,样本 36', 'key,enter', 'nav,active,样本 36',
     'nav,rows,趋势跟踪/隔离复盘/隔离确认/样本 1/样本 2/样本 3/样本 36/BTC 复盘',
@@ -281,7 +282,7 @@ try {
   await replay('08-reopened', [
     'wait,700', 'nav,group,BTC 复盘,研究', 'nav,group,趋势跟踪,研究',
     'key,cmd-k', 'commit,隔离复盘', 'key,enter', 'nav,active,隔离复盘', 'nav,draft,隔离草稿',
-    'click,122,30', 'resize,760,650', 'nav,sidebar,hidden', 'key,cmd-k', 'nav,focus,search',
+    'button,toggle-sidebar', 'resize,760,650', 'nav,sidebar,hidden', 'key,cmd-k', 'nav,focus,search',
     'commit,研究', 'nav,rows,趋势跟踪/BTC 复盘', 'shot,narrow-groups', 'key,up', 'key,enter',
     'nav,active,趋势跟踪', 'nav,focus,composer', 'nav,draft,趋势草稿保留',
   ], discovered);
@@ -290,7 +291,7 @@ try {
   const longTitle = 'CPI 公布后 ETH 与 BTC 的相关性变了吗？中英文混排 123.45%';
   names.set(sessionA, longTitle);
   await replay('09-history-branch', [
-    'wait,700', 'resize,912,624', 'wait,380', 'nav,sidebar,hidden', 'stroke,cmd-b', 'wait,380', 'down,255,270', 'drag,239,270', 'up,239,270',
+    'wait,700', 'resize,912,624', 'wait,380', 'nav,sidebar,hidden', 'stroke,cmd-b', 'wait,380', 'down,265,270', 'drag,257,270', 'up,257,270',
     'key,cmd-k', 'commit,CPI', `nav,rows,${longTitle}`, 'key,enter', `nav,active,${longTitle}`,
     'key,cmd-l', 'nav,draft,隔离草稿', 'commit,保留草稿', 'nav,draft,隔离草稿保留草稿', 'stroke,cmd-d', 'shot,long-status',
     'key,cmd-k', 'commit,隔离确认', 'key,enter', 'nav,active,隔离确认',

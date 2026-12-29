@@ -33,7 +33,7 @@ pub fn run(ready: impl FnOnce(WindowHandle<desktop::Desktop>, &mut App) + 'stati
                         titlebar: Some(TitlebarOptions {
                             title: Some("Hrafn".into()),
                             appears_transparent: true,
-                            traffic_light_position: Some(point(px(20.), px(24.))),
+                            traffic_light_position: Some(point(px(15.75), px(15.75))),
                         }),
                         ..Default::default()
                     },

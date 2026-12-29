@@ -1,16 +1,17 @@
 use super::*;
-use crate::desktop::workspace::SIDEBAR;
+use crate::desktop::workspace::{SIDEBAR, SIDEBAR_EDGE};
 
 impl Desktop {
     pub(in crate::desktop) fn restore_sidebar_width(&mut self) {
         if let Some(width) = self.navigation.data.sidebar_width {
-            self.workspace.set_sidebar_width(px(f32::from(width)));
+            self.workspace
+                .set_sidebar_width(px(f32::from(width)) + SIDEBAR_EDGE);
         }
     }
 
     fn save_sidebar_width(&mut self) {
         self.navigation.resize_origin = None;
-        let width = f32::from(self.workspace.sidebar_width()).round() as u16;
+        let width = f32::from(self.workspace.sidebar_width() - SIDEBAR_EDGE).round() as u16;
         if self.navigation.data.sidebar_width != Some(width) {
             self.navigation
                 .update(|data| data.sidebar_width = Some(width));
@@ -23,10 +24,10 @@ impl Desktop {
         div()
             .id("sidebar-divider")
             .absolute()
-            .top(px(48.))
-            .bottom(px(12.))
-            .right(px(-3.))
-            .w(px(6.))
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(px(3.25))
             .cursor(CursorStyle::ResizeLeftRight)
             .tab_index(0)
             .role(Role::Splitter)

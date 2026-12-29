@@ -301,6 +301,22 @@ async function replay_creation(core_port, before, old) {
         'key,escape', 'nav,focus,composer', 'nav,draft,第一条新草稿');
       assert.equal((await inspect()).active_conversation, first);
       await check_core_state(core_port, before, [old, first, retry.id, late, during_search]);
+      // Address the original session by ID even when several new titles are identical.
+      await expect_nav('key,cmd-k', `commit,${old_title}`, 'key,enter', `nav,active,${old_title}`);
+      const previous = await inspect();
+      await expect_nav(`pointer-at,right,session-open-${previous.index}`, 'stroke,up', 'stroke,right',
+        'stroke,down', 'stroke,enter', 'nav,focus,rename', 'commit,研究', 'key,enter', `nav,group,${old_title},研究`);
+      dispatch('pointer-at,move,session-section-group:研究-', 'wait,250', 'button,new-session-group:研究');
+      const grouped = (await wait_for(() => writes[5], 'group header creation receipt')).id;
+      await wait_for_active(grouped);
+      await expect_nav('nav,focus,composer', 'nav,draft,');
+      const { readFile } = await import('node:fs/promises');
+      const saved = JSON.parse(await readFile(join(root, 'online', 'session-navigation.json'), 'utf8'));
+      assert.equal(saved.sessions[`session:${grouped}`].group, '研究');
+      assert.equal(saved.sessions[`session:${old}`].group, '研究');
+      assert.equal(writes.length, 6);
+      await check_core_state(core_port, before, [old, first, retry.id, late, during_search, grouped]);
+      console.log('Group header created one session in 研究, verified by persisted IDs');
     });
     assert.deepEqual(proxy.errors, []);
     await replay('offline', undefined, async ({ expect_nav, inspect }) => {

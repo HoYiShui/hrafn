@@ -176,7 +176,44 @@ const DARK: Palette = Palette {
     },
 };
 
+// Keep sidebar contrast independent of chart and document colors.
+const SIDEBAR_DARK: Palette = Palette {
+    // Design values in sRGB, independent of the display's ICC profile.
+    sidebar: 0x181926,
+    selection: 0x252534,
+    hover: 0x2a2a36,
+    pressed: 0x303344,
+    text: 0xcad3f5,
+    prose: 0xa1a1a9,
+    muted: 0xa5adcb,
+    border: 0x2c2c32,
+    border_strong: 0x484e64,
+    accent: 0xb9a3ea,
+    accent_fill: 0x303344,
+    accent_hover: 0x393952,
+    ..DARK
+};
+const SIDEBAR_LIGHT: Palette = Palette {
+    sidebar: 0xf5f5f7,
+    selection: 0xffffff,
+    hover: 0xeaeaed,
+    pressed: 0xe2e2e5,
+    text: 0x17171b,
+    prose: 0x35353b,
+    muted: 0x676771,
+    border: 0xe3e3e7,
+    border_strong: 0xd7d7dd,
+    ..LIGHT
+};
+
 impl Palette {
+    pub(crate) fn sidebar(cx: &App) -> &'static Self {
+        match cx.try_global::<Theme>().map_or(Mode::Light, Theme::mode) {
+            Mode::Light => &SIDEBAR_LIGHT,
+            Mode::Dark => &SIDEBAR_DARK,
+        }
+    }
+
     pub(crate) fn get(cx: &App) -> &'static Self {
         Self::for_mode(cx.try_global::<Theme>().map_or(Mode::Light, Theme::mode))
     }

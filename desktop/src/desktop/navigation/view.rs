@@ -9,6 +9,10 @@ use ely_core::{
 };
 use gpui::prelude::FluentBuilder;
 
+fn sidebar_palette(cx: &App) -> &'static Palette {
+    Palette::sidebar(cx)
+}
+
 fn icon(name: IconName, color: u32) -> Icon {
     Icon::new(name)
         .size(IconSize::Xl)
@@ -73,7 +77,7 @@ impl Desktop {
         if reveal == 0. {
             return sidebar;
         }
-        let p = Palette::get(cx);
+        let p = sidebar_palette(cx);
         sidebar
             .child(
                 div().size_full().overflow_hidden().child(
@@ -83,17 +87,16 @@ impl Desktop {
                         .top_0()
                         .bottom_0()
                         .w(self.workspace.sidebar_width())
-                        .py(px(8.))
-                        .pl(px(8.))
+                        .bg(rgb(p.sidebar))
+                        .border_r_1()
+                        .border_color(rgb(p.border_strong))
                         .opacity(reveal)
                         .child(
                             div()
                                 .size_full()
                                 .flex()
                                 .flex_col()
-                                .rounded(px(14.))
-                                .bg(rgb(p.sidebar))
-                                .pt(px(44.))
+                                .pt(px(47.))
                                 .child(self.navigation_contents(false, window, cx)),
                         ),
                 ),
@@ -112,7 +115,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let p = Palette::get(cx);
+        let p = sidebar_palette(cx);
         let sections = self.build_navigation_sections(picker, cx);
         let interactive = picker == self.navigation.searching;
         let scroll = if picker {
@@ -151,7 +154,7 @@ impl Desktop {
             .flex_1()
             .overflow_y_scroll()
             .track_scroll(scroll)
-            .px(px(8.))
+            .px(px(if picker { 8. } else { 14.5 }))
             .pb(px(4.));
         let selected_result = if picker {
             self.navigation_target(cx)
@@ -165,21 +168,13 @@ impl Desktop {
                 sections::NavigationItem::Header(header) => {
                     let height = header.height();
                     let slot = div().h(height).flex_shrink_0();
-                    let fold = header
-                        .recent_key()
-                        .map(|key| self.navigation_more_button(key, 0, cx));
-                    let button = div()
-                        .flex()
-                        .flex_col()
-                        .size_full()
-                        .child(self.navigation_section_header(header, cx))
-                        .children(fold);
+                    let button = self.navigation_section_header(header, cx);
                     if let Some((_, y, _)) = pinned.filter(|(index, _, _)| *index == position) {
                         sticky = Some(
                             div()
                                 .absolute()
-                                .left(px(8.))
-                                .right(px(8.))
+                                .left(px(14.5))
+                                .right(px(14.5))
                                 .top(y)
                                 .h(height)
                                 .bg(rgb(p.sidebar))
@@ -348,12 +343,14 @@ impl Desktop {
         let mut footer = row()
             .gap(px(3.))
             .flex_shrink_0()
-            .mx(px(8.))
-            .py(px(5.))
+            .mx(px(8.125))
+            .px(px(6.5))
+            .h(px(51.))
             .border_t_1()
             .border_color(rgb(p.border))
+            .child(self.sidebar_more(window, cx))
+            .child(self.recent_menu(window, cx))
             .child(archive)
-            .child(self.session_filters(&groups, window, cx))
             .child(div().flex_1().min_w_0());
         footer = footer.child(
             button(p, "navigation-help", self.navigation.show_help)
@@ -396,6 +393,7 @@ impl Desktop {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .child(self.session_filters(&groups, window, cx))
             .child(
                 div()
                     .relative()
@@ -505,7 +503,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let p = Palette::get(cx);
+        let p = sidebar_palette(cx);
         let mut menu = Menu::new();
         let active = &self.navigation.filter;
         for filter in [
@@ -533,28 +531,29 @@ impl Desktop {
                 }),
             );
         }
-        let trigger = button(p, "session-filter", *active != Filter::All)
-            .max_w(px(88.))
-            .h(px(26.))
-            .px(px(5.))
-            .gap(px(3.))
-            .rounded(px(6.))
+        let scope = match active {
+            Filter::All | Filter::Favorites if self.navigation.archived => "已归档会话",
+            Filter::All | Filter::Favorites => "全部会话",
+            _ => active.label(),
+        };
+        let trigger = button(p, "session-filter", false)
+            .max_w_full()
+            .h(px(28.))
+            .px(px(6.5))
+            .gap(px(4.))
+            .rounded(px(7.))
             .focus_ring(cx)
             .aria_label(format!("筛选会话，当前{}", active.label()))
-            .tooltip(footer_hint(Tooltip::text(format!(
-                "筛选会话 · {}",
-                active.label()
-            ))))
+            .tooltip(Tooltip::text(format!("筛选会话 · {}", active.label())))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .child(
-                auxiliary_text(if *active == Filter::All {
-                    p.muted
-                } else {
-                    p.accent
-                })
-                .min_w_0()
-                .truncate()
-                .child(active.label().to_owned()),
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .text_color(rgb(p.text))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(scope.to_owned()),
             )
             .child(small_icon(IconName::ChevronDown, p.muted));
         let picker = menu_under(
@@ -568,34 +567,203 @@ impl Desktop {
             window,
             cx,
         );
-        row().gap(px(3.)).flex_shrink_0().child(picker).child(
-            button(p, "session-favorites", *active == Filter::Favorites)
-                .size(px(26.))
-                .px_0()
+        let favorites = *active == Filter::Favorites;
+        let tab = |id: &'static str, name: &'static str, symbol, selected, target: Filter| {
+            let fg = if selected { p.text } else { p.prose };
+            button(p, id, false)
+                .flex_1()
+                .min_w_0()
+                .h(px(24.))
+                .px(px(6.5))
+                .gap(px(6.))
+                .justify_start()
                 .rounded(px(6.))
-                .aria_label("筛选收藏")
                 .focus_ring(cx)
+                .aria_label(name)
+                .aria_selected(selected)
+                .when(selected, |b| b.bg(rgb(p.hover)))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .tooltip(footer_hint(Tooltip::with_meta(
-                    "筛选收藏",
-                    "⌘D 收藏当前会话",
-                )))
-                .child(small_icon(
-                    IconName::Star,
-                    if *active == Filter::Favorites {
-                        p.accent
-                    } else {
-                        p.muted
-                    },
-                ))
-                .on_click(cx.listener(|app, _, _, cx| {
-                    let filter = if app.navigation.filter == Filter::Favorites {
-                        Filter::All
-                    } else {
-                        Filter::Favorites
-                    };
-                    app.apply_session_filter(filter, cx);
-                })),
+                .child(small_icon(symbol, fg))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(rgb(fg))
+                        .font_weight(if selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .child(name),
+                )
+                .on_click(
+                    cx.listener(move |app, _, _, cx| app.apply_session_filter(target.clone(), cx)),
+                )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .px(px(18.))
+            .pb(px(9.))
+            .gap(px(5.))
+            .child(row().child(picker))
+            .child(
+                row()
+                    .gap(px(3.25))
+                    .child(
+                        tab(
+                            "session-all",
+                            if self.navigation.archived {
+                                "归档"
+                            } else {
+                                "会话"
+                            },
+                            IconName::MessageSquare,
+                            !favorites,
+                            Filter::All,
+                        )
+                        .tooltip(Tooltip::text("显示全部会话")),
+                    )
+                    .child(
+                        tab(
+                            "session-favorites",
+                            "收藏",
+                            IconName::Star,
+                            favorites,
+                            if favorites {
+                                Filter::All
+                            } else {
+                                Filter::Favorites
+                            },
+                        )
+                        .tooltip(Tooltip::with_meta("筛选收藏", "⌘D 收藏当前会话")),
+                    ),
+            )
+    }
+
+    fn sidebar_more(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let desktop = cx.weak_entity();
+        let help = desktop.clone();
+        let search = desktop.clone();
+        let menu = Menu::new()
+            .item(
+                MenuItem::new("搜索会话")
+                    .keys("cmd-k")
+                    .icon(IconName::Search)
+                    .on_click(move |w, cx| {
+                        let _ = search.update(cx, |app, cx| app.open_session_search(w, cx));
+                    }),
+            )
+            .item(
+                MenuItem::new("会话快捷键")
+                    .keys("cmd-/")
+                    .icon(IconName::Keyboard)
+                    .on_click(move |w, cx| {
+                        let _ = help.update(cx, |app, cx| app.toggle_navigation_help(w, cx));
+                    }),
+            )
+            .separator()
+            .item(
+                MenuItem::new("外观")
+                    .icon(IconName::Settings)
+                    .keys("cmd-,")
+                    .on_click(move |_, cx| {
+                        let _ = desktop.update(cx, |app, cx| app.open_appearance(cx));
+                    }),
+            );
+        let p = sidebar_palette(cx);
+        menu_under(
+            "sidebar-actions-menu".into(),
+            &menu,
+            move |toggle| {
+                button(p, "sidebar-more", false)
+                    .size(px(26.))
+                    .px_0()
+                    .rounded(px(7.))
+                    .aria_label("更多")
+                    .tooltip(footer_hint(Tooltip::text("更多")))
+                    .child(small_icon(IconName::Ellipsis, p.muted))
+                    .on_click(move |event, window, cx| toggle(event, window, cx))
+                    .into_any_element()
+            },
+            window,
+            cx,
+        )
+    }
+
+    fn recent_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = sidebar_palette(cx);
+        let mut menu = Menu::new();
+        let mut count = 0;
+        for &index in self
+            .navigation
+            .recent
+            .iter()
+            .rev()
+            .filter(|&&i| {
+                i != self.current
+                    && !self.is_navigation_revoked(i)
+                    && !self.is_session_archived(i)
+                    && (!self.sessions[i].is_personal() || self.personal == Some(i))
+            })
+            .take(12)
+        {
+            let desktop = cx.weak_entity();
+            let id = self.sessions[index].navigation_id.clone();
+            let title = self.navigation_title(index);
+            let mut short: String = title.chars().take(32).collect();
+            if title.len() > short.len() {
+                short.push('…');
+            }
+            let mut item = MenuItem::new(short);
+            if count == 0 {
+                item = item.keys("ctrl-tab");
+            }
+            count += 1;
+            menu = menu.item(item.on_click(move |w, cx| {
+                let _ = desktop.update(cx, |app, cx| {
+                    if let Some(i) = app.sessions.iter().position(|s| s.navigation_id == id)
+                        && !app.is_navigation_revoked(i)
+                        && !app.is_session_archived(i)
+                        && (!app.sessions[i].is_personal() || app.personal == Some(i))
+                    {
+                        app.open_navigation_session(i, w, cx);
+                    }
+                });
+            }));
+        }
+        let desktop = cx.weak_entity();
+        if count > 0 {
+            menu = menu.separator();
+        }
+        menu = menu.item(
+            MenuItem::new("搜索会话")
+                .keys("cmd-k")
+                .on_click(move |w, cx| {
+                    let _ = desktop.update(cx, |app, cx| app.open_session_search(w, cx));
+                }),
+        );
+        menu_under(
+            "recent-menu".into(),
+            &menu,
+            move |toggle| {
+                button(p, "sidebar-recent", false)
+                    .size(px(26.))
+                    .px_0()
+                    .rounded_full()
+                    .aria_label("最近访问")
+                    .bg(rgb(p.selection))
+                    .tooltip(footer_hint(Tooltip::with_meta("最近访问", "⌃Tab")))
+                    .child(small_icon(IconName::History, p.muted))
+                    .on_click(move |event, window, cx| toggle(event, window, cx))
+                    .into_any_element()
+            },
+            window,
+            cx,
         )
     }
 
@@ -747,7 +915,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let p = Palette::get(cx);
+        let p = sidebar_palette(cx);
         if self.navigation.renaming.is_some() {
             let title = if self.navigation.creating_group {
                 "新建分组"

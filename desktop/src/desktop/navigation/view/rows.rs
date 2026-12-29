@@ -6,19 +6,20 @@ pub(super) struct SessionDrag {
     pub(super) group: Option<String>,
 }
 
-struct DragLabel;
+struct DragLabel(String);
 
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::get(cx);
+        let p = sidebar_palette(cx);
         row()
             .px(px(10.))
-            .h(px(26.))
+            .h(px(28.))
+            .max_w(px(236.))
             .rounded(px(6.))
             .bg(rgb(p.selection))
             .text_color(rgb(p.text))
             .text_size(px(12.5))
-            .child("移动会话")
+            .child(div().min_w_0().truncate().child(self.0.clone()))
     }
 }
 
@@ -146,7 +147,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = Palette::get(cx);
+        let p = sidebar_palette(cx);
         let metadata = self.navigation_metadata(index);
         let pinned = metadata.is_some_and(|entry| entry.pinned);
         let archived = self.is_session_archived(index);
@@ -170,22 +171,26 @@ impl Desktop {
             label.push_str(age);
         }
 
+        let pin_row = matches!(depth, RowDepth::Pinned { .. });
+        // The pinned shortcut and its project row have independent focus and menus.
+        let slot = if pin_row { !index } else { index };
         let group = SharedString::from(format!(
-            "session-row-{}",
+            "session-row-{pin_row}-{}",
             self.sessions[index].navigation_id
         ));
-        let row_focus = window.use_keyed_state(("session-row-focus", index), cx, |_, cx| {
+        let row_focus = window.use_keyed_state(("session-row-focus", slot), cx, |_, cx| {
             cx.focus_handle().tab_stop(true)
         });
-        let more_focus = window.use_keyed_state(("session-more-focus", index), cx, |_, cx| {
+        let more_focus = window.use_keyed_state(("session-more-focus", slot), cx, |_, cx| {
             cx.focus_handle().tab_stop(true)
         });
-        let reveal_actions = cursor
+        let reveal_actions = current
+            || cursor
             || row_focus.read(cx).is_focused(window)
             || more_focus.read(cx).is_focused(window);
         let menu = self.session_menu(index, pinned, archived, groups, cx);
-        let trigger = button(p, ("session-more", index), false)
-            .size(px(22.))
+        let trigger = button(p, ("session-more", slot), false)
+            .size(px(18.))
             .px_0()
             .rounded(px(5.))
             .track_focus(more_focus.read(cx))
@@ -199,9 +204,9 @@ impl Desktop {
             })
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_mouse_down(MouseButton::Right, |_, window, _| window.prevent_default())
-            .child(small_icon(IconName::Ellipsis, p.muted));
+            .child(small_icon(IconName::EllipsisVertical, p.muted));
         let dots = menu_under(
-            ("session-actions", index).into(),
+            ("session-actions", slot).into(),
             &menu,
             move |toggle| {
                 trigger
@@ -211,47 +216,73 @@ impl Desktop {
             window,
             cx,
         );
+        let detail = if reveal_actions || state.running {
+            None
+        } else if pin_row {
+            category.cloned()
+        } else {
+            age
+        };
         let tail = row()
             .relative()
             .flex_shrink_0()
-            .min_w(px(22.))
-            .h(px(22.))
+            .min_w(px(18.))
+            .h(px(18.))
             .justify_end()
-            .when_some(age, |r, age| {
+            .when_some(detail, |r, age| {
                 r.child(
                     auxiliary_text(p.muted)
-                        .pr(px(1.))
+                        .max_w(px(90.))
+                        .truncate()
                         .child(age)
-                        .id(("session-time", index))
-                        .when(reveal_actions, |d| d.opacity(0.))
+                        .id(("session-time", slot))
                         .group_hover(group.clone(), |s| s.opacity(0.)),
                 )
             })
             .child(div().absolute().right_0().top_0().child(dots));
-        let show_category = category.filter(|_| pinned || matches!(depth, RowDepth::Plain));
-        let open = window_button_probe!(row(), format!("session-open-{index}"))
-            .id(("session-open", index));
+        let show_category = category.filter(|_| matches!(depth, RowDepth::Plain));
+        let open = window_button_probe!(
+            row(),
+            if pin_row {
+                format!("pinned-open-{index}")
+            } else {
+                format!("session-open-{index}")
+            }
+        )
+        .id(("session-open", slot));
         let body = row()
-            .id(("session-row", index))
-            .group(group)
-            .h(px(if show_category.is_some() { 36. } else { 26. }))
-            .pr(px(5.))
+            .id(("session-row", slot))
+            .group(group.clone())
+            .h(px(if show_category.is_some() { 36. } else { 28. }))
+            .pr(px(8.))
             .gap(px(4.))
             .rounded(px(6.))
             .when(current, |r| r.bg(rgb(p.selection)))
-            .when(cursor, |r| {
+            .when(cursor && !current, |r| {
                 r.bg(rgb(p.accent_fill))
                     .border_1()
                     .border_color(rgb(p.focus))
             })
             .when(!current && !cursor, |r| r.hover(|s| s.bg(rgb(p.hover))))
+            .when(pin_row, |r| {
+                r.pl(px(8.)).child(
+                    button(p, ("session-unpin", index), false)
+                        .px_0()
+                        .w(px(12.))
+                        .h(px(18.))
+                        .aria_label("取消置顶")
+                        .tooltip(Tooltip::text("取消置顶"))
+                        .on_click(cx.listener(move |app, _, _, cx| app.toggle_pin(index, cx)))
+                        .child(small_icon(IconName::Pin, p.muted)),
+                )
+            })
             .child(
                 open.min_w_0()
                     .flex_1()
                     .h_full()
                     .gap(px(5.))
                     .px_0()
-                    .pl(px(7.))
+                    .pl(px(if pin_row { 4. } else { 9. }))
                     .track_focus(row_focus.read(cx))
                     .rounded(px(6.))
                     .role(Role::ListItem)
@@ -271,12 +302,15 @@ impl Desktop {
                     .on_click(cx.listener(move |app, _, window, cx| {
                         app.open_navigation_session(index, window, cx)
                     }))
-                    .when(matches!(depth, RowDepth::Child { .. }) && !archived, |r| {
+                    .when(!matches!(depth, RowDepth::Plain) && !archived, |r| {
                         let drag = SessionDrag {
                             id: self.sessions[index].navigation_id.clone(),
                             group: category.cloned(),
                         };
-                        r.on_drag(drag, |_, _, _, cx| cx.new(|_| DragLabel))
+                        let title = name.clone();
+                        r.on_drag(drag, move |_, _, _, cx| {
+                            cx.new(|_| DragLabel(title.clone()))
+                        })
                     })
                     .when(pinned && matches!(depth, RowDepth::Plain), |r| {
                         r.child(small_icon(IconName::Pin, p.muted))
@@ -290,7 +324,9 @@ impl Desktop {
                                     .truncate()
                                     .text_size(px(12.5))
                                     .line_height(px(16.25))
-                                    .text_color(rgb(p.text))
+                                    .text_color(rgb(if current { p.text } else { p.prose }))
+                                    .id(("session-title", slot))
+                                    .group_hover(group, |s| s.text_color(rgb(p.text)))
                                     .font_weight(if current {
                                         FontWeight::MEDIUM
                                     } else {
@@ -308,34 +344,40 @@ impl Desktop {
         div()
             .relative()
             .flex_shrink_0()
+            .pb(px(if matches!(depth, RowDepth::Pinned { last: true }) {
+                7.
+            } else {
+                1.
+            }))
             .when_some(
                 match depth {
                     RowDepth::Child { last } => Some(last),
-                    RowDepth::Plain => None,
+                    _ => None,
                 },
                 |r, last| {
-                    r.pl(px(17.)).when(last, |r| r.pb(px(3.))).child(
+                    r.pl(px(24.)).when(last, |r| r.pb(px(7.))).child(
                         div()
                             .absolute()
-                            .left(px(10.))
+                            .left(px(16.))
                             .top_0()
-                            .bottom(px(if last { 6. } else { 0. }))
+                            .bottom(px(if last { 9. } else { 0. }))
                             .w(px(1.))
                             .bg(rgb(p.border)),
                     )
                 },
             )
-            .child(ContextMenu::new(("session-context", index), menu).child(body))
+            .child(ContextMenu::new(("session-context", slot), menu).child(body))
     }
 }
 
 fn format_navigation_age(now: i64, activity: i64) -> String {
     let minutes = now.saturating_sub(activity) / 60_000;
     match minutes {
-        ..=0 => "刚刚".to_owned(),
-        1..=59 => format!("{minutes}分"),
-        60..=1_439 => format!("{}时", minutes / 60),
-        1_440..=525_599 => format!("{}天", minutes / 1_440),
-        _ => format!("{}年", minutes / 525_600),
+        ..=59 => format!("{}m", minutes.max(1)),
+        60..=1_439 => format!("{}h", minutes / 60),
+        1_440..=10_079 => format!("{}d", minutes / 1_440),
+        10_080..=43_199 => format!("{}w", minutes / 10_080),
+        43_200..=525_599 => format!("{}mo", minutes / 43_200),
+        _ => format!("{}y", minutes / 525_600),
     }
 }

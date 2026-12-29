@@ -32,22 +32,22 @@ pub(super) struct SectionHeader<'a> {
     folded: bool,
     count: usize,
     hidden: Vec<usize>,
-    show_recent: bool,
 }
 
 impl SectionHeader<'_> {
     pub(super) fn height(&self) -> Pixels {
-        px(if self.show_recent { 53. } else { 29. })
-    }
-
-    pub(super) fn recent_key(&self) -> Option<String> {
-        self.show_recent.then(|| self.key.clone())
+        px(if self.kind == SectionKind::Pinned {
+            23.
+        } else {
+            32.
+        })
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum RowDepth {
     Plain,
+    Pinned { last: bool },
     Child { last: bool },
 }
 
@@ -110,8 +110,9 @@ impl NavigationSections<'_> {
     pub(in crate::desktop::navigation) fn visible_sessions(
         &self,
     ) -> impl Iterator<Item = usize> + '_ {
-        self.items.iter().filter_map(|item| match item {
-            NavigationItem::Session { index, .. } => Some(*index),
+        let mut seen = std::collections::HashSet::new();
+        self.items.iter().filter_map(move |item| match item {
+            NavigationItem::Session { index, .. } => seen.insert(*index).then_some(*index),
             NavigationItem::Personal(_)
             | NavigationItem::Header(_)
             | NavigationItem::More { .. } => None,
@@ -128,9 +129,7 @@ impl NavigationSections<'_> {
 impl Desktop {
     fn navigation_section(&self, index: usize) -> SectionKind<'_> {
         let metadata = self.navigation_metadata(index);
-        if metadata.is_some_and(|entry| entry.pinned) {
-            SectionKind::Pinned
-        } else if let Some(name) = metadata.and_then(|entry| entry.group.as_deref()) {
+        if let Some(name) = metadata.and_then(|entry| entry.group.as_deref()) {
             SectionKind::Group(name)
         } else {
             SectionKind::Ungrouped
@@ -156,10 +155,33 @@ impl Desktop {
         }
 
         // A section inherits the position of its first row. Rows within each
-        // section inherit the existing pin and activity order.
+        // section follow activity independently of pinned shortcuts.
         let mut section_positions = HashMap::new();
         let mut sections: Vec<(SectionKind<'_>, Vec<usize>)> = Vec::new();
-        for index in rows {
+        let pins: Vec<_> = rows
+            .iter()
+            .copied()
+            .filter(|&i| self.navigation_metadata(i).is_some_and(|m| m.pinned))
+            .collect();
+        if !pins.is_empty() {
+            sections.push((SectionKind::Pinned, pins));
+        }
+        // Pinning adds a shortcut. It should not pull the whole project
+        // ahead of more recently active groups or displace their latest five.
+        let mut project_rows = rows;
+        project_rows.sort_by_key(|&index| {
+            let session = &self.sessions[index];
+            let activity = session
+                .navigation_activity
+                .latest_activity_ms
+                .max(session.watch.latest_activity_ms())
+                .max(
+                    self.navigation_metadata(index)
+                        .and_then(|entry| entry.latest_activity_ms),
+                );
+            (std::cmp::Reverse(activity), session.remote.is_none(), index)
+        });
+        for index in project_rows {
             let kind = self.navigation_section(index);
             let position = *section_positions.entry(kind).or_insert_with(|| {
                 sections.push((kind, Vec::new()));
@@ -187,28 +209,38 @@ impl Desktop {
             let mut hidden = Vec::new();
             if count > limit {
                 hidden = rows.split_off(limit);
-                if let Some(at) = hidden.iter().position(|&index| index == self.current) {
+                if kind != SectionKind::Pinned
+                    && let Some(at) = hidden.iter().position(|&index| index == self.current)
+                {
                     rows.push(hidden.remove(at));
                 }
             }
-            let more = (!folded && !hidden.is_empty()).then(|| NavigationItem::More {
-                key: key.clone(),
-                hidden: hidden.len(),
-            });
+            let more = (!folded
+                && kind != SectionKind::Pinned
+                && (!hidden.is_empty() || (expanded && count > RECENT_LIMIT)))
+                .then(|| NavigationItem::More {
+                    key: key.clone(),
+                    hidden: hidden.len(),
+                });
             items.push(NavigationItem::Header(SectionHeader {
                 kind,
                 key,
                 folded,
                 count,
-                show_recent: !folded && expanded && count > RECENT_LIMIT,
                 hidden,
             }));
             let len = rows.len();
             items.extend(rows.into_iter().enumerate().map(|(position, index)| {
                 NavigationItem::Session {
                     index,
-                    depth: RowDepth::Child {
-                        last: position + 1 == len,
+                    depth: if kind == SectionKind::Pinned {
+                        RowDepth::Pinned {
+                            last: position + 1 == len,
+                        }
+                    } else {
+                        RowDepth::Child {
+                            last: position + 1 == len && more.is_none(),
+                        }
                     },
                 }
             }));
@@ -230,18 +262,31 @@ impl Desktop {
             format!("再显示 {hidden} 条")
         };
         let id = SharedString::from(format!("session-more-{key}"));
-        button(Palette::get(cx), id, false)
+        let p = sidebar_palette(cx);
+        let control = button(p, id, false)
             .h(px(24.))
-            .ml(px(19.))
-            .pl(px(7.))
+            .w_full()
+            .pl(px(9.))
             .rounded(px(6.))
             .justify_start()
-            .text_size(px(12.5))
-            .line_height(px(17.5))
+            .text_size(px(11.))
+            .font_weight(FontWeight::NORMAL)
+            .line_height(px(15.73))
             .focus_ring(cx)
             .aria_expanded(expanded)
             .aria_label(label.clone())
-            .child(label)
+            .child(
+                small_icon(
+                    if expanded {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    },
+                    p.muted,
+                )
+                .scale(0.75),
+            )
+            .child(div().min_w_0().truncate().child(label))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(move |app, _, _, cx| {
                 if expanded {
@@ -255,7 +300,22 @@ impl Desktop {
                     app.navigation.reveal_current.set(true);
                 }
                 cx.notify();
-            }))
+            }));
+        div()
+            .relative()
+            .flex_shrink_0()
+            .pl(px(24.))
+            .pb(px(6.))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(16.))
+                    .top_0()
+                    .bottom(px(9.))
+                    .w(px(1.))
+                    .bg(rgb(p.border)),
+            )
+            .child(control)
     }
 
     pub(super) fn navigation_section_header(
@@ -263,7 +323,7 @@ impl Desktop {
         header: SectionHeader<'_>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let p = Palette::get(cx);
+        let p = sidebar_palette(cx);
         let SectionHeader {
             kind,
             key,
@@ -283,12 +343,14 @@ impl Desktop {
             label.push_str(&format!(" · 折叠 {hidden_count} 个"));
         }
         status.append_labels(&mut label);
-        let mark = match kind {
-            SectionKind::Pinned => IconName::Pin,
-            SectionKind::Group(_) if folded => IconName::Folder,
-            SectionKind::Group(_) => IconName::FolderOpen,
-            SectionKind::Ungrouped => IconName::Inbox,
+        let pinned = kind == SectionKind::Pinned;
+        let group = SharedString::from(format!("section-hover-{key}"));
+        let create_in = match kind {
+            SectionKind::Group(name) => Some(name.to_owned()),
+            _ => None,
         };
+        let new_id = SharedString::from(format!("new-session-{key}"));
+        let new_hover = group.clone();
         button(
             p,
             // GPUI keeps the visible tooltip alive by element identity during a drop.
@@ -297,11 +359,11 @@ impl Desktop {
         )
         .w_full()
         .min_w_0()
-        .h(px(26.))
-        .mt(px(3.))
-        .pl(px(5.))
+        .group(group.clone())
+        .h(px(if pinned { 22. } else { 30. }))
+        .pl(px(if pinned { 8. } else { 6.5 }))
         .pr(px(7.))
-        .gap(px(5.))
+        .gap(px(if pinned { 4. } else { 9. }))
         .justify_start()
         .rounded(px(6.))
         .focus_ring(cx)
@@ -318,7 +380,7 @@ impl Desktop {
                     if drag.group == highlight {
                         s
                     } else {
-                        s.bg(rgb(p.accent_fill)).text_color(rgb(p.accent))
+                        s.bg(rgb(p.selection)).text_color(rgb(p.text))
                     }
                 })
                 .on_drop(cx.listener(move |app, drag: &rows::SessionDrag, _, cx| {
@@ -350,41 +412,90 @@ impl Desktop {
             });
             cx.notify();
         }))
-        .child(small_icon(
-            if folded {
-                IconName::ChevronRight
-            } else {
-                IconName::ChevronDown
-            },
-            p.muted,
-        ))
-        .child(small_icon(mark, p.muted))
+        .when(!pinned, |b| {
+            b.child(
+                row()
+                    .size(px(16.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(small_icon(
+                        if kind == SectionKind::Ungrouped {
+                            IconName::Inbox
+                        } else {
+                            IconName::Folder
+                        },
+                        p.muted,
+                    )),
+            )
+        })
         .child(
             div()
-                .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(13.))
-                .line_height(px(18.2))
-                .font_weight(FontWeight::NORMAL)
-                .text_color(rgb(p.text))
-                .when(kind == SectionKind::Pinned, |label| {
-                    label
-                        .text_size(px(11.))
-                        .line_height(px(15.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(p.muted))
+                .text_size(px(if pinned { 11. } else { 13. }))
+                .line_height(px(if pinned { 15.5 } else { 18.2 }))
+                .font_weight(if pinned {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
                 })
+                .text_color(rgb(if pinned { p.muted } else { p.text }))
                 .child(name),
         )
+        .when(folded || pinned, |b| {
+            b.child(
+                row()
+                    .id("section-chevron")
+                    .flex_shrink_0()
+                    .when(!pinned, |r| r.ml(px(-4.)))
+                    .when(!folded, |r| {
+                        r.opacity(0.).group_hover(group, |s| s.opacity(1.))
+                    })
+                    .child(
+                        small_icon(
+                            if folded {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            },
+                            p.muted,
+                        )
+                        .scale(0.75),
+                    ),
+            )
+        })
+        .child(div().flex_1())
         .child(status.marks(p, true))
-        .child(
-            auxiliary_text(p.muted)
-                .text_size(px(10.))
-                .line_height(px(14.3))
-                .font_weight(FontWeight::MEDIUM)
-                .flex_shrink_0()
-                .child(count.to_string()),
-        )
+        .when(!pinned && self.can_create_session(), |row| {
+            let hint = self
+                .session_creation_status()
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    create_in.as_ref().map_or_else(
+                        || "新建会话".to_owned(),
+                        |name| format!("在「{name}」中新建会话"),
+                    )
+                });
+            row.child(
+                button(p, new_id, false)
+                    .size(px(18.))
+                    .px_0()
+                    .rounded(px(5.))
+                    .opacity(0.)
+                    .group_hover(new_hover, |s| s.opacity(1.))
+                    .focus(|s| s.opacity(1.))
+                    .aria_label(hint.clone())
+                    .tooltip(Tooltip::text(hint))
+                    .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                        w.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |app, _, w, cx| {
+                        cx.stop_propagation();
+                        app.create_session_in_group(create_in.clone(), w, cx);
+                    }))
+                    .child(small_icon(IconName::Plus, p.muted).scale(0.9)),
+            )
+        })
     }
 }

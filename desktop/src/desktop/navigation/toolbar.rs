@@ -145,7 +145,11 @@ impl Desktop {
     }
 
     pub(in crate::desktop) fn sidebar_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let p = Palette::get(cx);
+        let p = if self.workspace.sidebar_visible() {
+            Palette::sidebar(cx)
+        } else {
+            Palette::get(cx)
+        };
         let visible = self.workspace.sidebar_visible();
         let searching = self.navigation.searching;
         let rotation = std::f32::consts::PI * (1. - self.workspace.sidebar_reveal());
@@ -251,9 +255,11 @@ impl Desktop {
                     b.child(
                         div()
                             .absolute()
-                            .size(px(6.))
-                            .top(px(2.))
-                            .right(px(2.))
+                            .size(px(8.))
+                            .top(px(-1.625))
+                            .right(px(-1.625))
+                            .border_2()
+                            .border_color(rgb(p.background))
                             .rounded_full()
                             .bg(rgb(p.focus)),
                     )

@@ -8,9 +8,9 @@ use gpui::prelude::FluentBuilder;
 pub(super) const SIDEBAR_TOOL_SIZE: Pixels = px(26.);
 pub(super) const SIDEBAR_TOOL_GAP: Pixels = px(3.25);
 const SIDEBAR_TOOLS_WIDTH: Pixels = px(143.); // Five buttons and four gaps.
-const TRAFFIC_LIGHT_INSET: Pixels = px(76.);
+const TRAFFIC_LIGHT_INSET: Pixels = px(99.25);
 const WORKSPACE_HEADER_INSET: Pixels = px(16.);
-const SIDEBAR_TOOLS_END_INSET: Pixels = px(4.);
+const SIDEBAR_TOOLS_END_INSET: Pixels = px(15.25);
 
 fn titlebar_button(id: &'static str, label: &'static str, chosen: bool, cx: &App) -> Stateful<Div> {
     let p = Palette::get(cx);
@@ -127,7 +127,7 @@ impl Desktop {
             .absolute()
             .left_0()
             .top_0()
-            .h(px(44.))
+            .h(px(45.5))
             .child(
                 ely_core::shell::drag_region("sidebar-drag", window, cx)
                     .w(left)

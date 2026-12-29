@@ -922,6 +922,21 @@ fn main() {
                     handle.update(cx, |_, w, cx| window_replay::click_button(id, 2, w, cx)).unwrap();
                     continue;
                 }
+                if let Some(args) = command.strip_prefix("pointer-at,") {
+                    let (event, prefix) = args.split_once(',').unwrap();
+                    assert!(matches!(event, "right" | "down" | "drag" | "up" | "move"));
+                    let id = if prefix.starts_with("session-section-") {
+                        let matches = window_replay::visible_controls(prefix);
+                        assert_eq!(matches.len(), 1, "expected one painted header matching {prefix}");
+                        matches.into_iter().next().unwrap()
+                    } else {
+                        prefix.to_owned()
+                    };
+                    let at = window_replay::control_center(&id);
+                    let action = format!("{event},{},{}", f32::from(at.x), f32::from(at.y));
+                    handle.update(cx, |_, w, cx| { input(&action, w, cx); }).unwrap();
+                    continue;
+                }
                 if let Some(args) = command.strip_prefix("scroll-at,") {
                     let [id, axis, delta] = args.split(',').collect::<Vec<_>>().try_into().unwrap();
                     assert!(matches!(axis, "scroll" | "hscroll"));
