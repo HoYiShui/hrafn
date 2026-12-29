@@ -124,6 +124,8 @@ struct TooltipState {
     motion: RefCell<ScalarMotion>,
     visible: bool,
     pressed: bool,
+    dismissed: bool,
+    escape: Option<Subscription>,
     pending: Option<Task<()>>,
 }
 
@@ -134,6 +136,8 @@ impl Default for TooltipState {
             motion: RefCell::new(ScalarMotion::new(0.)),
             visible: false,
             pressed: false,
+            dismissed: false,
+            escape: None,
             pending: None,
         }
     }
@@ -200,12 +204,40 @@ impl RenderOnce for Tooltip {
             Some(button) => button.wrap(trigger).into_any_element(),
             None => trigger.into_any_element(),
         };
-        let entering = self.visibility.unwrap_or(transition.visible);
+        let requested = self.visibility.unwrap_or(transition.visible);
+        let entering = requested && !transition.dismissed;
         let progress = transition.progress(
             entering,
             cx.background_executor().now(),
             is_motion_reduced(cx),
         );
+        // Dismiss the visible panel without removing the button's hover feedback.
+        if !requested && (transition.dismissed || transition.escape.is_some()) {
+            state.update(cx, |tip, _| {
+                tip.dismissed = false;
+                tip.escape = None;
+            });
+        } else if entering && transition.escape.is_none() {
+            let owner = window.window_handle().window_id();
+            let weak = state.downgrade();
+            let escape = cx.intercept_keystrokes(move |event, window, cx| {
+                if window.window_handle().window_id() != owner
+                    || event.keystroke.key != "escape"
+                    || event.keystroke.modifiers != Modifiers::default()
+                    || ely_core::primitives::lent(window, cx)
+                    || cx.try_global::<HoverOwner>().and_then(|tip| tip.0) != Some(weak.entity_id())
+                {
+                    return;
+                }
+                let _ = weak.update(cx, |tip, cx| {
+                    tip.dismissed = true;
+                    tip.escape = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                });
+            });
+            state.update(cx, |tip, _| tip.escape = Some(escape));
+        }
         if (entering && progress < 1.) || (!entering && progress > 0.) {
             window.request_animation_frame();
         }
@@ -411,6 +443,54 @@ mod tests {
     use super::{TooltipState, position_panel};
     use gpui::{Bounds, point, px, size};
     use std::time::{Duration, Instant};
+
+    #[cfg(feature = "replay-gpu")]
+    #[test]
+    fn escape_dismisses_only_the_current_tip_until_reentry() {
+        use super::{Tooltip, TooltipExt};
+        use gpui::*;
+        use std::sync::Arc;
+
+        struct Trigger {
+            focus: FocusHandle,
+            hovering: bool,
+            escapes: usize,
+        }
+        impl Render for Trigger {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("trigger")
+                    .track_focus(&self.focus)
+                    .size_full()
+                    .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, _| {
+                        if event.keystroke.key == "escape" {
+                            view.escapes += 1;
+                        }
+                    }))
+                    .desktop_tip(Tooltip::text("Search").with_visibility(self.hovering))
+            }
+        }
+        let mut app = TestApp::with_text_system_and_assets(
+            Arc::new(NoopTextSystem::new()),
+            Arc::new(ely_core::Assets),
+        );
+        app.update(|cx| ely_core::theme::Theme::init(cx));
+        let mut window = app.open_window(|_, cx| Trigger {
+            focus: cx.focus_handle(),
+            hovering: false,
+            escapes: 0,
+        });
+        window.update(|view, window, cx| window.focus(&view.focus, cx));
+        for (hovering, escapes) in [(false, 1), (true, 1), (true, 2), (false, 3), (true, 3)] {
+            window.update(|view, _, cx| {
+                view.hovering = hovering;
+                cx.notify();
+            });
+            window.draw();
+            window.simulate_keystrokes("escape");
+            window.update(|view, _, _| assert_eq!(view.escapes, escapes));
+        }
+    }
 
     #[test]
     fn placement_preserves_fractional_centers_and_flips_only_on_main_axis() {
