@@ -1136,6 +1136,18 @@ impl Render for Desktop {
             .children(self.navigation_overlay(window, cx))
             .children(self.appearance_dialog(cx));
         self.navigation_actions(div().size_full(), cx)
+            .on_action(cx.listener(|app, _: &dock::OpenBrowser, window, cx| {
+                if app.appearance_open
+                    || app.is_session_navigation_open()
+                    || app.sessions[app.current].find.is_overlay_open()
+                {
+                    return;
+                }
+                if app.sessions[app.current].studies.analysis_open() {
+                    app.close_study_analysis(window, cx);
+                }
+                app.open_dock(dock::Tab::Browser, window, cx);
+            }))
             .on_action(cx.listener(|app, _: &dock::ToggleDockFill, window, cx| {
                 app.toggle_dock_fill(window, cx)
             }))

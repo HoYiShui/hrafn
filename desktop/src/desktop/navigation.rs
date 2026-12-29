@@ -40,6 +40,7 @@ pub(crate) fn bind_navigation_keys(cx: &mut App) {
     )]);
     cx.bind_keys([
         KeyBinding::new("cmd-j", LocateSession, Some("HrafnDesktop")),
+        KeyBinding::new("cmd-shift-j", dock::OpenBrowser, Some("HrafnDesktop")),
         KeyBinding::new("ctrl-tab", SwitchRecentSession, Some("HrafnDesktop")),
         KeyBinding::new("cmd-/", NavigationHelp, Some("HrafnDesktop")),
         KeyBinding::new("cmd-up", FirstResult, Some("SessionSearch > ElyInput")),

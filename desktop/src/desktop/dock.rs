@@ -8,7 +8,7 @@ use ely_core::{
 use gpui::prelude::FluentBuilder;
 use std::cell::Cell;
 
-actions!(workspace_dock, [ToggleDockFill]);
+actions!(workspace_dock, [ToggleDockFill, OpenBrowser]);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -266,7 +266,16 @@ impl Desktop {
                             .text_size(px(13.))
                             .text_color(rgb(p.text))
                             .child(Icon::new(icon).size(IconSize::Sm))
+                            .aria_label(title)
                             .child(title)
+                            .when(tab == Tab::Browser, |row| {
+                                row.child(div().flex_1()).child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(p.muted))
+                                        .child("⇧⌘J"),
+                                )
+                            })
                             .when(tab == Tab::Watch && unread > 0, |row| {
                                 row.child(div().flex_1()).child(
                                     div().text_color(rgb(p.accent)).child(unread.to_string()),
@@ -364,11 +373,16 @@ impl Desktop {
                 .relative()
                 .aria_label(label)
                 .aria_expanded(selected)
+                .aria_selected(selected)
                 .focus_ring(cx)
-                .desktop_tip(Tooltip::text(tip))
+                .desktop_tip(if tab == Tab::Browser {
+                    Tooltip::with_meta(label, "⇧⌘J")
+                } else {
+                    Tooltip::text(tip)
+                })
                 .rounded(px(6.))
                 .h(px(if open { 22.75 } else { 24. }))
-                .when(selected, |b| b.bg(rgb(p.hover)).text_color(rgb(p.text)))
+                .when(selected, |b| b.bg(rgb(p.subtle)).text_color(rgb(p.text)))
                 .when(!open && self.dock_auto_hide && unread == 0, |b| {
                     b.opacity(0.)
                         .group_hover("dock-header", |s| s.opacity(1.))
