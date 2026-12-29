@@ -2,9 +2,9 @@ file	old_line	current_line	action	old_variant	current_variant	case
 chart/plot.rs	1018	1019	调整 K 线视口	text	text	—
 desktop/activity.rs	97	97	展开或收起消息内工具调用摘要	with_meta	detail	—
 desktop/activity.rs	347	347	查看单次工具调用状态与耗时	text	text	—
-desktop/agent_drawings.rs	588	637	从对话定位图表标注并查看理由	text	text	—
-desktop/agent_drawings.rs	772	844	切换 Agent 标注图层显示	text	text	—
-desktop/agent_drawings.rs	866	940	切到盯盘提醒触发时的图表	text	text	—
+desktop/agent_drawings.rs	588	657	从对话定位图表标注并查看理由	text	text	—
+desktop/agent_drawings.rs	772	870	切换 Agent 标注图层显示	text	text	—
+desktop/agent_drawings.rs	866	968	切到盯盘提醒触发时的图表	text	text	—
 desktop/attachment.rs	283	283	添加编辑区附件	text	text	attachment
 desktop/browser/view.rs	228	277	调整网页缩放	text	text	—
 desktop/browser/view.rs	392	439	新建浏览器标签页并聚焦地址栏	string	browser-control	—
@@ -33,13 +33,13 @@ desktop/generation_stop.rs	53	53	查看停止生成或等待停止结果	text	te
 desktop/generation_stop.rs	55	55	停止当前生成	with_meta	with_meta	—
 desktop/layout/composer/stash.rs	360	367	打开暂存草稿入口	with_meta	with_meta	—
 desktop/layout/composer.rs	183	183	从讨论草稿移除图表附件	text	text	—
-desktop/layout/composer.rs	280	281	重试原发送请求	text	text	—
-desktop/layout/composer.rs	487	506	收起展开的输入框	with_meta	with_meta	—
-desktop/layout/composer.rs	489	508	展开普通输入框	text	text	—
-desktop/layout/composer.rs	531	601	查看编辑区错误全文	text	text	—
-desktop/layout/composer.rs	557	627	解释发送暂不可用	text	text	send
-desktop/layout/composer.rs	559	629	在展开输入框发送消息	with_meta	with_meta	send
-desktop/layout/composer.rs	562	632	在普通输入框发送消息	with_meta	with_meta	send
+desktop/layout/composer.rs	280	284	重试原发送请求	text	text	—
+desktop/layout/composer.rs	487	511	收起展开的输入框	with_meta	with_meta	—
+desktop/layout/composer.rs	489	513	展开普通输入框	text	text	—
+desktop/layout/composer.rs	531	606	查看编辑区错误全文	text	text	—
+desktop/layout/composer.rs	557	632	解释发送暂不可用	text	text	send
+desktop/layout/composer.rs	559	634	在展开输入框发送消息	with_meta	with_meta	send
+desktop/layout/composer.rs	562	637	在普通输入框发送消息	with_meta	with_meta	send
 desktop/layout.rs	238	266	打开图表设置	text	text	—
 desktop/layout.rs	578	606	查看用户消息请求 ID	text	text	—
 desktop/layout.rs	655	683	打开对话中的历史图表快照	text	text	—
@@ -48,20 +48,20 @@ desktop/navigation/toolbar.rs	183	258	开合侧栏、遍历会话历史、搜索
 desktop/navigation/toolbar.rs	184	258	覆盖导航顶栏提示的显示延迟	delay-override	zero-default	toggle
 desktop/navigation/view/personal.rs	206	341	打开个人会话的更多操作	text	text	—
 desktop/navigation/view/personal.rs	241	380	打开个人会话并查看头像名称与状态	text	text	avatar
-desktop/navigation/view/rows.rs	199	241	打开会话行的更多操作	text	text	row
-desktop/navigation/view/rows.rs	274	316	取消快捷行置顶	text	text	—
-desktop/navigation/view/rows.rs	299	338	打开会话并查看行名和状态	text	text	—
-desktop/navigation/view/sections.rs	403	395	展开或折叠会话分组	text	text	—
-desktop/navigation/view/sections.rs	488	474	在所在分区新建会话	text	text	—
-desktop/navigation/view.rs	331	316	退出归档视图返回会话	footer-text	text	—
-desktop/navigation/view.rs	337	322	进入已归档会话列表	footer-with_meta	detail	archive
-desktop/navigation/view.rs	364	668	开合会话快捷键说明	footer-with_meta	menu-item	—
-desktop/navigation/view.rs	383	353	刷新发现的会话目录	footer-text	text	—
-desktop/navigation/view.rs	547	561	打开会话筛选菜单	text	inline-label	—
-desktop/navigation/view.rs	625	579	显示全部会话	text	text	—
-desktop/navigation/view.rs	639	593	开关收藏筛选	with_meta	detail	—
-desktop/navigation/view.rs	688	711	打开底栏更多菜单	footer-text	text	more
-desktop/navigation/view.rs	760	666	打开最近访问会话列表	footer-with_meta	submenu	recent
+desktop/navigation/view/rows.rs	199	259	打开会话行的更多操作	text	text	row
+desktop/navigation/view/rows.rs	274	334	取消快捷行置顶	text	text	—
+desktop/navigation/view/rows.rs	299	356	打开会话并查看行名和状态	text	text	—
+desktop/navigation/view/sections.rs	403	412	展开或折叠会话分组	text	text	—
+desktop/navigation/view/sections.rs	488	491	在所在分区新建会话	text	text	—
+desktop/navigation/view.rs	331	328	退出归档视图返回会话	footer-text	text	—
+desktop/navigation/view.rs	337	334	进入已归档会话列表	footer-with_meta	detail	archive
+desktop/navigation/view.rs	364	675	开合会话快捷键说明	footer-with_meta	menu-item	—
+desktop/navigation/view.rs	383	363	刷新发现的会话目录	footer-text	text	—
+desktop/navigation/view.rs	547	571	打开会话筛选菜单	text	inline-label	—
+desktop/navigation/view.rs	625	589	显示全部会话	text	text	—
+desktop/navigation/view.rs	639	603	开关收藏筛选	with_meta	detail	—
+desktop/navigation/view.rs	688	717	打开底栏更多菜单	footer-text	text	more
+desktop/navigation/view.rs	760	673	打开最近访问会话列表	footer-with_meta	submenu	recent
 desktop/resources.rs	298	299	查看导出产物全名	text	text	—
 desktop/studio.rs	54	55	选择图表绘制工具或执行共享图表操作	text	text	—
 desktop/studio.rs	191	196	显示全部已加载 K 线	text	text	—
@@ -73,11 +73,11 @@ desktop/timeline.rs	140	141	跳到会话底部查看最新内容	text	text	—
 desktop/trade_replay.rs	292	293	从当前视口开始逐根回放	text	text	—
 desktop/trade_replay.rs	602	603	查看成交来源	text	text	—
 desktop/watch/close_charts.rs	142	142	查看同刻双图读取错误并重试	text	text	—
-desktop/watch.rs	659	660	关闭盯盘跟进	text	with_meta	—
+desktop/watch.rs	659	673	关闭盯盘跟进	text	with_meta	—
 desktop/browser/view.rs	—	58	浏览器四个按钮启用时的共用入口	—	text	—
-desktop/agent_drawings.rs	—	717	切换原版或我的版本图层显示	—	text	—
+desktop/agent_drawings.rs	—	737	切换原版或我的版本图层显示	—	text	—
 desktop/chrome.rs	—	486	切换标题栏收藏或置顶	—	with_meta	—
 desktop/chrome.rs	—	538	从标题栏打开历史问题	—	text	—
-desktop/layout/composer.rs	—	557	暂存输入文字或恢复暂存文字	—	with_meta	—
-desktop/layout/composer.rs	—	579	从输入框打开历史问题	—	text	—
-desktop/navigation/view.rs	—	638	打开后台任务	—	text	—
+desktop/layout/composer.rs	—	562	暂存输入文字或恢复暂存文字	—	with_meta	—
+desktop/layout/composer.rs	—	584	从输入框打开历史问题	—	text	—
+desktop/navigation/view.rs	—	645	打开后台任务	—	text	—

@@ -6,21 +6,61 @@
 
 ### 七阶段联合裁决 · 2026-12-30 北京时间
 
-**Product 与 Tooltip 均为 FAIL。** 七阶段的首批改动都已进入原生 Preview。独立实机复验覆盖运行包 `1fe7060c` 的 16 条轨迹，后续独立审查复算既有原图与原请求。两者均未签收。所有阶段沿用相同的视觉、交互和动效判据。以下证据可以复现已测行为，不能把一条操作路径外推到全部状态。
+**Product 与 Tooltip 均为 FAIL。** 七阶段的首批改动都已进入原生 Preview。独立实机复验覆盖运行包 `1fe7060c` 的 16 条轨迹，后续独立审查复算既有原图与原请求。`ae2a6e03` 已在签名 Preview 复走图形管理、来源和草稿操作，独立复算覆盖图形管理与前一版附件、分组和复焦。整体验收仍未通过。所有阶段沿用相同的视觉、交互和动效判据。以下证据可以复现已测行为，不能把一条操作路径外推到全部状态。
 
 | 阶段 | 已实测的产品变化 | 阻止整体签收的差异或缺口 |
 | --- | --- | --- |
 | 1 Design System | [深色整窗](../../../.local/tooltip-parity/evidence/design1/diff.json)进入前差 5,270,486 → 2,126,733，阅读区采样两端均为 RGB 33/35/50。 | [搜索](../../../.local/tooltip-parity/evidence/joint23/trace-check/search1.png)悬停差 363，图标与圆角均有残差。字重、阴影、浅色和动效未齐。 |
-| 2 Sidebar | [抓点](../../../.local/tooltip-parity/evidence/joint9/right.jpg)相对漂移从 36 降至 0。实点筛选、分组、置顶和折叠，确认草稿保存。 | 浮影触边裁切，缺同组同内容参考。跨组移入移出见[可见窗口回放](../../../.local/tooltip-parity/evidence/joint5/nav-fix/visible-290.log)，双端系统鼠标复验未齐。 |
+| 2 Sidebar | [抓点](../../../.local/tooltip-parity/evidence/joint9/right.jpg)相对漂移从 36 降至 0。实点筛选、分组、置顶和折叠，确认草稿保存。 | 浮影触边裁切，缺同组同内容参考。跨组移入移出已有[系统拖动实测](../../../.local/tooltip-parity/evidence/joint24/drag.jpg)和[可见窗口回放](../../../.local/tooltip-parity/evidence/joint5/nav-fix/visible-290.log)，仍缺对应 Alma 分组样本。 |
 | 3 Title Strip 与 Layout | [窄窗标题](../../../.local/tooltip-parity/evidence/joint3/compact-title.jpg)与[按压、回拖](../../../.local/tooltip-parity/evidence/joint17/hold-review/curves.json)有原件。 | [收起](../../../.local/tooltip-parity/evidence/joint23/trace-check/toggle1.png)悬停差 316。内缘释放随回弹时刻改变，不能把一次打开或关闭固定为预期。 |
-| 4 Chat View | [实模](../../../.local/tooltip-parity/evidence/astra-gui2/report.json)断线后同一条恢复，重开保留工具详情，停止后无终答。 | 停止后窗口仍提示待处理。相同内容下的完整时间线、滚动与多窗口切换仍未验全。 |
-| 5 Composer | [签名实测](../../../.local/tooltip-parity/evidence/joint23/clean-check.jpg)包括外部文件拖放、草稿和切换时松开鼠标。 | Esc 后整窗差 2,117,692。取消读取试验没直接观察到旧回调执行。附件未确认上传。 |
+| 4 Chat View | [实模](../../../.local/tooltip-parity/evidence/astra-gui2/report.json)断线后同一条恢复，重开保留工具详情，停止后无终答。 | 已停止的生成与仍需处理的原消息分列，放弃后重开已核。相同内容下的完整时间线、滚动与多窗口切换仍未验全。 |
+| 5 Composer | [签名实测](../../../.local/tooltip-parity/evidence/joint23/clean-check.jpg)包括外部文件拖放、草稿和切换时松开鼠标。 | Esc 后整窗差 2,117,692。取消读取试验没直接观察到旧回调执行。附件已确认带入并撤销，未发送。 |
 | 6 Workspace Dock | [十标签](../../../.local/tooltip-parity/evidence/joint5/tabs.jpg)切换保稿，[网页焦点](../../../.local/tooltip-parity/evidence/joint3/web-key.json)下切走再恢复原页。 | 浏览器新标签退场差 7,383 / 7,505 / 7,505。参考端加载、上限与快捷键未完整实测。 |
 | 7 Chart | [两版草稿](../../../.local/tooltip-parity/evidence/joint14/jumps.jpg)定位各自来源。HTTP 私有修订与 Watch 同次进入模型。 | 缺相同主题和视口的 TradingView 参考。有效 Watch 与 Topic 引用同发受当前路由限制，历史行没有 Watch 投影。 |
 
+### 停止、分组与图层来源 · joint27–29
+
+**停止和放弃分两步。** `6eda998c` 在停止回执后刷新会话列表，时钟反映整条会话的运行状态。停止不会放弃原输入。保留二次确认与后续交易重新确认要求。[旧版](../../../.local/tooltip-parity/evidence/joint27/baseline/states.jpg)最终也会消退，首轮没有实际写出迟到终答。修后[操作原图](../../../.local/tooltip-parity/evidence/joint27/fixed/flow.jpg)及[事件记录](../../../.local/tooltip-parity/evidence/joint27/fixed/facts.jsonl)显示停止后时钟消失，原消息仍待处理。合成流在停止回执后约 1.3 秒写入迟到终答，历史和结果均无正文。返回不发请求，确认后才写入放弃记录。[重开](../../../.local/tooltip-parity/evidence/joint27/fixed/reopened-fit.png)后同一事件无待处理提示，保留停止状态。消息一次、停止一次、放弃一次，模型调用一次，订单尝试与交易决策均为零。未重复实模断线取证。
+
+**跨组落点。** `ece47c93` 对有效目标隐藏拖影并高亮组名。[旧版](../../../.local/tooltip-parity/evidence/joint24/drag.jpg)和[修后](../../../.local/tooltip-parity/evidence/joint27/drag.jpg)都把 BTC 复盘拖进复核组再拖回未分组。[拖入](../../../.local/tooltip-parity/evidence/joint27/into.log)与[拖出](../../../.local/tooltip-parity/evidence/joint27/out.log)各 16 个拖动事件，分组计数 1 / 2 → 2 / 1 → 1 / 2。[中途移出和重入](../../../.local/tooltip-parity/evidence/joint27/reentry.jpg)后同位置侧栏局部差 0，原组为无效落点，拖影仍会经过其组名。未据此放行屏缘裁切和跨端视觉。[整窗差](../../../.local/tooltip-parity/evidence/joint27/diff.json)进入前、悬停、退出为 1,998,134、2,000,106、1,998,392。
+
+**同会话路由实测。** [签名包](../../../.local/tooltip-parity/evidence/joint28/Hrafn%20Preview.app/)对应 `8c325d94`。使用 Backend `ef5c5b83` 的隔离 Core、Agent、合成模型和 Telegram。真实管理路由切换，未改权限或契约。[四次请求](../../../.local/tooltip-parity/evidence/joint28/serve.3RG2l1u3/message-posts.jsonl)、[模型入参和回执](../../../.local/tooltip-parity/evidence/joint28/serve.3RG2l1u3/evidence.jsonl)、[逐事件对应](../../../.local/tooltip-parity/evidence/joint28/observed.json)均按会话和请求检查。每次只新增一个事件，私下追问未增加投递。普通输入额外存工作区版本，引用类按既有讨论格式存正文和修订、另存父消息，解码后字段相符。201 和历史均不能证明图层进入模型。
+
+- [旧版待发](../../../.local/tooltip-parity/evidence/joint28/old-pending-draft.json)在 HTTP 发布可读时断网留下。切到 Topic 后[重开原稿](../../../.local/tooltip-parity/evidence/joint28/topic-upgrade-draft.json)相同，未自动发送。[手工重试](../../../.local/tooltip-parity/evidence/joint28/retry-tip.jpg)保留原键和请求原文，提示说明引用不代表采用。请求有 Watch 编号，实际模型未收图层或对应编号。
+- 引用同一配对 Topic 的[原问](../../../.local/tooltip-parity/evidence/joint28/q-drag-draft.json)和[原答](../../../.local/tooltip-parity/evidence/joint28/reply-attached-draft.json)，独立来源 3470.5 的修订分别为 3463.7 和 3468.4。模型均收对应父消息、修订与 ETH 15 分钟视口，无 Watch 图层。恢复 HTTP 后[旧问答受限](../../../.local/tooltip-parity/evidence/joint28/fresh-sent.jpg)，独立修订仍可见。
+- [HTTP 可读、断网、切到 Topic 后恢复连接](../../../.local/tooltip-parity/evidence/joint28/source-trip.jpg)分别显示两层、待刷新和独立 Agent 层。四份未发送草稿逐字节相同。恢复 HTTP 后用原稿新发，本轮上报图层重新出现 3465.5。[打开触发图再撤回来源](../../../.local/tooltip-parity/evidence/joint28/trigger-result.jpg)，下次跟进读取后受限图退出。提醒文本、触发样本与确认线都不作为图层发布凭据。**有效 Topic 引用与 Watch 同发未通过。**
+- [独立故障样本](../../../.local/tooltip-parity/evidence/joint29/serve.Z2eW9aCY/evidence.jsonl)仅对签名客户端的跟进 GET 注入错误，不能替代真实授权撤回。[503](../../../.local/tooltip-parity/evidence/joint29/stale-sent.jpg)后旧线标待刷新，新发不附编号。本轮上报为空，原线仍在当时有权读取的历史上下文。退避期间的 `forbidden.png` 早于 403。收到 [403](../../../.local/tooltip-parity/evidence/joint29/denied-actual.jpg) 后整条会话不可读，原图和采纳入口清空。解除模拟后先收到 200 再点击，按自动恢复记录。[恢复后新发](../../../.local/tooltip-parity/evidence/joint29/sent-readable.jpg)的本轮上报含 3465.5。两套夹具订单、尝试、下单任务均为零。
+
+- [最终版 404 对照](../../../.local/tooltip-parity/evidence/joint35/lost.jpg)在跟进 GET 返回 404 后移除 Watch 线、详情、采纳入口，保留独立 Agent 线。故障持续期间[重开](../../../.local/tooltip-parity/evidence/joint35/reopened.jpg)没有自动重发。[读回 200](../../../.local/tooltip-parity/evidence/joint35/serve.8ERimmrZ/evidence.jsonl)后再发，事件 5 → 6，ETH 15 分钟图层带原线 3465.5。四份草稿相同。仅客户端 GET 模拟 404，服务端来源始终可读。两次首次窗口尺寸校验均被拒，重新定位后核对签名、窗口尺寸和显示配置才取图。
+
+**复核范围。** 主会话核对 joint28、29、35 共七次窗口发送。筛除种子请求，逐个关联请求键、201、回执正文的事件与序号、存储记录和模型输入，每项都只有一条匹配。模型为隔离夹具，可证入参，不能证明模型据此推理或写回。独立复算覆盖 joint28 和 29 的原始事件、请求与截图，确认断网、路由撤回和模拟拒绝的区别。403 阻止整条会话读取，不能据此要求显示该会话的独立图。单独失去 Watch 的独立图保留由路由切换和 404 样本支持。真实账户撤权过程及 403 期间带稿发送未实测。
+
+### 底栏、个人历史和会话创建 · joint30–34
+
+**签名包与检查。** 底栏为 459fd6aa，归档发送保护为 54dcc168。[最终签名包](../../../.local/tooltip-parity/evidence/joint33/Hrafn%20Preview.app/)在[非空归档](../../../.local/tooltip-parity/evidence/joint33/doctor/preview.json)和[空归档](../../../.local/tooltip-parity/evidence/joint34/doctor/preview.json)中程序摘要相同。两项 Rust 改动合并后[桌面测试](../../../.local/tooltip-parity/evidence/joint33/full.log)通过 251 项、忽略 1 项。[全仓检查](../../../.local/tooltip-parity/evidence/joint32/check.log)退出 0，2,043 项全部通过。该轮检查开始于最后两项 Rust 微调之前，期间没有变更 TypeScript。[上一轮](../../../.local/tooltip-parity/evidence/joint28/check.log)各批次同样合计 2,043 项通过，外层 zsh 赋值只读变量失败，未据此认定命令退出 0。更早的 HTTP 首败及复试仍保留。
+
+**从后台任务移到归档。** [首轮跨入口原图](../../../.local/tooltip-parity/evidence/joint30/buttons.png)涵盖底栏、标题与 Dock。浏览器到产物在两端相距不同，不能据此验收相邻按钮。第一轮调整[静态图标反而偏亮](../../../.local/tooltip-parity/evidence/joint31/footer.jpg)，继而改用显式图标颜色和悬停透明度。[中间版](../../../.local/tooltip-parity/evidence/joint32/measured.json)静止峰值 RGB 121/127/152。最终静止与悬停的峰值分别为 128/134/160、196/205/241，两端一致。底栏按各自 AX 中心真实移动，参考热区宽 23.375 pt，目标 23.5 pt，高均为 18.5 pt。手动比较保留原始坐标和内容差异，无平移、无去色。
+
+| [空归档双窗](../../../.local/tooltip-parity/evidence/joint34/comparison.png) | 静止 | 后台任务 | 归档 | 退出 |
+| --- | ---: | ---: | ---: | ---: |
+| 改前两按钮差异像素 | 2,961 | 4,227 | 4,097 | 2,961 |
+| 修后两按钮差异像素 | 2,681 | 2,707 | 2,708 | 2,681 |
+| 修后整窗差异像素 | 1,985,943 | 1,988,838 | 1,988,124 | 1,985,645 |
+
+[原图统计](../../../.local/tooltip-parity/evidence/joint34/measured.json)的两按钮矩形为设备像素 左上 (81, 1818) 到右下 (201, 1876)，右下不含。参考 144 帧、目标 143 帧，各四次事件均收件。[实际点击](../../../.local/tooltip-parity/evidence/joint34/actions.jpg)可开后台菜单、退出、进入归档和返回。对各自进入前，退出后底栏区域均差 0，整窗分别为 2,111 和 0。表中整窗数值为跨端差。参考含 49 条归档，空归档指 Hrafn。另测 [Hrafn 两条归档](../../../.local/tooltip-parity/evidence/joint33/measured.json)，归档按钮展开到 33 pt，退出后底栏差参考 41、目标 0。参考变化位置在 x 361–439、y 1833–1852，超出两按钮区域。现有结果不能证明图标像素或全程动效一致。
+
+**两种归档。** 普通会话仅改变本机列表。[归档、恢复、撤销](../../../.local/tooltip-parity/evidence/joint32/recovery.jpg)保留本地稿。首次[空列表返回](../../../.local/tooltip-parity/evidence/joint32/back-probe.jpg)未切回，随后同坐标三轮完成，原因未证。[主会话历史菜单](../../../.local/tooltip-parity/evidence/joint32/history-open.jpg)可打开之前的草稿。个人新对话会更换 Core 上的主会话。归档内可编辑本地稿，发送受限。旧版回车产生[会话出错标记](../../../.local/tooltip-parity/evidence/joint32/shared-enter.json)，[恢复后仍残留](../../../.local/tooltip-parity/evidence/joint32/shared-restored.json)。新版保留键盘拦截和辅助功能禁用理由，改为在[输入区提示](../../../.local/tooltip-parity/evidence/joint33/notice.jpg)。
+
+- [同一 Core 升级和复走](../../../.local/tooltip-parity/evidence/joint33/archive.jpg)中先新建，再开归档、展开和关闭纸夹、编辑原稿、点发送、按回车。编辑后和[回车后](../../../.local/tooltip-parity/evidence/joint33/after_enter-drafts.json)草稿相同，待发为零。会话未报错，事件计数仍为 1，模型调用和订单尝试均为零。
+- 首次点击设置中的设为主对话，页面关闭但[主键未变](../../../.local/tooltip-parity/evidence/joint33/checked-core.json)，保留为未解释的失败。第二次先悬停再点，主键从[新会话](../../../.local/tooltip-parity/evidence/joint33/created-core.json)切回[原会话](../../../.local/tooltip-parity/evidence/joint33/restore2-core.json)，与[初始值](../../../.local/tooltip-parity/evidence/joint33/original-core.json)一致。发送按钮可用，原稿逐字节相同，未执行发送。
+- [两种纯对话布局按 ⌘N](../../../.local/tooltip-parity/evidence/joint33/create.jpg)均创建普通会话并打开图表，个人主会话和个人草稿保持。[事件](../../../.local/tooltip-parity/evidence/joint33/created-events.json)有三条 session 作用域记录，含初始夹具。不能认定支持新建专属纯对话类型。
+- [新建失败和重试](../../../.local/tooltip-parity/evidence/joint34/creation.jpg)只暂停本轮无账户 Core。等待时切到 BTC 复盘，超时提示无法确认结果。恢复后未见自动新增，手动重试后会话数 1 → 2。第二次[尝试延迟成功回执](../../../.local/tooltip-parity/evidence/joint34/selection-all.jpg)也出现超时，文件名 late_success 不代表成功。[再次重试](../../../.local/tooltip-parity/evidence/joint34/retry2.jpg)会话数 2 → 3，选中行仍有原稿。未直接捕获重试键或响应与切换的先后，迟到成功回执不抢焦仍只计回放。
+
+独立复算支持共享归档修正前后的差异、第一次恢复未切换及第二次恢复成功。复算 [Alma](../../../.local/tooltip-parity/evidence/joint34/status/alma/trace.json) 和 [Preview](../../../.local/tooltip-parity/evidence/joint34/status/preview/trace.json) 的 640 × 240 px 底栏区域，静止、任务悬停、归档悬停的跨端差分别为 19,658、23,224、22,531。两次新建分别计数。第一次重试结束为 2 条，第二次另按 ⌘N，等待及超时均为 2 条，再重试后为 3 条。证据不支持将两次手动新建合并成一条请求的重复收件。
+
 ### 九维复核范围
 
-1. **入口与状态**　[现用调用](../../../.local/tooltip-parity/evidence/joint23/inventory.tsv)与[迁移表](migration.tsv)按文件、行和变体逐项一致。原 75 项加 7 项，现有 78 个调用与 4 个迁移项。六类入口均有调查，静态发现不能证明每个入口在各状态都可用。
+1. **入口与状态**　[现用调用](../../../.local/tooltip-parity/evidence/joint33/inventory.tsv)与[迁移表](migration.tsv)按文件、行和变体逐项一致。原 75 项加 7 项，现有 78 个调用与 4 个迁移项。六类入口均有调查，静态发现不能证明每个入口在各状态都可用。
 2. **文字与图形**　[按钮边缘读数](../../../.local/tooltip-parity/evidence/joint23/trace-check/control-edges.json)中，搜索和收起静止差 164、116，悬停后差异扩展到外缘。[禁用前进](../../../.local/tooltip-parity/evidence/joint23/trace-check/forward1.png)三态差 32，均在 `[352,37,362,55)`，每点最大通道差 1，未归零。图上从左到右为参考、目标和差异位置，仅放大供定位。
 3. **布局与位置**　[同包全窗与局部](../../../.local/tooltip-parity/evidence/joint23/trace-check/latest.json)在原始坐标比较。标题和输入框分别保留长文、省略、展开及拖动样本。多屏窗口边、混排裁剪与同轴翻转没有完整配对。
 4. **主题与显示环境**　[混合夹具双窗](../../../.local/tooltip-parity/evidence/joint23/diff.json)主题不同，三个阶段均差 6,134,466，只供调查。深色同包复验和单端浅色分列。实机两块屏均 2×，共享外观、显示模式和减少动态效果未改动。
@@ -28,9 +68,41 @@
 6. **互斥、遮挡与焦点**　两批搜索切新建的四条轨迹中，两个按钮各自出现过高亮，同时出现指定高亮实色的帧为 0。提示区过渡交叠另计。跨窗遮挡第 4 张对前一张整窗差 1,067,822，纸夹 338 和相邻区域 451 均只有一级变化。[原件对照](../../../.local/tooltip-parity/evidence/joint21/pointer-review/drag-cover.jpg)与[逐通道结果](../../../.local/tooltip-parity/evidence/joint21/pointer-review/residual.json)不足以确认漂移产生于合成还是绘制。
 7. **动效与恢复**　两组在线相邻轨迹退出时参考仍差 597 / 594，Preview 均为 0。六条退出序列末三帧不同。独立搜索、收起重入的中断各仅两帧，原右内点退出和补测均余 94,923。不能由此推断连续流畅度。缺完整缓动、快速打断和减少动态效果记录。
 8. **动态内容与异常**　[新建会话](../../../.local/tooltip-parity/evidence/joint5/creation-backend.log)回放验证提交后 503、同键重试、迟到回执和离线，保留旧版 404。实机新建、实际模型、模拟投递与离线回放分列，真实论坛投递和机器人回链未验。
-9. **跨入口一致性**　[三个入口](../../../.local/tooltip-parity/evidence/joint3/entries-bound/report.json)的新建、附件、Dock 局部见证均为 BLOCKED。其他状态不得借用搜索结果。个人历史、共享归档、单栏与多窗切换仍缺覆盖。独立复核维持 FAIL，不申请引擎豁免。
+9. **跨入口一致性**　[三个入口](../../../.local/tooltip-parity/evidence/joint3/entries-bound/report.json)的新建、附件、Dock 局部见证均为 BLOCKED。其他状态不得借用搜索结果。个人历史和共享归档的签名操作见上，单栏与多窗切换仍缺完整覆盖。独立复核维持 FAIL，不申请引擎豁免。
 
-### 最新签名包 `1fe7060c` · 仍未通过产品验收
+### `ae2a6e03` · 图形管理、附件与分组实机复验
+
+**图形管理。** [修前](../../../.local/tooltip-parity/evidence/joint24/thin.json)只有一条水平线时两个按钮都变灰，系统仍把两者读作可用。双线首行和末行的不可用方向也报可用。修复沿用绘图命令的 `enabled` 判断，禁用时同时设置辅助功能节点，不改变布局、透明度和命令。用[修后签名包](../../../.local/tooltip-parity/evidence/joint25/doctor/preview.json)复走原路径。将图表向右收窄 64 pt，单线、首行、末行的「上移 / 下移」分别为[禁用 / 禁用](../../../.local/tooltip-parity/evidence/joint25/thin.json)、[禁用 / 可用](../../../.local/tooltip-parity/evidence/joint25/list-2.json)、[可用 / 禁用](../../../.local/tooltip-parity/evidence/joint25/line-top.json)。
+
+- [两行操作](../../../.local/tooltip-parity/evidence/joint25/positions.jpg)中点灰色方向未换序，可用方向从 48,375 / 48,882 移到 48,882 / 48,375，再[上移恢复](../../../.local/tooltip-parity/evidence/joint25/up.jpg)。[关面板再开](../../../.local/tooltip-parity/evidence/joint25/reopen.jpg)仍是恢复后的顺序。[原位差分](../../../.local/tooltip-parity/evidence/joint25/native-diffs.json)中，重开对最初列表 `[2554,494,3026,622)` 差 0，整窗 22,585。相同选中行的修前后局部差 0，整窗分别差 73,060 和 73,199。行情、指针与窗口内容变化全部计入。
+- [全树连续读取](../../../.local/tooltip-parity/evidence/joint25/ax-stability.log)12 次均为首行上移禁用且无 AXPress，下移可用且有 AXPress。[按坐标查询](../../../.local/tooltip-parity/evidence/joint25/point.log)仅命中窗口。`list.json`、`bottom-disabled.json`、`up.json`、`reopened.json` 有缺行，按钮可见时另有完整树记录和[末行点击后的系统读数](../../../.local/tooltip-parity/evidence/joint25/bottom-disabled.log)。缺行不能当成禁用。未记录每次点击的进程事件序列。
+- [本版全仓检查](../../../.local/tooltip-parity/evidence/joint25/check.log) `mise exec -- pnpm check` 2,043 / 2,043，零失败、取消或跳过。上一版 HTTP 首败和两次重试仍单列。归档后的 [Preview](../../../.local/tooltip-parity/evidence/joint25/Hrafn%20Preview.app/) 通过严格验签。三个隔离实例、测试监听及临时状态已回收。
+- [Rust](../../../.local/tooltip-parity/evidence/joint25/full.log) 250 通过、1 忽略。[绘图回放](../../../.local/tooltip-parity/evidence/joint25/controls.log)验证合成历史、撤销重做和附件边界，保留 [41 张回放图](../../../.local/tooltip-parity/evidence/joint25/replay/)。[静态清单](../../../.local/tooltip-parity/evidence/joint25/inventory.tsv)与上轮逐字节一致。
+
+**侧栏和 Composer。** `joint24` 使用 `1fe7060c`。系统外部拖入三行文本。[确认、切走、返回](../../../.local/tooltip-parity/evidence/joint24/roundtrip.jpg)后原会话保留 157/4096 摘录，另一会话空白。[撤销与移除](../../../.local/tooltip-parity/evidence/joint24/undo.jpg)后原文保留。原会话的发送状态从待确认、确认、返回、撤销到移除依次为关、开、开、关、开。没有按发送。两个本地 Core 夹具均为零账户、零调用。
+
+- [跨组拖动](../../../.local/tooltip-parity/evidence/joint24/drag.jpg)的[拖入](../../../.local/tooltip-parity/evidence/joint24/into.log)和[拖出](../../../.local/tooltip-parity/evidence/joint24/out.log)分别收到一次按下、16 次拖动、一次松开。复核组 / 未分组计数 1 / 2 → 2 / 1 → 1 / 2。移动时浮影与组名重叠，保留原图。独立复核覆盖同一批证据，没有第二次独立实操。
+- [筛选操作](../../../.local/tooltip-parity/evidence/joint24/filter-set.jpg)包括全部、指定组、未分组、运行中、待确认、未读、置顶和收藏。指定组一行，未分组含主会话和两条普通行。置顶和收藏分别实测空态与一条。运行中、待确认此次只有空态。未读的非空样本见 `joint23`。[返回全部](../../../.local/tooltip-parity/evidence/joint24/returned.jpg)可见快捷行、原组行和未发正文。第一次脚本的选项参数未拆开，点击工具在解析坐标时退出，后续按当前菜单逐项传参重测。
+
+**复焦和时序。** [两端 16 个时点](../../../.local/tooltip-parity/evidence/joint24/focus/events.json)中，已显示后失活、原位复焦时，搜索按钮与提示区对各自静止图均差 0。移动 1 pt 后两端都恢复，移开再进入也恢复。复焦瞬间整窗仍差 [6,560 / 2,875](../../../.local/tooltip-parity/evidence/joint24/focus/counts.json)。
+
+| 双窗搜索 | 进入前整窗差 | 悬停整窗差 | 退出整窗差 |
+| --- | ---: | ---: | ---: |
+| [修前](../../../.local/tooltip-parity/evidence/joint24/diff.json) | 2,115,780 | 2,117,606 | 2,115,828 |
+| [修后](../../../.local/tooltip-parity/evidence/joint25/diff.json) | 2,117,359 | 2,117,493 | 2,116,048 |
+
+两轮都以窗口原点比较 RGBA，提示带 `[295,73,535,174)` 悬停差 1,966，进入前与退出均差 304。整窗变化不能归因于绘图按钮。独立复算核对了两轮整窗和身份，未独立验签。主会话复验归档包签名。[368 帧时间记录](../../../.local/tooltip-parity/evidence/joint25/activation.json)按每一事件起点加帧时间计算。提示带首个变化帧起点在进入后 34.01–64.57 ms，退出后持续回到底图的首帧起点为 150.73–164.15 ms。最大采样起点间隔 79.67 ms，首帧时间不等于实际启动时间。中间帧没有逐张跨端判等。
+
+### 同起点、同价手绘与 Watch 周期
+
+[同一签名程序](../../../.local/tooltip-parity/evidence/joint26/doctor/preview.json)运行于原有修订夹具。两个合成演示账户，零其他账户、绑定、订单、尝试和下单任务。以下路径止于草稿。服务记录有一条初始化 HTTP 请求，载荷只有正文和视口，不能计为本次标注发送。
+
+1. 配对 Topic 采纳 [v1 来源](../../../.local/tooltip-parity/evidence/joint26/adopted.jpg)，只移出附件并隐藏副本。在 ETH 15m 的同一坐标 `(1363,548)` 画水平线两次。[手绘前](../../../.local/tooltip-parity/evidence/joint26/pre-state.json)留一条来源线，无附件。[首笔](../../../.local/tooltip-parity/evidence/joint26/drawn-state.json)与[重画](../../../.local/tooltip-parity/evidence/joint26/repeat-state.json)投影完全相同，整窗差 0。两条均为 `1798579800000`、`3470.5`，ID 不同。来源只在下标 0，草稿只附下标 1，无 `adjustments`。[两行分别选中](../../../.local/tooltip-parity/evidence/joint26/select.jpg)后，只有来源副本出现「回原图 · v1」和「原消息」。
+2. 独立 HTTP 对照会话从 [Watch seq 5](../../../.local/tooltip-parity/evidence/joint26/watch-card.jpg) 进入触发快照，实点原绘图位置与画布后未新增标注，返回实时图后[恢复绘图工具](../../../.local/tooltip-parity/evidence/joint26/watch-check.jpg)。L 键有发送记录，无进程收件见证。标题区[图形管理悬停和移出](../../../.local/tooltip-parity/evidence/joint26/title.jpg)对进入前整窗差 11,248 → 0。
+3. [ETH 1h 手绘 3478](../../../.local/tooltip-parity/evidence/joint26/hour-draft.jpg)留在草稿时，从[提醒定位](../../../.local/tooltip-parity/evidence/joint26/blocked.jpg)与[周期菜单](../../../.local/tooltip-parity/evidence/joint26/manual.jpg)切到 15m 均提示先发出或移除标注。仍停在 1h，原稿未变。移出后同一操作切到 15m，可[采纳 Watch 3465.5](../../../.local/tooltip-parity/evidence/joint26/watch-copy.jpg)，没有会话 Agent 版本链接。
+4. [回环记录](../../../.local/tooltip-parity/evidence/joint11/revision-fixture/gui.dvyV1Gyx/evidence.jsonl)见断开和恢复。两个会话的标注、附件、来源和待发数在[断开前](../../../.local/tooltip-parity/evidence/joint26/drafts-prior.json)、[断开时](../../../.local/tooltip-parity/evidence/joint26/drafts-down.json)、[重连后](../../../.local/tooltip-parity/evidence/joint26/drafts-up.json)一致。两端待发均为 0。[切回两个会话](../../../.local/tooltip-parity/evidence/joint26/revisit.jpg)各自正确。以上没有验证配对 Topic 引用与有效 HTTP Watch 同发。
+
+### 上一签名包 `1fe7060c` · 仍未通过产品验收
 
 - [独立复验](../../../.local/tooltip-parity/evidence/joint22/independent/summary.json)与上轮的 16 份采集计划相同。完整画幅 3236 × 1896，1,237 帧、52 次移动，含其他操作和差分共 3,033 张 PNG。[两端 Esc 回执](../../../.local/tooltip-parity/evidence/joint22/independent/esc2/receipt.json)各 7 个事件。独立反查误拼了两次文件名前缀，主会话从 12 张原图重新比较六对整窗，全部吻合。按下 Esc 后差 2,117,692 px，前进禁用两端共 129 帧对各自按钮与提示带无变化，跨端按钮仍差 32 px。不同内容的整窗差不全部归因于组件。
 - [实色计数](../../../.local/tooltip-parity/evidence/joint22/independent/esc-audit.json)与按钮全幅计数分开。纸夹悬停、Esc、移出、重入依次为参考 2,665 / 2,721 / 0 / 2,665，Preview 2,784 / 2,858 / 0 / 2,784。禁用 96 帧无按钮或提示变化。[跨窗覆盖](../../../.local/tooltip-parity/evidence/joint22/independent/cover-audit.json)六帧无高亮及提示实色，单帧按钮仍差 338。[此前端点](../../../.local/tooltip-parity/evidence/joint21/pointer-review/caret.png)的 102 px 位于 x=605–607、y=1710–1743，形状和位置对应输入光标，仍计入整窗。保留[拒绝记录](../../../.local/tooltip-parity/evidence/joint22/independent/rejections.json)。
