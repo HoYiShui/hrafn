@@ -78,6 +78,23 @@ export function get_required_discussion_quote(text: string, parent?: z.infer<typ
   if (discussion && !discussion_only) return parent;
 }
 
+// A quoted chart discussion supplies context only while it is the active input.
+export function create_session_automatic_source_reader(db: DatabaseSync) {
+  const inputs = new Map<string, boolean>();
+  const find = db.prepare(`SELECT payload_json->>'$.text' text,payload_json->'$.dialogue_parent' parent
+    FROM inbox_events WHERE id=? AND kind='user_message' AND source='http' AND json_type(payload_json,'$.dialogue_parent')='object'`);
+  return (active: string, source: string) => {
+    if (source === active) return true;
+    const saved = inputs.get(source);
+    if (saved !== undefined) return saved;
+    const row = find.get(source);
+    const parent = typeof row?.parent === "string" ? dialogue_parent.safeParse(JSON.parse(row.parent)).data : undefined;
+    const visible = typeof row?.text !== "string" || !get_required_discussion_quote(row.text, parent);
+    inputs.set(source, visible);
+    return visible;
+  };
+}
+
 export function has_paired_session_quote(history: PersonalTurns | undefined, parent: z.infer<typeof dialogue_parent>) {
   return history?.some(turn => turn.origin === "telegram" && turn.event_ref === parent.event_ref
     && (parent.part === "question" || turn.reply !== null)) ?? false;

@@ -4,6 +4,7 @@ import { z } from "zod";
 import { restore_user_message, session_user_message } from "../adapters/http/protocol.js";
 import { create_chart_reply_reader, get_owned_chart_drawing, list_owned_chart_drawings } from "../context/chart-drawings.js";
 import { create_session_reply_reader, is_session_context_result_current } from "../context/conversation.js";
+import { create_session_automatic_source_reader } from "../context/paired-dialogue.js";
 import { chart_context_result, type chart_catalog, type ChartDrawing } from "../contracts/chart.js";
 import type { SessionTool } from "../contracts/conversation.js";
 import { default_candle_count, get_candle_window, parse_market_result, type MarketTool } from "../contracts/market.js";
@@ -90,8 +91,10 @@ export function apply_chart_tool(db: DatabaseSync, input: SessionInput, request:
       const query = get_chart_market_query(db, input, request.args);
       if (!query || market_result === undefined) return null;
       const candles = parse_market_result(query.market_request, market_result);
+      const can_include_source = create_session_automatic_source_reader(db);
       return chart_context_result.parse({ kind: "chart_context", context_ref: request.host.tool_call_ref, chart_context: query.context,
-        candles, ...list_owned_chart_drawings(db, input.input_ref, query.context, request.args.drawing_offset ?? 0, is_input_readable) });
+        candles, ...list_owned_chart_drawings(db, input.input_ref, query.context, request.args.drawing_offset ?? 0,
+          ref => can_include_source(input.input_ref, ref) && is_input_readable(ref)) });
     }
     case "draw_chart": {
       const context = get_input_chart_viewport(db, input, request.args.context_ref, personal);

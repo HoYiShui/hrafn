@@ -71,9 +71,9 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     const active_input = ref === active;
     if (input.kind === "user_message" && input.channel === "http" && input.reply_to) {
       const quote = get_required_discussion_quote(input.text, input.reply_to);
-      if (quote && !has_paired_session_quote(paired_history, quote)) {
-        if (active_input) throw new Error("Discussion quote is unavailable");
-        return null;
+      if (quote) {
+        if (!active_input) return null;
+        if (!has_paired_session_quote(paired_history, quote)) throw new Error("Discussion quote is unavailable");
       }
       if (!quote && !paired_history?.some(turn => turn.origin === "telegram" && turn.event_ref === input.reply_to?.event_ref)) {
         delete input.reply_to;
