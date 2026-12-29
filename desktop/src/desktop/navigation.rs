@@ -104,7 +104,7 @@ pub(super) struct Navigation {
     observed_query: String,
     rename_field: Entity<TextInput>,
     searching: bool,
-    hovered_tool: Option<&'static str>,
+    toolbar_hover: toolbar::ToolbarHover,
     archived: bool,
     notices: archive::ArchiveNotices,
     cursor: Option<usize>,
@@ -138,6 +138,13 @@ impl Navigation {
                     Some("无法读取本机会话设置"),
                 ),
             };
+        cx.observe_window_activation(window, |app, window, cx| {
+            if !window.is_window_active() {
+                app.navigation.toolbar_hover.suspend();
+                cx.notify();
+            }
+        })
+        .detach();
         let query = cx.new(|cx| {
             TextInput::new(window, cx)
                 .label("搜索会话")
@@ -193,7 +200,7 @@ impl Navigation {
             observed_query: String::new(),
             rename_field,
             searching: false,
-            hovered_tool: None,
+            toolbar_hover: Default::default(),
             archived: false,
             cursor: None,
             recent: Vec::new(),

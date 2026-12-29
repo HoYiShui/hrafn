@@ -131,7 +131,7 @@ impl Desktop {
                     .w(left)
                     .h_full(),
             )
-            .child(self.sidebar_toolbar(cx))
+            .child(self.sidebar_toolbar(window, cx))
     }
 
     pub(super) fn header(
