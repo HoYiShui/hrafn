@@ -136,7 +136,7 @@ impl PromptStash {
 }
 
 impl Desktop {
-    fn can_use_prompt_stash(&self, cx: &App) -> bool {
+    pub(super) fn can_use_prompt_stash(&self, cx: &App) -> bool {
         let index = self.current;
         let s = &self.sessions[index];
         self.can_edit_visible_composer()
@@ -166,10 +166,16 @@ impl Desktop {
             return false;
         }
         if !event.is_held {
+            self.toggle_prompt_stash(window, cx);
+        }
+        true
+    }
+
+    pub(super) fn toggle_prompt_stash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_use_prompt_stash(cx) {
             let result = self.stash_prompt_or_restore(window, cx);
             self.report_stash_result(result, cx);
         }
-        true
     }
 
     fn open_stash_store() -> io::Result<StashStore> {

@@ -36,7 +36,7 @@ pub(super) struct ConversationFind {
     pub resume_focus: bool,
     panel_focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
-    show_questions: bool,
+    pub(super) show_questions: bool,
     history_selection: Option<Uuid>,
     history_scroll: ScrollHandle,
     question: Option<Uuid>,

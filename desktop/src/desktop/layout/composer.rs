@@ -1,5 +1,6 @@
 use super::*;
 use crate::desktop::tooltip::{Tooltip, TooltipExt};
+use ely_core::primitives::{Icon, IconName};
 mod history;
 mod newline;
 mod size;
@@ -91,7 +92,7 @@ impl Desktop {
             .flex_shrink_0()
             .w_full()
             .border_1()
-            .rounded(px(19.))
+            .rounded(px(13.))
             .px(px(6.))
             .pt(px(2.))
             .pb(px(5.))
@@ -521,6 +522,54 @@ impl Desktop {
                     .line_height(px(18.))
                     .text_color(rgb(p.muted))
                     .child(self.attachment_button(cx))
+                    .when(self.can_use_prompt_stash(cx), |bar| {
+                        let label = if field.committed().trim().is_empty() {
+                            "恢复暂存文字"
+                        } else {
+                            "暂存输入文字"
+                        };
+                        bar.child(
+                            button(p, "composer-stash", false)
+                                .size(px(26.))
+                                .px_0()
+                                .focus_ring(cx)
+                                .aria_label(label)
+                                .desktop_tip(Tooltip::with_meta(label, "⌘S"))
+                                .child(
+                                    Icon::new(IconName::Archive)
+                                        .size(IconSize::Sm)
+                                        .color(rgb(p.muted)),
+                                )
+                                .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if app.current == index {
+                                        app.toggle_prompt_stash(window, cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .when(!self.is_navigation_revoked(index), |bar| {
+                        bar.child(
+                            button(p, "composer-questions", s.find.show_questions)
+                                .size(px(26.))
+                                .px_0()
+                                .focus_ring(cx)
+                                .aria_label("历史问题")
+                                .aria_expanded(s.find.show_questions)
+                                .desktop_tip(Tooltip::text("历史问题"))
+                                .child(
+                                    Icon::new(IconName::History)
+                                        .size(IconSize::Sm)
+                                        .color(rgb(p.muted)),
+                                )
+                                .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if app.current == index && !app.is_navigation_revoked(index) {
+                                        app.toggle_question_history(window, cx);
+                                    }
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .id("draft-hint")
