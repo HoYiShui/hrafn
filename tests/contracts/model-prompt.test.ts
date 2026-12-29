@@ -102,7 +102,10 @@ for (const channel of ["http", "telegram"] as const) {
       assert.match(schema, /"rounding_policy":\{[^}]*Use exactly 'floor' for a proportional reduction/);
     }
     assert.match(system, /submitted[\s\S]*partially filled/);
-    if (channel === "telegram") assert.match(system, /use only context\.delivered_watch_closes[\s\S]*If partial or absent/);
+    if (channel === "telegram") {
+      assert.match(system, /quoted Watch reminder[\s\S]*reminder\.text[\s\S]*applicable: 0 as a historical observation/);
+      assert.match(system, /use only context\.delivered_watch_closes[\s\S]*If partial or absent/);
+    }
     const memory_fields = JSON.stringify(require_tool_for_tests(request, "record_memory").input_schema);
     const search_fields = JSON.stringify(require_tool_for_tests(request, "search_context").input_schema);
     assert.match(system, /seq is the source event number in a sequence that includes commands and callbacks\. Never infer a conversation turn number from seq/);
