@@ -874,6 +874,135 @@ test("Core Today merges only new conclusions into a cross-week recovery", { time
     order_attempts: 0, non_http_outbox: 0 }));
 });
 
+test("Core Today restores a merged notice's original Watch receipts after later closes", { timeout: 60000 }, async t => {
+  const interval = candle_interval_ms["15m"];
+  const fixture = await create_http_watch_fixture_for_tests(t, { close_at_ms: Date.UTC(2026, 4, 4), candles_at: req => [{
+    s: req.coin, i: req.interval, t: req.endTime + 1 - candle_interval_ms[req.interval], T: req.endTime,
+    o: "100", h: "104", l: "99", c: req.endTime + 1 === fixture.close ? "101" : "102", v: "2.3",
+  }] });
+  const { close, db, f, post_for_tests, restart_core_for_tests } = fixture;
+  const { path, session_ref, version_ref, register_watch_for_tests } = await create_chart_watch_session_for_tests(fixture);
+  const trigger = { kind: "candle_close", instrument: "BTC", interval: "15m" };
+  const purpose = "Original BTC close";
+  const condition = "Review the original thesis";
+  const refs = [await register_watch_for_tests(purpose, trigger, condition),
+    await register_watch_for_tests("Independent BTC close", trigger, "Review the independent thesis")];
+  const today = "/v1/personal/today";
+  const shape = z.looseObject({ revision: z.int(), more: z.boolean(), items: z.array(z.looseObject({ kind: z.string(), title: z.string(),
+    detail: z.string(), session_ref: z.uuid(), stage: z.string().optional(), watch_ref: z.uuid().optional(), record_ref: z.uuid().optional(),
+    watch_sample: z.object({ as_of_ms: z.int(), price: z.string() }).optional() })),
+  notices: z.array(z.looseObject({ id: z.int(), kind: z.string(), summary: z.string(), feedback_available: z.boolean().optional(),
+    source_indices: z.array(z.int()).optional() })) });
+  type Today = z.infer<typeof shape>;
+  const get = async () => {
+    const res = await f.api(today);
+    assert.equal(res.status, 200);
+    return shape.parse(await res.json());
+  };
+  const settings = { enabled: true, updates: true, system: false, morning: "08:30", evening: "20:30", weekly_day: 7,
+    quiet_start: "23:00", quiet_end: "00:01", utc_offset: 0 };
+  const check = async () => shape.parse(await post_for_tests(today, { action: "configure", revision: (await get()).revision, settings }));
+  const sampled = db.prepare("SELECT checked_slot_ms FROM market_watch_state WHERE watch_id=?");
+  const advance = async (slot: number) => {
+    t.mock.timers.setTime(slot + 11000);
+    await wait_for_for_tests(() => refs.every(ref => sampled.get(ref)?.checked_slot_ms === slot));
+    return check();
+  };
+  assert.deepEqual((await check()).notices, []);
+  assert.deepEqual((await advance(close)).notices, []);
+  await restart_core_for_tests(close + 60000);
+  const published = await get();
+  const [notice] = published.notices;
+  assert.ok(notice);
+  assert.equal(notice.kind, "update");
+  assert.match(notice.summary, /本次新增 2 条可复核进展/);
+  const sources = (view: Today, id = notice.id) => view.notices.find(n => n.id === id)?.source_indices?.map(i => view.items[i]!);
+  const original = new Map(z.array(z.object({ id: z.uuid(), watch_ref: z.uuid(), price: z.string(), as_of_ms: z.int() })).parse(db.prepare(`
+    SELECT id, scope_json->>'watch_ref' watch_ref, content_json->>'$.sample.candles[0].close' price,
+      content_json->>'$.query.as_of_ms' as_of_ms FROM context_records WHERE source=? AND source_revision=?
+      AND scope_json->>'system_version_ref'=? AND content_json->>'disposition'='triggered'`)
+    .all(market_watch_source, String(close), String(version_ref))).map(row => [row.watch_ref, row]));
+  assert.deepEqual(new Set(original.keys()), new Set(refs));
+  for (const row of original.values()) assert.deepEqual([row.as_of_ms, row.price], [close, "101"]);
+  assert.deepEqual(new Set(sources(published)?.map(row => row.watch_ref)), new Set(refs));
+
+  const next_slot = close + interval;
+  const later = await advance(next_slot);
+  assert.deepEqual(later.notices.map(n => n.id), [notice.id + 1, notice.id]);
+  assert.match(later.notices[0]!.summary, /本次新增 2 条可复核进展/);
+  assert.deepEqual(sources(later, notice.id + 1)?.map(row => row.watch_sample), Array(2).fill({ as_of_ms: next_slot, price: "102" }));
+  const expect_history = (view: Today, expected: string[]) => {
+    const rows = sources(view) ?? [];
+    assert.deepEqual(new Set(rows.map(row => row.watch_ref)), new Set(expected), view.notices.find(n => n.id === notice.id)?.summary);
+    assert.equal(rows.length, expected.length);
+    for (const row of rows) {
+      const receipt = original.get(row.watch_ref!)!;
+      assert.partialDeepStrictEqual(row, { session_ref, kind: "watch", record_ref: receipt.id,
+        watch_sample: { as_of_ms: receipt.as_of_ms, price: receipt.price } });
+      assert.equal(row.stage, undefined);
+      assert.equal(row.watch_revision, undefined);
+      assert.match(row.title, /历史观察/);
+      assert.match(row.detail, /2026-05-04T00:00:00\.000Z/);
+    }
+  };
+  expect_history(later, refs);
+  assert.match(later.notices[1]!.summary, /历史通知/);
+  assert.equal(later.notices[1]!.feedback_available, false);
+  assert.ok(later.items.slice(0, 2).every(row => row.watch_sample?.as_of_ms === next_slot));
+  assert.equal(later.items.length, 4);
+  assert.equal(later.more, false);
+  assert.equal(later.watch_samples, undefined);
+  assert.equal(later.historical_watches, undefined);
+  assert.equal(later.notices[1]!.watches, undefined);
+  const saved_state = z.object({ notices: z.array(z.object({ id: z.int(), watches: z.array(z.object({ key: z.hash("sha256"),
+    source: z.strictObject({ watch_ref: z.uuid(), record_ref: z.uuid(), as_of_ms: z.int(), registration: z.hash("sha256") }),
+  })).optional() })) }).parse(JSON.parse(await readFile(`${f.db}.briefings.json`, "utf8")));
+  assert.deepEqual(new Set(saved_state.notices.find(n => n.id === notice.id)?.watches?.map(({ source }) => source.record_ref)),
+    new Set([...original.values()].map(row => row.id)));
+  await restart_core_for_tests(next_slot + 12000);
+  const restored = await get();
+  expect_history(restored, refs);
+  assert.deepEqual(restored.notices, later.notices);
+  const feedback = { action: "feedback", id: notice.id, feedback: "irrelevant" };
+  assert.equal((await f.api(today, { method: "POST", body: feedback })).status, 409);
+  assert.equal((await f.api(today, { authorized: false })).status, 401);
+  assert.equal((await f.api(today, { method: "POST", body: feedback, authorized: false })).status, 401);
+
+  const first = sources(later, notice.id + 1)?.[0]?.watch_ref;
+  assert.ok(first);
+  const sibling = refs.find(ref => ref !== first)!;
+  const invalidated = saved_state.notices.find(n => n.id === notice.id + 1)?.watches?.find(({ source }) => source.watch_ref === first)?.source;
+  assert.ok(invalidated);
+  assert.equal(db.prepare(`INSERT INTO context_records (id,kind,session_id,supersedes_id,scope_json,source,revision,
+    content_json,schema_version,created_at) SELECT ?,'correction',session_id,id,scope_json,'test',revision+1,'{}',1,?
+    FROM context_records WHERE id=?`).run(randomUUID(), Date.now(), invalidated.record_ref).changes, 1);
+  const corrected = await get();
+  expect_history(corrected, refs);
+  assert.deepEqual(sources(corrected, notice.id + 1)?.map(row => [row.watch_ref, row.watch_sample]),
+    [[sibling, { as_of_ms: next_slot, price: "102" }]]);
+  assert.equal(corrected.notices.find(n => n.id === notice.id + 1)?.feedback_available, false);
+  assert.equal((await f.api(today, { method: "POST", body: { ...feedback, id: notice.id + 1 } })).status, 409);
+
+  const control = (kind: string, watch_ref: string) => post_for_tests(path, { kind, args: { kind: "observation", watch_ref,
+    expected_revision: db.prepare("SELECT revision FROM watches WHERE id=?").get(watch_ref)?.revision,
+    reason: "Verify source withdrawal" } });
+  assert.equal((await control("cancel_watch", first)).state, "cancelled");
+  const replacement = first === refs[0] ? await register_watch_for_tests(purpose, trigger, condition)
+    : await register_watch_for_tests("Independent BTC close", trigger, "Review the independent thesis");
+  const remaining = await get();
+  expect_history(remaining, [sibling]);
+  assert.match(remaining.notices.find(n => n.id === notice.id)!.summary, /仅部分来源可复核/);
+  assert.ok(remaining.items.some(row => row.watch_ref === replacement));
+  assert.equal((await control("pause_watch", sibling)).state, "paused");
+  expect_history(await get(), []);
+  assert.equal((await control("resume_watch", sibling)).state, "resumed");
+  expect_history(await get(), []);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json<>'{\"channel\":\"http\"}'").get()?.n, 0);
+  t.diagnostic(JSON.stringify({ original: [...original.values()], history_after_restart: 2, history_after_cancel: 1,
+    history_after_resume: 0, stale_feedback: 409, order_attempts: 0, non_http_outbox: 0 }));
+});
+
 test("Core Today does not substitute a lookalike Watch in a recovered briefing", { timeout: 60000 }, async t => {
   const fixture = await create_http_watch_fixture_for_tests(t, { close_at_ms: Date.UTC(2026, 4, 4, 20),
     start_before_ms: 20 * 60000, core_ready_ms: 20000 });

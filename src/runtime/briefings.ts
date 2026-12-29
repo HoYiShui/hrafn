@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { TodayItem } from "../context/today.js";
+import { get_watch_sample_key, watch_sample_source, type WatchSampleSource } from "../context/personal-watch.js";
 import { study_source, type StudySource } from "../contracts/study.js";
 import { z } from "zod";
 
@@ -9,6 +10,7 @@ const feedback = z.enum(["useful", "irrelevant"]);
 const source_key = z.hash("sha256");
 const keys = z.array(source_key).max(100);
 const study_selector = z.strictObject({ key: source_key, source: study_source });
+const watch_selector = z.strictObject({ key: source_key, source: watch_sample_source });
 export const settings = z.strictObject({ enabled: z.boolean(), morning: time, evening: time,
   updates: z.boolean().optional(), proactive: z.boolean().optional(), system: z.boolean().optional(), quiet_important: z.boolean().optional(),
   weekly_day: z.int().min(1).max(7), quiet_start: time, quiet_end: time, utc_offset: z.int().min(-720).max(840) });
@@ -29,7 +31,8 @@ export const briefing_state = z.strictObject({ revision: seq, settings, checked_
   watch_conclusions: z.record(source_key, z.strictObject({ conclusion: source_key, event: source_key.nullable() })).optional(),
   reduced: z.record(source_key, reduction).optional(),
   notices: z.array(z.strictObject({ id: seq, kind, created_at_ms: seq, sources: keys.optional(),
-    studies: z.array(study_selector).max(100).optional(), important: z.boolean().optional(), partial: z.boolean().optional(),
+    studies: z.array(study_selector).max(100).optional(), watches: z.array(watch_selector).max(100).optional(),
+    important: z.boolean().optional(), partial: z.boolean().optional(),
     missed: schedule_counts.optional(), feedback: feedback.optional(), feedback_revision: z.int().positive().optional() })).max(64) });
 type State = z.infer<typeof briefing_state>;
 export function create_briefing_state(): State {
@@ -54,10 +57,11 @@ function count_due_briefings(config: State["settings"], last: number, now: numbe
   return { morning: count(morning, day), evening: count(evening, day), weekly: count(weekly, week) };
 }
 
-// Keep only schedule metadata, deduplication keys and immutable study references.
+// Keep schedule metadata, deduplication keys and immutable source references.
 // Source text is reconstructed under current permissions on a private GET.
-type View = { items: TodayItem[]; more: boolean;
+type View = { items: TodayItem[]; more: boolean; watch_samples?: Record<string, WatchSampleSource>;
   watch_conclusions?: ({ subject: string; conclusion: string } | null)[] };
+type Notice = State["notices"][number];
 
 function are_progress_reminders_enabled(config: State["settings"]) {
   // Legacy settings use the schedule as the opt-in. Their ordinary update
@@ -74,6 +78,12 @@ function get_source_key(item: TodayItem, event: string | null | undefined) {
   // event, identical snapshot text can belong to a different registration.
   if (event == null && item.kind === "watch" && item.watch_ref) source.push(item.watch_ref, item.watch_revision);
   return createHash("sha256").update(JSON.stringify(source)).digest("hex");
+}
+
+function is_current_briefing_source(view: View, item: TodayItem, source: WatchSampleSource | undefined) {
+  if (!source) return true;
+  const current = item.watch_ref && view.watch_samples?.[item.watch_ref];
+  return !!current && get_watch_sample_key(current) === get_watch_sample_key(source);
 }
 
 function is_important(item: TodayItem) {
@@ -95,7 +105,9 @@ export function record_briefing_feedback(state: State, id: number, value: z.infe
   if (!notice) return false;
   if (notice.kind === "update") {
     // Bind feedback to the original lead. Never silently transfer it to a surviving sibling.
-    const item = view.items.find((row, i) => get_source_key(row, events[i]) === notice.sources?.[0]);
+    const lead = notice.sources?.[0];
+    const source = notice.watches?.find(({ key }) => key === lead)?.source;
+    const item = view.items.find((row, i) => get_source_key(row, events[i]) === lead && is_current_briefing_source(view, row, source));
     if (!item) return false;
     if (notice.feedback !== value && !notice.important && !is_important(item)) {
       const key = get_frequency_key(item);
@@ -168,10 +180,15 @@ export function record_briefing_check(state: State, now: number, events: (string
     return event && item.kind === "study" && task_ref && revision
       ? [{ key, source: { session_ref, task_ref, revision, ...(run_ref && { run_ref }) } }] : [];
   }) ?? [];
-  const add_notice = (kind: z.infer<typeof briefing_state>["notices"][number]["kind"], sources?: string[], important?: boolean) => {
+  const watch_sources = rows?.flatMap(({ item, key }) => {
+    const source = item.watch_ref && view?.watch_samples?.[item.watch_ref];
+    return source && item.watch_sample?.as_of_ms === source.as_of_ms ? [{ key, source }] : [];
+  }) ?? [];
+  const add_notice = (kind: Notice["kind"], sources?: string[], important?: boolean) => {
     const studies = study_sources.filter(({ key }) => sources?.includes(key));
+    const watches = sources && sources.length > 1 ? watch_sources.filter(({ key }) => sources.includes(key)) : [];
     state.notices.push({ id: ++state.latest, kind, created_at_ms: now, sources,
-      ...(studies.length && { studies }), ...(important ? { important } : { partial: view?.more }),
+      ...(studies.length && { studies }), ...(watches.length && { watches }), ...(important ? { important } : { partial: view?.more }),
       ...(kind === "catchup" && has_backlog && { missed: backlog }) });
   };
   const important = new Map<string, string>();
@@ -256,16 +273,43 @@ export function list_briefing_studies(state: State) {
     [get_study_source_url(source), source] as const))).values()];
 }
 
-export function get_briefing_inbox(state: State, view?: View, events: (string | null)[] = [], readable_studies: StudySource[] = []) {
+export function list_briefing_watch_sources(state: State) {
+  const sources = new Map<string, WatchSampleSource>();
+  for (const notice of state.notices) for (const { key, source } of notice.watches ?? []) {
+    if (notice.sources?.includes(key)) sources.set(get_watch_sample_key(source), source);
+  }
+  return [...sources.values()];
+}
+
+export function get_briefing_inbox(state: State, view?: View, events: (string | null)[] = [], readable_studies: StudySource[] = [],
+  historical_watches: { source: WatchSampleSource; item: TodayItem }[] = []) {
   const { revision, settings, checked_at_ms, through, notices } = state;
   const rows = view?.items.map((item, index) => ({ item, index, key: get_source_key(item, events[index]) })) ?? [];
   const readable_urls = new Set(readable_studies.map(get_study_source_url));
-  return { revision, settings, checked_at_ms, through,
-    notices: notices.map(({ sources, studies, partial, missed, ...notice }) => {
+  const readable_watches = new Map(historical_watches.map(({ source, item }) => [get_watch_sample_key(source), item]));
+  const historical_items: TodayItem[] = [];
+  const historical_indices = new Map<string, number>();
+  return { revision, settings, checked_at_ms, through, historical_items,
+    notices: notices.map(({ sources, studies, watches, partial, missed, ...notice }) => {
       const order = priorities[notice.kind];
-      const matched = rows.filter(row => sources?.includes(row.key));
-      const focus = notice.kind === "update" ? matched.find(row => row.key === sources?.[0]) ?? matched[0]
-        : order.flatMap(kind => matched.filter(row => row.item.kind === kind))[0] ?? matched[0];
+      const bindings = new Map(watches?.map(({ key, source }) => [key, source]));
+      const matched = view ? rows.filter(row => sources?.includes(row.key) && is_current_briefing_source(view, row.item, bindings.get(row.key))) : [];
+      const historical = (sources ?? []).flatMap(key => {
+        const source = bindings.get(key);
+        if (!source || matched.some(row => row.key === key)) return [];
+        const sample_key = get_watch_sample_key(source);
+        const item = readable_watches.get(sample_key);
+        if (!item) return [];
+        let index = historical_indices.get(sample_key);
+        if (index === undefined) {
+          index = rows.length + historical_items.length;
+          historical_indices.set(sample_key, index);
+          historical_items.push(item);
+        }
+        return [{ item, index, key }];
+      });
+      const focus = (notice.kind === "update" ? matched.find(row => row.key === sources?.[0]) ?? matched[0]
+        : order.flatMap(kind => matched.filter(row => row.item.kind === kind))[0] ?? matched[0]) ?? historical[0];
       const study_urls = (studies ?? []).flatMap(({ key, source }) => {
         const url = get_study_source_url(source);
         return sources?.includes(key) && (readable_urls.has(url) || matched.some(row => row.key === key)) ? [url] : [];
@@ -284,20 +328,21 @@ export function get_briefing_inbox(state: State, view?: View, events: (string | 
       const count = (kind: string) => matched.filter(row => row.item.kind === kind).length;
       const expired = matched.filter(({ item }) => item.kind === "approval" && item.stage === "expired").length;
       const approvals = `待确认 ${count("approval") - expired}${expired ? ` · 确认已到期 ${expired}` : ""}`;
-      const lead = {
+      const lead = matched.length ? {
         morning: `${approvals} · 观察 ${count("watch")} · 账户记录 ${count("account")}`,
         evening: `研究及分析 ${count("study")} · ${approvals} · 观察 ${count("watch")}`,
         weekly: `近七天可复核结束轮次 ${count("review")} · 未统计盈亏`,
         update: `本次新增 ${matched.length} 条可复核进展`,
         catchup: `恢复时可复核 ${matched.length} 条 · 离线期间变化可能遗漏`,
-      }[notice.kind];
+      }[notice.kind] : "历史通知 · 可回查当时的观察采样。";
       const gaps = [];
-      if (partial || view?.more || matched.length !== sources?.length) gaps.push("仅部分来源可复核");
+      if (partial || view?.more || matched.length + historical.length !== sources?.length) gaps.push("仅部分来源可复核");
+      if (historical.length && matched.length) gaps.push("含历史观察来源");
       const todo = matched.filter(({ item }) => item.research_todo).length;
       if (notice.kind !== "update" && todo) gaps.push(`研究待办 ${todo} 条`);
       if (notice.kind !== "update" && (!count("account") || matched.some(({ item }) => item.kind === "account"
         && item.incomplete))) gaps.push("账户观察缺失或不完整");
-      if (notice.kind === "update") gaps.push("仅含本次检查新发现的来源，未核对其他变化");
+      if (notice.kind === "update" && matched.length) gaps.push("仅含本次检查新发现的来源，未核对其他变化");
       const critical = matched.filter(row => row !== focus && is_important(row.item));
       if (notice.kind !== "update" && critical.length) {
         gaps.push(`另需核对来源 ${critical.map(row => row.index + 1).join("、")}`);
@@ -305,11 +350,11 @@ export function get_briefing_inbox(state: State, view?: View, events: (string | 
       const { item, index } = focus;
       const evidence = `${item.title} · ${item.detail}`;
       const excerpt = evidence.length > 130 ? `${evidence.slice(0, 130).toWellFormed()}…` : evidence;
-      const source_indices = [index, ...matched.filter(row => row !== focus).map(row => row.index)];
+      const source_indices = [index, ...[...matched, ...historical].filter(row => row !== focus).map(row => row.index)];
       if (notice.kind === "update" && source_indices.length > 1) {
-        gaps.push(`全部来源编号 ${source_indices.map(i => i + 1).join("、")} · 可在当前来源逐条核对`);
+        gaps.push(`全部来源编号 ${source_indices.map(i => i + 1).join("、")} · ${historical.length ? "可逐条核对" : "可在当前来源逐条核对"}`);
       }
-      if (notice.kind === "update" && !notice.important && !is_important(item) && focus.key === sources?.[0]) {
+      if (notice.kind === "update" && !notice.important && !is_important(item) && matched.includes(focus) && focus.key === sources?.[0]) {
         const until = get_reduction_end(state.reduced?.[get_frequency_key(item)]);
         gaps.push(until > (checked_at_ms ?? 0)
           ? `首条来源同类进展降频至 ${new Date(until).toISOString().slice(0, 16).replace("T", " ")} UTC · 选「有用」恢复`

@@ -35,6 +35,12 @@
 
 `GET /v1/personal/today` 返回简报收件箱和当前授权来源。`source_indices` 是同一响应中 `items` 的下标。普通进展的反馈绑定原通知首条来源，来源不可复核时 `feedback_available` 为 `false`，提交新反馈返回 `409 BRIEFING_CHANGED`。
 
+轮次结束后，Core 核实成交和结束依据并自动整理复盘。原 HTTP 会话用 `GET /v1/sessions/<session_ref>?limit=100` 按 `next_cursor` 翻页，在 `episodes[].recap` 读全文。Today 的 `review` 来源给出节选、结束时间、轮次编号和 `record_ref`，请用会话和记录编号核对同一份复盘。依据更正或读取权限变化时，原轮次显示待核实，Today 撤下旧正文和记录引用。打开主动提醒后，重要事项单列，仍遵守重要提醒静默设置。
+
+普通通知合并后，按本次响应的 `source_indices` 逐条回查，界面来源编号从 1 开始。新采样后，仍可核验的原始触发标为「历史观察」，`watch_sample` 对应该次采样时间和价格，`record_ref` 对应触发回执。请勿将历史项计作当前进展。取消或失去权限后不再提供该来源。旧文件缺少原始采样引用时无法补推。含新采样引用的状态文件不能由 `3f0b32a8` 直接读取，降级前保留匹配版本的状态备份。
+
+要调整时刻，先读 Today，再提交 `action=configure`、当前 `revision` 和修改后的完整 `settings`。只想减少同类普通提醒时，对当前首来源选择「不相关」，首次降频 24 小时，近期反复选择最长七天。选择「有用」恢复。两种设置均保留 Watch 原条件和触发规则。
+
 `POST /v1/personal/today` 接受 `{"action":"feedback","id":12,"feedback":"irrelevant"}` 或 `"useful"`。新选择以 `feedback_revision` 标识，重试同一选择沿用原版本。已保存反馈同时带有 `feedback` 和 `feedback_revision` 时，可提交以下请求撤销，即使当时的来源已不可复核。
 
 ```json

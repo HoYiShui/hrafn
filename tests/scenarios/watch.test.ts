@@ -198,6 +198,13 @@ test("CAS appends corrections, retains counterevidence and notifies only an actu
     .parse(briefing.notices).filter(n => n.kind === "update");
   assert.equal(changes.length, 2);
   assert.ok(changes.every(n => n.important && n.summary.includes("证据变化")));
+  const notices = z.array(z.object({ source_index: z.number(), summary: z.string() })).parse(briefing.notices);
+  const items = z.array(z.object({ message_ref: z.string().optional() })).parse(briefing.items);
+  for (const [result, label] of [[revised, "证据已更正"], [counter, "新增独立反证"]] as const) {
+    const [target] = z.array(z.object({ notification: z.object({ message_ref: z.uuid() }) })).parse(result.affected_sessions);
+    const notice = notices.find(n => items[n.source_index]?.message_ref === target!.notification.message_ref);
+    assert.ok(notice?.summary.includes(label), label);
+  }
   assert.doesNotMatch(JSON.stringify(briefing), /原信息不确定|独立材料与原说法冲突/);
   assert.equal((await post({ kind: "cancel_watch", args: { kind: "observation", watch_ref: related,
     expected_revision: 2, reason: "停止" } })).state, "cancelled");

@@ -211,7 +211,8 @@ export function project_desktop_episode(db: DatabaseSync, session_ref: string, g
         ? { fill_ref: participation.fill_ref, executed_at_ms: participation.executed_at_ms } : undefined;
       return { ...episode, recap, ...(replay && { replay }) };
     }
-    return { ...episode, recap: { state: "recap_unavailable", text: "当前无可读取的复盘正文。" } };
+    return { ...episode, recap: { state: "recap_unavailable" as const,
+      text: "本轮复盘待核实。依据可能已更正或读取权限已变化，当前无可读取的复盘正文。请重新核对原始记录。" } };
   }
   return { ...episode, recap };
 }
