@@ -214,6 +214,7 @@ export const get_today = define_operation("read", session_navigation_request, (d
     WHERE e.status='ended' AND e.finished_at BETWEEN ? AND ? AND s.status='active' AND t.status<>'archived'
     AND e.session_id IN (SELECT value FROM json_each(?)) ORDER BY e.finished_at DESC,e.id LIMIT 21`)
     .all(now - 7 * 86400000, now, JSON.stringify([...names.keys()]));
+  const resolved_review_events: string[] = [];
   for (const row of ended.slice(0, 20)) {
     const { session_id, episode_ref, recap_status, channel, recap_channel } = row;
     const session_ref = String(session_id);
@@ -230,7 +231,9 @@ export const get_today = define_operation("read", session_navigation_request, (d
       continue;
     }
     const recap = project_desktop_episode(db, session_ref, get_episode_history_grants(db, session_ref), row)?.recap;
+    const unverified_event = `review:${episode_ref}:unverified`;
     if (recap?.state === "recap_available") {
+      resolved_review_events.push(createHash("sha256").update(unverified_event).digest("hex"));
       // An older Today check may already have seen this episode's closure event.
       add({ ...item, record_ref: recap.record_ref,
         detail: `${time} · 复盘已就绪。${format_recap_excerpt(recap.text)}\n原会话轮次 ${episode_ref}` }, `review:${episode_ref}:ready`);
@@ -238,9 +241,9 @@ export const get_today = define_operation("read", session_navigation_request, (d
       const reason = recap_status === "succeeded" ? "复盘依据当前不可核验，可能涉及依据更正或读取权限变化"
         : "自动复盘未生成可核验结果";
       add({ ...item, important: true, incomplete: true, title: `${name} · 复盘待核实`,
-        detail: `${origin} · ${reason}，请回原会话核对。` }, `review:${episode_ref}:unverified`);
+        detail: `${origin} · ${reason}，请回原会话核对。` }, unverified_event);
     }
   }
   return { items: items.slice(0, 100), more: items.length > 100 || ended.length > 20 || watch.more || research.more.length > 0,
-    updates: updates.slice(0, 100), watch_conclusions: watch_conclusions.slice(0, 100), watch_samples: Object.fromEntries(watch_samples) };
+    resolved_review_events, updates: updates.slice(0, 100), watch_conclusions: watch_conclusions.slice(0, 100), watch_samples: Object.fromEntries(watch_samples) };
 });

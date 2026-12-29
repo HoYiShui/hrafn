@@ -59,7 +59,7 @@ function count_due_briefings(config: State["settings"], last: number, now: numbe
 
 // Keep schedule metadata, deduplication keys and immutable source references.
 // Source text is reconstructed under current permissions on a private GET.
-type View = { items: TodayItem[]; more: boolean; watch_samples?: Record<string, WatchSampleSource>;
+type View = { items: TodayItem[]; more: boolean; resolved_review_events?: string[]; watch_samples?: Record<string, WatchSampleSource>;
   watch_conclusions?: ({ subject: string; conclusion: string } | null)[] };
 type Notice = State["notices"][number];
 
@@ -73,7 +73,10 @@ export function is_briefing_active(config: State["settings"]) {
   return config.enabled || are_progress_reminders_enabled(config);
 }
 function get_source_key(item: TodayItem, event: string | null | undefined) {
-  const source = [event, item.kind, item.session_ref, item.task_ref, item.revision, item.title, item.detail];
+  // Keep the pre-upgrade fingerprint. The follow event still identifies the exact authorized message.
+  const title = item.kind === "evidence" && event && item.message_ref
+    ? item.title.replace(/ · 证据变化 · (?:证据已更正|新增独立反证)$/u, " · 证据变化 · 请复核相关观察") : item.title;
+  const source = [event, item.kind, item.session_ref, item.task_ref, item.revision, title, item.detail];
   // Watch events already bind the registration and its evidence. Without an
   // event, identical snapshot text can belong to a different registration.
   if (event == null && item.kind === "watch" && item.watch_ref) source.push(item.watch_ref, item.watch_revision);
@@ -222,7 +225,9 @@ export function record_briefing_check(state: State, now: number, events: (string
   if (pending.size) due.add("update");
   else due.delete("update");
   state.pending = quiet ? [...pending] : [];
-  state.known = [...new Set([...updates, ...state.known])].slice(0, 512);
+  // Only a verified recovery ends an incident. Absence from this page does not.
+  const resolved = new Set(view?.resolved_review_events);
+  state.known = [...new Set([...updates, ...state.known])].filter(event => !resolved.has(event)).slice(0, 512);
   state.checked_at_ms = now;
   state.deferred = quiet ? [...due] : [];
   state.backlog = quiet && has_backlog ? backlog : undefined;

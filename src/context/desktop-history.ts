@@ -196,12 +196,21 @@ export function project_desktop_follow_up(db: DatabaseSync, session_ref: string,
 }
 
 export function project_desktop_episode(db: DatabaseSync, session_ref: string, grants: string, row: Row) {
-  const context = db.prepare(`SELECT c.id scope_ref FROM conversation_scopes c JOIN trading_sessions s ON s.id=c.session_id
-    WHERE c.kind='session' AND s.id=? AND s.route_json->>'$.channel'='http'`).get(session_ref);
-  if (typeof context?.scope_ref !== "string" || typeof row.episode_ref !== "string") return null;
+  if (typeof row.episode_ref !== "string") return null;
+  const context = db.prepare(`SELECT c.id scope_ref, CASE WHEN m.id IS NOT NULL THEN
+      m.target_snapshot_json='{"channel":"http"}' AND m.status='sent' AND m.delivery_result_json->>'kind' IS 'api_available'
+    END http_recap
+    FROM conversation_scopes c JOIN trading_sessions s ON s.id=c.session_id
+    LEFT JOIN outbox_messages m ON m.scope_id=c.id AND m.dedupe_key='recap:'||?
+      AND m.operation='send' AND m.view_id IS NULL AND m.health_revision IS NULL
+    WHERE c.kind='session' AND s.id=? AND s.route_json->>'$.channel'='http'`).get(row.episode_ref, session_ref);
+  if (typeof context?.scope_ref !== "string") return null;
   const episode = history_episode.parse({ ...row, attribution_record_ref: null, closure_record_ref: null });
+  // The original automatic delivery fixes the audience even if the Session route changes.
+  if (context.http_recap === 0) return { ...episode, recap: undefined };
   const recap = read_episode_recap(db, { session_ref, scope_ref: context.scope_ref }, episode.episode_ref);
   if (recap.state === "recap_available") {
+    if (context.http_recap !== 1) return { ...episode, recap: undefined };
     const record = db.prepare(`SELECT content_json FROM context_records WHERE id=? AND session_id=? AND source='recap'`)
       .get(recap.record_ref, session_ref);
     if (typeof record?.content_json === "string" && has_readable_recap_body(db, session_ref, grants, recap.record_ref, record.content_json)) {

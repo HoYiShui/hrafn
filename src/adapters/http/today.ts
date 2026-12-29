@@ -54,11 +54,11 @@ export function create_today(path: string, db: Database, mode: SessionRuntime["o
     const change = request.method === "POST" ? briefing_change.safeParse(await request.read_json()) : undefined;
     if (change && !change.success) reject_http(400, "INVALID_BRIEFING_CHANGE");
     if (!state) reject_http(503, "BRIEFING_UNAVAILABLE");
-    const { updates, readable_studies, watch_conclusions, watch_samples, historical_watches, ...view } = await db.execute("get_today_with_study_sources", {
+    const { updates, readable_studies, watch_conclusions, watch_samples, historical_watches, resolved_review_events, ...view } = await db.execute("get_today_with_study_sources", {
       mode, sources: list_briefing_studies(state), watch_sources: list_briefing_watch_sources(state),
     }, request.signal);
     request.signal.throwIfAborted();
-    const snapshot = { ...view, watch_conclusions, watch_samples };
+    const snapshot = { ...view, watch_conclusions, watch_samples, resolved_review_events };
     if (change) {
       const next = structuredClone(state);
       const input = change.data;
