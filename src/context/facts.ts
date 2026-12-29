@@ -9,7 +9,7 @@ import { read_grant_revision } from "../contracts/account-read.js";
 import { define_operation } from "../store/db-operation.js";
 import { exchange_network, wallet_address } from "../contracts/exchange-connections.js";
 import { get_exchange_account_ownership, has_imported_hyperliquid } from "../store/exchange-ownership.js";
-import { get_read_grant_revision } from "../trading/account-read.js";
+import { get_missing_read_access, get_read_grant_revision } from "../trading/account-read.js";
 import { binding_identity, has_demo_account, type BindingIdentity } from "../trading/bindings.js";
 import { record_position_review } from "./position-review.js";
 
@@ -226,7 +226,9 @@ export function get_stored_exchange_account_facts(db: DatabaseSync, session_ref:
   if (!account || account.demo) return;
   const overview: { reported: Observation["reported"] } = { reported: undefined };
   const facts = get_account_facts(db, account, { kind: "stored" }, false, overview);
-  if (!("source" in facts) && facts.reason !== "not_observed") return;
+  if (!("source" in facts) && facts.reason === "no_read_authorization") {
+    return { access: get_missing_read_access(account.read_authorization_json) } as const;
+  }
   // Scope this identity to the read. Never serialize it or add reported fields to model facts.
   const { exchange, network, external_account_id } = account;
   const identity = account.read_source?.kind === "connection" ? account.read_source.address

@@ -14,9 +14,9 @@
 
 `through_ms` 和会话复盘的 `as_of_ms` 都按可知时间截断证据。之后收到的成交、轮次归属及撤单回报在旧截面中不可见。查询始终沿用当前读取授权。
 
-会话复盘另返回 `order_item_reviews`，按 `proposal_ref`、`view_ref`、`item_ref` 核对同组中每个减仓项和带决策计划的下单项。`decisions` 保存截至查询时已受理的逐项选择。批准后再拒绝或暂缓，记为 `withdrawn`，原批准和撤回动作均可回查。`submission` 分开记录未发送、已停止发送、已开始发送及有凭据的模拟受理或拒单。`sent_at_ms` 记录本地开始发送的时间，模拟请求数量取自该次提交记录。按轮次查询时，同一展示中有明确归属的项可以带出尚无成交的同组项。同组项的 `episode_ref` 仍为空，提交和成交证据各自归到原提案项。
+会话复盘另返回 `order_item_reviews`，按 `proposal_ref`、`view_ref`、`item_ref` 核对多项展示中的每个下单项、单独减仓项和带决策计划的下单项。`decisions` 保存截至查询时已受理的逐项选择。批准后再拒绝或暂缓，记为 `withdrawn`，原批准和撤回动作均可回查。`submission` 分开记录未发送、已停止发送、已开始发送及有凭据的模拟受理或拒单。`sent_at_ms` 记录本地开始发送的时间，模拟请求数量取自该次提交记录。按轮次查询时，同一展示中有明确归属的项可以带出尚无成交的同组项。同组项的 `episode_ref` 仍为空，提交和成交证据各自归到原提案项。
 
-`target_base_quantity` 来自原计划。`visible_base_quantity` 和 `quantity_delta` 只使用已核对的逐笔成交。已发送而无可核对成交时，数量和差额均为空。只有模拟终态回报的累计量与原订单的逐笔成交一致时，`actual_base_quantity` 和 `actual_quantity_delta` 才确认最终结果。零成交的撤单也须有终态回报。若逐笔成交迟到，先显示回报及可见累计，补齐后才确认最终差额。旧有 `order_reviews` 仍提供批准后的对照。
+`target_base_quantity` 来自原计划。`visible_base_quantity` 和 `quantity_delta` 只使用已核对的逐笔成交。已发送而无可核对成交时，数量和差额均为空。模拟终态回报或 Hyperliquid 主单全成交观测的累计量，与同一订单和提交记录的逐笔成交完全一致时，`actual_base_quantity` 和 `actual_quantity_delta` 才确认最终结果。每笔保留 `source`、`record_ref` 和 `revision`。账户、绑定、原生订单、标的、方向或主单身份未对齐的可见成交不会计入该提案项。轮次筛选只计算属于该轮次的逐笔成交。`account_access` 区分 `authorized`、`not_authorized` 与 `revoked`。已批准但当前无读取权限时，提交和执行状态为 `unavailable`。获准读取但缺执行证据时，已发送项的执行状态为 `unknown`。零成交的撤单也须有终态回报。若逐笔成交迟到，先显示回报及可见累计，补齐后才确认最终差额。旧有 `order_reviews` 仍提供批准后的对照。
 
 Desktop 从交易会话的「决策复盘」打开「订单对照」。同标的不同批准提案项可分别选择。批准、逐笔成交和撤单回报各有「遮住此后」，按该条证据的可知时间重新读取。订单对照打开期间会重查同一截面的读取授权，撤回的证据随响应移除。旧 Core 未提供订单对照时，仍可使用决策时间线。
 

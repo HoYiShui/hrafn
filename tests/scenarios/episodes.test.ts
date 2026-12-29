@@ -702,6 +702,9 @@ test("three-market decision review preserves independent choices, unknown and pa
   const stored = f.db.prepare("SELECT id FROM fills WHERE exchange_fill_id=?").get(partial.fills[0]!.fill_id);
   assert.partialDeepStrictEqual(fill.refs, { fill_ref: stored?.id, item_ref: btc_item, decision_ref: btc_approval, attempt_ref: btc_attempt.id });
   assert.deepEqual(partial_rows.slice(1).map(row => row.executions), [[], []]);
+  assert.match(fill.source!, /^simulator:(?:history|fill_events)$/u);
+  assert.ok(fill.refs.record_ref);
+  assert.deepEqual(partial_rows.map(row => row.account_access), ["authorized", "authorized", "authorized"]);
 
   await f.simulator.cancel_remaining(partial.ref);
   const cancelled_order = f.db.prepare(`SELECT last_observation_id FROM orders WHERE attempt_id=? AND status='cancelled'`);

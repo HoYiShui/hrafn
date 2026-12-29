@@ -1,8 +1,10 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import { fill_fact } from "../adapters/exchanges/hyperliquid/observations.js";
-import { submission } from "../adapters/exchanges/simulator/protocol.js";
+import { found_history, submission } from "../adapters/exchanges/simulator/protocol.js";
+import { testnet_request } from "../trading/hl-testnet-records.js";
+import { replay_request } from "../trading/hyperliquid-replay.js";
 import { restore_user_message } from "../adapters/http/protocol.js";
 import { order_intent } from "../contracts/order-proposals.js";
 import { list_order_reviews, get_order_position_basis } from "./order-review.js";
@@ -141,10 +143,12 @@ function list_review_records({ db, session, cutoff, timeline }: Review, episodes
 const review_fills = select_model_facts({
   columns: `f.id fill_ref,f.episode_id,f.price,f.quantity,f.fee,f.fee_asset,f.executed_at,f.attribution_source,
     max(f.executed_at,f.recorded_at,o.created_at,coalesce(o.observed_at,0)) known_at_ms,
-    o.revision,o.source,f.account_id,f.exchange_fill_id,
-    CASE WHEN f.exchange_namespace='perp' THEN o.content_json END fill_json,
-    f.exchange_namespace,p.id order_ref,p.origin_session_id order_session,p.attempt_id,p.recorded_at order_recorded,
-    p.attribution_source order_attribution,p.parent_order_id,
+    o.revision,o.source,o.content_json fill_json,o.observed_at,o.created_at observation_created,
+    o.scope_json->>'attempt_ref' observation_attempt,o.scope_json->>'binding_ref' observation_binding,
+    f.account_id,f.exchange_fill_id,f.exchange_namespace,p.id order_ref,p.origin_session_id order_session,
+    p.attempt_id,p.recorded_at order_recorded,p.exchange_order_id,p.exchange_namespace order_namespace,
+    p.attribution_source order_attribution,p.parent_order_id,p.native_relationship_json->>'role' order_role,
+    p.native_relationship_json->>'cloid' order_client_id,
     (permitted.value IS NULL AND f.exchange_namespace='simulator' AND p.exchange_namespace='simulator'
       AND f.attribution_source='submission' AND p.attribution_source='submission'
       AND o.source IN ('simulator:history','simulator:fill_events') AND p.attempt_id=o.scope_json->>'attempt_ref') simulator_submission,
@@ -155,72 +159,110 @@ const review_fills = select_model_facts({
     AND (f.attribution_source<>'user' OR a.id IS NOT NULL)`,
 });
 
+type FillRow = Record<string, SQLOutputValue>;
+const simulator_fill_events = z.object({ order_id: z.int().positive(), fills: found_history.shape.fills });
+const native_fill_source = /^hyperliquid:(?:(mainnet|testnet|replay):)?(?:rest_fills|ws_fills)$/;
+
+function get_simulator_fill_trade(row: FillRow, item: FillRow) {
+  const request = submission.safeParse(JSON.parse(String(item.request_json))).data;
+  if (!request?.trade || request.account_id !== `sim-${row.account_id}` || request.client_order_id !== item.client_order_id) return;
+  const content: unknown = JSON.parse(String(row.fill_json));
+  const history = row.source === "simulator:history" ? found_history.safeParse(content).data : undefined;
+  const events = row.source === "simulator:fill_events" ? simulator_fill_events.safeParse(content).data : undefined;
+  if (history && (history.order.client_order_id !== request.client_order_id || history.order.account_id !== request.account_id
+    || history.observed_at_ms !== row.observed_at || history.order.accepted_at_ms > Number(row.executed_at))) return;
+  if (String(history?.order.order_id ?? events?.order_id) !== row.exchange_order_id) return;
+  const captured = (history?.fills ?? events?.fills)?.filter(fill => fill.fill_id === row.exchange_fill_id);
+  if (captured?.length === 1 && captured[0]?.price === row.price && captured[0]?.quantity === row.quantity
+    && captured[0]?.executed_at_ms === row.executed_at) return request.trade;
+}
+
+function is_native_fill_from_place(row: FillRow, item: FillRow, intent: Extract<z.infer<typeof order_intent>, { action: "place" }>) {
+  const content: unknown = JSON.parse(String(item.request_json));
+  if (row.network === "replay") {
+    const replay = replay_request.safeParse(content).data;
+    return replay?.operation_key === "place" && replay.account.account_ref === row.account_id
+      && replay.asset.coin === intent.market && replay.client_order_id === item.client_order_id && row.order_role === null;
+  }
+  const request = testnet_request.safeParse(content).data;
+  if (request?.operation_key !== "place") return false;
+  const [parent] = request.orders;
+  return request.scope.account_id === row.account_id && request.scope.network.toUpperCase() === row.network
+    && request.read_revision === row.grant_revision && request.market === intent.market && parent?.side === intent.side
+    && parent.reduce_only === (intent.position_effect === "reduce") && parent.cloid === item.client_order_id
+    && row.order_role === "parent" && row.order_client_id === parent.cloid;
+}
+
 function list_review_fills({ db, session, grants, cutoff, timeline }: Review, episodes: Set<string>) {
-  const attribution = db.prepare(`SELECT id,source,content_json->>'$.market' market,content_json->>'$.side' side,
+  const attribution = db.prepare(`SELECT id,source,scope_json->>'episode_ref' episode_ref,
+    scope_json->>'binding_ref' binding_ref,content_json->>'fill_ref' fill_ref,
+    content_json->>'order_ref' order_ref,content_json->>'$.fact.fill_ref' user_fill_ref,
+    content_json->>'$.target.episode_ref' user_episode_ref,
     max(created_at,coalesce(observed_at,0)) known_at_ms FROM context_records
-    WHERE id=? AND session_id=? AND (account_id IS NULL OR id=?) AND known_at_ms<=?`);
+    WHERE id=? AND session_id=? AND kind='attribution' AND (account_id IS NULL OR id=?) AND known_at_ms<=?`);
   const placement = db.prepare(`SELECT i.id item_ref,i.proposal_id,i.approved_view_id,d.id decision_ref,i.intent_json,
-    t.request_json,t.client_order_id
+    t.request_json,t.client_order_id,t.binding_id
     FROM order_attempts t JOIN proposal_items i ON i.id=t.item_id AND i.kind='order'
-    JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.action='approve' AND d.outcome='accepted'
-    WHERE t.id=? AND t.session_id=? AND t.operation_key='place' AND d.created_at<=t.sent_at AND t.sent_at<=?`);
+    JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.view_id=i.approved_view_id
+      AND d.action='approve' AND d.outcome='accepted'
+    WHERE t.id=? AND t.session_id=? AND t.account_id=? AND t.operation_key='place' AND d.created_at<=t.sent_at AND t.sent_at<=?`);
   for (const row of db.prepare(`${review_fills} ORDER BY f.executed_at,f.id`).all(session, grants, cutoff)) {
     const refs: Record<string, string> = { fill_ref: String(row.fill_ref), record_ref: String(row.source_ref) };
     const proof = attribution.get(row.attribution_record_id!, session, row.user_attribution!, cutoff);
-    if (row.attribution_source === "user" && !proof) continue;
-    const episode_ref = proof && typeof row.episode_id === "string" && episodes.has(row.episode_id) ? row.episode_id : null;
-    if (proof) refs.attribution_record_ref = String(proof.id);
+    if (row.attribution_source === "user" && (!proof || (proof.user_fill_ref !== null && proof.user_fill_ref !== row.fill_ref))) continue;
+    if (typeof row.observed_at !== "number" || Number(row.executed_at) > row.observed_at
+      || row.observed_at > Number(row.observation_created)) continue;
     const source = String(row.source);
-    const evidence = typeof row.fill_json === "string" ? fill_fact.safeParse(JSON.parse(row.fill_json)).data : undefined;
-    if (row.exchange_namespace === "perp" && (!source.startsWith("hyperliquid:") || !evidence
-      || evidence.account_id !== row.account_id || evidence.exchange_fill_id !== row.exchange_fill_id
+    const [native_source, source_network] = native_fill_source.exec(source) ?? [];
+    const evidence = row.exchange_namespace === "perp" ? fill_fact.safeParse(JSON.parse(String(row.fill_json))).data : undefined;
+    if (row.exchange_namespace === "perp" && (!native_source || (source_network && source_network !== String(row.network).toLowerCase())
+      || !evidence || evidence.account_id !== row.account_id || evidence.exchange_fill_id !== row.exchange_fill_id
       || evidence.executed_at !== row.executed_at || evidence.price !== row.price || evidence.quantity !== row.quantity
       || evidence.fee !== row.fee || evidence.fee_asset !== row.fee_asset)) continue;
-    const simulated = row.demo || row.exchange_namespace === "simulator" || row.network === "TESTNET"
-      || /(^|:)(simulator|synthetic|offline|replay|testnet)(:|$)/.test(source);
+    const simulated = row.demo || row.exchange_namespace === "simulator" || row.network === "TESTNET" || row.network === "replay";
     const mode = simulated ? "simulated" : evidence && row.network === "MAINNET" ? "mainnet" : "unknown";
-    const participation = proof?.source === "episode:participation" ? proof : undefined;
-    let market = evidence?.market ?? participation?.market ?? null;
-    let side = evidence?.side ?? participation?.side ?? null;
+    const order_matches = row.order_session === session && row.order_namespace === row.exchange_namespace
+      && (evidence ? evidence.exchange_order_id === row.exchange_order_id : row.simulator_submission === 1);
+    const item = order_matches && row.attribution_source === "submission" && row.order_attribution === "submission"
+      && row.parent_order_id === null && row.observation_attempt === row.attempt_id
+      ? placement.get(row.attempt_id!, session, row.account_id!, row.executed_at!) : undefined;
+    const intent = item && order_intent.safeParse(JSON.parse(String(item.intent_json))).data;
+    const trade = item && row.simulator_submission === 1 ? get_simulator_fill_trade(row, item) : undefined;
+    const market = evidence?.market ?? trade?.market ?? null;
+    const side = evidence?.side ?? trade?.side ?? null;
+    const verified = item && intent?.action === "place" && item.binding_id === row.observation_binding
+      && intent.binding_ref === item.binding_id && intent.account_ref === row.account_id && market === intent.market && side === intent.side
+      && (evidence ? is_native_fill_from_place(row, item, intent) : trade?.position_effect === intent.position_effect);
+    const episode_proof = proof?.source === "episode:participation" && verified && proof.fill_ref === row.fill_ref
+      && proof.order_ref === row.order_ref && proof.binding_ref === item.binding_id && proof.episode_ref === row.episode_id
+      || proof?.source === "user" && proof.user_fill_ref === row.fill_ref && proof.user_episode_ref === row.episode_id;
+    const episode_ref = episode_proof && typeof row.episode_id === "string" && episodes.has(row.episode_id) ? row.episode_id : null;
+    if (proof && (episode_proof || row.attribution_source === "user")) refs.attribution_record_ref = String(proof.id);
+    if (verified || (evidence && order_matches && row.order_attribution !== "submission" && Number(row.order_recorded) <= cutoff)) {
+      refs.order_ref = String(row.order_ref);
+    }
     let planned_quantity: string | null = null;
     let deviation = "unknown";
     let adverse_limit_delta: string | null = null;
     let limit_price: string | null = null;
-    // A reconciled simulator fill already pinned its order and attempt when it
-    // was recorded. orders.recorded_at advances on later snapshots, including cancellation.
-    if (row.order_session === session && (row.simulator_submission === 1 || Number(row.order_recorded) <= cutoff)) {
-      refs.order_ref = String(row.order_ref);
-      const item = placement.get(row.attempt_id!, session, row.executed_at!);
-      if (item) {
-        Object.assign(refs, { attempt_ref: row.attempt_id, item_ref: item.item_ref, proposal_ref: item.proposal_id,
-          view_ref: item.approved_view_id, decision_ref: item.decision_ref });
-        const intent = order_intent.safeParse(JSON.parse(String(item.intent_json))).data;
-        if (row.simulator_submission === 1 && intent?.action === "place") {
-          const request = submission.safeParse(JSON.parse(String(item.request_json))).data;
-          if (request?.account_id === `sim-${row.account_id}` && request.client_order_id === item.client_order_id
-            && request.trade?.market === intent.market && request.trade.side === intent.side
-            && request.trade.position_effect === intent.position_effect) {
-            market ??= request.trade.market;
-            side ??= request.trade.side;
-          }
-        }
-        if (intent?.action === "place" && market === intent.market && side === intent.side) {
-          if (intent.quantity.kind === "absolute" && intent.quantity.unit === "base") planned_quantity = intent.quantity.quantity;
-          if (intent.method.kind === "limit" && /^\d+(\.\d+)?$/.test(String(row.price))) {
-            limit_price = intent.method.price;
-            adverse_limit_delta = get_adverse_limit_delta(intent.side, String(row.price), limit_price);
-            deviation = new Amount(adverse_limit_delta).gt(0) ? "outside_limit" : "within_limit";
-          }
-        }
+    if (verified) {
+      Object.assign(refs, { attempt_ref: row.attempt_id, item_ref: item.item_ref, proposal_ref: item.proposal_id,
+        view_ref: item.approved_view_id, decision_ref: item.decision_ref });
+      if (intent.quantity.kind === "absolute" && intent.quantity.unit === "base") planned_quantity = intent.quantity.quantity;
+      const method = intent.method.kind === "trigger" ? intent.method.execution : intent.method;
+      if (method.kind === "limit") {
+        limit_price = method.price;
+        adverse_limit_delta = get_adverse_limit_delta(intent.side, String(row.price), limit_price);
+        deviation = new Amount(adverse_limit_delta).gt(0) ? "outside_limit" : "within_limit";
       }
     }
     const label = simulated ? "模拟成交" : mode === "mainnet" ? "主网成交记录" : "成交来源待核实";
     timeline.push({ kind: "fill", episode_ref, refs, at_ms: Number(row.executed_at),
-      known_at_ms: Math.max(Number(row.known_at_ms), Number(proof?.known_at_ms ?? 0)),
+      known_at_ms: Math.max(Number(row.known_at_ms), refs.attribution_record_ref ? Number(proof?.known_at_ms) : 0),
       text: `${label} ${market ?? "品种未知"} ${side ?? "方向未知"} ${row.quantity} @ ${row.price} · ${deviation === "unknown" ? "价格偏差未知" : deviation === "within_limit" ? "符合限价" : "超出限价"}`,
-      price: row.price, quantity: row.quantity, fee: row.fee, fee_asset: row.fee_asset, market, side, mode,
+      price: row.price, quantity: row.quantity, fee: row.fee, fee_asset: row.fee_asset, market, side, mode, source,
       deviation, limit_price, adverse_limit_delta, planned_quantity, revision: row.revision, attribution_source: row.attribution_source,
-      submitted_parent: row.order_attribution === "submission" && row.parent_order_id === null });
+      submitted_parent: Boolean(verified) });
   }
 }
 
@@ -346,13 +388,17 @@ function build_decision_review(db: DatabaseSync, { session_ref, episode_ref, as_
     }
   }
   review.timeline.sort((a, b) => a.known_at_ms - b.known_at_ms || a.at_ms - b.at_ms);
-  const { reviews, terminal_orders } = list_order_reviews(db, session_ref, review.grants, review.cutoff, review.timeline);
+  const { reviews, terminal_orders } = list_order_reviews(db, session_ref, review.grants, review.cutoff, review.timeline, episode_ref);
   const order_item_reviews = list_order_item_reviews(db, session_ref, review.grants, review.cutoff, review.timeline,
     reviews, terminal_orders, episode_ref);
   const order_reviews = reviews.filter(row => !episode_ref || row.executions.some(fill => fill.episode_ref === episode_ref));
+  const related_items = new Set(order_item_reviews.map(row => row.refs.item_ref));
+  const related_events = new Set(order_item_reviews.flatMap(({ refs }) => [refs.event_ref, refs.source_event_ref,
+    refs.source_event_ref && chart_citations.get(refs.source_event_ref)]));
   const timeline = review.timeline.filter(entry => {
     if (entry.kind === "fill" || entry.episode_ref) return !episode_ref || entry.episode_ref === episode_ref;
     const { item_ref, event_ref, version_ref } = entry.refs;
+    if ((item_ref && related_items.has(item_ref)) || (event_ref && related_events.has(event_ref))) return true;
     const targets = item_ref ? linked.get(item_ref) : event_ref ? events.get(event_ref) : undefined;
     if (targets?.size === 1) entry.episode_ref = [...targets][0]!;
     return !episode_ref || targets?.has(episode_ref) || (item_ref && version_items.has(item_ref))

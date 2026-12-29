@@ -14,6 +14,7 @@ import { poll_telegram } from "../../src/adapters/telegram/poll.js";
 import { start_session_runtime } from "../../src/bootstrap/session-runtime.js";
 import { exchange_credential_purpose } from "../../src/config/exchange.js";
 import { open_private_json } from "../../src/config/private-json.js";
+import { get_decision_review } from "../../src/context/decision-review.js";
 import { mainnet_job, type TestnetGrant } from "../../src/contracts/hl-testnet.js";
 import { order_intent, order_publication } from "../../src/contracts/order-proposals.js";
 import { session_history_page } from "../../src/contracts/session-history.js";
@@ -382,6 +383,66 @@ test("Mainnet executes only a delivered Telegram approval on the bound subaccoun
     assert.deepEqual(writes.slice(5).map(write => write.item_ref), [second]);
     assert.equal(sql.prepare("SELECT count(*) n FROM order_attempts WHERE account_id=?").get(foreign_account)?.n, 0);
     assert.deepEqual(sql.prepare("SELECT network FROM signer_nonces").all().map(row => row.network), ["mainnet"]);
+
+    // Replay the actual native observations through the private decision-review operation.
+    end.abort();
+    await Promise.all(tasks);
+    sql.prepare("UPDATE trading_sessions SET route_json=? WHERE id=?").run('{"channel":"http"}', session_ref);
+    const review = (as_of_ms?: number) => {
+      const result = get_decision_review.run(sql, { session_ref, ...(as_of_ms !== undefined && { as_of_ms }) });
+      assert.ok(result);
+      return result;
+    };
+    const legs = () => review().order_item_reviews.filter(row => row.refs.view_ref === multi_ref);
+    const [missing, executed] = legs();
+    assert.partialDeepStrictEqual(missing, { refs: { item_ref: first }, decision_state: "proposed",
+      execution_state: "not_sent", actual_base_quantity: null, executions: [] });
+    assert.partialDeepStrictEqual(executed, { refs: { item_ref: second }, decision_state: "approved", account_access: "authorized",
+      mode: "mainnet", target_base_quantity: "0.001", visible_base_quantity: "0.001", quantity_delta: "0",
+      execution_state: "confirmed", actual_base_quantity: "0.001", actual_quantity_delta: "0" });
+    const fill = executed!.executions[0]!;
+    assert.partialDeepStrictEqual(fill, { source: "hyperliquid:mainnet:rest_fills", adverse_limit_delta: "0",
+      refs: { view_ref: multi_ref, item_ref: second, attempt_ref: writes.at(-1)?.attempt_ref } });
+    assert.equal(review(fill.known_at_ms - 1).timeline.some(row => row.refs.fill_ref === fill.refs.fill_ref), false);
+
+    const insert_observation = sql.prepare(`INSERT INTO context_records
+      (id,kind,session_id,account_id,scope_json,source,revision,content_json,schema_version,observed_at,created_at)
+      SELECT ?,kind,session_id,?,scope_json,source,revision,json_patch(content_json,?),schema_version,observed_at,created_at
+      FROM context_records WHERE id=?`);
+    const insert_fill = sql.prepare(`INSERT INTO fills (id,account_id,exchange_namespace,exchange_fill_id,order_id,origin_session_id,
+      attribution_source,price,quantity,fee,fee_asset,observation_id,executed_at,recorded_at)
+      SELECT ?,account_id,exchange_namespace,?,order_id,origin_session_id,attribution_source,price,quantity,fee,fee_asset,?,executed_at,recorded_at
+      FROM fills WHERE id=?`);
+    const wrong = [
+      { patch: { market: "ETH" }, source_account: account, visible: true },
+      { patch: { exchange_order_id: "999" }, source_account: account, visible: true },
+      { patch: { account_id: foreign_account }, source_account: foreign_account, visible: false },
+    ];
+    for (const [index, mismatch] of wrong.entries()) {
+      const ref = randomUUID(), source_ref = randomUUID(), exchange_fill_id = String(900 + index);
+      insert_observation.run(source_ref, mismatch.source_account, JSON.stringify({ ...mismatch.patch, exchange_fill_id }), fill.refs.record_ref!);
+      insert_fill.run(ref, exchange_fill_id, source_ref, fill.refs.fill_ref!);
+      const unmatched = review().timeline.find(row => row.refs.fill_ref === ref);
+      assert.equal(!!unmatched, mismatch.visible);
+      if (unmatched) {
+        assert.deepEqual(unmatched.refs, { fill_ref: ref, record_ref: source_ref });
+        assert.equal(unmatched.deviation, "unknown");
+        assert.equal(unmatched.episode_ref, null);
+      }
+      assert.deepEqual(legs(), [missing, executed]);
+    }
+    const grant_json = sql.prepare("UPDATE accounts SET read_authorization_json=? WHERE id=?");
+    for (const [json, account_access] of [['{"account_facts":false,"revision":2}', "revoked"], ["{}", "not_authorized"]] as const) {
+      grant_json.run(json, account);
+      const [still_missing, denied] = legs();
+      assert.equal(still_missing?.decision_state, "proposed");
+      assert.partialDeepStrictEqual(denied, { account_access, execution_state: "unavailable", visible_base_quantity: null,
+        actual_base_quantity: null, executions: [], terminal_order: null, submission: { state: "unavailable", refs: {} } });
+      assert.equal(review(fill.known_at_ms).timeline.some(row => row.kind === "fill"), false);
+    }
+    grant_json.run('{"account_facts":true,"revision":3}', account);
+    assert.partialDeepStrictEqual(legs()[1], { account_access: "authorized", execution_state: "unknown",
+      actual_base_quantity: null, terminal_order: null, executions: [] });
   } finally {
     end.abort();
     await Promise.all(tasks);

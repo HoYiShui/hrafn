@@ -164,8 +164,12 @@ export async function route_api_request(
     return { status: 200, body: result };
   }
   if (pathname === "/v1/personal/overview" && method === "GET") {
+    if (has_query && (search_params.size !== 1 || search_params.get("account_details") !== "1")) reject_http(400, "INVALID_QUERY");
+    return { status: 200, body: await db.execute("get_personal_overview", has_query ? { account_details: true } : {}, signal) };
+  }
+  if (pathname === "/v1/personal/position-risk" && method === "GET") {
     if (has_query) reject_http(400, "INVALID_QUERY");
-    return { status: 200, body: await db.execute("get_personal_overview", {}, signal) };
+    return { status: 200, body: await db.execute("get_personal_overview", { include_legs: true }, signal) };
   }
   if (pathname === "/v1/personal/main" && method === "POST" && !has_query) {
     const input = personal_main_change.safeParse(await request.read_json());

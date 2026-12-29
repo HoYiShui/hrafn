@@ -23,6 +23,11 @@ function parse_read_authorization(json: string) {
   } catch { return undefined; }
 }
 
+export function get_missing_read_access(json: string) {
+  const grant = parse_read_authorization(json);
+  return grant && !grant.account_facts && grant.revision > 0 ? "revoked" : "not_authorized";
+}
+
 export function is_read_account(row: Pick<ReadAccount, "account_ref" | "exchange" | "credential_config_ref" | "capabilities_json">) {
   if (!z.uuid().safeParse(row.account_ref).success || row.credential_config_ref !== `core:${row.exchange}:read`) return false;
   try { return read_only.safeParse(parse_json_with_unique_keys(row.capabilities_json)).success; }

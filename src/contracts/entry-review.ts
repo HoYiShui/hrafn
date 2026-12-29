@@ -39,7 +39,8 @@ const order_review = z.strictObject({
     status: z.enum(["different_market", "no_approved_leg", "different_price_basis", "same_level", "different_level"]),
     approved_minus_plan_trigger: z.string().nullable(),
   }).nullable(),
-  executions: z.array(evidence.extend({ mode: review_mode, episode_ref: z.uuid().nullable(), price: z.string(), quantity: z.string(),
+  executions: z.array(evidence.extend({ mode: review_mode, episode_ref: z.uuid().nullable(), source: z.string().optional(),
+    price: z.string(), quantity: z.string(),
     limit_price: z.string().nullable(), adverse_limit_delta: z.string().nullable(),
     visible_base_quantity: z.string().optional(), quantity_delta: z.string().nullable().optional() })),
   // Saved Personal requests can contain reviews created before these fields existed.
@@ -55,13 +56,14 @@ export type OrderReview = z.infer<typeof order_review>;
 export const order_item_review = z.strictObject({
   refs: z.record(z.string(), z.string()), view_revision: z.int().positive(), episode_ref: z.uuid().nullable(),
   mode: review_mode, plan: review_order_plan, position_basis: order_position_basis.nullable(),
+  account_access: z.enum(["authorized", "not_authorized", "revoked"]).optional(),
   decision_state: z.enum(["proposed", "approved", "withdrawn", "rejected", "deferred", "superseded"]),
   decisions: z.array(evidence.extend({ action: z.enum(["approve", "reject", "defer"]) })),
   submission: z.strictObject({
-    state: z.enum(["not_sent", "stopped_before_send", "send_started", "accepted", "rejected"]),
+    state: z.enum(["not_sent", "stopped_before_send", "send_started", "accepted", "rejected", "unavailable"]),
     refs: z.record(z.string(), z.string()), sent_at_ms: time.nullable(), submitted_base_quantity: z.string().nullable(),
   }),
-  execution_state: z.enum(["not_sent", "unknown", "observed", "confirmed"]),
+  execution_state: z.enum(["not_sent", "unknown", "observed", "confirmed", "unavailable"]),
   target_base_quantity: z.string().nullable(), visible_base_quantity: z.string().nullable(),
   quantity_delta: z.string().nullable(), actual_base_quantity: z.string().nullable(), actual_quantity_delta: z.string().nullable(),
   executions: order_review.shape.executions,

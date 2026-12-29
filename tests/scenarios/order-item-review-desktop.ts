@@ -109,7 +109,7 @@ export async function replay_order_item_review_for_tests(app: Core, evidence: st
   }
 
   const windows: ReturnType<typeof launch>[] = [];
-  const open = "button,decision-review";
+  const open = ["button,workspace-more", "wait,220", "button,decision-review"];
   const orders = "button,review-pane-orders";
   const round = "button,review-round-0";
   const back = "button,review-item-back";
@@ -122,7 +122,7 @@ export async function replay_order_item_review_for_tests(app: Core, evidence: st
     windows.push(first);
     await first.shot("01-entry", "wait,1300", "nav,active,Synthetic shorts");
     await first.capture_window("entry");
-    await first.shot("02-timeline", open);
+    await first.shot("02-timeline", ...open);
     await first.shot("03-three-markets", round, "wait,500", orders, "wait,500", "no-button,review-legacy-orders");
     assert.ok(reads.some(read => read.episode === episode));
     const initial = rows();
@@ -140,10 +140,10 @@ export async function replay_order_item_review_for_tests(app: Core, evidence: st
     await first.shot("09-sol-detail", back, "button,review-item-2");
     await first.shot("09a-sol-decisions", "scroll,480,580,-600");
     await first.shot("10-after-session-switch", "button,review-exit", "key,cmd-k", "commit,隔离空会话", "key,enter",
-      "nav,active,隔离空会话", "wait,450", open, "wait,450", orders, "wait,500", "no-button,review-item-0");
+      "nav,active,隔离空会话", "wait,450", ...open, "wait,450", orders, "wait,500", "no-button,review-item-0");
     assert.equal(reads.findLast(read => read.page.session_ref === other)?.page.order_item_reviews.length, 0);
     await first.shot("11-back-to-original-session", "button,review-exit", "key,cmd-k", "commit,Synthetic shorts", "key,enter",
-      "nav,active,Synthetic shorts", "wait,500", open, "wait,500", orders);
+      "nav,active,Synthetic shorts", "wait,500", ...open, "wait,500", orders);
     assert.deepEqual(rows(), initial);
     await first.close();
 
@@ -151,7 +151,7 @@ export async function replay_order_item_review_for_tests(app: Core, evidence: st
     phase = "after";
     const second = launch("02-restarted");
     windows.push(second);
-    await second.shot("01-reopened-three-markets", "wait,1300", open, "wait,450", round, "wait,450", orders);
+    await second.shot("01-reopened-three-markets", "wait,1300", ...open, "wait,450", round, "wait,450", orders);
     assert.deepEqual(rows(), initial);
     await second.shot("02-before-terminal", "button,review-item-0", "scroll,480,520,-1450",
       "button,review-order-mask-fill-0", "wait,500", back);

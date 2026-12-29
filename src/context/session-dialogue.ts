@@ -104,7 +104,7 @@ export const session_dialogue_operations = {
       const turn = page.messages[0];
       return turn?.event_ref === parent.event_ref && turn.origin === "telegram" && turn.result.state === "reply";
     }),
-  get_personal_overview: define_operation("read", z.strictObject({}), db => {
+  get_personal_overview: define_operation("read", z.strictObject({ account_details: z.literal(true).optional(), include_legs: z.literal(true).optional() }), (db, input) => {
     // Topic dialogue access does not grant account access. Use only the local operator's sessions.
     const rows = db.prepare(`SELECT s.id session_ref ${operator_sessions}
       AND s.status='active' AND t.status<>'archived' ORDER BY s.created_at DESC, s.id`).all({ principal });
@@ -112,7 +112,7 @@ export const session_dialogue_operations = {
       const session_ref = z.uuid().parse(row.session_ref);
       const source = get_stored_exchange_account_facts(db, session_ref);
       return source ? [{ ...source, session_ref }] : [];
-    }));
+    }), input);
   }),
   list_client_sessions: define_operation("read", personal, (db, binding): { sessions: SessionListing[] } => {
     const access = get_dialogue_access(db, binding);

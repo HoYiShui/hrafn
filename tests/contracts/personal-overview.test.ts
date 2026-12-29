@@ -47,3 +47,15 @@ test("old observations, invalid optional prices and partial positions never manu
   assert.deepEqual(p.groups[0]?.distances, []);
   assert.deepEqual(p.gaps, { positions: 1, margin: 1, pnl: 1, liquidation: 1 });
 });
+
+test("account details expose only current stored observations and preserve decimal strings", () => {
+  const row = source("a", "USDC", "1.0000000000000000001", "2");
+  const facts = account_facts.parse({ ...row.facts,
+    balances: { kind: "known", value: [{ asset: "USDC", total: "8", available: "4.0000000000000000001" }] } });
+  const stale = { ...row, session_ref: randomUUID(), facts: { ...facts, status: "stale" as const } };
+  assert.equal(build_personal_overview([{ ...row, facts }]).account_details, undefined);
+  const details = build_personal_overview([{ ...row, facts }, stale], { account_details: true }).account_details;
+  assert.deepEqual(details, [{ session_ref: row.session_ref, exchange: facts.exchange, network: facts.network,
+    observed_at_ms: facts.observed_at_ms, source_time_us: facts.source_time_us, withdrawable: "1200",
+    balances: facts.balances, positions: facts.positions, margin: facts.margin }]);
+});

@@ -4,6 +4,7 @@ import { found_history, published_order_snapshot, submission } from "../adapters
 import { Finance } from "../adapters/exchanges/wire.js";
 import { order_position_basis, type OrderReview } from "../contracts/entry-review.js";
 import { review_order_plan, type OrderIntentFields } from "../contracts/order-proposals.js";
+import { testnet_request } from "../trading/hl-testnet-records.js";
 import { execution_observation_ref, get_execution_observation, get_ratio_observation,
   parse_market_positions } from "../trading/synthetic-execution-facts.js";
 import type { DecisionReviewEntry as Entry } from "./decision-review.js";
@@ -143,20 +144,79 @@ function list_simulator_terminal_orders(db: DatabaseSync, session_ref: string, g
   return terminals;
 }
 
-export function list_order_reviews(db: DatabaseSync, session_ref: string, grants: string, cutoff: number, timeline: Entry[]) {
-  const terminal_orders = list_simulator_terminal_orders(db, session_ref, grants, cutoff);
+const native_terminal = z.object({ fact: z.object({ account_id: z.uuid(), exchange_namespace: z.literal("perp"),
+  exchange_order_id: z.string(), status: z.literal("filled"), market: z.string(), side: z.enum(["buy", "sell"]),
+  client_order_id: z.string().nullable(), quantity: positive_decimal, filled_quantity: positive_decimal,
+  remaining_quantity: z.literal("0"), created_at_ms: z.int(), exchange_updated_at: z.int() }) });
+
+function list_hyperliquid_terminal_orders(db: DatabaseSync, session_ref: string, grants: string, cutoff: number) {
+  const terminals = new Map<string, TerminalOrder>();
+  // A live cancellation need not report final cumulative fills. Only a full-fill observation proves a terminal total here.
+  const rows = db.prepare(`SELECT r.id record_ref,r.content_json,r.observed_at,max(r.observed_at,r.created_at) known_at_ms,
+    t.id attempt_ref,t.item_id,t.account_id,t.client_order_id,t.sent_at,t.request_json,g.value grant_revision,
+    o.id order_ref,o.exchange_order_id,a.network
+    FROM context_records r JOIN order_attempts t ON t.id=r.scope_json->>'attempt_ref'
+      AND t.session_id=r.session_id AND t.account_id=r.account_id AND t.operation_key='place'
+      AND t.binding_id=r.scope_json->>'binding_ref'
+    JOIN accounts a ON a.id=t.account_id AND a.exchange='hyperliquid' AND a.network IN ('MAINNET','TESTNET')
+    JOIN orders o ON o.attempt_id=t.id AND o.account_id=t.account_id AND o.origin_session_id=t.session_id
+      AND o.exchange_namespace='perp' AND o.attribution_source='submission' AND o.parent_order_id IS NULL
+      AND o.native_relationship_json->>'role'='parent' AND o.native_relationship_json->>'cloid'=t.client_order_id
+      AND o.exchange_order_id=r.content_json->>'$.fact.exchange_order_id'
+    JOIN json_each(?2) g ON g.key=t.account_id AND g.value IS NOT NULL
+    WHERE r.session_id=?1 AND r.kind='observation' AND r.source IN (
+      'hyperliquid:'||lower(a.network)||':rest_order_status','hyperliquid:'||lower(a.network)||':ws_order_updates')
+      AND r.content_json->>'$.fact.status'='filled' AND t.sent_at<=r.observed_at AND known_at_ms<=?3
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id AND n.created_at<=?3)
+    ORDER BY known_at_ms,r.observed_at,r.id`).all(session_ref, grants, cutoff);
+  for (const row of rows) {
+    const item_ref = String(row.item_id);
+    if (terminals.has(item_ref)) continue;
+    const fact = native_terminal.safeParse(JSON.parse(String(row.content_json))).data?.fact;
+    const request = testnet_request.safeParse(JSON.parse(String(row.request_json))).data;
+    if (!fact || request?.operation_key !== "place") continue;
+    const [parent] = request.orders;
+    if (request.scope.account_id !== row.account_id || request.scope.network.toUpperCase() !== row.network
+      || request.read_revision !== row.grant_revision || fact.account_id !== row.account_id
+      || fact.market !== request.market || fact.side !== parent?.side || parent.cloid !== row.client_order_id
+      || (fact.client_order_id !== null && fact.client_order_id !== parent.cloid)
+      || fact.created_at_ms < Number(row.sent_at) || fact.exchange_updated_at < fact.created_at_ms
+      || fact.exchange_updated_at > Number(row.observed_at) || !new Finance(parent.quantity).eq(fact.quantity)
+      || !new Finance(fact.quantity).eq(fact.filled_quantity)) continue;
+    terminals.set(item_ref, { status: "filled", refs: { record_ref: String(row.record_ref), order_ref: String(row.order_ref),
+      attempt_ref: String(row.attempt_ref) }, observed_at_ms: Number(row.observed_at), known_at_ms: Number(row.known_at_ms),
+      submitted_base_quantity: new Finance(parent.quantity).toFixed(), reported_filled_base_quantity: new Finance(fact.filled_quantity).toFixed() });
+  }
+  return terminals;
+}
+
+export function list_order_reviews(db: DatabaseSync, session_ref: string, grants: string, cutoff: number, timeline: Entry[], episode_ref?: string) {
+  const terminal_orders = new Map([...list_simulator_terminal_orders(db, session_ref, grants, cutoff),
+    ...list_hyperliquid_terminal_orders(db, session_ref, grants, cutoff)]);
+  const entries = !episode_ref ? timeline : timeline.filter(entry => {
+    if (entry.kind !== "fill" || entry.episode_ref === episode_ref) return true;
+    if (entry.refs.item_ref) terminal_orders.delete(entry.refs.item_ref);
+    return false;
+  });
   const cancellations = new Map<string, Omit<Cancellation, "fills_match_report">>();
   for (const [item_ref, { status, ...report }] of terminal_orders) {
     if (status !== "cancelled") continue;
     cancellations.set(item_ref, { ...report,
       cancelled_base_quantity: new Finance(report.submitted_base_quantity).minus(report.reported_filled_base_quantity).toFixed() });
   }
-  return { reviews: build_order_reviews(session_ref, cutoff, timeline, cancellations), terminal_orders };
+  return { reviews: build_order_reviews(session_ref, cutoff, entries, cancellations), terminal_orders };
+}
+
+export function list_multi_order_views(timeline: Entry[]) {
+  const groups = Map.groupBy(timeline.filter(e => e.kind === "proposal" && e.item_kind === "order" && e.plan && e.refs.view_ref),
+    e => e.refs.view_ref!);
+  return new Set([...groups].filter(([, members]) => members.length > 1).map(([view]) => view));
 }
 
 export function build_order_reviews(session_ref: string, cutoff: number, entries: Entry[],
   cancellations: ReadonlyMap<string, Omit<Cancellation, "fills_match_report">>): OrderReview[] {
   const timeline = entries.filter(e => e.at_ms <= e.known_at_ms && e.known_at_ms <= cutoff);
+  const multi_order_views = list_multi_order_views(timeline);
   const proposals = new Map<string, Entry>();
   const fills = Map.groupBy(timeline.filter(e => e.kind === "fill" && e.refs.decision_ref && e.refs.item_ref),
     e => `${e.refs.decision_ref}:${e.refs.item_ref}`);
@@ -171,7 +231,7 @@ export function build_order_reviews(session_ref: string, cutoff: number, entries
     const proposal = proposals.get(`${view_ref}:${item_ref}`);
     if (!proposal || proposal.known_at_ms > decision.at_ms || typeof proposal.view_revision !== "number") continue;
     const plan = review_order_plan.safeParse(proposal.plan).data;
-    if (!plan || (plan.position_effect !== "reduce" && !plan.decision_plan)) continue;
+    if (!plan || (plan.position_effect !== "reduce" && !plan.decision_plan && !multi_order_views.has(view_ref))) continue;
     const position_basis = order_position_basis.safeParse(proposal.position_basis).data ?? null;
     const target_base_quantity = get_target_quantity(plan, position_basis);
     let cumulative = new ReviewAmount(0);
@@ -195,6 +255,7 @@ export function build_order_reviews(session_ref: string, cutoff: number, entries
       const price = positive_decimal.safeParse(e.price).data ?? "";
       cumulative = cumulative.plus(quantity);
       return [{ ...get_evidence(e), episode_ref: e.episode_ref, mode: get_review_mode(e), price, quantity,
+        ...(typeof e.source === "string" && { source: e.source }),
         limit_price: get_text(e.limit_price), adverse_limit_delta: get_text(e.adverse_limit_delta),
         visible_base_quantity: cumulative.toFixed(),
         quantity_delta: target_base_quantity === null ? null : cumulative.minus(target_base_quantity).toFixed() }];
