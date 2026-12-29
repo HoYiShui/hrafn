@@ -147,9 +147,10 @@ function list_memory_notes(db: DatabaseSync, reader: ReturnType<typeof create_re
   return memories;
 }
 
-function list_memory(db: DatabaseSync, binding: PersonalBinding | undefined, terms: string[], limit: number, active?: string): PersonalMemory {
+function list_memory(db: DatabaseSync, binding: PersonalBinding | undefined, terms: string[], limit: number,
+  active?: string, note_terms = terms): PersonalMemory {
   const reader = create_record_reader(db, binding);
-  const memories = list_memory_notes(db, reader, terms, limit, !!active);
+  const memories = list_memory_notes(db, reader, note_terms, limit, !!active);
   const records = active && !terms.length ? [] : reader.search_records(terms, limit, active);
   return { memories: memories.slice(0, limit), records: records.slice(0, limit), more: memories.length > limit || records.length > limit };
 }
@@ -369,10 +370,10 @@ export function get_personal_memory(db: DatabaseSync, active: string, binding?: 
   const text = String(input.text);
   const user_text = restore_user_message(text).text;
   const terms = build_personal_memory_terms(text);
-  if (user_text && is_entry_timing_review_query(user_text)) terms.push(...entry_timing_terms);
-  const snapshot = list_memory(db, binding, terms, 6, active);
+  const note_terms = user_text && is_entry_timing_review_query(user_text) ? [...terms, ...entry_timing_terms] : terms;
+  const snapshot = list_memory(db, binding, terms, 6, active, note_terms);
   const current = get_current_ranking(db, text, binding, ranking?.input_ref === active ? ranking.scored : undefined, active);
-  if (current.scoring !== "unavailable") apply_personal_ranking(db, binding, snapshot, current.matches, terms);
+  if (current.scoring !== "unavailable") apply_personal_ranking(db, binding, snapshot, current.matches, note_terms);
   apply_recall_coverage(snapshot, current);
   const period_query = !!user_text && is_entry_period_query(user_text);
   const window = period_query ? get_entry_window(user_text, Number(input.received_at)) : get_entry_window(text, Date.now());

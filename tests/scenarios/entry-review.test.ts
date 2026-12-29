@@ -331,7 +331,7 @@ test("Personal entry timing retains the corrected judgment under synonymous word
   assert.equal(can_read_personal_memory(db, memory), false);
   const withdrawn = await ask_for_tests(question);
   assert.ok(withdrawn.memories.every(item => item.kind === "preference"));
-  assert.deepEqual(withdrawn.records.map(({ event_ref, text }) => ({ event_ref, text })), [counterexample]);
+  assert.deepEqual(withdrawn.records, []);
   const after = await recall_for_tests("抢跑");
   assert.deepEqual(after.memories, []);
   assert.deepEqual(after.records, []);
