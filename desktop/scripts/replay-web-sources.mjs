@@ -31,6 +31,7 @@ const earlier = { ...structuredClone(message), seq: message.seq - 1, event_ref: 
 long.messages.unshift(earlier);
 let history = bea ? full : long;
 let reads = 0;
+let originalReads = 0;
 const server = createServer((req, res) => {
   assert.equal(req.method, 'GET');
   assert.equal(req.headers.authorization, `Bearer ${token}`);
@@ -42,6 +43,7 @@ const server = createServer((req, res) => {
   if (pathname === '/v1/sessions') return send({ sessions: [session] });
   if (pathname === `/v1/sessions/${session_ref}/messages`) {
     reads++;
+    if (searchParams.get('before') === String(message.seq + 1)) originalReads++;
     return send(history);
   }
   const current = history.messages.find(item => pathname === `/v1/results/${item.request_id}`);
@@ -84,6 +86,17 @@ async function wait_for_history(previous = 0) {
 const source = `reply-sources-${event_ref}`;
 const tab = call => `button,source-tab-${call.tool_call_ref}`;
 const link = call => `button,source-copy-${call.tool_call_ref}-0`;
+const documentId = call => `research-web-${event_ref}-${call.tool_call_ref}`;
+async function verifyResearchDocument(page, continuation) {
+  const before = originalReads;
+  await run('button,dock-research', 'wait,380', 'shot,research-documents',
+    `no-button,${documentId(continuation)}`, `button,${documentId(page)}`);
+  for (let i = 0; i < 50 && originalReads === before; ++i) await delay(100);
+  assert.equal(originalReads, before + 1, 'research must read the original message before revealing the source');
+  const reply = await run('wait,550', 'shot,research-original', link(page));
+  assert.equal(reply.copied, page.receipt.item.url);
+  await run(`button,${source}`, 'button,dock-chart');
+}
 async function verifyBEA() {
   const pages = evidence.web_sources.filter(call => call.receipt.coverage);
   const [pce, gdp, continuation] = pages;
@@ -99,7 +112,8 @@ async function verifyBEA() {
     assert.equal((await run(link(page))).copied, page.receipt.item.url);
   }
   await run(`button,${source}`, `no-button,source-copy-${continuation.tool_call_ref}-0`, 'shot,04-closed');
-  console.log('Metal BEA sources verified: PCE, GDP, continuation, exact links, collapse');
+  await verifyResearchDocument(gdp, continuation);
+  console.log('Metal BEA sources verified: PCE, GDP, continuation, exact links, collapse, research original');
 }
 async function verifyFivePages(index) {
   await run('resize,1340,940', `no-button,activity-${event_ref}`, `assert,scroll,${index},save`,
@@ -126,15 +140,18 @@ async function verifyFivePages(index) {
   assert.equal((await run(link(search))).copied, search.receipt.items[0].url);
   await run(`button,${source}`, `button,activity-${event_ref}`);
 
+  await verifyResearchDocument(fetch, last);
   let previous = reads;
   history = partial;
   await wait_for_history(previous);
   await run(`button,${source}`, `no-button,source-tab-${evidence.web_sources[2].tool_call_ref}`, 'shot,05-incomplete');
+  await run('button,dock-research', 'wait,300', 'shot,research-before-revocation');
   previous = reads;
   history = revoked;
   await wait_for_history(previous);
   await run(`no-button,${source}`, `no-button,tool-source-${fetch.tool_call_ref}`,
-    `no-button,source-tab-${fetch.tool_call_ref}`, `no-button,source-copy-${fetch.tool_call_ref}-0`, 'shot,06-revoked');
+    `no-button,source-tab-${fetch.tool_call_ref}`, `no-button,source-copy-${fetch.tool_call_ref}-0`,
+    `no-button,${documentId(fetch)}`, 'shot,06-revoked','button,dock-chart');
   previous = reads;
   history = legacy;
   await wait_for_history(previous);

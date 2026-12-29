@@ -17,7 +17,7 @@ function message(seq, telegram) {
   const event_ref = randomUUID();
   return { session_ref: session, seq, event_ref, text: '这里怎么看？',
     origin: telegram ? 'telegram' : undefined, request_id: telegram ? `tg-${event_ref}` : randomUUID(),
-    result: { state: 'reply', text: '看前低。' } };
+    result: { state: 'reply', text: '看前低。', ...(telegram && { delivery: { status: 'sent' } }) } };
 }
 const first = message(1, true);
 const second = message(2, true);
@@ -103,11 +103,13 @@ try {
   const id = first.event_ref;
   const quoted = await inspect(`button,question-${id}`, `button,question-actions-quote-${id}`,
     `button,reply-${id}`, `no-button,reply-actions-regenerate-${id}`, `button,reply-actions-quote-${id}`);
-  assert.match(quoted.draft, /你在 Telegram 的问题.*这里怎么看？.*Hrafn 在 Telegram 的回答.*看前低。/s);
+  assert.equal(quoted.draft, '');
+  assert.deepEqual(quoted.reference.draft_reply_to, { event_ref: id, part: 'reply' });
   assert.equal(sent.length, 0);
-  await inspect('key,enter');
+  await inspect('commit,继续核对。', 'key,enter');
   await until(s => sent.length === 1 && s.messages === 3, 'manual desktop send');
-  assert.equal(sent[0].text.trim(), quoted.draft.trim());
+  assert.equal(sent[0].text, '继续核对。');
+  assert.deepEqual(sent[0].reply_to, quoted.reference.draft_reply_to);
   offline = true;
   await until(s => s.history_error && s.messages === 2 && !s.telegram.length, 'older page disconnected');
   offline = false;

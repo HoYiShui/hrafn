@@ -224,13 +224,13 @@ async function dragSupport(dispatch, inspect, waitFor) {
   assert.deepEqual(assertAdjustment(await inspect()), first);
   dispatch('stroke,cmd-z', 'shot,07-undo');
   assert(clean(await inspect()));
-  dispatch('stroke,cmd-shift-z', 'stroke,cmd-shift-z', 'button,4h');
+  dispatch('stroke,cmd-shift-z', 'stroke,cmd-shift-z', 'button,chart-interval-trigger', 'button,chart-interval-4h');
   const guarded = await inspect();
   assert.equal(guarded.chart.interval_ms,hour);
   assert.deepEqual(assertAdjustment(guarded), second);
-  dispatch('click,62,159');
+  dispatch('button,session-open-1');
   await waitFor(s => s.ready && s.index === 1 && clean(s) && !s.chart.discussion, 'other session has no draft');
-  dispatch('shot,08-other', 'click,62,115');
+  dispatch('shot,08-other', 'button,session-open-0');
   const restored = await waitFor(s => s.ready && s.index === 0 && s.chart?.agent_marks.length === 2, 'return to draft');
   assert.deepEqual(assertAdjustment(restored), second);
   dispatch('scroll,1010,470,50', 'shot,09-zoom');
@@ -241,16 +241,26 @@ async function dragSupport(dispatch, inspect, waitFor) {
   assert.equal(posted.length, 1);
 }
 
+async function openOriginalSnapshot({dispatch, inspect}) {
+  for (let step = 0; step < 16; step++) {
+    if ((await inspect()).snapshot_controls.includes('snapshot-8')) {
+      dispatch('button,snapshot-8');
+      return;
+    }
+    dispatch('scroll,500,360,160', 'wait,140');
+  }
+  assert.fail('The original adjustment must be reachable by scrolling the conversation');
+}
 async function sendAdjustment({dispatch, inspect, waitFor}) {
   dispatch('resize,1350,860');
   const restored = await waitFor(s => s.ready && s.chart?.agent_marks.length === 2, 'reopen draft');
   assert.deepEqual(assertAdjustment(restored), draft);
-  dispatch('shot,10-reopened', 'click,320,780', 'commit,我按实体下沿看支撑', 'key,enter');
+  dispatch('shot,10-reopened', 'click,320,770', 'commit,我按实体下沿看支撑', 'key,enter');
   await waitFor(s => posted.length === 2 && s.chart?.attachments === 0, 'receipt');
   assert.deepEqual(posted[1].discussion, draft);
   dispatch('click,1010,360', 'stroke,cmd-z', 'stroke,cmd-shift-z', 'shot,11-sent');
   assert.equal((await inspect()).chart.discussion, null);
-  dispatch('button,snapshot-8');
+  await openOriginalSnapshot({dispatch, inspect});
   const history = await waitFor(s => s.history && s.chart?.history_mark, 'open original comparison');
   assert.deepEqual(history.chart.history_original, origin);
   assert.deepEqual(history.chart.history_mark, draft.annotations[0]);
@@ -269,12 +279,12 @@ async function sendAdjustment({dispatch, inspect, waitFor}) {
   assert.deepEqual(source.chart.history_mark, origin);
   dispatch('button,restore');
   await waitFor(s => !s.history && s.chart?.agent_marks.length === 2, 'return to live');
-  dispatch('click,320,780', 'commit,普通追问', 'key,enter');
+  dispatch('click,320,770', 'commit,普通追问', 'key,enter');
   await waitFor(s => posted.length === 3 && s.messages === 3, 'plain follow-up');
   assert(!('discussion' in posted[2]));
-  dispatch('button,4h');
+  dispatch('button,chart-interval-trigger', 'button,chart-interval-4h');
   await waitFor(s => s.chart?.interval_ms === 4*hour && clean(s) && !s.chart.agent_marks.length, 'other interval is clean');
-  dispatch('button,1h');
+  dispatch('button,chart-interval-trigger', 'button,chart-interval-1h');
   await waitFor(s => s.chart?.interval_ms === hour && s.chart.agent_marks.length === 2, 'original interval');
   dispatch('button,chart-instrument', 'button,ETH');
   await waitFor(s => s.chart?.instrument === 'ETH' && clean(s) && !s.chart.agent_marks.length && !s.chart.discussion, 'no BTC marks on ETH');
@@ -289,7 +299,7 @@ async function sendAdjustment({dispatch, inspect, waitFor}) {
   dispatch('shot,13-adopted', 'down,1000,558', 'drag,1000,515', 'up,1000,515', 'shot,14-revised');
   const revised = assertAdjustment(await inspect());
   assert.notDeepEqual(revised, draft);
-  dispatch('click,320,780', 'commit,再比较这条线', 'key,enter');
+  dispatch('click,320,770', 'commit,再比较这条线', 'key,enter');
   await waitFor(s => posted.length === 4 && s.chart?.attachments === 0, 'second adjustment accepted');
   assert.deepEqual(posted[3].discussion, revised);
   assert.equal(new Set(rows.map(row => row.request_id)).size, 4);
@@ -303,12 +313,12 @@ try {
     await replay('warmup', async ({dispatch, inspect, waitFor}) => {
       dispatch('resize,1350,860');
       await waitFor(s => s.ready && s.chart?.bars === 100, 'latest candles without EMA history');
-      dispatch('click,906,230', 'down,1122,472', 'drag,1202,639', 'up,1202,639', 'shot,warning');
+      dispatch('button,矩形 · 拖动标记区间', 'down,1122,472', 'drag,1202,639', 'up,1202,639', 'shot,warning');
       const {chart} = await inspect();
       assert.equal(chart.discussion.annotations[0].kind, 'rectangle');
       dispatch('stroke,cmd-z');
       assert(clean(await inspect()));
-      dispatch('click,906,194', 'down,980,460', 'drag,1130,355', 'up,1130,355', 'shot,trend');
+      dispatch('button,趋势线 · 拖动两个端点', 'down,980,460', 'drag,1130,355', 'up,1130,355', 'shot,trend');
       const trend = (await inspect()).chart.annotations[0];
       assert.equal(trend.kind, 'trend_line');
       dispatch('button,parallel-channel', 'shot,channel');
@@ -335,7 +345,7 @@ try {
   await replay('1350x860', async ({dispatch, inspect, waitFor, frames}) => {
     dispatch('resize,1350,860');
     const before = await waitFor(s => s.ready && clean(s), 'ready with empty chart');
-    dispatch('shot,00-empty', 'click,320,783', 'commit,给当前图加两笔理由', 'key,enter');
+    dispatch('shot,00-empty', 'click,320,770', 'commit,给当前图加两笔理由', 'key,enter');
     await waitFor(s => posted.length === 1 && s.messages === 1 && resultReads > 0, 'received the POST and polled');
     const [visible_from_ms, visible_to_ms] = before.chart.visible;
     assert.deepEqual(posted[0], {text:'给当前图加两笔理由', chart_context:{instrument:'BTC', interval:'1h',
@@ -371,7 +381,7 @@ try {
       assert.deepEqual(both.adjustments, [...references, {annotation_index:1, drawing_ref:position, revision:1}]);
       assert.equal(both.annotations[1].end_price, drawings[1].annotation.end_price);
       assert.notEqual(both.annotations[1].start_price, drawings[1].annotation.start_price);
-      dispatch('click,320,780', 'commit,比较趋势和区间', 'key,enter');
+      dispatch('click,320,770', 'commit,比较趋势和区间', 'key,enter');
       await waitFor(s => posted.length === 2 && s.chart?.attachments === 0, 'both accepted');
       assert.deepEqual(posted[1].discussion, both);
       dispatch('button,snapshot-9');
@@ -418,9 +428,13 @@ try {
     assert.equal(link.chart.user_selection, null);
     assert.deepEqual(link.chart.annotations, adopted.chart.annotations);
     assert.equal(link.chart.attachments, 1);
-    // At the located viewport, 25 plot points upward move take-profit from 49,869 to 49,912.
-    dispatch('shot,07-link', 'click,975,435', 'down,1090,235', 'drag,1090,210', 'up,1090,210',
-      'shot,08-edited', 'click,320,780', 'commit,调整止盈后继续讨论', 'key,enter');
+    // Preserve the exact price even when the toolbar changes the plot bounds.
+    const {price:[lo,hi], y:[bottom,top]} = link.chart.axes;
+    const yForPrice = price => bottom + (price - lo) / (hi - lo) * (top - bottom);
+    const from = yForPrice(Number(drawings[1].annotation.take_profit));
+    const to = yForPrice(49912);
+    dispatch('shot,07-link', 'click,975,435', 'down,1090,'+from, 'drag,1090,'+to, 'up,1090,'+to,
+      'shot,08-edited', 'click,320,770', 'commit,调整止盈后继续讨论', 'key,enter');
     const sent = await waitFor(s => posted.length === 2 && s.chart?.attachments === 0, 'edited copy sent');
     assert.equal(sent.chart.user_marks, 1);
     assert.equal(sent.chart.agent_marks.length, 2);
@@ -444,7 +458,7 @@ try {
       dispatch('resize,1350,860');
       await waitFor(s => s.ready && s.messages === 4 && s.chart?.agent_marks.length === 2, 'reopen sent adjustments');
       assert.equal((await inspect()).chart.discussion, null);
-      dispatch('button,snapshot-8');
+      await openOriginalSnapshot({dispatch, inspect});
       const history = await waitFor(s => s.history && s.chart?.history_mark, 'reopen earlier adjustment');
       assert.deepEqual(history.chart.history_original, origin);
       assert.deepEqual(history.chart.history_mark, draft.annotations[0]);
@@ -453,24 +467,24 @@ try {
       assert.equal(posted.length, 4);
     });
   } else await replay('1008x660', async ({dispatch, inspect, waitFor}) => {
-    dispatch('resize,1008,660');
+    dispatch('resize,1008,660', 'wait,380', 'nav,sidebar,hidden', 'button,toggle-sidebar', 'wait,380', 'nav,sidebar,visible');
     const reopened = await waitFor(s => s.chart?.agent_marks.length === 2, 'history restores marks');
     assert.equal(reopened.chart.user_marks, 1);
     assert.equal(reopened.chart.attachments, 0);
     dispatch('shot,01-history-restored', locatePosition);
     await waitFor(s => s.chart?.agent_marks.some(([id, , selected]) => id === position && selected), 'read full reason at 416 px');
-    dispatch('shot,02-full-reason', 'button,4h');
+    dispatch('shot,02-full-reason', 'button,chart-interval-trigger', 'button,chart-interval-4h');
     const different = await waitFor(s => s.chart?.interval_ms === 4*hour, 'change interval');
     assert.deepEqual(different.chart.agent_marks, []);
-    dispatch('button,1h');
+    dispatch('button,chart-interval-trigger', 'button,chart-interval-1h');
     await waitFor(s => s.chart?.interval_ms === hour && s.chart.agent_marks.length === 2, 'return to original interval');
-    dispatch('click,61,159');
+    dispatch('button,session-open-1');
     const otherSession = await waitFor(s => s.index === 1 && s.ready && clean(s), 'switch to a separate session');
     assert.deepEqual(otherSession.chart.agent_marks, []);
     dispatch('shot,03-other-session');
     redactedResult = true;
     readingArchivedResults = true;
-    dispatch('click,62,115');
+    dispatch('button,session-open-0');
     const redacted = await waitFor(s => s.index === 0 && s.ready && s.chart?.agent_marks.length === 0, 'result without chart drawings removes them');
     assert.equal(redacted.chart.user_marks, 1);
     assert.equal(redacted.chart.attachments, 0);

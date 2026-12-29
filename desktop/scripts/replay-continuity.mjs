@@ -161,7 +161,7 @@ try {
   let opened = await inspect(`button,dialogue-evidence-${later}`, shot('01-memory-and-receipt'));
   assert.deepEqual(opened.expanded_evidence, [{ input: later, reply, memories: [['saved', 2, newQuote]] }]);
   assert.deepEqual(opened.open_receipts, []);
-  const credentials = await inspect(`button,dialogue-receipt-${later}`, shot('01b-technical-identifiers'));
+  const credentials = await inspect('scroll,490,380,360', 'wait,160', `button,dialogue-receipt-${later}`, shot('01b-technical-identifiers'));
   assert.deepEqual(credentials.open_receipts, [later]);
   assert.deepEqual((await inspect(`button,dialogue-receipt-${later}`)).open_receipts, []);
   await inspect(`button,memory-source-${newMemory}-0`);

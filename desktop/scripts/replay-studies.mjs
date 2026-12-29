@@ -252,8 +252,8 @@ try {
     await until(s=>s.studies.length===2);
     await until(s=>s.study_controls.includes('study-locate-'+archived),'button,study-next');
     paged=false;
-    await until(s=>s.index===1 && s.ready && !s.studies.length,'click,61,159');
-    await until(s=>s.index===0 && s.studies[0]?.include_volume,'click,62,115');
+    await until(s=>s.index===1 && s.ready && !s.studies.length,'button,session-open-1');
+    await until(s=>s.index===0 && s.studies[0]?.include_volume,'button,session-open-0');
     outage=true;
     await until(s=>s.study_offline);
     outage=false;
@@ -311,8 +311,8 @@ try {
     await inspect('shot,expanded','scroll,450,620,-3000','shot,end');
     await until(s=>!open(s),button('toggle'));
     await until(open,button('toggle'));
-    await until(s=>s.index===1 && s.ready && !s.study_expanded.length,'click,61,159');
-    await until(s=>s.index===0 && s.studies.length,'click,62,115');
+    await until(s=>s.index===1 && s.ready && !s.study_expanded.length,'button,session-open-1');
+    await until(s=>s.index===0 && s.studies.length,'button,session-open-0');
   });
   await replay('reports',async (inspect,until)=>{
     await until(s=>s.studies[0]?.highlights?.length===3);
@@ -386,6 +386,11 @@ try {
     await until(visible('rerun'));
     const chart=await until(s=>s.history && s.chart?.history_mark,action('report'),'shot,delegated-report',action('chart'));
     assert.deepEqual(chart.chart.history_mark,rows[0].discussion.annotations[0]);
+    assert.deepEqual(chart.study_cited,[study.task_ref,study.revision-1]);
+    assert.equal(chart.studies.find(item=>item.task_ref===study.task_ref).revision,study.revision);
+    const refreshed=await inspect('wait,650','shot,delegated-chart');
+    assert.equal(refreshed.history,true);
+    assert.deepEqual(refreshed.chart.history_mark,chart.chart.history_mark);
     await until(returned,'button,restore','button,personal-session');
     await until(visible('rerun'),delegate(1));
     denied=true;

@@ -61,15 +61,15 @@ const server = createServer((req,res) => {
 server.listen(0,'127.0.0.1');
 await once(server,'listening');
 const steps = [
-  'wait,1300','shot,session','button,decision-review','wait,350','shot,timeline',
+  'wait,1300','shot,session','button,workspace-more','wait,220','button,decision-review','wait,350','shot,timeline',
   'button,review-mask-3','wait,350','no-button,review-mask-4','no-button,review-chart-5','shot,masked',
   'button,review-source-1','wait,350','shot,source','button,review-back','wait,350',
   'button,review-reveal','wait,350','shot,revealed','button,review-chart-5','wait,550','shot,chart',
   'button,review-back','wait,350','button,review-round-0','wait,350','no-button,review-source-1','shot,episode',
   'button,review-mask-0','wait,350','no-button,review-round-0','shot,before-episode',
   'button,review-reveal','wait,350','button,review-source-1','wait,350','no-button,review-exit','shot,jump',
-  'button,decision-review','wait,350','button,review-all','wait,120','no-button,review-chart-5','shot,loading','button,review-exit',
-  'button,decision-review','wait,1200','no-button,review-chart-5','no-button,review-mask-0','shot,denied',
+  'button,workspace-more','wait,220','button,decision-review','wait,350','button,review-all','wait,120','no-button,review-chart-5','shot,loading','button,review-exit',
+  'button,workspace-more','wait,220','button,decision-review','wait,1200','no-button,review-chart-5','no-button,review-mask-0','shot,denied',
 ];
 console.log(root);
 const child = spawn('target/debug/examples/window',['--watch','--gpu',resolve(root,'frames'),...steps],{

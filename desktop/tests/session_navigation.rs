@@ -13,7 +13,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use uuid::Uuid;
@@ -35,9 +35,13 @@ fn replay_session_navigation_for_tests() {
     let epoch = Uuid::new_v4();
     let replaced = Arc::new(AtomicBool::default());
     let changed = replaced.clone();
+    let avatar_phase = Arc::new(AtomicUsize::new(0));
+    let phase = avatar_phase.clone();
     let token = Uuid::new_v4();
     let worker = std::thread::spawn(move || {
         let replacement = Uuid::new_v4();
+        let archive = Uuid::new_v4();
+        let avatar_message = Uuid::new_v4();
         let notice = json!({"seq":1,"input_ref":Uuid::new_v4(),"message_ref":Uuid::new_v4(),
             "received_at_ms":1760000000000_i64,"queued_at_ms":1760000001000_i64,
             "delivery":"sent","semantic_status":"processed","text":"收盘提醒",
@@ -49,23 +53,48 @@ fn replay_session_navigation_for_tests() {
                 continue;
             };
             assert!(request.starts_with("GET "));
-            let path = request
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .split('?')
-                .next()
-                .unwrap();
+            let target = request.split_whitespace().nth(1).unwrap();
+            let path = target.split('?').next().unwrap();
+            let avatar_phase = phase.load(Ordering::SeqCst);
+            let avatar_fixture = avatar_phase > 0;
             let id = if changed.load(Ordering::SeqCst) {
                 replacement
             } else {
                 personal
             };
             let data = match path {
+                "/v1/sessions" if avatar_fixture => {
+                    if avatar_phase == 3 {
+                        phase.store(4, Ordering::SeqCst);
+                    }
+                    let main = (avatar_phase < 4).then(|| json!({"session_ref":personal,"name":"个人助手",
+                        "activity":{"running":avatar_phase == 2,"awaiting_confirmation":false,"latest_message_seq":1}}));
+                    let archives = if main.is_some() {
+                        vec![json!({"session_ref":archive,"name":"以往的主会话"})]
+                    } else {
+                        Vec::new()
+                    };
+                    json!({"schema_version":1,"sessions":[{"session_ref":trade,"name":"隔离复盘"}],
+                        "personal":main,"personal_archives":archives})
+                }
                 "/v1/sessions" => {
                     json!({"schema_version":1,"sessions":[{"session_ref":trade,"name":"隔离复盘",
                     "activity":{"running":true,"awaiting_confirmation":false,"latest_activity_ms":1760000000000_i64}}],
                     "personal":{"session_ref":id,"name":"个人助手"}})
+                }
+                "/v1/personal/messages" if avatar_fixture => {
+                    if target.ends_with(&format!("&conversation={personal}")) {
+                        json!({"schema_version":1,"session_ref":personal,"name":"个人助手",
+                            "messages":[{"session_ref":personal,"seq":1,"event_ref":avatar_message,
+                                "request_id":avatar_message,"text":"隔离主会话","result":{"state":"reply","text":"已读取"}}],
+                            "next_before":null})
+                    } else {
+                        assert!(
+                            target.ends_with(&format!("&conversation={archive}")),
+                            "{target}"
+                        );
+                        json!({"schema_version":1,"session_ref":archive,"name":"以往的主会话","messages":[],"next_before":null})
+                    }
                 }
                 "/v1/personal/messages" => {
                     json!({"schema_version":1,"session_ref":id,"name":"个人助手","binding_epoch":epoch,"messages":[],"next_before":null})
@@ -144,7 +173,7 @@ fn replay_session_navigation_for_tests() {
             "nav,focus,rename",
             "commit,趋势跟踪",
             "key,enter",
-            "right,90,115",
+            "right,90,94",
             "wait,200",
             "shot,context",
             "stroke,up",
@@ -263,6 +292,86 @@ fn replay_session_navigation_for_tests() {
             "button,personal-session",
             "nav,active,个人助手",
             "shot,replaced",
+        ],
+    );
+    avatar_phase.store(1, Ordering::SeqCst);
+    run(
+        "avatar",
+        true,
+        &[
+            "wait,1200",
+            "nav,active,隔离复盘",
+            "nav,status,3,false,false,1",
+            "move,310,88",
+            "shot,avatar-unread",
+            "move,132,85",
+            "shot,avatar-hover",
+            "right,132,85",
+            "wait,250",
+            "shot,avatar-menu",
+            "stroke,escape",
+            "button,session-archive-list",
+            "no-button,personal-session",
+            "nav,rows,以往的主会话",
+            "button,session-open-4",
+            "nav,active,以往的主会话",
+            "has-button,personal-change-main",
+            "shot,avatar-archive",
+            "button,session-archive-list",
+            "button,personal-session",
+            "wait,500",
+            "nav,active,日常",
+            "nav,status,3,false,false,0",
+            "shot,avatar-selected",
+            "key,cmd-k",
+            "commit,隔离复盘",
+            "key,enter",
+            "nav,active,隔离复盘",
+            "key,cmd-k",
+            "commit,Personal",
+            "nav,rows,日常",
+            "key,enter",
+            "nav,active,日常",
+            "stroke,cmd-[",
+            "nav,active,隔离复盘",
+        ],
+    );
+    avatar_phase.store(2, Ordering::SeqCst);
+    run(
+        "avatar-working",
+        true,
+        &[
+            "wait,1200",
+            "nav,active,隔离复盘",
+            "nav,status,3,true,false,0",
+            "shot,arc-first",
+            "wait,160",
+            "shot,arc-next",
+            "reduce-motion,on",
+            "shot,working-still",
+            "button,personal-session",
+            "nav,active,日常",
+            "shot,selected-still",
+        ],
+    );
+    avatar_phase.store(3, Ordering::SeqCst);
+    run(
+        "avatar-revoke",
+        true,
+        &[
+            "wait,1200",
+            "nav,active,日常",
+            "button,refresh-navigation",
+            "wait,550",
+            "nav,active,隔离复盘",
+            "no-button,personal-session",
+            "key,cmd-k",
+            "commit,Personal",
+            "nav,rows,",
+            "key,escape",
+            "button,session-archive-list",
+            "nav,rows,",
+            "shot,avatar-revoked",
         ],
     );
 }

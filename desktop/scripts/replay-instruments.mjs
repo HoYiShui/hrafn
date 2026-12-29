@@ -170,14 +170,14 @@ try {
     const panned=await chart('SOL','1h','down,430,630','drag,535,645','up,535,645','shot,pan');
     assert(panned.visible[0]<s.visible[0]);
     assert.deepEqual(panned.manual_price_range,scaled.manual_price_range);
-    const failed=await chart('SOL','1h','double,1134,260','button,4h','wait,300','shot,failed');
+    const failed=await chart('SOL','1h','double,1134,260','button,chart-interval-trigger', 'button,chart-interval-4h','wait,300','shot,failed');
     assert.equal(failed.manual_price_range,null);
     assert.deepEqual(failed.indicators,s.indicators);
     assert.equal(failNextFourHour,false);
-    const other=await chart('SOL','4h','button,4h');
+    const other=await chart('SOL','4h','button,chart-interval-trigger', 'button,chart-interval-4h');
     assert.equal(requests.filter(r=>r==='SOL/4h').length,2);
     assert.equal(other.readings,null);
-    const back=await chart('SOL','1h','button,1h');
+    const back=await chart('SOL','1h','button,chart-interval-trigger', 'button,chart-interval-1h');
     assert.deepEqual(back.indicators,s.indicators);
     assert.deepEqual(back.visible,panned.visible);
     const mark=await chart('SOL','1h','button,水平线 · 单击标出支撑或阻力',`click,665,${lineY}`,'shot,mark');

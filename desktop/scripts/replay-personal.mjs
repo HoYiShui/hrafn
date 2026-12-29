@@ -43,7 +43,7 @@ function message(seq, telegram) {
   const event_ref = randomUUID();
   return { session_ref: session, seq, event_ref, text: '最近有哪些待办？',
     origin: telegram ? 'telegram' : undefined, request_id: telegram ? `tg-${event_ref}` : randomUUID(),
-    result: { state: 'reply', text: '复查昨日的观察。' } };
+    result: { state: 'reply', text: '复查昨日的观察。', ...(telegram && { delivery: { status: 'sent' } }) } };
 }
 const telegram = message(1, true);
 const http = message(2, false);
@@ -62,10 +62,11 @@ const server = createServer(async (req, res) => {
     assert.equal(req.url, '/v1/messages?scope=general');
     let body = '';
     for await (const bytes of req) body += bytes;
-    assert.deepEqual(JSON.parse(body), { text: expectedText });
+    const reply_to = { event_ref: telegram.event_ref, part: 'reply' };
+    assert.deepEqual(JSON.parse(body), { text: expectedText, reply_to });
     const request_id = req.headers['idempotency-key'];
     assert.match(request_id, /^[a-f0-9-]{36}$/);
-    sent.push({ ...message(3, false), request_id, text: expectedText,
+    sent.push({ ...message(3, false), request_id, text: expectedText, reply_to,
       result: { state: 'reply', text: '昨日有一条观察等待复查。可以回到交易会话核对触发条件。' } });
     return res.destroy(); // Accepted, but the client must reconcile by receipt.
   }
@@ -202,7 +203,7 @@ async function replayPersonal(trading) {
   const original = await until(s => s.active_scope === trading && s.watch_open && watchReads > before && s.watch_unread.includes(1), 'return to original alert');
   await inspect('shot,personal-follow-narrow', 'resize,1350,860', 'wait,300', 'shot,personal-follow',
     'button,toggle-watch', 'button,focus-chart', 'wait,400', 'shot,personal-maximized', `assert,layout,${original.index},focused`,
-    'key,cmd-k', 'button,personal-session');
+    'key,cmd-k', 'nav,focus,search', 'commit,个人助手', 'key,enter');
   await until(s => s.active_scope === 'general' && s.ready && !s.history_error, 'back to personal');
   await inspect('button,personal-confirm');
   await until(s => s.active_scope === trading && !s.watch_open && s.watch_unread.includes(1), 'confirmation stays in original session');
@@ -212,13 +213,14 @@ async function replayPersonal(trading) {
   const state = await until(s => s.active_scope === 'general' && s.ready && s.has_older, 'reopen General');
   assert.equal(state.chart, null);
   assert.equal(state.messages, 1);
-  await inspect('no-button,toggle-watch', 'no-button,hide-chat', 'button,older-messages');
+  await inspect('no-button,dock-chart', 'no-button,hide-chat', 'button,older-messages');
   const id = telegram.event_ref;
   await until(s => s.messages === 2 && s.telegram[0] === id, 'General pagination');
   const quoted = await inspect('shot,personal-history', 'button,question-' + id,
     'button,question-actions-copy-' + id, 'button,reply-' + id,
     'no-button,reply-actions-regenerate-' + id, 'button,reply-actions-quote-' + id);
-  assert.match(quoted.draft, /Hrafn 在 Telegram 的回答.*复查昨日的观察/s);
+  assert.equal(quoted.draft, '');
+  assert.deepEqual(quoted.reference.draft_reply_to, { event_ref: id, part: 'reply' });
   assert.equal(sent.length, 0);
   expectedText = (await inspect('key,cmd-l', 'commit,请继续总结。')).draft.trim();
   assert.match(expectedText, /请继续总结/);

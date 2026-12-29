@@ -79,12 +79,29 @@ const child = spawn('target/debug/examples/window', ['--watch', '--gpu', frames,
 });
 const exit = once(child, 'exit');
 const copies = [];
+let visible = [];
 createInterface({ input: child.stdout }).on('line', line => {
-  if (line.startsWith('CHART ')) copies.push(JSON.parse(line.slice(6)).copied);
+  if (line.startsWith('CHART ')) {
+    const state = JSON.parse(line.slice(6));
+    visible = state.review_controls;
+    copies.push(state.copied);
+  }
   else console.log(line);
 });
 
+async function reveal_review_control(id, direction) {
+  for (let index = 0; index < 10; ++index) {
+    const count = copies.length;
+    step('inspect-chart');
+    await until(() => copies.length > count, `checking ${id}`);
+    if (visible.includes(id)) return;
+    step(`scroll,310,468,${direction * 128}`, 'wait,120');
+  }
+  assert.fail(`Could not scroll to ${id}, visible controls ${visible}`);
+}
+
 async function verify_average_copy(expected) {
+  await reveal_review_control('review-copy-average', 1);
   assert.equal(typeof expected, 'string');
   const count = copies.length;
   step('inspect-chart');
@@ -153,7 +170,8 @@ async function click_review(frame, x, y, fallback) {
 
 try {
   await shot('session', 'wait,1100');
-  await click_review(await capture_window('session'), 1146, 70, 'decision-review');
+  await capture_window('session');
+  step('button,dock-review');
   await shot('timeline', 'wait,400');
   await click_review(await capture_window('timeline'), 191, 190, 'review-pane-orders');
   await until(() => reads.length >= 2 && latest?.order_reviews?.length, 'Core order review');
@@ -170,6 +188,8 @@ try {
     await capture_window('sol-cancellation');
     await shot('sol-narrow', 'resize,650,690', 'wait,350');
     await verify_average_copy(orders[sol].execution_comparison.visible_average);
+    await reveal_review_control('review-order-mask-fill-0', -1);
+    await shot('sol-fill-actions');
     await shot('sol-first-cutoff', 'button,review-order-mask-fill-0', 'wait,420',
       'no-button,review-order-mask-cancel', 'no-button,review-order-mask-fill-1');
     const cutoff = orders[sol].executions[0].known_at_ms;

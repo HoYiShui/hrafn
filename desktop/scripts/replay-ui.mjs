@@ -180,11 +180,15 @@ else if (appearance) {
     'native-appearance,dark','appearance,system,dark,false',
     'native-appearance,light','appearance,system,light,false',
     'native-appearance,system','appearance,system,native,false',
+    'no-button,find-open','no-button,question-history','no-button,decision-review','shot,reading',
+    'button,workspace-more','wait,220','shot,more','button,question-history','shot,history','button,close-history',
+    'button,workspace-more','wait,220','button,find-open','shot,search','stroke,escape','no-button,find-close',
     'stroke,cmd-l','stroke,cmd-,','appearance,system,native,true',
     'button,appearance-light','appearance,light,light,true','wait,200','shot,light-dialog',
     'stroke,escape','appearance,light,light,false',
-    // With an empty composer, Tab visits Attach and then the chart divider.
-    'stroke,cmd-l','nav,focus,composer','stroke,tab','shot,attachment-focus',
+    // With an empty composer, the expand control comes before Attach. Send is disabled.
+    'stroke,cmd-l','nav,focus,composer','stroke,tab','shot,expand-focus',
+    'stroke,tab','shot,attachment-focus',
     'stroke,tab','shot,divider-focus','stroke,left','assert,layout,0,504',
     'stroke,right','assert,layout,0,480',
     'button,chart-settings-trigger','wait,220','click,996,126','stroke,escape',
@@ -194,16 +198,16 @@ else if (appearance) {
     'down,676,350','drag,700,350','up,700,350','assert,layout,0,480',
     'button,toggle-watch','wait,520','shot,light-watch',
     'stroke,escape','wait,160',
-    'resize,912,624','wait,240','shot,light-narrow',
-    'button,图表','shot,light-narrow-chart','button,对话',
-    'resize,1184,784','wait,240','button,appearance','appearance,light,light,true',
+    'resize,912,624','wait,380','assert,sidebar,0,false,split','button,toggle-sidebar','wait,380','assert,sidebar,0,true,chat','shot,light-narrow',
+    'button,dock-chart','assert,sidebar,0,true,chart','shot,light-narrow-chart','button,show-chat','assert,sidebar,0,true,chat',
+    'resize,1184,784','wait,240','button,workspace-more','wait,220','button,appearance','appearance,light,light,true',
     'button,appearance-dark','appearance,dark,dark,true','wait,200','shot,dark-dialog',
     'stroke,escape','appearance,dark,dark,false','shot,dark-wide',
     'button,indicator-trigger','wait,220','shot,dark-indicators','stroke,escape',
     'button,toggle-watch','wait,520','shot,dark-watch',
     'stroke,escape','wait,160',
-    'resize,912,624','wait,240','shot,dark-narrow',
-    'button,图表','shot,dark-narrow-chart',
+    'resize,912,624','wait,380','assert,sidebar,0,false,split','button,toggle-sidebar','wait,380','assert,sidebar,0,true,chat','shot,dark-narrow',
+    'button,dock-chart','assert,sidebar,0,true,chart','shot,dark-narrow-chart',
   ], 2);
   await run('appearance-restart', [
     'appearance,dark,dark,false','shot,restarted-dark',
@@ -229,19 +233,19 @@ else if (appearance) {
     ...conversationShots('light'), ...replayShots('light'),
     'button,水平线 · 单击标出支撑或阻力','click,891,329','shot,light-drawing',
     'button,图形管理 · L','shot,light-layers','button,图形管理 · L',
-    'button,appearance','button,appearance-dark','stroke,escape',
+    'button,workspace-more','wait,220','button,appearance','button,appearance-dark','stroke,escape',
     ...conversationShots('dark'), ...replayShots('dark'),
     'button,图形管理 · L','shot,dark-layers','button,图形管理 · L',
   ]);
 } else {
   await run('service', [
-    'shot,conversation','click,325,266','shot,tools','click,1120,32','wait,520','shot,follow',
-    'click,800,222','shot,details','click,1070,85','wait,530','shot,refreshed','click,1123,85',
-    'shot,closed','click,317,266','click,247,32','shot,split','click,946,32','shot,reading',
+    'shot,conversation',`button,activity-${event_ref}`,'shot,tools','button,toggle-watch','wait,520','shot,follow',
+    'click,800,222','shot,details','button,refresh-watch','wait,530','shot,refreshed','button,close-watch',
+    'shot,closed',`button,activity-${event_ref}`,'button,toggle-sidebar','nav,sidebar,hidden','wait,380','shot,split','button,toggle-chart','shot,reading',
   ], 2);
   await run('access', [
-    'click,1120,32','wait,500','click,800,222','shot,open','click,1070,85','wait,600','shot,outage',
-    'click,1070,85','wait,600','shot,revoked',
+    'button,toggle-watch','wait,500','click,800,222','shot,open','button,refresh-watch','wait,600','shot,outage',
+    'button,refresh-watch','wait,600','shot,revoked',
   ], 3);
   await run('status', ['shot,failed'], 0);
 }

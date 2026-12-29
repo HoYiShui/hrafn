@@ -150,7 +150,7 @@ const entry = 'study-replay-'+event_ref;
 const open = async ()=>until(s=>s.study_controls.includes('study-rank-7'),'button,'+entry);
 try {
   await until(s=>s.ready && s.chart?.bars && s.study_controls.includes(entry),'resize,1350,860');
-  const original = await until(s=>s.chart?.interval_ms===14400000,'button,4h');
+  const original = await until(s=>s.chart?.interval_ms===14400000,'button,chart-interval-trigger', 'button,chart-interval-4h');
   await inspect('shot,01-study');
   await open();
   const blind = await inspect('button,study-rank-7','shot,02-btc-blind');

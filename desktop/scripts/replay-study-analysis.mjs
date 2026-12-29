@@ -279,6 +279,16 @@ async function replay_synthetic() {
     await until(visible('cancel'),`commit,${question}`,button('start'));
     assert.equal(writes[0].question,question);
     analysis.status='generating';
+    const task = study.task_ref;
+    const activeRun = analysis.run_ref;
+    const agent = `study-agent-${task}`;
+    await inspect('button,dock-agents','wait,900','shot,01a-agents',`button,agent-study-${task}`);
+    const details = await until(s=>s.study_controls.includes(agent));
+    assert.equal(details.dock_tab,'Agents');
+    await until(visible('cancel'),'shot,01b-generating',`button,${agent}`);
+    assert.equal(reads.at(-1).run_ref,activeRun);
+    assert.equal(writes.length,1,'viewing delegated work must not restart it');
+    await inspect('shot,01c-resumed-analysis');
     hold=true;
     await until(()=>release);
     await until(visible('rerun'),button('cancel'));
@@ -299,7 +309,12 @@ async function replay_synthetic() {
     await until(visible(study.task_ref));
     const original = await inspect('down,866,350','drag,806,350','up,806,350','assert,layout,0,540');
     const opened = await until(visible('cancel'),button(study.task_ref));
-    assert(visible('close')(opened) && visible(study.task_ref)(opened));
+    assert(visible('back')(opened) && visible(study.task_ref)(opened));
+    const closed = await inspect('shot,04-before-close','button,toggle-chart','wait,350','shot,04-closed');
+    assert(!visible('back')(closed) && !closed.history && !closed.workspace.chart_open);
+    const reopened = await inspect('button,dock-chart','wait,300');
+    assert.deepEqual(reopened.workspace, original.workspace);
+    await until(visible('cancel'),button(study.task_ref));
     assert(reads.length>count);
     assert.equal(reads.at(-1).run_ref,writes[3].run_ref);
     assert.equal(writes.length,4);
@@ -334,7 +349,7 @@ async function replay_synthetic() {
     assert(!visible('size')(small) && visible('latest')(small));
     await until(visible('rerun'),button('latest'));
     const wide = await inspect('resize,1350,860','wait,250','shot,07d-latest');
-    assert(visible('close')(wide) && visible(study.task_ref)(wide));
+    assert(visible('back')(wide) && visible(study.task_ref)(wide));
     assert.equal(wide.draft,draft);
     assert.equal(reads.at(-1).run_ref,writes[4].run_ref);
     await until(visible('cancel'),button('rerun'));
@@ -357,11 +372,11 @@ async function replay_synthetic() {
     await until(visible('rerun'),button(study.task_ref));
     await until(s=>followup && s.messages===2 && !s.pending_results && visible('rerun')(s),
       button('code'),'click,320,780','key,enter');
-    await until(s=>!visible('back')(s) && !s.history,'shot,08-chat',button('close'));
+    await until(s=>!visible('back')(s) && !s.history && s.dock_tab==='Chart','shot,08-chat','button,dock-chart');
     await inspect('wait,300','shot,08-closed','assert,layout,0,540');
-    await until(s=>s.index===1 && s.ready && !s.studies.length,'click,61,159');
+    await until(s=>s.index===1 && s.ready && !s.studies.length,'button,session-open-1');
     assert(!(await inspect('shot,09-other')).study_controls.some(id=>id.startsWith('study-analysis-')));
-    await until(visible(study.task_ref),'click,62,115');
+    await until(visible(study.task_ref),'button,session-open-0');
     await until(visible('rerun'),button(study.task_ref));
     study.revision++;
     analysis=null;

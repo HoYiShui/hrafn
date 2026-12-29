@@ -122,11 +122,11 @@ console.log(output);
 try {
   const [before] = await run('before-quit', [
     'assert,layout,0,480', 'down,700,350', 'drag,650,350', 'up,650,350', 'assert,layout,0,530',
-    focus, 'button,4h', 'wait,900', 'button,ema-toggle', 'button,成交量', 'button,磁吸对齐',
+    focus, 'button,chart-interval-trigger', 'button,chart-interval-4h', 'wait,900', 'button,ema-toggle', 'button,成交量', 'button,磁吸对齐',
     'down,580,320', 'drag,680,320', 'up,680,320',
     horizontalLine, 'click,700,380', 'assert,counts,0,1,1,0,0', 'shot,selected',
-    // Drawing overlays have no button probe. Use the toolbar and menu rows in the 1184×784 frame.
-    'click,1066,169', 'shot,drawing-menu', 'click,875,416', 'click,875,266', 'assert,counts,0,1,0,0,0',
+    'button,drawing-control-⋯', 'shot,drawing-menu', 'button,drawing-control-从草稿移除',
+    'button,drawing-control-锁定', 'assert,counts,0,1,0,0,0',
     'assert,layout,0,focused', 'inspect-chart', 'shot,saved',
   ]);
   const saved = await state();
@@ -144,8 +144,8 @@ try {
   cutoff += 24 * hour;
   const [reopened, hourly, restored] = await run('reopened', [
     'assert,layout,0,focused', 'assert,counts,0,1,0,0,0', 'inspect-chart', 'shot,reopened',
-    'button,1h', 'wait,650', 'assert,counts,0,0,0,0,0', 'inspect-chart',
-    'button,4h', 'wait,650', 'assert,counts,0,1,0,0,0', 'inspect-chart',
+    'button,chart-interval-trigger', 'button,chart-interval-1h', 'wait,650', 'assert,counts,0,0,0,0,0', 'inspect-chart',
+    'button,chart-interval-trigger', 'button,chart-interval-4h', 'wait,650', 'assert,counts,0,1,0,0,0', 'inspect-chart',
     restoreLayout, 'assert,layout,0,530', 'shot,split',
   ]);
   assert.equal(reopened.chart.interval_ms, 4 * hour);

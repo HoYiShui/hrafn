@@ -141,7 +141,7 @@ async function verify_history_for_tests() {
 }
 
 async function verify_live_for_tests() {
-  dispatch('click,1056,32', 'shot,initial');
+  dispatch('button,focus-chart', 'shot,initial');
   const initial = await inspect();
   assert.equal(initial.as_of_ms, origin);
   assert.deepEqual(initial.forming, [origin, 52_000, 5.25]);
@@ -152,7 +152,7 @@ async function verify_live_for_tests() {
   assert.deepEqual(tick.forming, [origin, 52_260, 8.125]);
   assert.equal(tick.as_of_ms, initial.as_of_ms);
   assert.deepEqual(tick.visible, initial.visible);
-  dispatch('shot,tick', 'click,36,159', 'click,700,380');
+  dispatch('shot,tick', 'button,水平线 · 单击标出支撑或阻力', 'click,700,380');
   const drawn = await waitFor(chart => chart.attachments === 1, 'user drawing');
   assert.equal(drawn.as_of_ms, origin);
 

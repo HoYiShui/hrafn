@@ -13,7 +13,7 @@ const cutoff = Date.UTC(2026, 11, 25);
 const feeds = new Map([
   ['15m', [900_000, 45000n]], ['1h', [3_600_000, 51000n]], ['4h', [14_400_000, 54000n]],
 ]);
-const mark = ['click,36,159', 'click,700,380'];
+const mark = ['button,水平线 · 单击标出支撑或阻力', 'click,700,380'];
 
 function build_page_for_tests(interval, end, count) {
   const [duration, price] = feeds.get(interval);
@@ -62,8 +62,8 @@ async function replay_switch_for_tests(name, actions, expected) {
   const port = server.address().port;
   try {
     const child = spawn('target/debug/examples/window', [
-      '--watch', '--gpu', resolve(state, 'frames'), 'wait,1300', 'click,1056,32', 'shot,start',
-      'click,170,81', 'wait,120', ...actions, 'wait,2200', 'shot,settled',
+      '--watch', '--gpu', resolve(state, 'frames'), 'wait,1300', 'button,focus-chart', 'shot,start',
+      'button,chart-interval-trigger', 'shot,interval-menu', 'button,chart-interval-4h', 'wait,120', ...actions, 'wait,2200', 'shot,settled',
       ...(name === 'attach' ? [] : mark), 'assert,counts,0,1,1,0,0', 'wait,300', 'shot,marked',
     ], {stdio:'inherit', timeout:45000, env:{...process.env, API_AUTH_TOKEN:randomUUID(), API_PORT:String(port),
       HRAFN_DESKTOP_SESSIONS:session, HRAFN_DESKTOP_BACKGROUND:'1', HRAFN_DESKTOP_STATE_DIR:state}});
@@ -89,6 +89,6 @@ async function replay_switch_for_tests(name, actions, expected) {
   }
 }
 
-await replay_switch_for_tests('return', ['click,135,81'], '1h');
-await replay_switch_for_tests('overtake', ['click,98,81'], '15m');
+await replay_switch_for_tests('return', ['button,chart-interval-trigger', 'button,chart-interval-1h'], '1h');
+await replay_switch_for_tests('overtake', ['button,chart-interval-trigger', 'button,chart-interval-15m'], '15m');
 await replay_switch_for_tests('attach', mark, '1h');

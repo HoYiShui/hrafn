@@ -211,7 +211,7 @@ async function checkPublishedDrawings(before) {
   assert.deepEqual(selected.chart.visible,before.chart.visible);
   assert.equal(selected.chart.attachments,0);
   assert.deepEqual((await inspect(badge)).chart.agent_marks,[[ref,1,false]]);
-  await inspect('button,15m');
+  await inspect('button,chart-interval-trigger', 'button,chart-interval-15m');
   await until(s => s.chart?.interval_ms===hour/4 && empty(s),'different interval');
   await inspect('shot,other-interval',`button,watch-locate-${follow.message_ref}-BTC-1h-${ref}`);
   await until(s => s.chart?.interval_ms===hour && displayed(s) && s.chart.agent_marks[0][2],'locate from card');
@@ -227,12 +227,13 @@ async function checkPublishedDrawings(before) {
   const shown = await inspect('button,agent-layer-toggle','wait,220','shot,latest');
   assert.deepEqual(shown.chart.agent_marks,[[ref,1,false]]);
   assert.equal(shown.watch_unread[0],1);
-  await inspect('resize,912,624','assert,sidebar,0,true,chat','shot,narrow',
+  await inspect('resize,912,624','wait,380','assert,sidebar,0,false,split','shot,auto-split',
+    'button,toggle-sidebar','wait,380','assert,sidebar,0,true,chat','shot,narrow',
     `button,watch-toggle-${follow.message_ref}`,'shot,expanded',
     `button,watch-locate-${follow.message_ref}-BTC-1h-${ref}`,'wait,300','assert,sidebar,0,true,chart','shot,narrow-chart',
-    'resize,1184,784','wait,250','click,93,157');
+    'resize,1184,784','wait,250','button,session-open-1');
   await until(s => s.index===1 && empty(s),'session isolation');
-  await inspect('shot,other-session','click,93,118');
+  await inspect('shot,other-session','button,session-open-0');
   await until(s => s.index===0 && displayed(s),'restore published line');
   const ready = reads;
   phase = 'outage';
@@ -305,12 +306,12 @@ async function checkAccess() {
   holdHistory = true;
   await openLine();
   await until(s => s.history && releaseHistory,'delayed candles');
-  await inspect('click,93,157');
+  await inspect('button,session-open-1');
   await until(s => s.index===1 && s.ready,'other session');
   await releaseHistory();
   const otherState = await inspect('wait,400','shot,other-late');
   assert(clean(otherState) && !otherState.messages && !otherState.dialogue_target);
-  await inspect('click,93,118');
+  await inspect('button,session-open-0');
   await until(s => !s.index && s.watch_controls.includes(pair),'fresh Watch read');
   const back = await inspect('wait,350','shot,back-late');
   assert(!back.history && empty(back) && !back.agent_badges.length);

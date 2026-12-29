@@ -102,7 +102,7 @@ try {
   await inspect('button,personal-session');
   await until(general, 'Personal');
   await inspect('wait,400', 'shot,table');
-  const clicks = process.argv.includes('--stdin') ? ['click,380,276', 'click,380,303'] : ['click,725,353', 'click,725,380'];
+  const clicks = process.argv.includes('--stdin') ? ['click,380,276', 'click,380,303'] : ['click,753,348', 'click,753,378'];
   for (const i of [0, 1]) {
     await inspect(clicks[i]);
     await until(s => s.active_scope === `session:${sessions[i].session_ref}` && s.dialogue_target === sources[i], `source ${i}`);
@@ -112,21 +112,26 @@ try {
     await until(general, 'return');
     await inspect('wait,300', `shot,return-${i}`);
   }
+  // Revocation adds a notice above the table until the next session switch.
+  const retryFirst = process.argv.includes('--stdin') ? 'click,380,298' : 'click,753,370';
   for (mode of ['denied', 'wrong', 'partial', 'origin', 'event']) {
     const count = reads.length;
-    const state = await inspect(clicks[0], 'wait,400', 'no-button,source-back');
+    const state = await inspect(retryFirst, 'wait,400', 'no-button,source-back');
     assert(general(state) && !state.dialogue_target && reads.length > count, mode);
+    assert.equal(reads.at(-1), 0, mode);
   }
   mode = 'ok';
-  await inspect('right,90,159', 'wait,180', 'click,135,242', 'wait,250', 'shot,archived');
-  const archived = await inspect(clicks[0], 'wait,400', 'no-button,source-back');
+  await inspect('right,90,133', 'wait,180', 'click,135,216', 'wait,250', 'shot,archived');
+  const beforeArchiveLookup = reads.length;
+  const archived = await inspect(retryFirst, 'wait,400', 'no-button,source-back');
   assert(general(archived) && !archived.dialogue_target);
-  await inspect('click,60,755', 'wait,180', 'shot,archive-list', 'right,90,115', 'wait,180', 'click,135,198', 'wait,300', 'shot,restored');
+  assert(reads.length > beforeArchiveLookup && reads.at(-1) === 0);
+  await inspect('button,session-archive-list', 'wait,180', 'shot,archive-list', 'right,90,75', 'wait,180', 'click,135,158', 'wait,300', 'shot,restored');
   hold = Promise.withResolvers();
   const count = reads.length;
-  await inspect(clicks[0]);
-  await until(() => reads.length > count, 'in-flight lookup');
-  await inspect('click,90,199', 'wait,250', 'button,personal-session');
+  await inspect(retryFirst);
+  await until(() => reads.length > count && reads.at(-1) === 0, 'in-flight lookup');
+  await inspect('click,90,159', 'wait,250', 'nav,active,第二条记录', 'button,personal-session');
   await until(general, 'back before response');
   hold.resolve();
   hold = undefined;

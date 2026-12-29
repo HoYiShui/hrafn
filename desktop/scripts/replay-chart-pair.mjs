@@ -217,13 +217,13 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
   assert.equal(initial.chart.warmup,'预热历史不足（图表窗口前 0/104 根连续 K 线） · 历史行情读取失败');
   dispatch('button,chart-pair');
   await wait_for_for_tests(core.held,12_000);
-  dispatch('button,chart-pair-1-15m');
+  dispatch('button,chart-pair-1-trigger', 'button,chart-pair-1-15m');
   await until(s=>s.pair?.companion.interval_ms===hour/4,'15m overtakes slow 4h');
   core.release();
   await wait_for_for_tests(core.overtaken,8_000);
   dispatch('wait,350');
   assert.equal((await inspect()).pair.companion.interval_ms,hour/4);
-  dispatch('button,chart-pair-1-4h');
+  dispatch('button,chart-pair-1-trigger', 'button,chart-pair-1-4h');
   const stacked = await until(s=>s.pair?.companion.interval_ms===4*hour && s.pair.companion.points.length>0,'4h companion');
   assert(stacked.pair.active.points[0][2]<stacked.pair.companion.points[0][2]);
   dispatch('shot,01-stacked','button,focus-chart');
@@ -244,7 +244,7 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
     assert(gap);
     dispatch(at('move',gap));
     const missing = await until(s=>s.pair?.companion.cursor?.time_ms===gap[0],'missing target bucket');
-    assert.deepEqual(missing.pair.companion.cursor,{time_ms:gap[0],candle_ms:null,price:null});
+    assert.deepEqual(missing.pair.companion.cursor,{time_ms:gap[0],candle_ms:null,price:null,ohlc:null});
     assert.equal(missing.pair.companion.linked_notice,'对应时段无 K 线');
     dispatch(at('shift-click',gap),'move,41,12','shot,03-gap');
     const fixed = await until(s=>s.pair?.companion.located_ms===gap[0],'pin a UTC time across a gap');
@@ -286,9 +286,9 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
     const switchedChart = core.hold_warmup_for_tests(true);
     dispatch('button,retry-warmup-1h');
     await wait_for_for_tests(()=>switchedChart.started,8_000);
-    dispatch('button,chart-pair-0-15m');
+    dispatch('button,chart-pair-0-trigger', 'button,chart-pair-0-15m');
     await until(s=>s.pair?.active.interval_ms===hour/4,'switch intervals during an older-page read');
-    dispatch('button,chart-pair-0-1h');
+    dispatch('button,chart-pair-0-trigger', 'button,chart-pair-0-1h');
     await until(s=>s.pair?.active.interval_ms===hour,'return to the hourly chart');
     switchedChart.release();
     const stillPartial = await until(s=>!s.chart.warmup_loading,'discard warmup result from the removed hourly panel');
@@ -363,7 +363,7 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
   dispatch(at('shift-click',unclosed),'move,41,12','shot,05-replay');
   replay = await until(s=>s.pair?.companion.located_ms===unclosed[0],'replay pins the same UTC in both plots');
   assert.equal(replay.pair.active.cursor.candle_ms,unclosed[0]);
-  assert.deepEqual(replay.pair.companion.cursor,{time_ms:unclosed[0],candle_ms:null,price:null});
+  assert.deepEqual(replay.pair.companion.cursor,{time_ms:unclosed[0],candle_ms:null,price:null,ohlc:null});
   assert.equal(replay.pair.companion.linked_notice,'截止时该周期未收盘');
   assert_cutoff_for_tests(replay.pair);
   const close = slot(unclosed[0],4*hour)+4*hour;

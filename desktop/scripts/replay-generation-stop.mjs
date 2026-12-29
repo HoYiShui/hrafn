@@ -128,11 +128,17 @@ async function replay_stop(t, recoveryKind) {
   const savedDraft = () => JSON.parse(readFileSync(saved, 'utf8')).draft.text;
   await wait_for_for_tests(() => existsSync(saved) && savedDraft() === draft);
   await reopened.shot('03-draft-and-stop');
-  const clickedAt = performance.now();
-  reopened.command('button,stop-generation');
+  if (recoveryKind === 'finish_text') {
+    reopened.command('button,composer-expand', 'wait,250', 'key,escape', 'wait,250');
+    await reopened.shot('03-collapsed-still-generating');
+    assert.equal(held.closed, false);
+    assert.equal(savedDraft(), draft);
+  }
+  const stoppedAt = performance.now();
+  reopened.command(recoveryKind === 'finish_text' ? 'key,escape' : 'button,stop-generation');
   await wait_for_for_tests(() => held.closed, 2500);
   assert.equal(held.response.writableFinished, false);
-  console.log('provider socket closed after native click', Math.round(held.closedAt - clickedAt), 'ms');
+  console.log('provider socket closed after stop action', Math.round(held.closedAt - stoppedAt), 'ms');
   const result = async () => (await app.api(`/v1/results/${original.request_id}?scope=session:${session_ref}&progress=1`)).json();
   const recovery = recoveryKind ? {kind: recoveryKind, input_ref: original.event_ref} : undefined;
   for (const snapshot of [(await page()).messages[0].result, await result()]) {

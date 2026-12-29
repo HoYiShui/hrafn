@@ -150,11 +150,19 @@ async function replayMissingPages({ rows, reads, topic, setMode, closeGate, open
   assert(reply.chat_offset > 500, `offset must pass the long question, got ${reply.chat_offset}`);
   assert.deepEqual([...new Set(reads.slice(earlier).filter(Boolean))], [4, 2]);
 
-  await inspect('button,follow-reply', 'scroll,650,400,320');
-  await clickLink(small.event_ref);
+  // Bubble wrapping changes row heights. Scroll from the latest reply until
+  // the actual link is painted rather than relying on a particular line count.
+  async function clickOlderLink(event) {
+    let frame = await inspect('button,follow-reply', 'wait,120');
+    for (let step = 0; step < 18 && !frame.reference_controls.includes(control(event)); step++) {
+      frame = await inspect('scroll,500,390,126', 'wait,80');
+    }
+    assert(frame.reference_controls.includes(control(event)), `older link not reachable by scrolling: ${event}`);
+    await clickLink(event);
+  }
+  await clickOlderLink(small.event_ref);
   await reached('question', parent.event_ref, 'older-question');
-  await inspect('button,follow-reply', 'scroll,650,400,170');
-  await clickLink(missing.event_ref);
+  await clickOlderLink(missing.event_ref);
   await until(s => s.reference_notice?.startsWith('找不到原回答'), 'missing parent notice');
   assert.deepEqual((await inspect('shot,missing-parent')).reference_targets, []);
 
@@ -163,16 +171,26 @@ async function replayMissingPages({ rows, reads, topic, setMode, closeGate, open
   await until(s => s.reference_notice === '原回答正文当前不可查看', 'hidden reply notice');
   assert.deepEqual((await inspect('shot,hidden-reply')).reference_targets, []);
 
+  // Hold history polls until the click has put the link into its loading state.
+  // Otherwise a periodic refresh can remove the link before the click arrives.
+  async function failReferenceRead(mode) {
+    closeGate();
+    setMode(mode);
+    try {
+      await clickLink(denied.event_ref);
+      await until(s => s.reference_notice === pendingNotice, `pending reference before ${mode}`);
+    } finally {
+      openGate();
+    }
+  }
   await inspect('button,follow-reply');
-  setMode('offline');
-  await clickLink(denied.event_ref);
+  await failReferenceRead('offline');
   await until(s => s.reference_notice === '暂时无法读取引用，请重试', 'temporary read failure');
   assert.deepEqual((await inspect('shot,read-error')).reference_targets, []);
   setMode('ready');
   await inspect('button,retry-history');
   await until(s => s.reference_controls.includes(control(denied.event_ref)), 'history restored');
-  setMode('denied');
-  await clickLink(denied.event_ref);
+  await failReferenceRead('denied');
   const lost = await until(s => s.reference_notice === '引用所在会话不存在或当前无权访问', 'revoked session notice');
   assert.deepEqual(lost.reference_targets, []);
   assert.equal(lost.messages, 0);
@@ -220,7 +238,7 @@ async function startFixture() {
     if (url.pathname === `/v1/sessions/${topic}/messages`) {
       const before = Number(url.searchParams.get('before'));
       reads.push(before);
-      if (before) await gate?.promise;
+      if (before || mode === 'offline' || mode === 'denied') await gate?.promise;
       if (mode === 'denied') return send({}, 403);
       if (mode === 'offline') return send({}, 503);
       const old = mode === 'hidden' ? { ...parent, result: { state: 'unavailable' } } : parent;

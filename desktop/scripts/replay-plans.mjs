@@ -39,7 +39,7 @@ test('Metal plan editor and sealed decisions on isolated HTTP Core', {timeout:90
     assert.equal(child.exitCode,null,name);
   };
   const edit = (i,text) => ['button,plan-field-'+i,'key,cmd-a','commit,'+text,'wait,100'];
-  await shot('initial','wait,1200','button,session-plans');
+  await shot('initial','wait,1200','button,workspace-more','wait,220','button,session-plans');
   await shot('editor','button,plan-edit',...Object.values(first).flatMap((text,i)=>edit(i,text)),'no-button,plan-approve');
   await shot('presented','button,plan-present');
   assert.equal((await api(base)).version_ref,null);

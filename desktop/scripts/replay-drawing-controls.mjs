@@ -98,19 +98,20 @@ try {
 
 async function replay_drawings() {
   const [created, edited, styled, withText, layered] = await replay('wide',
-    'click,1056,32', 'click,36,159', 'click,700,380',
+    'button,focus-chart', 'button,水平线 · 单击标出支撑或阻力', 'click,700,380',
     'assert,counts,0,1,1,0,0', 'inspect-chart', 'shot,01-selected',
     'double,700,380', 'shot,02-coordinates',
     'stroke,cmd-a', `commit,${cutoff - 12 * hour + 123}`, 'stroke,tab',
     'stroke,cmd-a', 'commit,51231', 'stroke,enter', 'inspect-chart',
-    'click,823,169', 'shot,03-color', 'click,980,206',
-    'click,869,169', 'click,945,206', 'click,910,169', 'click,891,206',
-    'click,953,169', 'click,894,206', 'stroke,escape',
-    'click,1033,169', 'commit,支撑', 'stroke,cmd-z', 'stroke,cmd-shift-z', 'stroke,enter',
+    'button,drawing-control-颜色', 'shot,03-color', 'button,drawing-control-青',
+    'button,drawing-control-线宽', 'button,drawing-control-3 px',
+    'button,drawing-control-线型', 'button,drawing-control-虚线',
+    'button,drawing-control-透明度', 'button,drawing-control-50%', 'stroke,escape',
+    'button,drawing-control-文字', 'commit,支撑', 'stroke,cmd-z', 'stroke,cmd-shift-z', 'stroke,enter',
     'inspect-chart', 'shot,04-styled', 'move,700,485', 'shot,04-crosshair',
     'stroke,t', 'click,670,525', 'commit,盘中备忘', 'stroke,enter', 'inspect-chart',
     'right,700,518', 'shot,05-context-menu', 'stroke,escape',
-    'stroke,l', 'click,1057,236', 'inspect-chart', 'shot,06-layers');
+    'stroke,l', 'button,drawing-control-下移', 'inspect-chart', 'shot,06-layers');
   const annotations = [{kind: 'horizontal_line', start_ms: cutoff - 12 * hour + 123, price: '51231'}];
   assert.deepEqual(edited.annotations, annotations);
   assert.equal(edited.presentations[0][0], created.presentations[0][0]);
@@ -124,7 +125,7 @@ async function replay_drawings() {
   assert.equal(layered.attachments, 1);
   assert.equal(received.length, 0);
 
-  const [reopened, undone, redone] = await replay('narrow', 'resize,912,624', 'inspect-chart',
+  const [reopened, undone, redone] = await replay('narrow', 'resize,912,624', 'nav,chart-focus,on', 'nav,sidebar,hidden', 'inspect-chart',
     'click,570,360', 'stroke,cmd-z', 'inspect-chart', 'stroke,cmd-shift-z', 'inspect-chart',
     'stroke,l', 'shot,01-layers');
   assert.deepEqual(reopened.presentations, layered.presentations);
@@ -159,7 +160,8 @@ async function replay_drawings() {
     'button,chart-instrument', 'button,SOL', 'wait,350', 'inspect-chart',
     'button,discuss-drawings', 'commit,复核这两个假设头寸的风险和收益', 'key,enter',
     'wait,700', 'shot,06-discussion',
-    'button,focus-chart', 'down,745,480', 'drag,745,535', 'up,745,535', 'inspect-chart', 'shot,06-revised',
+    // The target snaps to the candle. The handle is at (745, 473) after reopening.
+    'button,focus-chart', 'down,745,473', 'drag,745,535', 'up,745,535', 'inspect-chart', 'shot,06-revised',
     'button,restore-layout', 'button,snapshot-9', 'move,600,36', 'wait,900', 'inspect-chart', 'shot,06-history',
     'button,restore', 'inspect-chart', 'button,撤销',
     'button,chart-instrument', 'button,SOL', 'wait,600', 'inspect-chart', 'shot,07-sol',
