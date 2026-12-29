@@ -169,8 +169,12 @@ fn control(
 }
 
 impl Chart {
+    pub(crate) fn is_drawing_layers_open(&self) -> bool {
+        self.controls.panel == Some(Panel::Layers)
+    }
+
     pub(crate) fn toggle_drawing_layers(&mut self) {
-        let open = self.controls.panel != Some(Panel::Layers);
+        let open = !self.is_drawing_layers_open();
         self.cancel();
         self.controls.panel = open.then_some(Panel::Layers);
     }

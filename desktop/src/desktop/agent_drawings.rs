@@ -1,6 +1,6 @@
 use super::{layout::*, *};
 use crate::desktop::tooltip::{Tooltip, TooltipExt};
-use crate::{api::ChartDrawing, chart::AgentMark};
+use crate::{annotation::AgentSource, api::ChartDrawing, chart::AgentMark};
 use gpui::prelude::FluentBuilder;
 use std::collections::HashSet;
 
@@ -62,6 +62,16 @@ pub(super) struct DrawingKey {
     revision: u64,
     event: Uuid,
     source: DrawingSource,
+}
+
+impl DrawingKey {
+    fn get_agent_source(self, original: Annotation) -> Option<AgentSource> {
+        (self.source == DrawingSource::Dialogue).then_some(AgentSource {
+            drawing_ref: self.id,
+            revision: self.revision,
+            original,
+        })
+    }
 }
 
 impl SourcedDrawing {
@@ -172,6 +182,20 @@ impl Session {
         }
         self.layer_drawings(key.chart)
             .find_map(|(visible, drawing)| (visible == key).then_some(drawing))
+    }
+
+    fn get_chart_for_drawing_adoption(
+        &self,
+        source: Option<AgentSource>,
+        cx: &App,
+    ) -> Option<&Entity<Chart>> {
+        self.chart.as_ref().filter(|chart| {
+            let chart = chart.read(cx);
+            self.continuity.can_edit()
+                && !chart.drawings.attachments_blocked
+                && (chart.drawings.attached.len() < MAX_ATTACHED
+                    || source.is_some_and(|source| chart.get_agent_draft_drawing(source).is_some()))
+        })
     }
 
     pub(super) fn watch_layer_hint(&self, cx: &App) -> Option<serde_json::Value> {
@@ -481,26 +505,22 @@ impl Desktop {
             return;
         }
         let s = &self.sessions[index];
+        if s.agent_layer.selected != Some(key) {
+            return;
+        }
         let Some(draw) = s.get_chart_drawing(key, cx) else {
             return;
         };
-        let Some(chart) = s.chart.as_ref().filter(|chart| {
-            s.continuity.can_edit() && chart.read(cx).drawings.attached.len() < MAX_ATTACHED
-        }) else {
+        let mark = draw.snapshot.annotation;
+        let source = key.get_agent_source(mark);
+        let Some(chart) = s.get_chart_for_drawing_adoption(source, cx) else {
             return;
         };
-        let mark = draw.snapshot.annotation;
         chart.clone().update(cx, |c, cx| {
-            c.reveal_annotation(mark);
-            if key.source == DrawingSource::Dialogue {
-                let source = crate::annotation::AgentSource {
-                    drawing_ref: key.id,
-                    revision: key.revision,
-                    original: mark,
-                };
-                c.hide_adjusted = false;
-                c.drawings.apply_agent_drawing(source, mark, c.instrument);
+            if let Some(source) = source {
+                c.adopt_agent_drawing(source);
             } else {
+                c.reveal_annotation(mark);
                 c.drawings.add(mark);
             }
             cx.notify();
@@ -658,26 +678,32 @@ impl Desktop {
                     continue;
                 }
                 let target = entity.clone();
-                bar = bar.child(button(p, id, shown).h(px(24.)).child(label).on_click(
-                    cx.listener(move |app, _, _, cx| {
-                        if app.current != index
-                            || app.sessions[index].visible_chart() != Some(&target)
-                        {
-                            return;
-                        }
-                        target.update(cx, |c, cx| {
-                            c.cancel();
-                            if original {
-                                c.hide_original = shown;
-                            } else {
-                                c.hide_adjusted = shown;
-                                c.clear_hidden_selection();
+                let visibility = format!("{}{label}", if shown { "隐藏" } else { "显示" });
+                bar = bar.child(
+                    button(p, id, shown)
+                        .h(px(24.))
+                        .aria_label(visibility.clone())
+                        .desktop_tip(Tooltip::text(visibility))
+                        .child(label)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if app.current != index
+                                || app.sessions[index].visible_chart() != Some(&target)
+                            {
+                                return;
                             }
+                            target.update(cx, |c, cx| {
+                                c.cancel();
+                                if original {
+                                    c.hide_original = shown;
+                                } else {
+                                    c.hide_adjusted = shown;
+                                    c.clear_hidden_selection();
+                                }
+                                cx.notify();
+                            });
                             cx.notify();
-                        });
-                        cx.notify();
-                    }),
-                ));
+                        })),
+                );
             }
         }
         if let Some((id, revision)) = source {
@@ -686,11 +712,11 @@ impl Desktop {
                 .drawing_revision(key, id, revision)
                 .is_none()
             {
-                return Some(bar.child("原版暂不可用"));
+                return Some(bar.child(format!("Agent v{revision} 原版暂不可用")));
             }
             for (name, label, open_chart) in [
-                ("version-chart", "回原图", true),
-                ("version-message", "原消息", false),
+                ("version-chart", format!("回原图 · v{revision}"), true),
+                ("version-message", "原消息".to_owned(), false),
             ] {
                 if open_chart
                     && session
@@ -799,10 +825,14 @@ impl Desktop {
                         else {
                             return panel;
                         };
-                        let can_adopt = s.continuity.can_edit()
-                            && s.chart.as_ref().is_some_and(|chart| {
-                                chart.read(cx).drawings.attached.len() < MAX_ATTACHED
-                            });
+                        let source = key.get_agent_source(draw.snapshot.annotation);
+                        let can_adopt = s.get_chart_for_drawing_adoption(source, cx).is_some();
+                        let adopt_label =
+                            match source.and_then(|source| chart.drawings.agent_copy(source)) {
+                                Some(i) if chart.drawings.attached.contains(&i) => "选中草稿版本",
+                                Some(_) => "采纳原版到草稿",
+                                None => "采纳到草稿",
+                            };
                         panel.child(
                             anchored().position(bounds.origin).child(
                                 div()
@@ -819,11 +849,12 @@ impl Desktop {
                                     .gap(px(4.))
                                     .child(div().text_size(px(14.)).text_color(rgb(p.muted)).child(
                                         format!(
-                                            "{} · {} {} · 消息 #{}",
+                                            "{} · {} {} · 消息 #{} · v{}",
                                             key.source.label(),
                                             key.chart.instrument.label(),
                                             key.chart.interval.label(),
-                                            draw.seq
+                                            draw.seq,
+                                            key.revision,
                                         ),
                                     ))
                                     .child(
@@ -903,7 +934,7 @@ impl Desktop {
                                                 r.child(
                                                     button(p, "agent-adopt", true)
                                                         .h(px(26.))
-                                                        .child("采纳到草稿")
+                                                        .child(adopt_label)
                                                         .on_click(cx.listener(
                                                             move |app, _, _, cx| {
                                                                 app.adopt_agent_drawing(

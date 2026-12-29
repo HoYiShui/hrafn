@@ -56,8 +56,7 @@ fn action(
         .size(px(34.))
         .rounded(px(5.))
         .px_0()
-        .when(active, |b| b.bg(rgb(p.hover)))
-        .child(glyph(data, 22., p.text));
+        .child(glyph(data, 22., if active { p.accent } else { p.text }));
     if !enabled {
         return b.tab_stop(false).cursor_default().opacity(0.35);
     }
@@ -75,7 +74,7 @@ fn separator(p: &'static Palette) -> Div {
         .w(px(32.))
         .h(px(1.))
         .my(px(3.))
-        .bg(rgb(p.border))
+        .bg(rgb(p.chart.axis))
         .flex_shrink_0()
 }
 
@@ -90,8 +89,9 @@ fn tools(p: &'static Palette, entity: &Entity<Chart>, c: &Chart, narrow: bool) -
         .items_center()
         .gap(px(4.))
         .py(px(4.))
+        .bg(rgb(p.chart.background))
         .border_r_1()
-        .border_color(rgb(p.border))
+        .border_color(rgb(p.chart.axis))
         .overflow_y_scroll();
     for (title, data, tool) in [
         ("十字光标 · 选择与移动", CROSS, None),
@@ -173,7 +173,11 @@ fn tools(p: &'static Palette, entity: &Entity<Chart>, c: &Chart, narrow: bool) -
 }
 
 fn toolbar_divider(p: &Palette) -> Div {
-    div().w(px(1.)).h(px(22.)).flex_shrink_0().bg(rgb(p.border))
+    div()
+        .w(px(1.))
+        .h(px(22.))
+        .flex_shrink_0()
+        .bg(rgb(p.chart.axis))
 }
 
 fn time_ranges(p: &'static Palette, entity: &Entity<Chart>, chart: &Chart) -> Div {
@@ -370,7 +374,7 @@ impl Desktop {
             .flex_shrink_0()
             .gap(px(if tight { 2. } else { 5. }))
             .border_b_1()
-            .border_color(rgb(p.border))
+            .border_color(rgb(p.chart.axis))
             .bg(rgb(p.chart.background))
             .whitespace_nowrap();
         if history {
@@ -466,7 +470,7 @@ impl Desktop {
                         entity,
                         "图形管理 · L",
                         LAYERS,
-                        false,
+                        c.is_drawing_layers_open(),
                         true,
                         Chart::toggle_drawing_layers,
                     ))
@@ -507,7 +511,7 @@ impl Desktop {
             .px(px(8.))
             .flex_shrink_0()
             .border_t_1()
-            .border_color(rgb(p.border))
+            .border_color(rgb(p.chart.axis))
             .text_size(px(14.))
             .text_color(rgb(p.muted));
         let chosen = c.history.or_else(|| c.selected_preview(cx));

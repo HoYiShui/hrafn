@@ -306,6 +306,27 @@ impl Chart {
         }
     }
 
+    pub(crate) fn get_agent_draft_drawing(
+        &self,
+        source: crate::annotation::AgentSource,
+    ) -> Option<usize> {
+        self.drawings
+            .agent_copy(source)
+            .filter(|index| self.drawings.attached.contains(index))
+    }
+
+    pub(crate) fn adopt_agent_drawing(&mut self, source: crate::annotation::AgentSource) {
+        self.hide_adjusted = false;
+        if let Some(index) = self.get_agent_draft_drawing(source) {
+            self.drawings.selected = Some(index);
+            self.reveal_annotation(self.drawings.marks[index]);
+        } else {
+            self.reveal_annotation(source.original);
+            self.drawings
+                .apply_agent_drawing(source, source.original, self.instrument);
+        }
+    }
+
     pub(crate) fn clear_hidden_selection(&mut self) {
         if self.hide_adjusted
             && self
@@ -611,13 +632,15 @@ impl Chart {
     }
 
     fn commit_drawing(&mut self, mark: Annotation) {
-        // Repeated gestures select the existing geometry. Explicit copies keep their identities.
+        // Repeat gestures reuse a personal drawing; Agent copies carry their own provenance.
         if let Some(i) = self
             .drawings
             .marks
             .iter()
             .enumerate()
-            .rposition(|(i, old)| *old == mark && !self.drawings.is_text(i))
+            .rposition(|(i, old)| {
+                *old == mark && !self.drawings.is_text(i) && self.drawings.agent_source(i).is_none()
+            })
         {
             self.drawings.selected = Some(i);
             self.drawings.attach(i);
@@ -984,6 +1007,79 @@ mod tests {
         c.begin(from);
         c.finish((100., 120.));
         assert_eq!(c.drawings.snapshot(), before);
+    }
+
+    #[test]
+    fn adopting_the_same_revision_reselects_the_hidden_draft_adjustment() {
+        let mut chart = chart_for_tests();
+        let level = |price| Annotation::Horizontal {
+            start_ms: 1_735_686_000_000,
+            price: Instrument::Btc.round_price(price).unwrap(),
+        };
+        let source = crate::annotation::AgentSource {
+            drawing_ref: uuid::Uuid::new_v4(),
+            revision: 2,
+            original: level(94_000.),
+        };
+        chart.adopt_agent_drawing(source);
+        let drawing_id = chart.drawings.drawing_id(0).unwrap();
+        let adjusted = level(93_800.);
+        chart.drawings.replace(0, adjusted, chart.instrument);
+        chart.hide_adjusted = true;
+        chart.clear_hidden_selection();
+
+        chart.adopt_agent_drawing(source);
+        assert_eq!(chart.drawings.marks, [adjusted]);
+        assert_eq!(chart.drawings.drawing_id(0), Some(drawing_id));
+        assert_eq!(chart.drawings.agent_source(0), Some(source));
+        assert_eq!(chart.drawings.attached, [0]);
+        assert_eq!(chart.drawings.selected, Some(0));
+        assert!(!chart.hide_adjusted);
+
+        let next = crate::annotation::AgentSource {
+            revision: 3,
+            original: level(94_100.),
+            ..source
+        };
+        chart.adopt_agent_drawing(next);
+        assert_eq!(chart.drawings.marks, [adjusted, next.original]);
+        assert_eq!(chart.drawings.agent_source(0), Some(source));
+        assert_eq!(chart.drawings.agent_source(1), Some(next));
+
+        chart.drawings.detach(0);
+        chart.adopt_agent_drawing(source);
+        assert_eq!(chart.drawings.marks, [source.original, next.original]);
+        assert_eq!(chart.drawings.drawing_id(0), Some(drawing_id));
+        assert_eq!(chart.drawings.attached, [1, 0]);
+    }
+
+    #[test]
+    fn creating_a_personal_line_keeps_a_coincident_agent_copy_separate() {
+        for hide_adjusted in [true, false] {
+            let mut chart = chart_for_tests();
+            let mark = Annotation::Horizontal {
+                start_ms: 1_735_686_000_000,
+                price: Instrument::Btc.round_price(94_000.).unwrap(),
+            };
+            let source = crate::annotation::AgentSource {
+                drawing_ref: uuid::Uuid::new_v4(),
+                revision: 2,
+                original: mark,
+            };
+            chart.adopt_agent_drawing(source);
+            chart.drawings.detach(0);
+            chart.hide_adjusted = hide_adjusted;
+            chart.clear_hidden_selection();
+
+            chart.commit_drawing(mark);
+            chart.commit_drawing(mark);
+            assert_eq!(chart.drawings.marks, [mark, mark]);
+            assert_eq!(chart.drawings.agent_source(0), Some(source));
+            assert_eq!(chart.drawings.agent_source(1), None);
+            assert_eq!(chart.drawings.selected, Some(1));
+            assert_eq!(chart.drawings.attached, [1]);
+            assert_eq!(chart.hide_adjusted, hide_adjusted);
+        }
     }
 
     #[test]
