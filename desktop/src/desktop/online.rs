@@ -516,6 +516,10 @@ impl Desktop {
                 && let Some(index) = main_index
             {
                 self.open_navigation_session(index, window, cx);
+            } else if main_index == Some(self.current) {
+                // The selected archive only becomes eligible for reopening once
+                // the directory confirms it as the new main conversation.
+                self.record_active_session();
             }
         }
     }

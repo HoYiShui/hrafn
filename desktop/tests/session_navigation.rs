@@ -474,6 +474,32 @@ fn replay_session_navigation_for_tests() {
         "stroke,enter",
         "nav,personal-settings,true",
     ];
+    // Promote an archive directly from a trading chat, without opening it first.
+    let mut promote = vec!["wait,1200", "nav,active,隔离复盘"];
+    promote.extend(open_settings);
+    promote.extend([
+        "button,personal-history-make-main-4",
+        "wait,650",
+        "nav,current-is-personal-main,true",
+        "nav,draft,待恢复的个人草稿",
+        "has-button,personal-session",
+    ]);
+    run("personal-promote", true, &promote);
+    assert_eq!(avatar_phase.load(Ordering::SeqCst), 6);
+    run(
+        "personal-promote-reopen",
+        true,
+        &[
+            "wait,1200",
+            "nav,active,日常",
+            "nav,draft,待恢复的个人草稿",
+            "key,cmd-k",
+            "commit,隔离复盘",
+            "key,enter",
+            "nav,active,隔离复盘",
+        ],
+    );
+    avatar_phase.store(5, Ordering::SeqCst);
     let mut restore = vec![
         "wait,1200",
         "nav,active,隔离复盘",

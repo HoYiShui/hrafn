@@ -605,12 +605,10 @@ impl Desktop {
                         .get_personal_main_change(index)
                         .is_some_and(|(_, active)| active == change)
                 {
-                    app.navigation.archived = false;
-                    // A refreshed directory follows the old main to its successor.
-                    // Picking an entry in History never reaches this mutation path.
                     if app.current != index {
                         app.open_navigation_session(index, window, cx);
                     }
+                    app.navigation.archived = false;
                 }
                 app.navigation.personal_change_error = result.err();
                 app.refresh_navigation_sessions(window, cx);
