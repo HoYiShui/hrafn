@@ -41,6 +41,10 @@ impl ToolbarFeedback {
         }
     }
 
+    pub(super) fn is_pressed(&self, id: &'static str) -> bool {
+        self.pressed == Some(id)
+    }
+
     pub(super) fn allows_tooltip(&self, id: &'static str) -> bool {
         self.pressed.is_none() || self.pressed == Some(id)
     }
@@ -130,11 +134,13 @@ pub(super) fn track_toolbar_button<V: 'static>(
     control: Stateful<Div>,
     bounds: ToolbarButtonBounds,
     id: &'static str,
-    enabled: bool,
+    enabled_scale: Option<f32>,
     coverage: ToolbarCoverage,
     feedback: fn(&mut V) -> &mut ToolbarFeedback,
     cx: &Context<V>,
 ) -> Stateful<Div> {
+    let enabled = enabled_scale.is_some();
+    let scale = enabled_scale.unwrap_or(1.);
     let view = cx.weak_entity();
     control
         .when(enabled, |control| {
@@ -206,14 +212,29 @@ pub(super) fn track_toolbar_button<V: 'static>(
                                 }
                             });
                         };
-                        // GPUI's on_hover skips the control with a pending click.
-                        // Capture movement over the same, unscaled bounds while it is held.
+                        // A moving edge can cross a stationary pointer during a press.
+                        // Keep the full hitbox for hover hand-off on release.
+                        let face = ToolbarButtonBounds::scaled(hitbox.bounds, scale);
+                        if scale < 1. && !is_motion_reduced(cx) {
+                            let check_press = update.clone();
+                            let pressed_hitbox = hitbox.clone();
+                            window.defer(cx, move |window, cx| {
+                                let point = window.mouse_position();
+                                check_press(
+                                    face.contains(&point)
+                                        && pressed_hitbox.is_hovered_at(point, window),
+                                    true,
+                                    cx,
+                                );
+                            });
+                        }
                         let move_press = update.clone();
                         let move_hitbox = hitbox.clone();
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture {
                                 move_press(
-                                    move_hitbox.is_hovered_at(event.position, window),
+                                    face.contains(&event.position)
+                                        && move_hitbox.is_hovered_at(event.position, window),
                                     event.pressed_button == Some(MouseButton::Left),
                                     cx,
                                 );

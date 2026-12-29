@@ -288,14 +288,22 @@ impl Desktop {
                 control,
                 bounds,
                 id,
-                enabled,
+                enabled.then_some(scale),
                 coverage,
                 |app| &mut app.navigation.toolbar_feedback,
                 cx,
             )
         };
-        let wrap =
-            |index, control, enabled| layout.button_bounds(index).wrap_button(control, enabled);
+        let wrap = |index, id, control, enabled| {
+            let scale = if enabled && tracking && feedback.is_pressed(id) {
+                feedback.scale(id, now, reduced)
+            } else {
+                1.
+            };
+            layout
+                .button_bounds(index)
+                .wrap_button(control, enabled, scale)
+        };
         let history = |index, id, direction, caption: &str, keys, svg| {
             let next = self.history_target(direction);
             let label = next.map_or_else(
@@ -316,7 +324,7 @@ impl Desktop {
                     app.navigate_history(direction, window, cx)
                 }))
             });
-            wrap(index, control, enabled)
+            wrap(index, id, control, enabled)
         };
         toolbar_row(layout)
             .id(if visible {
@@ -326,6 +334,7 @@ impl Desktop {
             })
             .child(wrap(
                 0,
+                "toggle-sidebar",
                 tool(
                     0,
                     "toggle-sidebar",
@@ -361,6 +370,7 @@ impl Desktop {
             ))
             .child(wrap(
                 3,
+                "search-sessions",
                 tool(
                     3,
                     "search-sessions",
@@ -386,6 +396,7 @@ impl Desktop {
             ))
             .child(wrap(
                 4,
+                "new-session",
                 tool(
                     4,
                     "new-session",
@@ -442,7 +453,7 @@ mod tests {
 
     #[cfg(feature = "replay-gpu")]
     #[gpui::test]
-    fn pressing_an_already_hovered_tool_shrinks_only_the_face(cx: &mut gpui::TestAppContext) {
+    fn pressing_an_already_hovered_tool_scales_the_click_target(cx: &mut gpui::TestAppContext) {
         use gpui::*;
         use std::{cell::Cell, rc::Rc};
 
@@ -483,12 +494,17 @@ mod tests {
                         button,
                         bounds,
                         "search",
-                        true,
+                        Some(scale),
                         super::ToolbarCoverage::Exposed,
                         |view| &mut view.feedback,
                         cx,
                     ),
                     true,
+                    if self.feedback.is_pressed("search") {
+                        scale
+                    } else {
+                        1.
+                    },
                 );
                 let toggle_bounds = layout.button_bounds(0);
                 let toggle = super::position_toolbar_button(
@@ -501,12 +517,13 @@ mod tests {
                         toggle,
                         toggle_bounds,
                         "toggle",
-                        true,
+                        Some(1.),
                         super::ToolbarCoverage::Exposed,
                         |view| &mut view.feedback,
                         cx,
                     ),
                     true,
+                    1.,
                 );
                 super::row()
                     .items_start()
@@ -574,7 +591,17 @@ mod tests {
         cx.simulate_mouse_up(edge, left, modifiers);
         frame_after(cx, 160);
         assert_eq!(face.get(), bounds);
-        assert_eq!(cx.read(|app| view.read(app).clicks), 1);
+        assert_eq!(cx.read(|app| view.read(app).clicks), 0);
+
+        // Release against the last rendered face, including its fractional origin.
+        for (offset, clicks) in [(0.5, 0), (2., 1)] {
+            cx.simulate_mouse_move(center, None, modifiers);
+            cx.simulate_mouse_down(center, left, modifiers);
+            frame_after(cx, 160);
+            cx.simulate_mouse_up(point(bounds.left() + px(offset), center.y), left, modifiers);
+            frame_after(cx, 160);
+            assert_eq!(cx.read(|app| view.read(app).clicks), clicks);
+        }
 
         cx.simulate_mouse_down(center, left, modifiers);
         cx.simulate_mouse_move(outside, left, modifiers);
@@ -655,7 +682,7 @@ mod tests {
             } else {
                 control
             };
-            let element = bounds.wrap_button(control, enabled).into_element();
+            let element = bounds.wrap_button(control, enabled, 1.).into_element();
             let mut node = accesskit::Node::new(element.a11y_role().unwrap());
             element.write_a11y_info(&mut node);
             assert_eq!(node.role(), Role::Button);

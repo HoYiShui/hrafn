@@ -84,16 +84,26 @@ impl ToolbarButtonBounds {
         )
     }
 
+    pub(super) fn scaled(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
+        bounds.inset(bounds.size.width * (1. - scale) / 2.)
+    }
+
     pub(super) fn wrap(self, control: Stateful<Div>) -> impl IntoElement {
         ToolbarButtonElement {
             control,
             bounds: self,
             disabled: false,
+            hit_scale: 1.,
             click_target: None,
         }
     }
 
-    pub(super) fn wrap_button(self, control: Stateful<Div>, enabled: bool) -> impl IntoElement {
+    pub(super) fn wrap_button(
+        self,
+        control: Stateful<Div>,
+        enabled: bool,
+        hit_scale: f32,
+    ) -> impl IntoElement {
         let click_target = enabled.then(|| Rc::new(Cell::new(Point::<Pixels>::default())));
         let control = control.when_some(click_target.clone(), |control, target| {
             control.on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
@@ -123,6 +133,7 @@ impl ToolbarButtonBounds {
             control: control.occlude(),
             bounds: self,
             disabled: !enabled,
+            hit_scale,
             click_target,
         }
     }
@@ -130,11 +141,12 @@ impl ToolbarButtonBounds {
 
 // GPUI snaps layout and element offsets before Element::prepaint. Pass the
 // logical rectangle directly to Div, keeping its children on their snapped
-// layout and using the same logical rectangle for the AccessKit node and click.
+// layout. AccessKit keeps the full target while pointer hits follow the pressed face.
 struct ToolbarButtonElement {
     control: Stateful<Div>,
     bounds: ToolbarButtonBounds,
     disabled: bool,
+    hit_scale: f32,
     click_target: Option<Rc<Cell<Point<Pixels>>>>,
 }
 
@@ -200,9 +212,10 @@ impl Element for ToolbarButtonElement {
         cx: &mut App,
     ) -> ToolbarButtonFrame {
         let bounds = self.bounds.resolve(layout);
+        let control_bounds = ToolbarButtonBounds::scaled(bounds, self.hit_scale);
         let hitbox = self
             .control
-            .prepaint(id, inspector, bounds, state, window, cx);
+            .prepaint(id, inspector, control_bounds, state, window, cx);
         if let Some(target) = &self.click_target {
             target.set(bounds.center());
         }
