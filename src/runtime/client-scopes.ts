@@ -40,9 +40,11 @@ const client_result_request = z.object({ event_ref: z.uuid(), scope_ref: z.strin
   simulate: z.boolean().optional(), testnet: testnet_grants.optional(), personal: personal_binding.optional(),
   workspace_epoch: workspace_epoch_schema.optional() });
 
+const failed_quoted_discussion = `(e.source='http' AND e.kind='user_message' AND e.processing_json->>'$.kind'='inapplicable'
+  AND e.processing_json->>'$.reason'='paired_quote_unavailable')`;
 export const client_result_input = `(c.kind='general' OR (c.kind='session' AND (
   json_extract(e.processing_json,'$.kind') IN ('session_command','withdrawn_text')
-  OR (e.kind='user_message' AND e.run_id IS NOT NULL))))`;
+  OR (e.kind='user_message' AND e.run_id IS NOT NULL) OR ${failed_quoted_discussion})))`;
 export const client_order_view = `(c.kind='session' AND e.source='http' AND o.status='sent'
   AND o.delivery_result_json->>'$.kind'='api_available' AND EXISTS (
     SELECT 1 FROM proposal_views v WHERE v.id=o.view_id AND v.session_id=c.session_id
@@ -63,7 +65,7 @@ export const client_result_columns = `c.kind, e.semantic_status, r.status AS run
         AND r.error_json->>'$.kind'='access_denied' AND r.error_json->>'$.model_call_ref'=call.model_call_id)
   ) END AS replacement_readable,
   json_extract(e.processing_json,'$.outcome.kind') AS outcome, e.processing_json->>'$.kind' AS disposition,
-  ${unresolved_stopped_text} AS stopped_text_unresolved`;
+  ${failed_quoted_discussion} AS quoted_discussion_failed, ${unresolved_stopped_text} AS stopped_text_unresolved`;
 export const client_result_joins = `LEFT JOIN agent_runs r ON r.id=e.run_id
   LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.operation='send' AND o.health_revision IS NULL
     AND o.dedupe_key=(CASE WHEN e.source='http' THEN 'http:reply:' ELSE 'telegram:reply:' END)||e.id
@@ -126,6 +128,7 @@ export function project_client_result(db: DatabaseSync, row: Record<string, SQLO
     return { state: "stopped", ...(row.stopped_text_unresolved === 1 && get_stopped_text_recovery(db, args.event_ref)) };
   }
   if (row.outcome === "no_reply") return { state: "no_reply" as const };
+  if (row.quoted_discussion_failed === 1) return { state: "failed", notice: "无法核验引用的原话，本条讨论未完成。" };
   if (row.run_status === "failed" || row.input_failed === 1) {
     const notice = row.kind === "session" ? get_failed_text_notice(db, args.event_ref)
       : row.run_error === "model_unavailable" ? model_pause_notice : undefined;

@@ -233,6 +233,10 @@ export function is_order_write_tool(name: string) {
   return name === "create_proposal" || name === "replace_proposal_items" || name === "record_order_confirmation";
 }
 
+export function is_watch_write_tool(name: string) {
+  return name === "register_watch" || name === "cancel_watch" || name === "pause_watch" || name === "resume_watch";
+}
+
 export function is_discussion_only_tool(name: string) {
   return is_session_read_tool(name) || name === "record_input_processing";
 }

@@ -1,8 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { restore_user_message } from "../adapters/http/protocol.js";
 import { telegram_message_id } from "../adapters/telegram/protocol.js";
-import { dialogue_parent, get_saved_paired_history, personal_binding, personal_turns, type PersonalBinding } from "../contracts/personal.js";
+import { dialogue_parent, get_saved_paired_history, personal_binding, personal_turns, type PersonalBinding, type PersonalTurns } from "../contracts/personal.js";
 import { is_telegram_session_reply_current } from "../delivery/outbox-store.js";
 import { define_operation } from "../store/db-operation.js";
 import { can_accept_telegram } from "../store/telegram-config.js";
@@ -71,8 +72,21 @@ export function get_paired_session_turns(db: DatabaseSync, active: string, bindi
   if (turns.length) return personal_turns.parse(turns);
 }
 
-export function is_paired_history_current(db: DatabaseSync, active: string, request_json: string, binding?: PersonalBinding) {
+export function get_required_discussion_quote(text: string, parent?: z.infer<typeof dialogue_parent>) {
+  if (!parent) return;
+  const { discussion, discussion_only } = restore_user_message(text);
+  if (discussion && !discussion_only) return parent;
+}
+
+export function has_paired_session_quote(history: PersonalTurns | undefined, parent: z.infer<typeof dialogue_parent>) {
+  return history?.some(turn => turn.origin === "telegram" && turn.event_ref === parent.event_ref
+    && (parent.part === "question" || turn.reply !== null)) ?? false;
+}
+
+export function is_paired_history_current(db: DatabaseSync, active: string, request_json: string, binding?: PersonalBinding,
+  required_quote?: z.infer<typeof dialogue_parent>) {
   const saved = get_saved_paired_history(request_json);
+  if (required_quote && !has_paired_session_quote(personal_turns.safeParse(saved).data, required_quote)) return false;
   return saved === undefined || isDeepStrictEqual(saved, get_paired_session_turns(db, active, binding));
 }
 

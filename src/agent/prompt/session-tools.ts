@@ -2,8 +2,8 @@ import { z } from "zod";
 import { list_research_tools, tool_search_args, tool_search_result } from "../../contracts/tool-search.js";
 import { ema20_instructions } from "../market-display.js";
 import { is_chart_tool } from "../../contracts/chart.js";
-import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, is_telegram_session_tool, requires_http_input,
-  session_tools, workspace_completion_tool } from "../../contracts/conversation.js";
+import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, is_telegram_session_tool, is_watch_write_tool,
+  requires_http_input, session_tools, workspace_completion_tool } from "../../contracts/conversation.js";
 import type { SessionPromptMode } from "./session.js";
 import { describe_model_tool, watch_chart_copy } from "./tool-copy.js";
 import { get_model_memory_capabilities, get_schema_object, get_schema_variant, type ModelTool } from "./tool-schema.js";
@@ -112,14 +112,26 @@ function build_completion_tool(tool: ModelTool, mode: SessionPromptMode): ModelT
   });
 }
 
+function build_private_evidence_tool(tool: ModelTool): ModelTool | undefined {
+  const content = get_schema_object(tool.input_schema.properties?.content);
+  if (!content?.properties) return;
+  // Assessing a record can queue a follow-up for Watches that depend on it.
+  return describe_model_tool({ ...tool, input_schema: { ...tool.input_schema,
+    properties: { ...tool.input_schema.properties, content: { ...content,
+      properties: { ...content.properties, assessments: { type: "array", maxItems: 0 } } } },
+  } });
+}
+
 export function build_session_model_tools(mode: SessionPromptMode, has_chart_evidence: boolean,
   catalog: readonly ModelTool[] = session_tools, has_study_selection = false,
-  { has_trend_line = false, can_offer_workspace_action = false } = {}): ModelTool[] {
-  const eligible = catalog.filter(tool => tool.name === "start_market_study" ? mode === "discussion" && has_study_selection
-    : is_session_model_tool(tool.name, mode, has_chart_evidence));
+  { has_trend_line = false, can_offer_workspace_action = false, private_discussion_reply = false } = {}): ModelTool[] {
+  const eligible = catalog.filter(tool => (!private_discussion_reply || !is_watch_write_tool(tool.name))
+    && (tool.name === "start_market_study" ? mode === "discussion" && has_study_selection
+      : is_session_model_tool(tool.name, mode, has_chart_evidence)));
   const memory = get_model_memory_capabilities(eligible.find(tool => tool.name === "record_memory")?.input_schema);
   const tools = eligible.flatMap(tool => {
-    const selected = mode === "http_watch" && tool.name === "draw_chart" ? build_watch_chart_tool(tool, has_trend_line)
+    const selected = private_discussion_reply && tool.name === "record_evidence" ? build_private_evidence_tool(tool)
+      : mode === "http_watch" && tool.name === "draw_chart" ? build_watch_chart_tool(tool, has_trend_line)
       : tool.name === "record_input_processing" && mode !== "http" && mode !== "telegram" ? build_completion_tool(tool, mode)
       : describe_model_tool(mode === "http" && can_offer_workspace_action && tool.name === "record_input_processing"
         ? workspace_completion_tool : tool);

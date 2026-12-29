@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { restore_user_message } from "../adapters/http/protocol.js";
-import { is_telegram_session_tool, requires_http_input, type SessionTool } from "../contracts/conversation.js";
+import { is_telegram_session_tool, is_watch_write_tool, requires_http_input, type SessionTool } from "../contracts/conversation.js";
 import { read_session_recap } from "../context/active-recap.js";
 import { get_stored_session_account_facts } from "../context/facts.js";
 import { health_operations } from "../delivery/health.js";
@@ -13,7 +13,8 @@ import { evidence } from "../contracts/evidence.js";
 import { source_version } from "../contracts/facts.js";
 import type { SessionInput } from "../contracts/session.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
-import type { PersonalBinding } from "../contracts/personal.js";
+import type { z } from "zod";
+import type { dialogue_parent, PersonalBinding } from "../contracts/personal.js";
 import { market_watch_reply } from "../contracts/watch.js";
 import { build_memory_failure_notice, build_memory_failure_summary, build_session_context, can_reference_current_record,
   count_input_clarification_closures, get_input_memory_failure, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
@@ -31,7 +32,8 @@ import { read_session_study_analysis } from "../research/analysis-recall.js";
 import { get_owned_study_input, list_market_study_selections } from "../context/market-study.js";
 import { apply_chart_tool, build_watch_chart_drawings } from "./chart.js";
 
-export type SessionOrigin = { entry_answer?: string; workspace_epoch?: string | undefined; input: SessionInput; target: TelegramTarget | { channel: "http" } }
+export type SessionOrigin = { entry_answer?: string; workspace_epoch?: string | undefined; required_quote?: z.infer<typeof dialogue_parent>;
+  input: SessionInput; target: TelegramTarget | { channel: "http" } }
   & ({ kind: "user" | "fixed_watch" } | { kind: "market_watch"; event: unknown });
 type Processing = Extract<SessionTool, { tool_name: "record_input_processing" }>;
 type Resolution = Extract<SessionTool, { tool_name: "record_clarification_resolution" }>;
@@ -174,6 +176,7 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
   const { session_ref, version_ref, scope_ref, input_ref, now } = input;
   if (input.channel === "telegram" && requires_http_input(request.tool_name)) return null;
   if (is_telegram_session_tool(request.tool_name) && (kind !== "user" || input.channel !== "telegram")) return null;
+  if (origin.required_quote && is_watch_write_tool(request.tool_name)) return null;
   switch (request.tool_name) {
     case "get_session_options": {
       const accounts = db.prepare(`SELECT id FROM accounts ORDER BY created_at,id`).all().flatMap(({ id }) =>
@@ -241,6 +244,7 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
       if (kind !== "user") return null;
       const saved = record_evidence(db, input, evidence.parse(request.args), {
         can_reference: source => can_reference_current_record(db, session_ref, source, input_ref),
+        can_notify_watch_dependents: !origin.required_quote,
       });
       return saved.state === "recorded" ? { record_ref: saved.record_ref, revision: saved.revision, affected_sessions: saved.affected_sessions } : null;
     }

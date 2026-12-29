@@ -224,3 +224,113 @@ test("private TradingSession discussion quotes a delivered Topic turn and verifi
     assert.equal(tg.messages.size, 4);
     assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   });
+
+test("a received private discussion fails intact when its Topic quote is revoked before processing",
+  { timeout: 60_000 }, async t => {
+    const app = await create_core_fixture_for_tests(t);
+    const tg = await create_telegram_fixture_for_tests(t);
+    const model = await start_model_for_tests(t);
+    const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+    const unpaired = { ...tools, ...tg.env_for_database(app.db) };
+    const paired = { ...unpaired, HRAFN_PERSONAL_TELEGRAM: `781:${chat_id}:${user_id}` };
+    const start_agent = async () => {
+      const process = app.launch({ ...tools, ...model.env }, undefined, "agent");
+      await wait_for_for_tests(() => process.stdout.includes("agent_ready"), 8000);
+      return process;
+    };
+    const stop = async (process: Awaited<ReturnType<typeof app.start>>) => {
+      assert.equal(process.child.kill("SIGTERM"), true);
+      assert.equal((await process.finished).status, 0);
+    };
+    let core = await app.start(paired);
+    let agent = await start_agent();
+    using db = new DatabaseSync(app.db, { readOnly: true, timeout: 2000 });
+    const inbound = db.prepare(`SELECT e.id event_ref,c.session_id,e.payload_json,o.status FROM inbox_events e
+      JOIN conversation_scopes c ON c.id=e.scope_id LEFT JOIN outbox_messages o ON o.id=e.processing_json->>'message_ref'
+      WHERE e.source=? AND e.source_event_id=?`);
+    const sent = (source: string, key: string) => wait_for_for_tests(() => inbound.get(source, key)?.status === "sent", 8000);
+    const parse_snapshot = (call: Awaited<ReturnType<typeof model.next>>) =>
+      snapshot.parse(JSON.parse(z.string().parse(call.body.messages[0]?.content)));
+
+    tg.updates.push(telegram_message_for_tests(611, "revocation-parent-question", { thread: topic_id }));
+    (await model.next(0)).send([{ type: "text", text: "revocation-parent-answer" }], "end_turn");
+    await sent("telegram:781", "611");
+    const opening = z.object({ event_ref: id, session_id: id }).parse(inbound.get("telegram:781", "611"));
+    const scope = `session:${opening.session_id}`;
+    const key = "revoked-after-receipt";
+    const parent = { event_ref: opening.event_ref, part: "reply" };
+    const combined = { text, discussion, chart_context: viewport, reply_to: parent };
+    const post = (key: string, body: object) => app.api(`/v1/messages?scope=${scope}`, { method: "POST", id: key, body });
+    const read_turn = async (ref: string) => {
+      const response = await app.api(`/v1/sessions/${opening.session_id}/messages?limit=20`);
+      const page = history.parse(await read_json_for_tests(response, 200));
+      return page.messages.find(row => row.event_ref === ref);
+    };
+    const read_progress = async () =>
+      read_json_for_tests(await app.api(`/v1/results/${key}?scope=${scope}&progress=1`), 200);
+    const read_receipt = async () =>
+      receipt.parse(await read_json_for_tests(await app.api(`/v1/receipts/${key}?scope=${scope}`), 200));
+    await stop(agent);
+    const accepted = receipt.parse(await read_json_for_tests(await post(key, combined), 201));
+    const payload = inbound.get("http", key)?.payload_json;
+    assert.partialDeepStrictEqual(await read_progress(), { event_ref: accepted.event_ref, state: "pending", progress: { stage: "received" } });
+    assert.partialDeepStrictEqual(await read_turn(accepted.event_ref), { text, discussion, reply_to: parent });
+
+    await stop(core);
+    core = await app.start(unpaired);
+    assert.deepEqual(await read_receipt(), accepted);
+    await read_json_for_tests(await post(key, combined), 404);
+    const follower = receipt.parse(await read_json_for_tests(await post("unrelated-after-revoke", { text: "unrelated-question" }), 201));
+    agent = await start_agent();
+    let next = await model.next(1);
+    const revoked_model_inputs = [];
+    // Let the old behavior finish so the failure records both the partial delivery and its HTTP result.
+    if (parse_snapshot(next).inputs.find(input => input.active)?.input_ref === accepted.event_ref) {
+      revoked_model_inputs.push(parse_snapshot(next));
+      next.send([{ type: "text", text: "reply-without-reading-the-quote" }], "end_turn");
+      next = await model.next(2);
+    }
+    const follower_snapshot = parse_snapshot(next);
+    assert.equal(follower_snapshot.inputs.find(input => input.active)?.input_ref, follower.event_ref);
+    next.send([{ type: "text", text: "unrelated-answer" }], "end_turn");
+    await sent("http", "unrelated-after-revoke");
+    const revoked = await read_progress();
+    const failure = { event_ref: accepted.event_ref, state: "failed", notice: "无法核验引用的原话，本条讨论未完成。" };
+    assert.partialDeepStrictEqual(revoked, { ...failure, progress: { stage: "failed", tools: [] } },
+      JSON.stringify({ revoked, revoked_model_inputs }));
+    assert.partialDeepStrictEqual(await read_json_for_tests(await app.api(`/v1/results/${key}?scope=${scope}`), 200), failure);
+    assert.deepEqual(revoked_model_inputs, []);
+    assert.doesNotMatch(JSON.stringify(follower_snapshot), /private-combined-question|revocation-parent-answer|3450\.5/);
+    assert.deepEqual(await read_receipt(), accepted);
+    assert.equal(inbound.get("http", key)?.payload_json, payload);
+    const revoked_turn = await read_turn(accepted.event_ref);
+    assert.partialDeepStrictEqual(revoked_turn, { text, discussion, chart_context: viewport, result: { state: "failed" } });
+    assert.equal(revoked_turn?.reply_to, undefined);
+
+    await stop(agent);
+    await stop(core);
+    core = await app.start(paired);
+    assert.deepEqual(receipt.parse(await read_json_for_tests(await post(key, combined), 201)), accepted);
+    assert.deepEqual(await read_receipt(), accepted);
+    assert.deepEqual(await read_progress(), revoked);
+    assert.partialDeepStrictEqual(await read_turn(accepted.event_ref), { text, discussion, chart_context: viewport,
+      reply_to: parent, result: { state: "failed" } });
+    const fresh = receipt.parse(await read_json_for_tests(await post("new-after-restore", combined), 201));
+    await start_agent();
+    const restored = await model.next(2);
+    const restored_snapshot = parse_snapshot(restored);
+    const active = restored_snapshot.inputs.find(input => input.active);
+    assert.ok(active);
+    assert.partialDeepStrictEqual(active, { input_ref: fresh.event_ref, reply_to: parent, chart_context: viewport });
+    assert.deepEqual(restore_user_message(active.text), { text, discussion });
+    assert.partialDeepStrictEqual(restored_snapshot.context, { paired_history: [{ event_ref: opening.event_ref,
+      question: "revocation-parent-question", reply: "revocation-parent-answer" }] });
+    restored.send([{ type: "text", text: "new-after-restore-answer" }], "end_turn");
+    await sent("http", "new-after-restore");
+    assert.deepEqual(await read_progress(), revoked);
+    assert.equal(inbound.get("http", key)?.payload_json, payload);
+    assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE source='http'").get()?.n, 3);
+    assert.equal(db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`http:reply:${accepted.event_ref}`)?.n, 0);
+    assert.equal(model.requests.length, 3);
+    assert.equal(tg.messages.size, 1);
+  });

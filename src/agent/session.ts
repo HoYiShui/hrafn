@@ -6,6 +6,7 @@ import { z } from "zod";
 import { is_discussion_input, is_discussion_only_input, restore_user_message } from "../adapters/http/protocol.js";
 import type { MessagesRequest } from "../adapters/llm/messages.js";
 import { get_owned_study_input, list_market_study_selections } from "../context/market-study.js";
+import { get_required_discussion_quote, has_paired_session_quote } from "../context/paired-dialogue.js";
 import { create_dialogue_web_source_reader } from "../context/dialogue-web-sources.js";
 import { get_discussion_fibonacci_levels, get_discussion_position_metrics, get_verified_adjustments } from "../context/chart-drawings.js";
 import { build_session_context, can_reference_current_record, create_session_reply_reader, get_input_memory_failure, get_session_basis, get_session_input,
@@ -68,13 +69,19 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const inputs = visible.map(ref => {
     const input = get_session_input(db, scope_ref, ref);
     const active_input = ref === active;
-    if (input.kind === "user_message" && input.channel === "http" && input.reply_to
-      && !paired_history?.some(turn => turn.origin === "telegram" && turn.event_ref === input.reply_to?.event_ref)) {
-      delete input.reply_to;
+    if (input.kind === "user_message" && input.channel === "http" && input.reply_to) {
+      const quote = get_required_discussion_quote(input.text, input.reply_to);
+      if (quote && !has_paired_session_quote(paired_history, quote)) {
+        if (active_input) throw new Error("Discussion quote is unavailable");
+        return null;
+      }
+      if (!quote && !paired_history?.some(turn => turn.origin === "telegram" && turn.event_ref === input.reply_to?.event_ref)) {
+        delete input.reply_to;
+      }
     }
     if (input.kind !== "watch") return { ...input, active: active_input };
     return { ...input, active: active_input, event: build_market_watch_display_for_model(input.event) ?? input.event };
-  });
+  }).filter(input => input !== null);
   const active_input = inputs.find(input => input.active);
   const discussion = active_input?.kind === "user_message" && active_input.channel === "http" && is_discussion_input(active_input.text);
   const discussion_only = discussion && is_discussion_only_input(active_input.text);
@@ -99,8 +106,10 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const can_offer_workspace_action = mode === "http" && !!db.prepare(`SELECT 1 FROM inbox_events
     WHERE id=? AND source='http' AND json_type(payload_json,'$.workspace_epoch')='text'`).get(active);
   const has_trend_line = chart_evidence.some(evidence => evidence.submitted_trend_line !== undefined);
+  const private_discussion_reply = mode === "discussion" && active_input?.kind === "user_message"
+    && !!active_input.reply_to && !!attachment;
   const tools = build_session_model_tools(mode, chart_evidence.length > 0, undefined, has_study_selection,
-    { has_trend_line, can_offer_workspace_action })
+    { has_trend_line, can_offer_workspace_action, private_discussion_reply })
     .filter(tool => !["read_market_studies", "read_study_analysis"].includes(tool.name)
       || get_owned_study_input(db, watch_input)?.semantic_status === "pending");
   const research_tools = list_research_tools(tools);

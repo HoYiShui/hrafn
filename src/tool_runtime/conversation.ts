@@ -6,7 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { dialogue_parent, personal_binding } from "../contracts/personal.js";
-import { get_paired_session_turns, is_paired_history_current } from "../context/paired-dialogue.js";
+import { get_paired_session_turns, get_required_discussion_quote, has_paired_session_quote, is_paired_history_current } from "../context/paired-dialogue.js";
 import { get_delivered_web_fetch_page, get_workspace_target } from "../context/dialogue-web-sources.js";
 import { build_entry_frequency_answer } from "../context/entry-answer.js";
 import { api_principal, is_discussion_input, is_discussion_only_input, restore_user_message, session_user_message } from "../adapters/http/protocol.js";
@@ -86,7 +86,9 @@ function get_origin(db: DatabaseSync, { api_enabled, telegram }: SessionChannels
     const message = !watch ? session_user_message.safeParse(payload).data : undefined;
     if (!api_enabled || (watch ? owner_id !== api_principal.id || JSON.parse(route_json).channel !== "http"
       : user.data?.id !== api_principal.id || !message || !can_access_analysis_input(db, input_ref, scope.session_ref, true))) return null;
+    const required_quote = message && get_required_discussion_quote(message.text, message.dialogue_parent);
     return { ...input_origin, input: { ...common, channel: "http" }, target: { channel: "http" },
+      ...(required_quote && { required_quote }),
       ...(message && "workspace_epoch" in message && { workspace_epoch: message.workspace_epoch }) };
   }
   const id = watch ? owner_id : user.data?.id;
@@ -99,8 +101,9 @@ function get_origin(db: DatabaseSync, { api_enabled, telegram }: SessionChannels
 
 export function is_session_model_input_authorized(db: DatabaseSync, access: SessionChannels, work: Work, now: number,
   model: { input_ref: string; visible_input_refs: readonly string[]; request_json: string; model_call_ref: string; include_watch_cancellations: boolean }) {
-  return model.visible_input_refs.every(ref => get_origin(db, access, work, ref, work.run_ref, now))
-    && is_paired_history_current(db, model.input_ref, model.request_json, access.personal)
+  const active = get_origin(db, access, work, model.input_ref, work.run_ref, now);
+  return !!active && model.visible_input_refs.every(ref => ref === model.input_ref || get_origin(db, access, work, ref, work.run_ref, now))
+    && is_paired_history_current(db, model.input_ref, model.request_json, access.personal, active.required_quote)
     && is_model_session_context_current(db, work.scope.session_ref, model.input_ref, model.request_json, { ...model, personal: access.personal });
 }
 
@@ -240,8 +243,21 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
   }
   const previous = snapshot?.active_input_ref ?? null;
   const candidates = list_session_candidates(db, work.scope.scope_ref, work.run_ref, previous, bound_inputs_only);
-  const readable = new Set(candidates.filter(row => get_origin(db, args, work, row.id, row.run_id, now)).map(row => row.id));
-  const active = get_session_active(candidates, previous, readable);
+  const readable = new Set<string>();
+  const remaining = candidates.filter(row => {
+    const origin = get_origin(db, args, work, row.id, row.run_id, now);
+    if (!origin) return true;
+    if (origin.required_quote && !has_paired_session_quote(get_paired_session_turns(db, row.id, args.personal), origin.required_quote)) {
+      db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=max(received_at,?),
+        processing_json='{"kind":"inapplicable","reason":"paired_quote_unavailable"}' WHERE id=? AND semantic_status='pending'`)
+        .run(now, row.id);
+      return false;
+    }
+    readable.add(row.id);
+    return true;
+  });
+  const active = get_session_active(remaining, previous, readable);
+  // Keep the original candidate IDs so the Agent reauthorizes after the queue changes.
   return session_access.parse({ ...access, input_ref: active?.id ?? null, allowed: !!active && readable.has(active.id),
     ...(args.personal && { paired: true }),
     ...(active && readable.has(active.id) && args.personal && !get_fill_replay_input(db, work.scope.session_ref, active.id)
@@ -268,7 +284,7 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
   }
   if (origin?.kind === "user") {
     const call = db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(host.model_call_ref);
-    if (!is_paired_history_current(db, host.input_ref, z.string().parse(call?.request_json), args.personal)) {
+    if (!is_paired_history_current(db, host.input_ref, z.string().parse(call?.request_json), args.personal, origin.required_quote)) {
       throw new Error("Paired dialogue access changed");
     }
   }

@@ -217,6 +217,8 @@ mise exec -- node --import tsx --test --test-concurrency=1 --test-name-pattern='
 
 成功时 `201` 只返回一个新事件的回执。用原请求 ID 和原 scope 读 `/v1/results/<id>?scope=session:<uuid>&progress=1`，按回执的 `event_ref` 在 `/v1/sessions/<uuid>/messages?limit=50` 定位同一行的 `reply_to`、`discussion`、视口和结果。引用的父事件与新事件分开定位。重连先查询已有结果。相同请求重放沿用原事件，同键改动引用或标注返回 `409 IDEMPOTENCY_CONFLICT`。撤销配对授权后历史保留本机提交内容，隐藏受限引用和依赖它的回复正文。
 
+如果在收件后、处理前失去原话的读取权限，结果和进度均为 `failed`，原回执仍可查。恢复权限后重放同键仍指向该失败事件。用户可以核对完整草稿后重新提交。该私有组合可读 Watch、查看和修订图形，不能操作共享 Watch 或通过证据评估触发关联提醒。
+
 沿用 `schema_version: 1`，旧版 Core（含 `7092dab3`）会拒绝该组合并返回 `400 INVALID_MESSAGE`。客户端不能仅凭版本号推断支持，也不能自动删字段、改投论坛或拆分发送。
 
 #### 观察与图层
