@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use ely_core::theme::{Mode, Theme};
 use std::{
     cell::RefCell,
@@ -203,7 +204,7 @@ impl Desktop {
             .focus_ring(cx)
             .track_focus(more_focus.read(cx))
             .aria_label(format!("{name}的操作"))
-            .tooltip(Tooltip::text("更多操作"))
+            .desktop_tip(Tooltip::text("更多操作"))
             .when(!show_more, |b| {
                 b.opacity(0.)
                     .group_hover(group, |s| s.opacity(1.))
@@ -238,7 +239,7 @@ impl Desktop {
                     .tab_index(0)
                     .track_focus(focus.read(cx))
                     .cursor_pointer()
-                    .tooltip(Tooltip::text(label))
+                    .desktop_tip(Tooltip::text(label))
                     .focus_visible(move |s| {
                         s.shadow(vec![
                             BoxShadow::new(px(0.), px(0.), rgb(p.focus).into())

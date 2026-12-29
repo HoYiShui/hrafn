@@ -1,5 +1,5 @@
 use super::*;
-use ely_core::primitives::Tooltip;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 
 const MAX_HEIGHT: f32 = 320.;
 const STEP: f32 = 10.;
@@ -121,7 +121,7 @@ impl Timeline {
                 .cursor_pointer()
                 .opacity(if current == i { 1. } else { 0.45 })
                 .hover(|s| s.opacity(1.).bg(rgb(p.accent_fill)))
-                .tooltip(move |w, cx| {
+                .desktop_tip(Tooltip::dynamic(move |_: &mut Window, cx: &mut App| {
                     let preview = tip_app.upgrade().and_then(|app| {
                         let desktop = app.read(cx);
                         let s = desktop.sessions.get(index)?;
@@ -141,8 +141,8 @@ impl Timeline {
                             excerpt.split_whitespace().collect::<Vec<_>>().join(" ")
                         ))
                     });
-                    Tooltip::text(preview.unwrap_or_else(|| "内容已变化".to_owned()))(w, cx)
-                })
+                    preview.unwrap_or_else(|| "内容已变化".to_owned())
+                }))
                 .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                 .on_click(move |_, _, cx| {
                     let _ = app.update(cx, |desktop, cx| {

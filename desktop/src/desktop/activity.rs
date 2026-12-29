@@ -4,9 +4,9 @@ use super::{
     *,
 };
 use crate::api::{MessageState, ToolProgress};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use ely_core::{
     motion::{Spinner, SpinnerStyle},
-    primitives::Tooltip,
     theme::IconSize,
 };
 use gpui::{Transformation, prelude::FluentBuilder};
@@ -94,7 +94,7 @@ pub(super) fn tool_activity(
         ))
         .aria_expanded(expanded)
         .aria_label(format!("{action}，{hint}"))
-        .tooltip(Tooltip::with_meta(hint, action))
+        .desktop_tip(Tooltip::detail(hint, action))
         .child(glyph(
             include_bytes!("../../assets/activity-tool.svg"),
             13.,
@@ -344,7 +344,7 @@ fn render_activity_call(call: &ActivityCall<'_>, p: &'static Palette) -> Statefu
         .text_size(px(12.))
         .line_height(px(20.))
         .aria_label(hint.clone())
-        .tooltip(Tooltip::text(hint))
+        .desktop_tip(Tooltip::text(hint))
         .child(
             row()
                 .min_w_0()

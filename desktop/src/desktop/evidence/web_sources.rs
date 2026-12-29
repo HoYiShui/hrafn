@@ -1,6 +1,6 @@
 use super::*;
 use crate::api::web_sources::{BodyCoverage, WebItem, WebObservation, WebSourceReceipt};
-use ely_core::primitives::Tooltip;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 
 impl Desktop {
     pub(in crate::desktop) fn render_web_sources(
@@ -461,7 +461,7 @@ fn render_web_link(
                 .h(px(28.))
                 .text_size(px(14.))
                 .child("复制链接")
-                .tooltip(Tooltip::text(value.clone()))
+                .desktop_tip(Tooltip::text(value.clone()))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(move |_, _, cx| {
                     let _ = copy_owner.update(cx, |app, cx| {

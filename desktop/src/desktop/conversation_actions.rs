@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use crate::api::{DialoguePart, DialogueReference, MessageState};
-use ely_core::primitives::Tooltip;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use gpui::prelude::FluentBuilder;
 use std::time::{Duration, Instant};
 
@@ -156,7 +156,7 @@ impl Desktop {
                     .text_size(px(12.))
                     .text_color(rgb(p.muted))
                     .child(format!("{} UTC", time.strftime("%H:%M")))
-                    .tooltip(Tooltip::text(format!(
+                    .desktop_tip(Tooltip::text(format!(
                         "接收时间 {} UTC",
                         time.strftime("%Y-%m-%d %H:%M:%S")
                     ))),
@@ -217,7 +217,7 @@ impl Desktop {
                 .when(matches!(action, MessageAction::Regenerate), |button| {
                     button.aria_expanded(is_selected)
                 })
-                .tooltip(Tooltip::text(tooltip))
+                .desktop_tip(Tooltip::text(tooltip))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .child(glyph(
                     icon,
@@ -608,7 +608,7 @@ impl Desktop {
                             } else {
                                 compact_button(p, "send-discussion-draft", "重新回答")
                                     .aria_label("重新回答（当前不可发送）")
-                                    .tooltip(Tooltip::text(notice.to_owned()))
+                                    .desktop_tip(Tooltip::text(notice.to_owned()))
                                     .tab_stop(false)
                                     .opacity(0.5)
                                     .cursor_default()

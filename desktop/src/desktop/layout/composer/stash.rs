@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
@@ -357,7 +358,7 @@ impl Desktop {
                 .h(px(24.))
                 .text_size(px(12.))
                 .aria_expanded(menu.is_some())
-                .tooltip(Tooltip::with_meta("暂存草稿", "⌘S"))
+                .desktop_tip(Tooltip::with_meta("暂存草稿", "⌘S"))
                 .child(glyph(
                     include_bytes!("../../../../assets/composer-stash.svg"),
                     13.,

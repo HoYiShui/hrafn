@@ -1,5 +1,6 @@
 use super::*;
 use crate::annotation::{Direction, Instrument, Tool};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 #[path = "chart_menus.rs"]
 pub(in crate::desktop) mod chart_menus;
 use crate::api::Interval;
@@ -51,7 +52,7 @@ fn action(
     let b = button(p, name, active)
         .role(Role::Button)
         .aria_label(name)
-        .tooltip(Tooltip::text(name))
+        .desktop_tip(Tooltip::text(name))
         .size(px(34.))
         .rounded(px(5.))
         .px_0()
@@ -188,7 +189,7 @@ fn time_ranges(p: &'static Palette, entity: &Entity<Chart>, chart: &Chart) -> Di
                     .text_size(px(13.))
                     .text_color(rgb(p.text))
                     .when(label == "All", |b| {
-                        b.tooltip(Tooltip::text("显示全部已加载 K 线"))
+                        b.desktop_tip(Tooltip::text("显示全部已加载 K 线"))
                     })
                     .child(label)
                     .on_click(move |_, _, cx| {
@@ -412,7 +413,7 @@ impl Desktop {
                         button(p, "ema-toggle", c.show_ema)
                             .px(px(if compact { 4. } else { 8. }))
                             .child("EMA")
-                            .tooltip(Tooltip::text("指数移动平均线 · 在指标中自定义四线周期"))
+                            .desktop_tip(Tooltip::text("指数移动平均线 · 在指标中自定义四线周期"))
                             .on_click(move |_, _, cx| {
                                 chart.update(cx, |c, cx| {
                                     cx.emit(crate::chart::ChartActivated);
@@ -590,7 +591,7 @@ impl Desktop {
                     } else {
                         format!("{detail} · {}", cutoff.strftime("%H:%M UTC"))
                     })
-                    .tooltip(Tooltip::text(format!(
+                    .desktop_tip(Tooltip::text(format!(
                         "{source} · {detail} · {} · 收盘 {} UTC",
                         cutoff_label(c.as_of_ms),
                         closed.strftime("%Y-%m-%d %H:%M"),
@@ -610,7 +611,7 @@ impl Desktop {
                         } else {
                             format!("回对话 · {count} 个标注")
                         })
-                        .tooltip(Tooltip::text("回到输入框核对草稿，不会自动发送"))
+                        .desktop_tip(Tooltip::text("回到输入框核对草稿，不会自动发送"))
                         .on_click(cx.listener(|app, _, window, cx| app.return_to_chat(window, cx))),
                 );
             }

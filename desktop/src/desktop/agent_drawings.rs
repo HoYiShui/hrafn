@@ -1,6 +1,6 @@
 use super::{layout::*, *};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use crate::{api::ChartDrawing, chart::AgentMark};
-use ely_core::primitives::Tooltip;
 use gpui::prelude::FluentBuilder;
 use std::collections::HashSet;
 
@@ -585,7 +585,7 @@ impl Desktop {
                 .h(px(30.))
                 .justify_start()
                 .text_color(rgb(p.accent))
-                .tooltip(Tooltip::text("在图表中定位并查看完整理由"))
+                .desktop_tip(Tooltip::text("在图表中定位并查看完整理由"))
                 .child(
                     div()
                         .flex_shrink_0()
@@ -769,7 +769,7 @@ impl Desktop {
                         .border_1()
                         .border_color(rgb(p.border))
                         .bg(rgb(if visible { p.accent_fill } else { p.surface }))
-                        .tooltip(Tooltip::text(if visible {
+                        .desktop_tip(Tooltip::text(if visible {
                             "隐藏 Agent 图层"
                         } else {
                             "显示 Agent 图层"
@@ -863,7 +863,7 @@ impl Desktop {
                                                     button(p, "watch-trigger-view", false)
                                                         .h(px(26.))
                                                         .child("触发时")
-                                                        .tooltip(Tooltip::text(
+                                                        .desktop_tip(Tooltip::text(
                                                             "只看提醒时已收盘的 K 线",
                                                         ))
                                                         .on_click(cx.listener(

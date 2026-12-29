@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -400,7 +401,7 @@ impl Desktop {
                     }
                 }))
         })
-        .tooltip(Tooltip::text(label))
+        .desktop_tip(Tooltip::text(label))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(cx.listener(move |app, _, _, cx| {
             app.navigation.update(|data| {
@@ -485,7 +486,7 @@ impl Desktop {
                     .group_hover(new_hover, |s| s.opacity(1.))
                     .focus(|s| s.opacity(1.))
                     .aria_label(hint.clone())
-                    .tooltip(Tooltip::text(hint))
+                    .desktop_tip(Tooltip::text(hint))
                     .on_mouse_down(MouseButton::Left, |_, w, cx| {
                         w.prevent_default();
                         cx.stop_propagation();

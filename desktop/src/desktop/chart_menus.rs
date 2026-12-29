@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 
 struct ParameterEditor {
     fields: [Entity<TextInput>; 9],
@@ -159,7 +160,7 @@ pub(in crate::desktop) fn intervals(
                             .opacity(0.38)
                             .tab_stop(false)
                             .cursor_default()
-                            .tooltip(Tooltip::text("已在另一图使用"))
+                            .desktop_tip(Tooltip::text("已在另一图使用"))
                     } else {
                         choice.on_click(move |_, window, cx| {
                             close(window, cx);
@@ -182,7 +183,7 @@ pub(super) fn instruments(current: Instrument, compact: bool, cx: &Context<Deskt
     let trigger = button(p, "chart-instrument", false)
         .role(Role::Button)
         .aria_label("切换交易对")
-        .tooltip(Tooltip::text("切换交易对"))
+        .desktop_tip(Tooltip::text("切换交易对"))
         .tab_index(0)
         .focus_ring(cx)
         .w(px(if compact { 62. } else { 76. }))
@@ -258,7 +259,7 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
     .child(glyph(INDICATORS, 21., p.text))
     .when(!compact, |b| b.child("指标"))
     .child(glyph(CHEVRON, 14., p.muted))
-    .tooltip(Tooltip::text("技术指标 · 按已收盘 K 线计算"));
+    .desktop_tip(Tooltip::text("技术指标 · 按已收盘 K 线计算"));
     Popover::with_opener(
         ("chart-indicators", entity.entity_id()),
         move |toggle| {
@@ -304,7 +305,7 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                         .px(px(4.))
                         .text_size(px(14.))
                         .bg(rgb(p.subtle))
-                        .tooltip(Tooltip::text(hint))
+                        .desktop_tip(Tooltip::text(hint))
                         .child(format!("{value}  ›"))
                         .on_click(move |_, _, cx| {
                             target.update(cx, |c, cx| {

@@ -1,3 +1,4 @@
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 progress_replay!({
     use super::replay::{PaintedKind, paint_probe};
 });
@@ -137,7 +138,7 @@ impl Render for Timeline {
                             .rounded_full()
                             .shadow_xs()
                             .aria_label(label)
-                            .tooltip(ely_core::primitives::Tooltip::text(label))
+                            .desktop_tip(Tooltip::text(label))
                             .child(row().size(px(24.)).justify_center().child(
                                 super::layout::glyph(
                                     include_bytes!("../../assets/arrow-down.svg"),

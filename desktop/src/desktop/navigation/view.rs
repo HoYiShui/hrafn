@@ -1,9 +1,12 @@
 use super::*;
-use crate::desktop::layout::*;
+use crate::desktop::{
+    layout::*,
+    tooltip::{Tooltip, TooltipExt},
+};
 use ely_core::{
     forms::Input,
     menus::{ContextMenu, Menu, MenuItem, menu_under},
-    primitives::{FocusRing, Icon, IconName, Tooltip},
+    primitives::{FocusRing, Icon, IconName},
     theme::{ControlSize, IconSize},
     typography::tabular,
 };
@@ -45,25 +48,6 @@ fn status(label: impl Into<SharedString>, color: u32) -> Div {
                 .bg(rgb(color)),
         )
         .child(label.into())
-}
-
-// GPUI flips the tooltip above the pointer. Clear both the footer and
-// the adjacent local-mode notice or personal session action.
-struct FooterHint(AnyView);
-
-impl Render for FooterHint {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().pb(px(68.)).child(self.0.clone())
-    }
-}
-
-fn footer_hint(
-    content: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
-) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    move |window, cx| {
-        let tip = content(window, cx);
-        cx.new(|_| FooterHint(tip)).into()
-    }
 }
 
 impl Desktop {
@@ -328,16 +312,13 @@ impl Desktop {
         let archive = if archived {
             archive
                 .aria_label("返回会话")
-                .tooltip(footer_hint(Tooltip::text("返回会话")))
+                .desktop_tip(Tooltip::text("返回会话"))
                 .child(small_icon(IconName::ArrowLeft, p.accent))
                 .child(auxiliary_text(p.accent).child("归档"))
         } else {
             archive
                 .aria_label(format!("已归档 {archive_count}"))
-                .tooltip(footer_hint(Tooltip::with_meta(
-                    "已归档",
-                    archive_count.to_string(),
-                )))
+                .desktop_tip(Tooltip::detail("已归档", archive_count.to_string()))
                 .child(small_icon(IconName::Archive, p.muted))
         };
         let mut footer = row()
@@ -361,7 +342,7 @@ impl Desktop {
                 .aria_label("会话快捷键")
                 .tab_index(0)
                 .focus_ring(cx)
-                .tooltip(footer_hint(Tooltip::with_meta("会话快捷键", "⌘/")))
+                .desktop_tip(Tooltip::with_meta("会话快捷键", "⌘/"))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(|app, _, window, cx| app.toggle_navigation_help(window, cx)))
                 .child(icon(IconName::Keyboard, p.muted)),
@@ -380,7 +361,7 @@ impl Desktop {
                         .rounded(px(6.))
                         .aria_label(label)
                         .focus_ring(cx)
-                        .tooltip(footer_hint(Tooltip::text(label)))
+                        .desktop_tip(Tooltip::text(label))
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .on_click(cx.listener(|app, _, window, cx| {
                             app.refresh_navigation_sessions(window, cx)
@@ -544,7 +525,7 @@ impl Desktop {
             .rounded(px(7.))
             .focus_ring(cx)
             .aria_label(format!("筛选会话，当前{}", active.label()))
-            .tooltip(Tooltip::text(format!("筛选会话 · {}", active.label())))
+            .desktop_tip(Tooltip::text(format!("筛选会话 · {}", active.label())))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .child(
                 div()
@@ -622,7 +603,7 @@ impl Desktop {
                             !favorites,
                             Filter::All,
                         )
-                        .tooltip(Tooltip::text("显示全部会话")),
+                        .desktop_tip(Tooltip::text("显示全部会话")),
                     )
                     .child(
                         tab(
@@ -636,7 +617,7 @@ impl Desktop {
                                 Filter::Favorites
                             },
                         )
-                        .tooltip(Tooltip::with_meta("筛选收藏", "⌘D 收藏当前会话")),
+                        .desktop_tip(Tooltip::detail("筛选收藏", "⌘D 收藏当前会话")),
                     ),
             )
     }
@@ -685,7 +666,7 @@ impl Desktop {
                     .px_0()
                     .rounded(px(7.))
                     .aria_label("更多")
-                    .tooltip(footer_hint(Tooltip::text("更多")))
+                    .desktop_tip(Tooltip::text("更多"))
                     .child(small_icon(IconName::Ellipsis, p.muted))
                     .on_click(move |event, window, cx| toggle(event, window, cx))
                     .into_any_element()
@@ -757,7 +738,7 @@ impl Desktop {
                     .rounded_full()
                     .aria_label("最近访问")
                     .bg(rgb(p.selection))
-                    .tooltip(footer_hint(Tooltip::with_meta("最近访问", "⌃Tab")))
+                    .desktop_tip(Tooltip::detail("最近访问", "⌃Tab 切换到上次会话"))
                     .child(small_icon(IconName::History, p.muted))
                     .on_click(move |event, window, cx| toggle(event, window, cx))
                     .into_any_element()

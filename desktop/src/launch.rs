@@ -11,8 +11,11 @@ pub fn run(ready: impl FnOnce(WindowHandle<desktop::Desktop>, &mut App) + 'stati
             ely_core::init(cx).expect("Ely initialization failed");
             desktop::bind_navigation_keys(cx);
             cx.text_system()
-                .add_fonts(vec![Cow::Borrowed(include_bytes!("../assets/Geist.ttf"))])
-                .expect("Geist");
+                .add_fonts(vec![
+                    Cow::Borrowed(include_bytes!("../assets/Geist.ttf")),
+                    Cow::Borrowed(include_bytes!("../assets/IoskeleyMono-Regular.ttf")),
+                ])
+                .expect("Desktop fonts");
             desktop::appearance::init(cx);
             Theme::update(cx, |theme| theme.font_family = "Geist".into());
             cx.on_window_closed(|cx, _| {

@@ -2,6 +2,7 @@ use super::{
     layout::{button, row},
     *,
 };
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use std::{path::PathBuf, sync::Arc};
 
 mod extract;
@@ -280,7 +281,7 @@ impl Desktop {
             !matches!(self.sessions[index].attachment, Attachment::Empty),
         )
         .aria_label("添加附件")
-        .tooltip(ely_core::primitives::Tooltip::text("添加附件"))
+        .desktop_tip(Tooltip::text("添加文件"))
         .size(px(29.))
         .px_0()
         .child(super::layout::icon(

@@ -1,9 +1,10 @@
 use super::*;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use crate::desktop::{
     chrome::{SIDEBAR_TOOL_GAP, SIDEBAR_TOOL_SIZE},
     layout::{button, glyph, row},
 };
-use ely_core::primitives::{FocusRing, Tooltip};
+use ely_core::primitives::FocusRing;
 use gpui::prelude::FluentBuilder;
 use std::collections::VecDeque;
 
@@ -179,9 +180,13 @@ impl Desktop {
                 .px_0()
                 .rounded(px(6.))
                 .aria_label(format!("{label} {keys}"))
-                .when(enabled || id == "new-session", |b| {
-                    b.tooltip(Tooltip::with_meta(label, keys))
-                        .tooltip_show_delay(std::time::Duration::ZERO)
+                .when(!searching && (enabled || id == "new-session"), |b| {
+                    let tip = Tooltip::with_meta(label, keys).below();
+                    b.desktop_tip(if id == "search-sessions" {
+                        tip.with_hover_mode(HoverListenerMode::InputModalityIndependent)
+                    } else {
+                        tip
+                    })
                 })
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .when(!enabled, |b| {

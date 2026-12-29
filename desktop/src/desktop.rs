@@ -56,6 +56,7 @@ mod studies;
 mod text_recovery;
 mod timeline;
 mod today;
+pub(crate) mod tooltip;
 mod trade_replay;
 mod watch;
 mod workspace;

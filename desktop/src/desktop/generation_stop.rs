@@ -1,6 +1,6 @@
 use super::{conversation::MessageIdentity, layout::button, *};
 use crate::api::{ResultProtocol, ResultRead};
-use ely_core::primitives::Tooltip;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use gpui::prelude::FluentBuilder;
 
 #[derive(Default)]
@@ -47,12 +47,12 @@ impl Desktop {
                 })
                 .map(|b| match error {
                     Some((_, error)) => {
-                        b.tooltip(Tooltip::text(format!("停止状态待核实 · {error}")))
+                        b.desktop_tip(Tooltip::text(format!("停止状态待核实 · {error}")))
                     }
                     None if pending || session.composer_size.expanded => {
-                        b.tooltip(Tooltip::text(label))
+                        b.desktop_tip(Tooltip::text(label))
                     }
-                    None => b.tooltip(Tooltip::with_meta(label, "Esc")),
+                    None => b.desktop_tip(Tooltip::with_meta(label, "Esc")),
                 })
                 .h(px(26.))
                 .rounded_full()

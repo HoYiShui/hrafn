@@ -1,7 +1,8 @@
 use super::{layout::*, *};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use ely_core::{
     overlays::Popover,
-    primitives::{FocusRing, Icon, IconName, Tooltip},
+    primitives::{FocusRing, Icon, IconName},
     theme::IconSize,
 };
 use gpui::prelude::FluentBuilder;
@@ -136,7 +137,7 @@ fn tool(
         .rounded(px(6.))
         .focus_ring(cx)
         .aria_label(title)
-        .tooltip(Tooltip::text(title))
+        .desktop_tip(Tooltip::text(title))
         .when(selected, |b| b.bg(rgb(p.hover)))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .child(
@@ -364,7 +365,7 @@ impl Desktop {
                 .aria_label(label)
                 .aria_expanded(selected)
                 .focus_ring(cx)
-                .tooltip(Tooltip::text(tip))
+                .desktop_tip(Tooltip::text(tip))
                 .rounded(px(6.))
                 .h(px(if open { 22.75 } else { 24. }))
                 .when(selected, |b| b.bg(rgb(p.hover)).text_color(rgb(p.text)))

@@ -1,5 +1,6 @@
 use super::sections::RowDepth;
 use super::*;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 
 pub(super) struct SessionDrag {
     pub(super) id: String,
@@ -196,7 +197,7 @@ impl Desktop {
             .track_focus(more_focus.read(cx))
             .aria_label(format!("{name}的操作"))
             .focus_ring(cx)
-            .tooltip(Tooltip::text("更多操作"))
+            .desktop_tip(Tooltip::text("更多操作"))
             .when(!reveal_actions, |b| {
                 b.opacity(0.)
                     .group_hover(group.clone(), |s| s.opacity(1.))
@@ -271,7 +272,7 @@ impl Desktop {
                         .w(px(12.))
                         .h(px(18.))
                         .aria_label("取消置顶")
-                        .tooltip(Tooltip::text("取消置顶"))
+                        .desktop_tip(Tooltip::text("取消置顶"))
                         .on_click(cx.listener(move |app, _, _, cx| app.toggle_pin(index, cx)))
                         .child(small_icon(IconName::Pin, p.muted)),
                 )
@@ -296,7 +297,7 @@ impl Desktop {
                         ])
                     })
                     .cursor_pointer()
-                    .tooltip(Tooltip::text(label))
+                    .desktop_tip(Tooltip::text(label))
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_mouse_down(MouseButton::Right, |_, window, _| window.prevent_default())
                     .on_click(cx.listener(move |app, _, window, cx| {

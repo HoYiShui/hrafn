@@ -1,3 +1,4 @@
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use std::{
     collections::{HashMap, HashSet},
     time::{Duration, Instant},
@@ -656,7 +657,7 @@ impl Desktop {
                 .role(Role::Button)
                 .aria_label("关闭跟进")
                 .aria_keyshortcuts("Escape")
-                .tooltip(ely_core::primitives::Tooltip::text("关闭跟进 · Esc"))
+                .desktop_tip(Tooltip::with_meta("关闭跟进", "Esc"))
                 .child("关闭")
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.close_watch_if_open(cx);

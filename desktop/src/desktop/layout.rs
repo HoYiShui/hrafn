@@ -1,4 +1,5 @@
 use super::{workspace::DIVIDER, *};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 mod composer;
 #[path = "studio.rs"]
 pub(super) mod studio;
@@ -8,7 +9,7 @@ use ely_core::{
     forms::{Enter, Submit, Switch},
     motion::{Spinner, SpinnerStyle},
     overlays::Popover,
-    primitives::{FocusRing, FocusScope, Tooltip},
+    primitives::{FocusRing, FocusScope},
     theme::IconSize,
 };
 use gpui::prelude::FluentBuilder;
@@ -235,7 +236,7 @@ fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
         .aria_label("图表设置")
         .tab_index(0)
         .focus_ring(cx)
-        .tooltip(Tooltip::text("图表设置"))
+        .desktop_tip(Tooltip::text("图表设置"))
         .child(icon(p, include_bytes!("../../assets/gear.svg")));
     let chart = chart.clone();
     let trigger_chart = chart.clone();
@@ -575,7 +576,7 @@ impl Desktop {
                 } else {
                     "你".to_owned()
                 })
-                .tooltip(Tooltip::text(format!("请求 {}", id.request_id)))
+                .desktop_tip(Tooltip::text(format!("请求 {}", id.request_id)))
                 .into_any_element(),
             None => author.child("你 · 仅本地").into_any_element(),
         };
@@ -652,7 +653,7 @@ impl Desktop {
                         .py(px(8.))
                         .px_0()
                         .gap(px(4.))
-                        .tooltip(Tooltip::text("打开历史快照"))
+                        .desktop_tip(Tooltip::text("打开历史快照"))
                         .child(
                             row()
                                 .gap(px(4.))
@@ -813,7 +814,7 @@ impl Desktop {
             .role(Role::Splitter)
             .aria_label("调整对话与图表宽度")
             .aria_keyshortcuts("ArrowLeft ArrowRight")
-            .tooltip(Tooltip::text("拖动分隔条 · ← / → 调整宽度"))
+            .desktop_tip(Tooltip::text("拖动分隔条 · ← / → 调整宽度"))
             .when(self.workspace.is_resizing(), |s| s.bg(rgb(p.accent_fill)))
             .hover(|s| s.bg(rgb(p.accent_hover)))
             .focus_visible(|s| s.bg(rgb(p.accent_hover)))

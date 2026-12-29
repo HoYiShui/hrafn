@@ -1,4 +1,5 @@
 use super::{Desktop, FollowUp, WatchPanel, button, row};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use crate::{
     annotation::Instrument,
     api::{CandleHistory, ChartKey, Client, DialogueSource, Interval},
@@ -6,7 +7,6 @@ use crate::{
     desktop::{HistoryChart, workspace::WorkspaceLayout},
     palette::Palette,
 };
-use ely_core::primitives::Tooltip;
 use gpui::*;
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -139,7 +139,7 @@ impl WatchPanel {
             };
             control = control
                 .child("双图不可用 · 重试")
-                .tooltip(Tooltip::text(error.clone()));
+                .desktop_tip(Tooltip::text(error.clone()));
         } else {
             control = control.child("同刻双图");
         }

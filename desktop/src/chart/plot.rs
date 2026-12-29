@@ -1,8 +1,9 @@
 use super::{viewport::PRICE_GUTTER, *};
 use crate::annotation::{DrawingStyle, Price, StrokePattern};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use crate::palette::{ChartPalette, Palette};
 use ely_charts::{Rect, nice_step, place};
-use ely_core::{primitives::Tooltip, typography::tabular};
+use ely_core::typography::tabular;
 #[path = "agent_layer.rs"]
 mod agent_layer;
 #[path = "studies.rs"]
@@ -1015,7 +1016,7 @@ fn view_button(
         .tab_index(0)
         .cursor_pointer()
         .hover(|s| s.bg(rgb(p.hover)))
-        .tooltip(Tooltip::text(hint))
+        .desktop_tip(Tooltip::text(hint))
         .child(text)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |chart, _, _, cx| {

@@ -1,8 +1,6 @@
 use super::{layout::*, *};
-use ely_core::{
-    overlays::Popover,
-    primitives::{FocusRing, Tooltip},
-};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
+use ely_core::{overlays::Popover, primitives::FocusRing};
 use gpui::prelude::FluentBuilder;
 
 pub(super) const SIDEBAR_TOOL_SIZE: Pixels = px(26.);
@@ -23,7 +21,7 @@ fn titlebar_button(id: &'static str, label: &'static str, chosen: bool, cx: &App
         .aria_label(label)
         .tab_index(0)
         .focus_ring(cx)
-        .tooltip(Tooltip::text(label))
+        .desktop_tip(Tooltip::text(label))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
 }
 

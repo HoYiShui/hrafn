@@ -1,3 +1,4 @@
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 mod accounts;
 mod study_compare;
 
@@ -295,7 +296,7 @@ impl Desktop {
                             )))
                             .font_weight(FontWeight::MEDIUM)
                             .child(title)
-                            .tooltip(ely_core::primitives::Tooltip::text(export.name.clone())),
+                            .desktop_tip(Tooltip::text(export.name.clone())),
                     )
                     .child(note(
                         p,

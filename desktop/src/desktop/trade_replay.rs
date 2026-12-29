@@ -2,7 +2,8 @@ use super::{
     layout::{button, row},
     *,
 };
-use ely_core::primitives::{FocusScope, Tooltip};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
+use ely_core::primitives::FocusScope;
 use ely_finance::Candle;
 use gpui::prelude::FluentBuilder;
 use jiff::Timestamp;
@@ -289,7 +290,7 @@ impl Desktop {
         let p = Palette::get(cx);
         button(p, "trade-replay", false)
             .aria_label("逐根回放")
-            .tooltip(Tooltip::text(
+            .desktop_tip(Tooltip::text(
                 "逐根回放 · 从当前视口左侧第一根已收盘 K 线开始",
             ))
             .on_click(cx.listener(|app, _, window, cx| app.start_trade_replay(None, window, cx)))
@@ -599,7 +600,7 @@ impl Desktop {
                 .child(
                     button(p, "fill-source", false)
                         .child("来源")
-                        .tooltip(Tooltip::text(source)),
+                        .desktop_tip(Tooltip::text(source)),
                 );
             let start = fill.executed_at_ms;
             if !replay

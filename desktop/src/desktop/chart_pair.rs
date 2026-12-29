@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use crate::api::Interval;
-use ely_core::primitives::Tooltip;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use gpui::prelude::FluentBuilder;
 
 // A 24px retry button plus 4px padding on either side. Reserve the same row in both plots.
@@ -281,7 +281,7 @@ impl Desktop {
         button(Palette::get(cx), "chart-pair", active)
             .px(px(4.))
             .child(if active { "单图" } else { "双图" })
-            .tooltip(Tooltip::text("双图按 UTC 联动，按住 Shift 点选可固定时刻"))
+            .desktop_tip(Tooltip::text("双图按 UTC 联动，按住 Shift 点选可固定时刻"))
             .on_click(cx.listener(|app, _, _, cx| app.toggle_chart_pair(cx)))
     }
 

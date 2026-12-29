@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 mod history;
 mod newline;
 mod size;
@@ -180,7 +181,7 @@ impl Desktop {
                         )
                         .child(
                             button(p, ("detach", i), false)
-                                .tooltip(Tooltip::text("移除附件，保留图上标注"))
+                                .desktop_tip(Tooltip::text("移除附件，保留图上标注"))
                                 .bg(rgb(p.subtle))
                                 .px(px(4.))
                                 .child(icon(p, include_bytes!("../../../assets/x.svg")))
@@ -277,7 +278,7 @@ impl Desktop {
                             });
                             r.child(
                                 retry
-                                    .tooltip(Tooltip::text(receipt_status))
+                                    .desktop_tip(Tooltip::text(receipt_status))
                                     .child("重试原发送")
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                                         window.prevent_default()
@@ -484,9 +485,9 @@ impl Desktop {
                                     "展开输入框"
                                 })
                                 .when(expanded, |b| {
-                                    b.tooltip(Tooltip::with_meta("收起输入框", "Esc"))
+                                    b.desktop_tip(Tooltip::with_meta("收起输入框", "Esc"))
                                 })
-                                .when(!expanded, |b| b.tooltip(Tooltip::text("展开输入框")))
+                                .when(!expanded, |b| b.desktop_tip(Tooltip::text("展开输入框")))
                                 .when(!expanded && !tall, |b| {
                                     b.opacity(0.)
                                         .group_hover("composer-card", |s| s.opacity(1.))
@@ -528,7 +529,7 @@ impl Desktop {
                             .truncate()
                             .when_some(error, |slot, reason| {
                                 slot.text_color(rgb(p.negative))
-                                    .tooltip(Tooltip::text(reason.clone()))
+                                    .desktop_tip(Tooltip::text(reason.clone()))
                                     .child(reason.clone())
                             }),
                     )
@@ -554,12 +555,12 @@ impl Desktop {
                                     "send-hint"
                                 })
                                 .map(|b| match blocked {
-                                    Some(reason) => b.tooltip(Tooltip::text(reason)),
+                                    Some(reason) => b.desktop_tip(Tooltip::text(reason)),
                                     None if expanded => {
-                                        b.tooltip(Tooltip::with_meta("发送消息", "⌘↵"))
+                                        b.desktop_tip(Tooltip::with_meta("发送消息", "⌘↵"))
                                     }
                                     None => {
-                                        b.tooltip(Tooltip::with_meta("发送消息 · ⇧↵ 换行", "↵"))
+                                        b.desktop_tip(Tooltip::with_meta("发送消息 · ⇧↵ 换行", "↵"))
                                     }
                                 })
                                 .child(send_button),
