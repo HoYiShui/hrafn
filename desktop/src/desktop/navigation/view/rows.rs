@@ -7,20 +7,29 @@ pub(super) struct SessionDrag {
     pub(super) group: Option<String>,
 }
 
-struct DragLabel(String);
+struct DragLabel {
+    title: String,
+    first_move: Point<Pixels>,
+}
 
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = sidebar_palette(cx);
-        row()
-            .px(px(10.))
-            .h(px(28.))
-            .max_w(px(236.))
-            .rounded(px(6.))
-            .bg(rgb(p.selection))
-            .text_color(rgb(p.text))
-            .text_size(px(12.5))
-            .child(div().min_w_0().truncate().child(self.0.clone()))
+        div().child(
+            row()
+                .relative()
+                .left(self.first_move.x)
+                .top(self.first_move.y)
+                .opacity(0.75)
+                .px(px(10.))
+                .h(px(28.))
+                .max_w(px(236.))
+                .rounded(px(6.))
+                .bg(rgb(p.selection))
+                .text_color(rgb(p.text))
+                .text_size(px(12.5))
+                .child(div().min_w_0().truncate().child(self.title.clone())),
+        )
     }
 }
 
@@ -308,8 +317,21 @@ impl Desktop {
                             group: category.cloned(),
                         };
                         let title = name.clone();
-                        r.on_drag(drag, move |_, _, _, cx| {
-                            cx.new(|_| DragLabel(title.clone()))
+                        // GPUI anchors the drag to the first move past the threshold.
+                        // Preserve the actual grab point even across a row repaint.
+                        let grab = window.use_keyed_state(("session-grab", slot), cx, |_, _| {
+                            std::cell::Cell::new(Point::<Pixels>::default())
+                        });
+                        let start = grab.clone();
+                        r.on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                            start.read(cx).set(event.position);
+                        })
+                        .on_drag(drag, move |_, _, window, cx| {
+                            let first_move = window.mouse_position() - grab.read(cx).get();
+                            cx.new(|_| DragLabel {
+                                title: title.clone(),
+                                first_move,
+                            })
                         })
                     })
                     .when(matches!(depth, RowDepth::Child { .. }) && !archived, |r| {
