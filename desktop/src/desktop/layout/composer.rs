@@ -354,6 +354,7 @@ impl Desktop {
             .rounded_full()
             .when_some(blocked, |b, reason| {
                 b.aria_label(format!("暂不可发送 · {reason}"))
+                    .a11y_synthetic_children(|nodes| nodes.parent_node().set_disabled())
             })
             .bg(rgb(if ready { p.accent } else { p.subtle }))
             .child(glyph(
