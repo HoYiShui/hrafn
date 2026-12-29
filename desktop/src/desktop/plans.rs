@@ -45,6 +45,33 @@ fn section(title: impl Into<SharedString>, p: &'static Palette) -> Div {
         .child(title.into())
 }
 impl Desktop {
+    window_replay_fixture!(
+        inspect,
+        pub(super) fn inspect_plan_for_replay(&self) -> Option<Uuid> {
+            let page = self.plans.as_ref()?.result.as_ref()?.as_ref().ok()?;
+            Some(page.view.as_ref()?.view_ref)
+        }
+    );
+
+    pub(super) fn open_workspace_plan(&mut self, session: Uuid, snapshot: Snapshot) -> bool {
+        if self
+            .plans
+            .as_ref()
+            .is_some_and(|panel| panel.editor.is_some() || panel.result.is_none())
+        {
+            return false;
+        }
+        self.plans = Some(Panel {
+            session,
+            access: self.sessions[self.current].result_poll.access_generation,
+            request: Uuid::new_v4(),
+            result: Some(Ok(snapshot)),
+            editor: None,
+            compare: None,
+        });
+        true
+    }
+
     pub(super) fn open_plans(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_chart_interaction(cx);
         if !self.is_opening_workspace_dock() {
@@ -169,6 +196,7 @@ impl Desktop {
         self.request_plans(Action::Present(draft, base), cx);
     }
     fn close_plans(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_over_workspace(cx);
         self.plans = None;
         self.sessions[self.current].dock.tab = dock::Tab::Chart;
         window.focus(&self.focus, cx);
@@ -339,6 +367,10 @@ impl Desktop {
         Some(
             div()
                 .size_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|app, _, _, cx| app.take_over_workspace(cx)),
+                )
                 .on_key_down(cx.listener(|app, e: &KeyDownEvent, w, cx| {
                     if e.keystroke.key == "escape" {
                         app.close_plans(w, cx);

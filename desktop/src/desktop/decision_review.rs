@@ -164,7 +164,8 @@ impl Review {
     }
 
     fn schedule_access_check(&mut self) {
-        self.next_access_check = (matches!(self.pane, Pane::Orders(_))
+        self.next_access_check = ((matches!(self.pane, Pane::Orders(_))
+            || self.query.episode.is_some())
             && matches!(self.state, State::Timeline(_)))
         .then(|| Instant::now() + REVIEW_ACCESS_INTERVAL);
     }
@@ -237,6 +238,35 @@ impl Desktop {
         if let Some(review) = self.decision_review.as_mut() {
             review.return_to = Some(personal);
         }
+    }
+
+    window_replay_fixture!(
+        inspect,
+        pub(super) fn inspect_episode_for_replay(&self) -> Option<Uuid> {
+            let review = self.decision_review.as_ref()?;
+            let State::Timeline(page) = &review.state else {
+                return None;
+            };
+            review
+                .query
+                .episode
+                .filter(|id| page.episodes.len() == 1 && page.episodes[0].episode_ref == *id)
+        }
+    );
+
+    pub(super) fn open_workspace_review(&mut self, session: Uuid, query: Query, page: Snapshot) {
+        self.decision_review = Some(Review {
+            return_to: None,
+            session,
+            access: self.sessions[self.current].result_poll.access_generation,
+            request: Uuid::new_v4(),
+            query,
+            masked: false,
+            target: Target::Timeline,
+            pane: Pane::Timeline,
+            next_access_check: Some(Instant::now() + REVIEW_ACCESS_INTERVAL),
+            state: State::Timeline(page),
+        });
     }
 
     pub(super) fn open_decision_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -397,6 +427,7 @@ impl Desktop {
     }
 
     fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_over_workspace(cx);
         self.sessions[self.current].dock.tab = dock::Tab::Chart;
         if let Some(index) = self.decision_review.take().and_then(|r| r.return_to)
             && self.personal == Some(index)
@@ -693,6 +724,10 @@ impl Desktop {
         Some(
             div()
                 .size_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|app, _, _, cx| app.take_over_workspace(cx)),
+                )
                 .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
                         if let Some(pane) = back_to_orders {

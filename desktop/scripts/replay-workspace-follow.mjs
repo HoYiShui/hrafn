@@ -13,7 +13,6 @@ const hour = 3_600_000;
 const cutoff = Math.floor(Date.now() / (4 * hour)) * (4 * hour);
 const intervals = { '15m': hour / 4, '1h': hour, '4h': 4 * hour };
 const prices = { '15m': '45000', '1h': '51000', '4h': '54000' };
-const question = '切换图表周期';
 const draft = '下一条草稿';
 
 function build_candles_for_tests(interval, end, count) {
@@ -31,7 +30,16 @@ function build_candles_for_tests(interval, end, count) {
   };
 }
 
-async function replay_workspace_follow_for_tests(manual_switch) {
+async function replay_workspace_follow_for_tests(manual_switch, record) {
+  const [watch_ref, view_ref, episode_ref, system_ref, item_ref] = Array.from({ length: 5 }, randomUUID);
+  const actions = {
+    Watch: { kind: 'open_watch', watch_ref, expected_revision: 2 },
+    Plans: { kind: 'open_plan', view_ref },
+    Review: { kind: 'open_decision_review', episode_ref, as_of_ms: cutoff },
+  };
+  let release_record;
+  let record_sent = false;
+  const question = record ? `打开指定记录 ${record}` : '切换图表周期';
   const root = await mkdtemp(join(tmpdir(), 'hrafn-workspace-follow-'));
   const [session, event, token, epoch] = Array.from({ length: 4 }, randomUUID);
   const reply = { state: 'reply', text: '已完成。' };
@@ -72,8 +80,37 @@ async function replay_workspace_follow_for_tests(manual_switch) {
       if (progress) progress_reads++;
       return send({ kind: 'result', event_ref: event, ...reply, ...(progress && {
         progress: { stage: 'completed', tools: [], preview: null }, workspace_epoch: epoch,
-        workspace_action: { kind: 'set_chart_interval', interval: '4h' },
+        workspace_action: actions[record] ?? { kind: 'set_chart_interval', interval: '4h' },
       }) });
+    }
+    const base = `/v1/sessions/${session}`;
+    function hold(body) {
+      if (release_record) return send(body);
+      release_record = () => {
+        res.once('finish', () => { record_sent = true; });
+        send(body);
+      };
+    }
+    if (record && url.pathname === base) {
+      const page = { kind: 'session_history_page', session_ref: session, system_ref, versions: [],
+        watches: [randomUUID(), watch_ref].map(id => ({ watch_ref: id, revision: 2, kind: 'observation',
+          status: 'completed', purpose: '历史盯盘' })), follow_up: [], next_cursor: null };
+      return record === 'Watch' && message && progress_reads > 1 ? hold(page) : send(page);
+    }
+    if (record === 'Plans' && url.pathname === `${base}/plans`) {
+      return send({ session_ref: session, system_ref, plans: [{ view_ref, kind: 'arrangement',
+        created_at_ms: cutoff, status: 'completed' }] });
+    }
+    if (record === 'Plans' && url.pathname === `${base}/views/${view_ref}`) {
+      const item = { kind: 'arrangement', item_ref };
+      return hold({ view_ref, text: '指定计划', current: false, items: [{ ...item, status: 'completed', intent: {} }],
+        approve: { kind: 'record_system_confirmation', args: { view_ref, decision: 'approve', items: [item] } } });
+    }
+    if (record === 'Review' && url.pathname === `${base}/review`) {
+      assert.equal(url.searchParams.get('episode_ref'), episode_ref);
+      assert.equal(url.searchParams.get('as_of_ms'), String(cutoff));
+      return hold({ session_ref: session, as_of_ms: cutoff, timeline: [],
+        episodes: [{ episode_ref, started_at_ms: cutoff - hour, known_at_ms: cutoff }] });
     }
     if (url.pathname === '/v1/market/candles') {
       const interval = url.searchParams.get('interval');
@@ -134,6 +171,33 @@ async function replay_workspace_follow_for_tests(manual_switch) {
     assert.equal(four_hour_reads, 0, 'History and a result read alone cannot select a chart');
     const reads_before_receipt = progress_reads;
     release_receipt();
+    if (record) {
+      await inspect(`commit,${draft}`);
+      if (!inactive) {
+        await wait_for(() => release_record, `Expected a scoped ${record} detail read`);
+        assert.equal((await inspect()).dock_tab, start.dock_tab);
+        if (manual_switch) {
+          await inspect('button,chart-interval-trigger', 'button,chart-interval-15m');
+          await wait_for(state => state.chart?.interval_ms === hour / 4, 'Manual control before detail response');
+        }
+        release_record();
+        await wait_for(() => record_sent, 'Delayed record response reached the client');
+        if (!manual_switch) await wait_for(state => state.dock_tab === record, `Expected ${record}`);
+      }
+      const final = await inspect(inactive ? 'wait,2600' : 'wait,650');
+      const applied = !inactive && !manual_switch;
+      assert.equal(final.dock_tab, applied ? record : start.dock_tab);
+      assert.deepEqual(final.expanded_watches, applied && record === 'Watch' ? [watch_ref] : []);
+      assert.equal(final.plan_view, applied && record === 'Plans' ? view_ref : null);
+      assert.equal(final.review_episode, applied && record === 'Review' ? episode_ref : null);
+      assert.equal(final.draft, draft);
+      assert.equal(final.pending_results, 0);
+      assert.deepEqual(writes, ['/v1/messages']);
+      child.stdin.end();
+      assert.deepEqual(await exit, [0, null]);
+      console.log('PASS', record, inactive ? 'inactive' : manual_switch ? 'manual takeover' : 'exact detail');
+      return;
+    }
     if (inactive) {
       const final = await inspect(`commit,${draft}`, 'wait,2600');
       assert.equal(final.window_active, false);
@@ -181,5 +245,7 @@ async function replay_workspace_follow_for_tests(manual_switch) {
   }
 }
 
-await replay_workspace_follow_for_tests(false);
-if (!process.argv.includes('--inactive')) await replay_workspace_follow_for_tests(true);
+for (const record of process.argv.includes('--records') ? ['Watch', 'Plans', 'Review'] : [undefined]) {
+  await replay_workspace_follow_for_tests(false, record);
+  if (!process.argv.includes('--inactive')) await replay_workspace_follow_for_tests(true, record);
+}

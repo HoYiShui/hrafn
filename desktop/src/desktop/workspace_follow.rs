@@ -259,7 +259,50 @@ impl Desktop {
         }
         match action {
             WorkspaceAction::SetChartInterval { interval } => {
-                return self.load_workspace_interval(index, binding, interval, window, cx);
+                let key = ChartKey::new(self.sessions[index].selected_instrument(), interval);
+                return self.load_workspace_chart(index, binding, key, window, cx);
+            }
+            WorkspaceAction::SetChartInstrument { instrument } => {
+                let key = ChartKey::new(instrument, self.sessions[index].selected_interval());
+                return self.load_workspace_chart(index, binding, key, window, cx);
+            }
+            WorkspaceAction::OpenWatch(target) => {
+                return self.load_workspace_record(index, binding, cx, move |client, session| {
+                    let page = client.get_watch_snapshot(session, true).ok()?;
+                    Some(move |app: &mut Desktop| {
+                        app.sessions[index]
+                            .watch
+                            .open_workspace_watch(page, target)
+                            .then_some(Tab::Watch)
+                    })
+                });
+            }
+            WorkspaceAction::OpenPlan(target) => {
+                return self.load_workspace_record(index, binding, cx, move |client, session| {
+                    let page = client
+                        .apply_plan_action(
+                            session,
+                            Uuid::new_v4(),
+                            crate::api::plans::Action::Open(target.view_ref),
+                        )
+                        .ok()?;
+                    Some(move |app: &mut Desktop| {
+                        app.open_workspace_plan(session, page).then_some(Tab::Plans)
+                    })
+                });
+            }
+            WorkspaceAction::OpenDecisionReview(target) => {
+                return self.load_workspace_record(index, binding, cx, move |client, session| {
+                    let query = crate::api::decision_review::Query {
+                        cutoff: target.as_of_ms,
+                        episode: Some(target.episode_ref),
+                    };
+                    let page = client.get_decision_review(session, query).ok()?;
+                    Some(move |app: &mut Desktop| {
+                        app.open_workspace_review(session, query, page);
+                        Some(Tab::Review)
+                    })
+                });
             }
             WorkspaceAction::OpenResearchReport(target)
             | WorkspaceAction::OpenBrowserPage(target) => {
@@ -303,6 +346,43 @@ impl Desktop {
             cx.notify();
         });
         self.open_workspace_dock(Tab::Chart, window, cx);
+    }
+
+    fn load_workspace_record<F>(
+        &mut self,
+        index: usize,
+        binding: WorkspaceBinding,
+        cx: &mut Context<Self>,
+        read: impl FnOnce(crate::api::Client, Uuid) -> Option<F> + Send + 'static,
+    ) where
+        F: FnOnce(&mut Self) -> Option<Tab> + Send + 'static,
+    {
+        let session = &self.sessions[index];
+        if session.is_personal() || session.navigation_activity.dialogue_only {
+            self.take_over_workspace(cx);
+            return;
+        }
+        let Some((client, id)) = session.remote.clone() else {
+            return;
+        };
+        let access = session.result_poll.access_generation;
+        let window = self.workspace_follow.window;
+        let task = cx.background_spawn(async move { read(client, id) });
+        cx.spawn(async move |this, cx| {
+            let apply = task.await;
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    if app.consume_workspace_action_if_current(index, &binding, window)
+                        && app.sessions[index].result_poll.access_generation == access
+                        && !app.sessions[index].navigation_activity.dialogue_only
+                        && let Some(tab) = apply.and_then(|apply| apply(app))
+                    {
+                        app.open_workspace_dock(tab, window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_workspace_dock(

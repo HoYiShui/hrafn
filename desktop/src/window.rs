@@ -271,6 +271,9 @@ macro_rules! window_replay_fixture {
                 #[cfg(feature = "progress-replay")]
                 {
                     state["today"] = s.today.replay_state();
+                    state["expanded_watches"] = serde_json::json!(s.watch.inspect_expanded_watches_for_replay());
+                    state["plan_view"] = serde_json::json!(self.inspect_plan_for_replay());
+                    state["review_episode"] = serde_json::json!(self.inspect_episode_for_replay());
                     state["watch_today_source"] = serde_json::json!(s.watch.replay_today_source());
                 }
                 println!("CHART {state}");

@@ -268,6 +268,49 @@ impl WatchPanel {
         self.next_read = Some(Instant::now() + Duration::from_secs(delay));
     }
 
+    window_replay_fixture!(
+        inspect,
+        pub(super) fn inspect_expanded_watches_for_replay(&self) -> Vec<Uuid> {
+            self.expanded
+                .iter()
+                .filter_map(|id| match id {
+                    RecordId::Watch(id) => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        }
+    );
+
+    pub(super) fn open_workspace_watch(
+        &mut self,
+        snapshot: WatchSnapshot,
+        target: crate::api::workspace_action::WatchTarget,
+    ) -> bool {
+        let id = RecordId::Watch(target.watch_ref);
+        let Some(item_ix) = record_ids(&snapshot).position(|record| record == id) else {
+            return false;
+        };
+        if !snapshot.watches.iter().any(|watch| {
+            watch.watch_ref == target.watch_ref && watch.revision == target.expected_revision
+        }) || self.last.as_ref().is_some_and(|(_, last)| {
+            last.watches.iter().any(|watch| {
+                watch.watch_ref == target.watch_ref && watch.revision > target.expected_revision
+            })
+        }) {
+            return false;
+        }
+        self.activate();
+        self.today_source = None;
+        self.apply_read(Ok(snapshot), Timestamp::now());
+        self.expanded.insert(id);
+        self.scroll.remeasure_items(item_ix..item_ix + 1);
+        self.scroll.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: px(0.),
+        });
+        true
+    }
+
     pub(super) fn open_today_source(
         &mut self,
         snapshot: WatchSnapshot,
@@ -445,6 +488,7 @@ impl Desktop {
             return false;
         }
         panel.open = false;
+        self.take_over_workspace(cx);
         cx.notify();
         true
     }
@@ -670,7 +714,13 @@ impl Desktop {
             .overflow_hidden()
             .bg(rgb(p.background))
             .text_color(rgb(p.text))
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, window, cx| {
+                    app.take_over_workspace(cx);
+                    window.prevent_default();
+                }),
+            )
             .child(head)
             .children(sections)
             .when_some(
@@ -1568,6 +1618,33 @@ mod tests {
         delivery_status, follow_up_details, follow_up_times,
     };
     use serde_json::json;
+
+    #[test]
+    fn workspace_watch_expands_and_scrolls_only_to_the_exact_revision() {
+        let mut panel = WatchPanel::default();
+        let target = crate::api::workspace_action::WatchTarget {
+            watch_ref: Uuid::new_v4(),
+            expected_revision: 2,
+        };
+        let page = |revision| {
+            let mut page = WatchSnapshot::default();
+            for reference in [Uuid::new_v4(), target.watch_ref, Uuid::new_v4()] {
+                page.watches.push(serde_json::from_value(json!({
+                    "watch_ref":reference,"revision":revision,"kind":"observation","status":"completed"
+                })).unwrap());
+            }
+            page
+        };
+        assert!(!panel.open_workspace_watch(page(3), target));
+        assert!(panel.expanded.is_empty());
+        assert!(panel.open_workspace_watch(page(2), target));
+        assert_eq!(panel.expanded, [RecordId::Watch(target.watch_ref)].into());
+        assert_eq!(panel.scroll.logical_scroll_top().item_ix, 1);
+        panel.apply_read(Ok(page(3)), Timestamp::now());
+        assert!(!panel.open_workspace_watch(page(2), target));
+        panel.revoke_access();
+        assert!(panel.expanded.is_empty());
+    }
 
     #[test]
     fn active_line_summary_requires_current_origin() {

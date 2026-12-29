@@ -7,20 +7,19 @@ use crate::{
 type MarketHistory = (CandleHistory, i64);
 
 impl Desktop {
-    pub(in crate::desktop) fn load_workspace_interval(
+    pub(in crate::desktop) fn load_workspace_chart(
         &mut self,
         index: usize,
         binding: WorkspaceBinding,
-        interval: Interval,
+        key: ChartKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let session = &self.sessions[index];
-        let key = ChartKey::new(session.selected_instrument(), interval);
-        if !self.can_switch_workspace_interval(index, key, cx)
+        if !self.can_switch_workspace_chart(index, key, cx)
             || session.market.cached_chart(key).is_some()
         {
-            self.apply_workspace_interval_if_current(index, &binding, key, None, window, cx);
+            self.apply_workspace_chart_if_current(index, &binding, key, None, window, cx);
             return;
         }
         let (client, _) = session.remote.clone().expect("bound workspace session");
@@ -30,16 +29,14 @@ impl Desktop {
             let history = task.await.ok();
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |app, cx| {
-                    app.apply_workspace_interval_if_current(
-                        index, &binding, key, history, window, cx,
-                    );
+                    app.apply_workspace_chart_if_current(index, &binding, key, history, window, cx);
                 });
             });
         })
         .detach();
     }
 
-    fn can_switch_workspace_interval(&self, index: usize, key: ChartKey, cx: &App) -> bool {
+    fn can_switch_workspace_chart(&self, index: usize, key: ChartKey, cx: &App) -> bool {
         let session = &self.sessions[index];
         !session.is_personal()
             && !session.is_loading_market_draft()
@@ -48,7 +45,7 @@ impl Desktop {
             && self.trade_replay.is_none()
     }
 
-    fn apply_workspace_interval_if_current(
+    fn apply_workspace_chart_if_current(
         &mut self,
         index: usize,
         binding: &WorkspaceBinding,
@@ -59,7 +56,7 @@ impl Desktop {
     ) {
         // Leave the current chart and market selection intact until this commit.
         if !self.consume_workspace_action_if_current(index, binding, window)
-            || !self.can_switch_workspace_interval(index, key, cx)
+            || !self.can_switch_workspace_chart(index, key, cx)
         {
             return;
         }

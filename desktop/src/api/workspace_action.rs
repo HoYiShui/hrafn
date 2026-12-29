@@ -5,10 +5,16 @@ use serde_json::Value;
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum WorkspaceAction {
+    SetChartInstrument {
+        instrument: super::Instrument,
+    },
     SetChartInterval {
         #[serde(deserialize_with = "read_interval")]
         interval: Interval,
     },
+    OpenWatch(WatchTarget),
+    OpenPlan(PlanTarget),
+    OpenDecisionReview(ReviewTarget),
     OpenResearchReport(ResearchTarget),
     OpenBrowserPage(ResearchTarget),
     OpenWorkspace {
@@ -22,6 +28,26 @@ pub(crate) enum WorkspaceAction {
         indicator: WorkspaceIndicator,
         enabled: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WatchTarget {
+    pub watch_ref: uuid::Uuid,
+    pub expected_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlanTarget {
+    pub view_ref: uuid::Uuid,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewTarget {
+    pub episode_ref: uuid::Uuid,
+    pub as_of_ms: i64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -72,6 +98,13 @@ pub(super) fn read_workspace_action<'de, D: Deserializer<'de>>(
         .filter(|action| match *action {
             WorkspaceAction::SetChartViewport { start_ms, end_ms } => {
                 is_timestamp_ms(start_ms) && is_timestamp_ms(end_ms) && start_ms < end_ms
+            }
+            WorkspaceAction::OpenWatch(target) => {
+                !target.watch_ref.is_nil() && target.expected_revision > 0
+            }
+            WorkspaceAction::OpenPlan(target) => !target.view_ref.is_nil(),
+            WorkspaceAction::OpenDecisionReview(target) => {
+                !target.episode_ref.is_nil() && is_timestamp_ms(target.as_of_ms)
             }
             WorkspaceAction::OpenResearchReport(target)
             | WorkspaceAction::OpenBrowserPage(target) => {

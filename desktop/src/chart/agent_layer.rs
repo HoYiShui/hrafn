@@ -3,6 +3,29 @@ use super::*;
 const BADGE_WIDTH: f32 = 40.;
 const BADGE_HEIGHT: f32 = 19.;
 
+// The analysis and a later Watch review can independently cite the same line.
+// Paint its geometry once, with the selected source taking precedence. Keep
+// every source in plot_badges so both messages remain independently reachable.
+fn visible_geometry(marks: &[AgentMark], selected: bool) -> impl Iterator<Item = &AgentMark> {
+    marks.iter().enumerate().filter_map(move |(index, mark)| {
+        if mark.selected != selected {
+            return None;
+        }
+        let already_drawn = marks[..index]
+            .iter()
+            .any(|other| other.selected == selected && other.annotation == mark.annotation);
+        let highlighted = !selected
+            && marks
+                .iter()
+                .any(|other| other.selected && other.annotation == mark.annotation);
+        (!already_drawn && !highlighted).then_some(mark)
+    })
+}
+
+fn source_label(mark: &AgentMark) -> &'static str {
+    if mark.dialogue { "Agent" } else { "Watch" }
+}
+
 pub(super) fn plot_geometry(
     p: &Palette,
     mut layer: Div,
@@ -10,7 +33,7 @@ pub(super) fn plot_geometry(
     marks: &[AgentMark],
     selected: bool,
 ) -> Div {
-    for mark in marks.iter().filter(|mark| mark.selected == selected) {
+    for mark in visible_geometry(marks, selected) {
         layer = plot_mark_with_tone(
             p,
             layer,
@@ -148,7 +171,8 @@ pub(super) fn plot_badges(
                 .text_center()
                 .text_size(px(11.))
                 .line_height(px(17.))
-                .child("Agent")
+                .aria_label(source_label(mark))
+                .child(source_label(mark))
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -191,4 +215,40 @@ fn badge_anchor(axes: Axes, mark: Annotation) -> Option<PlotPoint> {
     };
     let y = axes.price.at(price);
     axes.contains((x, y)).then_some((x, y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentMark, Annotation, source_label, visible_geometry};
+    use crate::annotation::Instrument;
+
+    #[test]
+    fn watch_and_dialogue_keep_distinct_sources_for_one_visible_trend() {
+        let trend = |end| Annotation::Trend {
+            start_ms: 1_798_505_100_000,
+            end_ms: 1_798_506_000_000,
+            start_price: Instrument::Btc.round_price(48966.).unwrap(),
+            end_price: Instrument::Btc.round_price(end).unwrap(),
+        };
+        let mut marks = [true, false].map(|dialogue| AgentMark {
+            dialogue,
+            annotation: trend(48954.),
+            drawing_ref: uuid::Uuid::new_v4(),
+            revision: 1,
+            selected: false,
+        });
+        assert_eq!(marks.each_ref().map(source_label), ["Agent", "Watch"]);
+        assert_eq!(visible_geometry(&marks, false).count(), 1);
+        for index in [0, 1] {
+            marks[index].selected = true;
+            assert_eq!(visible_geometry(&marks, false).count(), 0);
+            assert_eq!(
+                visible_geometry(&marks, true).collect::<Vec<_>>(),
+                [&marks[index]]
+            );
+            marks[index].selected = false;
+        }
+        marks[1].annotation = trend(48955.);
+        assert_eq!(visible_geometry(&marks, false).count(), 2);
+    }
 }

@@ -155,6 +155,60 @@ fn a_nonmatching_or_revoked_epoch_cannot_be_replaced_by_an_old_result() {
 }
 
 #[test]
+fn record_actions_require_current_authority_before_and_after_reading() {
+    for wire in [
+        json!({"kind":"open_watch","watch_ref":EVENT,"expected_revision":2}),
+        json!({"kind":"open_plan","view_ref":EVENT}),
+        json!({"kind":"open_decision_review","episode_ref":EVENT,"as_of_ms":45}),
+    ] {
+        let mut forged = wire.clone();
+        forged["session_ref"] = json!(REQUEST);
+        assert!(
+            build_result_for_tests(EVENT, json!("current epoch"), forged)
+                .workspace_action
+                .is_none()
+        );
+        for scenario in ["current", "expired", "takeover", "new_request"] {
+            let mut authority = WorkspaceAuthority::default();
+            authority.start_submission(SESSION, REQUEST);
+            bind_workspace_for_tests(&mut authority, REQUEST, EVENT);
+            let epoch = if scenario == "expired" {
+                "previous"
+            } else {
+                "current epoch"
+            };
+            let read = ResultRead::Found(Box::new(build_result_for_tests(
+                EVENT,
+                json!(epoch),
+                wire.clone(),
+            )));
+            let request = REQUEST.to_string();
+            assert!(
+                authority
+                    .claim_action_if_current(EVENT, &request, EVENT, &read)
+                    .is_none()
+            );
+            let claim = authority.claim_action_if_current(SESSION, &request, EVENT, &read);
+            if scenario == "expired" {
+                assert!(claim.is_none());
+                continue;
+            }
+            let (binding, _) = claim.unwrap();
+            match scenario {
+                "takeover" => assert!(authority.revoke()),
+                "new_request" => authority.start_submission(SESSION, EVENT),
+                _ => {}
+            }
+            assert_eq!(
+                authority.consume_action_if_current(&binding),
+                scenario == "current"
+            );
+            assert!(!authority.consume_action_if_current(&binding));
+        }
+    }
+}
+
+#[test]
 fn research_actions_require_bound_receipts_and_lose_authority_during_refresh() {
     let source = Uuid::from_u128(4);
     let call = Uuid::from_u128(5);
@@ -224,6 +278,12 @@ fn valid_workspace_actions_parse_and_malformed_extensions_leave_the_reply_visibl
     let epoch = json!("current epoch");
     for (wire, expected) in [
         (
+            json!({"kind":"set_chart_instrument", "instrument":"ETH"}),
+            WorkspaceAction::SetChartInstrument {
+                instrument: crate::annotation::Instrument::Eth,
+            },
+        ),
+        (
             json!({"kind":"open_workspace", "tab":"side_chat"}),
             WorkspaceAction::OpenWorkspace {
                 tab: WorkspaceTab::SideChat,
@@ -251,6 +311,7 @@ fn valid_workspace_actions_parse_and_malformed_extensions_leave_the_reply_visibl
     }
     for action in [
         json!({"kind":"open_workspace", "tab":"orders"}),
+        json!({"kind":"set_chart_instrument", "instrument":"XYZ"}),
         json!({"kind":"set_chart_interval", "interval":"1m"}),
         json!({"kind":"set_chart_viewport", "start_ms":20, "end_ms":10}),
         json!({"kind":"set_chart_viewport", "start_ms":10, "end_ms":i64::MAX}),
