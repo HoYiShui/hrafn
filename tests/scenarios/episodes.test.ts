@@ -866,6 +866,9 @@ test("Personal entry review separates approval from simulated execution and excl
 
   const frequency = await ask_for_tests("我常提前入场吗？");
   assert.match(frequency.system, /For early-entry frequency/);
+  for (const ms of [frequency.review.from_ms, frequency.review.through_ms]) {
+    assert.ok(frequency.system.includes(new Date(ms).toISOString()), "Missing exact UTC endpoint of the review window");
+  }
   assert.deepEqual(frequency.review.counts, deviation.review.counts);
   assert.partialDeepStrictEqual(frequency.review, { evaluated: 0, counts: { early: 0, simulated: 1 } });
   const approval_only = frequency.review.order_reviews?.find(row => row.refs.item_ref === approved_only);
