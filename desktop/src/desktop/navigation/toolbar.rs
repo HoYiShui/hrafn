@@ -167,6 +167,8 @@ impl Desktop {
                     svg: &'static [u8],
                     enabled: bool| {
             let hovered = enabled && self.navigation.hovered_tool == Some(id);
+            let fill = rgb(Palette::muted_fill(cx));
+            let animate_press = enabled && !cx.reduce_motion();
             let mode = HoverListenerMode::InputModalityIndependent;
             let control = if enabled {
                 // GPUI's style-only hover is suppressed by keyboard input even when
@@ -184,8 +186,6 @@ impl Desktop {
                         }
                         cx.notify();
                     }))
-                    .when(hovered, |b| b.bg(rgb(Palette::muted_fill(cx))))
-                    .active(|s| s.bg(rgb(p.pressed)))
             } else {
                 window_button_probe!(row(), id)
                     .id(id)
@@ -213,16 +213,33 @@ impl Desktop {
                 .group(id)
                 .relative()
                 .child(
-                    div().flex().opacity(if hovered { 1. } else { 0.6 }).child(
-                        glyph(svg, 15., p.text)
-                            .when(id == "toggle-sidebar" && rotation != 0., |icon| {
-                                icon.with_transformation(Transformation::rotate(radians(rotation)))
-                            })
-                            .id("toolbar-icon")
-                            .when(enabled && !cx.reduce_motion(), |icon| {
-                                icon.group_active(id, |s| s.size(px(13.5)))
-                            }),
-                    ),
+                    // During a held drag GPUI suppresses the hover callback. The
+                    // parent hitbox still tracks re-entry and must stay full size.
+                    row()
+                        .id("toolbar-face")
+                        .size(SIDEBAR_TOOL_SIZE)
+                        .justify_center()
+                        .rounded(px(12.))
+                        .opacity(if hovered { 1. } else { 0.6 })
+                        .when(hovered, |face| face.bg(fill))
+                        .when(enabled, |face| {
+                            face.group_hover(id, |s| s.opacity(1.).bg(fill))
+                        })
+                        .when(animate_press, |face| {
+                            face.group_active(id, |s| s.size(SIDEBAR_TOOL_SIZE * 0.9))
+                        })
+                        .child(
+                            glyph(svg, 15., p.text)
+                                .when(id == "toggle-sidebar" && rotation != 0., |icon| {
+                                    icon.with_transformation(Transformation::rotate(radians(
+                                        rotation,
+                                    )))
+                                })
+                                .id("toolbar-icon")
+                                .when(animate_press, |icon| {
+                                    icon.group_active(id, |s| s.size(px(13.5)))
+                                }),
+                        ),
                 )
         };
         let history = |id, direction, caption: &str, keys, svg| {
