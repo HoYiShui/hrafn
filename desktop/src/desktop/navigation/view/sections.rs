@@ -310,6 +310,25 @@ impl Desktop {
             .child(control)
     }
 
+    fn get_session_index_for_group_drop(
+        &self,
+        drag: &rows::SessionDrag,
+        target: Option<&str>,
+    ) -> Option<usize> {
+        let index = self
+            .sessions
+            .iter()
+            .position(|s| s.navigation_id == drag.id)?;
+        (!self.sessions[index].is_personal()
+            && !self.is_navigation_revoked(index)
+            && !self.is_session_archived(index)
+            && self
+                .navigation_metadata(index)
+                .and_then(|entry| entry.group.as_deref())
+                != target)
+            .then_some(index)
+    }
+
     pub(super) fn navigation_section_header(
         &self,
         header: SectionHeader<'_>,
@@ -366,27 +385,25 @@ impl Desktop {
                 SectionKind::Group(name) => Some(name.to_owned()),
                 _ => None,
             };
-            let highlight = target.clone();
+            let hover_target = target.clone();
+            let desktop = cx.weak_entity();
             button
-                .drag_over::<rows::SessionDrag>(move |s, drag, _, _| {
-                    if drag.group == highlight {
-                        s
-                    } else {
+                .drag_over::<rows::SessionDrag>(move |s, drag, _, cx| {
+                    if desktop.upgrade().is_some_and(|desktop| {
+                        desktop
+                            .read(cx)
+                            .get_session_index_for_group_drop(drag, hover_target.as_deref())
+                            .is_some()
+                    }) {
+                        drag.over_drop_target.set(true);
                         s.bg(rgb(p.selection)).text_color(rgb(p.text))
+                    } else {
+                        s
                     }
                 })
                 .on_drop(cx.listener(move |app, drag: &rows::SessionDrag, _, cx| {
-                    let Some(index) = app.sessions.iter().position(|s| s.navigation_id == drag.id)
-                    else {
-                        return;
-                    };
-                    if !app.sessions[index].is_personal()
-                        && !app.is_navigation_revoked(index)
-                        && !app.is_session_archived(index)
-                        && app
-                            .navigation_metadata(index)
-                            .and_then(|entry| entry.group.as_ref())
-                            != target.as_ref()
+                    if let Some(index) =
+                        app.get_session_index_for_group_drop(drag, target.as_deref())
                     {
                         app.move_session_to_group(index, target.clone(), cx);
                     }

@@ -1,10 +1,11 @@
 use super::sections::{GROUP_CHILD_INSET, RowDepth};
 use super::*;
 use crate::desktop::tooltip::{Tooltip, TooltipExt};
+use std::{cell::Cell, rc::Rc};
 
 pub(super) struct SessionDrag {
     pub(super) id: String,
-    pub(super) group: Option<String>,
+    pub(super) over_drop_target: Rc<Cell<bool>>,
 }
 
 fn session_title(title: String, current: bool, p: &Palette) -> Div {
@@ -40,12 +41,13 @@ struct DragLabel {
     current: bool,
     pinned_shortcut: bool,
     status: RowStatus,
+    over_drop_target: Rc<Cell<bool>>,
 }
 
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = sidebar_palette(cx);
-        div().child(
+        let label = div().child(
             session_label_row(self.pinned_shortcut)
                 .relative()
                 .left(self.first_move.x)
@@ -62,6 +64,22 @@ impl Render for DragLabel {
                     p,
                 )))
                 .child(self.status.marks(p, false)),
+        );
+        // GPUI lays out the drag view before painting the sidebar, then paints it on top.
+        // Read the header's drag-over result in paint, once it is known for this frame.
+        self.over_drop_target.set(false);
+        let over_drop_target = self.over_drop_target.clone();
+        canvas(
+            move |bounds, window, cx| {
+                let mut label = label.into_any_element();
+                label.prepaint_as_root(bounds.origin, AvailableSpace::min_size(), window, cx);
+                label
+            },
+            move |_, mut label, window, cx| {
+                if !over_drop_target.get() {
+                    label.paint(window, cx);
+                }
+            },
         )
     }
 }
@@ -344,16 +362,16 @@ impl Desktop {
                     .when(!matches!(depth, RowDepth::Plain) && !archived, |r| {
                         let drag = SessionDrag {
                             id: self.sessions[index].navigation_id.clone(),
-                            group: category.cloned(),
+                            over_drop_target: Rc::default(),
                         };
                         let title = name.clone();
                         // GPUI anchors the drag to the first move past the threshold.
                         // Preserve the actual grab point even across a row repaint.
                         let grab = window.use_keyed_state(("session-grab", slot), cx, |_, _| {
-                            std::cell::Cell::new(Point::<Pixels>::default())
+                            Cell::new(Point::<Pixels>::default())
                         });
                         let start = grab.clone();
-                        let width = std::rc::Rc::new(std::cell::Cell::new(px(0.)));
+                        let width = Rc::new(Cell::new(px(0.)));
                         let measured = width.clone();
                         r.child(
                             canvas(
@@ -366,7 +384,7 @@ impl Desktop {
                         .on_mouse_down(MouseButton::Left, move |event, _, cx| {
                             start.read(cx).set(event.position);
                         })
-                        .on_drag(drag, move |_, _, window, cx| {
+                        .on_drag(drag, move |drag, _, window, cx| {
                             let first_move = window.mouse_position() - grab.read(cx).get();
                             cx.new(|_| DragLabel {
                                 title: title.clone(),
@@ -375,6 +393,7 @@ impl Desktop {
                                 current,
                                 pinned_shortcut: pin_row,
                                 status: state,
+                                over_drop_target: drag.over_drop_target.clone(),
                             })
                         })
                     })
