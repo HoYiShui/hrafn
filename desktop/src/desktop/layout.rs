@@ -1136,7 +1136,7 @@ impl Render for Desktop {
             .children(self.navigation_overlay(window, cx))
             .children(self.settings_dialog(cx));
         self.navigation_actions(div().size_full(), cx)
-            .on_action(cx.listener(|app, _: &dock::OpenBrowser, window, cx| {
+            .on_action(cx.listener(move |app, _: &dock::OpenBrowser, window, cx| {
                 if app.is_settings_open()
                     || app.is_session_navigation_open()
                     || app.sessions[app.current].find.is_overlay_open()
@@ -1145,6 +1145,11 @@ impl Render for Desktop {
                 }
                 if app.sessions[app.current].studies.analysis_open() {
                     app.close_study_analysis(window, cx);
+                } else if layout != Layout::Single(Pane::Chat)
+                    && app.dock_tab() == dock::Tab::Browser
+                {
+                    app.close_dock(window, cx);
+                    return;
                 }
                 app.open_dock(dock::Tab::Browser, window, cx);
             }))

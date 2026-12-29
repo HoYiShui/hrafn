@@ -60,8 +60,12 @@ async function assertWidth(zoom) {
 }
 try {
   console.log(root);
-  await inspect('resize,1184,784', 'key,cmd-l', `commit,${draft}`, 'button,dock-browser', 'wait,440',
-    'no-button,browser-zoom-in', 'button,browser-address', `commit,${url}`, 'button,browser-go');
+  const closed = await inspect('resize,1184,784', 'key,cmd-l', `commit,${draft}`,
+    'stroke,cmd-shift-j', 'wait,440', 'button,browser-address',
+    'stroke,cmd-shift-j', 'wait,440', 'no-button,browser-address');
+  assert.equal(closed.draft, draft);
+  await inspect('stroke,cmd-shift-j', 'wait,440', 'no-button,browser-zoom-in',
+    'button,browser-address', `commit,${url}`, 'button,browser-go');
   await assertWidth(1);
   const start = Date.now();
   while (!(await inspect('wait,200')).browser_ready) assert(Date.now() - start < 35000, 'page not ready');
