@@ -782,8 +782,6 @@ impl Desktop {
     fn send(&mut self, window: &Window, cx: &mut Context<Self>) {
         let index = self.current;
         if self.is_shared_personal_archive(index) {
-            self.sessions[index].error = Some("将此会话恢复为主会话后即可发送草稿".into());
-            cx.notify();
             return;
         }
         let layout = self.workspace.layout(window.viewport_size().width);

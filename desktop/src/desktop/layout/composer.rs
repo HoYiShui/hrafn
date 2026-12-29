@@ -383,7 +383,9 @@ impl Desktop {
         } else {
             row().child(send_button)
         };
-        let status = if over_limit {
+        let status = if self.is_shared_personal_archive(index) {
+            "设为主对话后可发送"
+        } else if over_limit {
             ATTACHMENT_LIMIT
         } else if s.remote.is_none() && !self.workspace.sidebar_visible() {
             "离线示例"
