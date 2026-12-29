@@ -31,6 +31,24 @@ Desktop 从交易会话的「决策复盘」打开「订单对照」。同标的
 - `insufficient` 包含缺成交、缺可核对时刻及无法唯一关联的承诺。后者是待核对的原话或安排，`episode_ref` 为空，不能按交易笔数相加。`simulated` 和 `conflict` 分列，均不进入分母。
 - 每行 `review_url` 可在同一认证客户端读取。按 `commitments[].refs`、`fill.refs` 对照时间线上的输入、版本、批准提案和成交。`at_ms` 表示发生时间，`known_at_ms` 表示可知时间。Personal 每类最多取两例，`more` 标记省略，计数覆盖全部结果。普通话题与论坛不注入这份统计。
 
+## 实际入场时段
+
+在 Personal 或私有交易会话问「过去 48 小时按北京时间，我的实际入场集中在哪些时段？哪个时段更容易提前入场？」两处都读取本人当前可读的活跃交易会话。截止时间取提问接收时刻，默认往前推三个 UTC 自然月。时段默认按 UTC，也可明确给出北京时间、IANA 时区如 `America/New_York`，或 UTC 偏移如 `UTC+05:30`。时段按当地钟表分为 `[00:00, 08:00)`、`[08:00, 16:00)`、`[16:00, 24:00)`。IANA 时区换算使用成交当时的偏移。仓库未约定亚盘、欧盘和美盘边界，该分组按钟表时间读。
+
+- 实际入场分布的分子是该时段内当前可见、可核对的主网首笔归属成交轮次数，分母是整个查询窗口内同口径的轮次数。按首笔成交发生时间归组，每轮只计一次。用户手工选定的起点沿用其归属证据。
+- 提前比例用该时段 `early / evaluated`，即收盘前成交的轮次数除以有可核对收盘承诺的实际入场轮次数。恰在收盘成交与之后成交均计入 `fulfilled`。无承诺、证据不足和冲突按时段列出。模拟、来源不明、缺少或无法验证的首笔归属，以及未关联的单次承诺列在 `unbucketed`。`evaluated` 为零时提前频率未知。样本只描述当前可见记录，无法据此推断原因、长期偏好或交易限制。
+- 回答所附 `review_url` 可在同一认证客户端回查。例如 `GET /v1/personal/entry-review?from_ms=1704067200000&through_ms=1711929599999&time_zone=Asia%2FShanghai`。`entry_periods` 带完整计数和逐项证据，模型快照每时段每类取一例。再用样本的 `review_url`、`fill.refs`、`commitments[].refs` 核对原会话。发生与可知时间分别保存。撤权后重新查询同一历史窗口也会移除已撤权的样本。
+
+回放使用临时 SQLite、环回 Core HTTP 和合成成交。时区边界、缺证排除及撤权使用以下回归。带 `HRAFN_ENTRY_ASTRA=1` 的场景通过现有 Magpie Messages 网关调用真实模型，另核对 Personal 与原私有会话的新请求及实际回复。
+
+```sh
+mise exec -- node --import tsx --test tests/scenarios/entry-review.test.ts
+HRAFN_ENTRY_ASTRA=1 mise exec -- node --import tsx --test \
+  --test-name-pattern='Personal and private session answer compound entry periods' tests/scenarios/entry-review.test.ts
+```
+
+一次 Magpie 回放中，两处都由 `codex/gpt-6.3-astra` 作答。北京时间 `[00:00, 08:00)` 的实际入场为 `4/4`，提前为 `1/2`。撤销提前样本读取权限后，两处复问均变为实际 `3/3`、提前 `0/1`。无收盘承诺和证据不足各一笔，模拟一笔。另两个时段没有可判定样本。未提前反例的成交 `b0fc7b82-fe3a-4883-a2ee-4de05ab027c7` 恰在承诺的收盘时刻，版本为 `28c033b1-8f40-447f-ab1a-b8edb85ce1ab`。回放结束时提交尝试与非 HTTP 出站均为零。引用在每次重跑时重新生成。
+
 ## 隔离回放
 
 ```sh

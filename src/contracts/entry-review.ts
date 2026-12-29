@@ -2,10 +2,34 @@ import { z } from "zod";
 import { review_order_plan } from "./order-proposals.js";
 
 const time = z.int().nonnegative().max(8_640_000_000_000_000);
-export const entry_window = z.strictObject({ from_ms: time.optional(), through_ms: time.optional() })
+export const entry_time_zone = z.string().refine(zone => {
+  try { new Intl.DateTimeFormat("en", { timeZone: zone }); return true; }
+  catch { return false; }
+});
+export const entry_window = z.strictObject({ from_ms: time.optional(), through_ms: time.optional(), time_zone: entry_time_zone.optional() })
   .refine(({ from_ms, through_ms }) => from_ms === undefined || through_ms === undefined || from_ms <= through_ms);
 const evidence = z.strictObject({ kind: z.string(), at_ms: time, known_at_ms: time, text: z.string(),
   refs: z.record(z.string(), z.string()), revision: z.int().optional() });
+const period_outcome = z.enum(["early", "fulfilled", "no_commitment", "insufficient", "conflict"]);
+const period_exclusion = z.enum(["simulated", "unknown_source", "unverified_entry", "missing_entry_fill", "unlinked_commitment"]);
+const period_example = z.strictObject({
+  outcome: z.union([period_outcome, period_exclusion]), reason: z.string(), review_url: z.string(),
+  episode_ref: z.uuid().nullable(), close_at_ms: time.nullable(), fill_source: z.string().nullable(),
+  fill: evidence.omit({ text: true }).nullable(), commitments: z.array(evidence.omit({ text: true })),
+});
+export const entry_periods = z.strictObject({
+  from_ms: time, through_ms: time, time_zone: entry_time_zone, review_url: z.string(), actual: z.int().nonnegative(),
+  periods: z.array(z.strictObject({
+    from_local: z.string(), until_local: z.string(), actual: z.int().nonnegative(),
+    early: z.int().nonnegative(), fulfilled: z.int().nonnegative(), evaluated: z.int().nonnegative(),
+    exclusions: z.strictObject({ no_commitment: z.int().nonnegative(), insufficient: z.int().nonnegative(), conflict: z.int().nonnegative() }),
+    examples: z.array(period_example),
+  })),
+  unbucketed: z.strictObject({ simulated: z.int().nonnegative(), unknown_source: z.int().nonnegative(),
+    unverified_entry: z.int().nonnegative(), missing_entry_fill: z.int().nonnegative(), unlinked_commitment: z.int().nonnegative() }),
+  unbucketed_examples: z.array(period_example), more: z.boolean(),
+});
+export type EntryPeriods = z.infer<typeof entry_periods>;
 const comparison = z.strictObject({
   session_ref: z.uuid(), episode_ref: z.uuid(), review_url: z.string(), pinned_version_ref: z.uuid(),
   mode: z.enum(["simulated", "mainnet", "unknown"]), decision_at_ms: time.nullable(),
@@ -77,6 +101,7 @@ export type OrderItemReview = z.infer<typeof order_item_review>;
 export const entry_review = z.strictObject({
   comparisons: z.array(comparison),
   order_reviews: z.array(order_review).optional(),
+  entry_periods: entry_periods.optional(),
   from_ms: time, through_ms: time,
   counts: z.strictObject({ early: z.int(), fulfilled: z.int(), insufficient: z.int(), simulated: z.int(), conflict: z.int() }),
   evaluated: z.int(), more: z.boolean(),

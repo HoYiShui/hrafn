@@ -9,6 +9,7 @@ import { api_principal } from "../../src/adapters/http/protocol.js";
 import { build_entry_frequency_answer } from "../../src/context/entry-answer.js";
 import { get_adverse_limit_delta } from "../../src/context/decision-review.js";
 import { get_entry_review, get_entry_window } from "../../src/context/entry-review.js";
+import { build_entry_periods, type EntryPeriodSample } from "../../src/context/entry-periods.js";
 import { can_read_personal_memory, get_personal_memory, get_session_personal_memory, is_session_personal_memory_current } from "../../src/context/personal-memory.js";
 import { entry_review } from "../../src/contracts/entry-review.js";
 import { personal_memory } from "../../src/contracts/personal-memory.js";
@@ -48,6 +49,57 @@ test("Personal uses calendar months and explicit durations", () => {
   assert.equal(get_entry_window("等收盘确认再进场", end), undefined);
   assert.equal(get_entry_window("这次要不要提前入场？", end), undefined);
   assert.equal(get_entry_window("我经常提前离场吗？", end), undefined);
+});
+
+test("entry periods use local clock boundaries and DST, independent of when a fill became known", () => {
+  const make_sample = (utc: string, status: "early" | "fulfilled" | "insufficient", has_commitment = true): EntryPeriodSample => {
+    const at_ms = Date.parse(utc);
+    return { eligibility: "actual", has_commitment, fill_source: "hyperliquid:rest_fills", example: {
+      session_ref: randomUUID(), episode_ref: randomUUID(), review_url: "/review", status, reason: "fixture", close_at_ms: null,
+      commitments: [], fill: { kind: "fill", at_ms, known_at_ms: at_ms + 86400000, text: "fixture", refs: {} },
+    } };
+  };
+  const samples = [
+    make_sample("2026-07-01T11:59:59.999Z", "early"), // 07:59:59.999 EDT
+    make_sample("2026-07-01T12:00:00.000Z", "fulfilled"),
+    make_sample("2026-12-01T12:00:00.000Z", "early"), // 07:00 EST
+    make_sample("2026-12-01T13:00:00.000Z", "insufficient", false),
+    make_sample("2026-12-01T21:00:00.000Z", "insufficient"), // 16:00 EST
+  ];
+  const through_ms = Date.UTC(2027, 0, 1);
+  const counts = (zone: string) => {
+    const window = get_entry_window(`过去一年按${zone}，我实际入场集中在哪些时段？`, through_ms);
+    assert.ok(window?.time_zone, zone);
+    return build_entry_periods(samples, window.from_ms, window.through_ms, window.time_zone, true).periods
+      .map(({ actual, early, evaluated, exclusions }) => [actual, early, evaluated, exclusions.no_commitment, exclusions.insufficient]);
+  };
+  assert.deepEqual(counts("America/New_York"), [[2, 2, 2, 0, 0], [2, 0, 1, 1, 0], [1, 0, 0, 0, 1]]);
+  assert.deepEqual(counts("US/Eastern"), [[2, 2, 2, 0, 0], [2, 0, 1, 1, 0], [1, 0, 0, 0, 1]]);
+  assert.deepEqual(counts("UTC"), [[0, 0, 0, 0, 0], [4, 2, 3, 1, 0], [1, 0, 0, 0, 1]]);
+  assert.deepEqual(counts("Etc/GMT+8"), [[4, 2, 3, 1, 0], [1, 0, 0, 0, 1], [0, 0, 0, 0, 0]]);
+});
+
+test("entry period queries resolve matching Beijing, IANA and full-width zones", () => {
+  const through_ms = Date.UTC(2027, 0, 1);
+  const from_ms = through_ms - 48 * 3600000;
+  const zones = [
+    ["北京时间", "Asia/Shanghai"], ["按北京时间（UTC+8）", "Asia/Shanghai"], ["按北京时间（UTC＋８）", "Asia/Shanghai"],
+    ["Asia/Shanghai (UTC+08:00)", "Asia/Shanghai"], ["America/New_York", "America/New_York"],
+    ["America/New_York（US/Eastern）", "America/New_York"], ["Etc/GMT+8", "Etc/GMT+8"], ["Etc/GMT-8", "Etc/GMT-8"],
+    ["UTC+5:30", "+05:30"], ["GMT+0530", "+05:30"], ["UTC＋8", "+08:00"], ["ＵＴＣ＋０５：３０", "+05:30"],
+    ["UTC－8", "-08:00"], ["Etc/UTC", "UTC"], ["", "UTC"],
+  ] as const;
+  const windows = zones.map(([zone]) => [zone,
+    get_entry_window(`过去48小时${zone}，我实际入场集中在哪些时段？哪个时段更容易提前入场？`, through_ms)]);
+  assert.deepEqual(windows, zones.map(([zone, time_zone]) => [zone, { from_ms, through_ms, time_zone }]));
+  assert.equal(get_entry_window("这个时段要不要开仓？", through_ms), undefined);
+});
+
+test("entry period queries reject malformed offsets and conflicting zones", () => {
+  const through_ms = Date.UTC(2027, 0, 1);
+  const invalid = ["UTC+99", "UTC+8:9", "UTC+8.5", "UTC＋８：９", "UTC＋８．５", "UTC+", "UTC+08000", "Asia/Not_A_Zone",
+    "Etc/GMT+8.5", "北京时间（UTC+9）", "北京时间（UTC+8）与纽约时间", "Etc/GMT+8（UTC+8）", "US/Eastern（UTC-4）", "纽约时间（UTC-5）"];
+  assert.deepEqual(invalid.filter(zone => get_entry_window(`历史上按${zone}，我的实际入场集中在哪些时段？`, through_ms)), []);
 });
 
 function create_entries_for_tests(app: Awaited<ReturnType<typeof create_core_fixture_for_tests>>, db: DatabaseSync) {
@@ -120,8 +172,8 @@ test("private entry review compares confirmed plans with attributed episode star
   const close = Date.now() + 60000;
   const text = `等 ${new Date(close).toISOString()} 收盘确认再进场做多`;
   const through = close + 10000;
-  async function query(from = 0, end = through) {
-    const response = await app.api(`${path}?from_ms=${from}&through_ms=${end}`);
+  async function query(from = 0, end = through, time_zone?: string) {
+    const response = await app.api(`${path}?from_ms=${from}&through_ms=${end}${time_zone ? `&time_zone=${encodeURIComponent(time_zone)}` : ""}`);
     const body = await response.json();
     assert.equal(response.status, 200, JSON.stringify(body));
     const { schema_version, ...review } = entry_review.extend({ schema_version: z.literal(1) }).parse(body);
@@ -166,6 +218,14 @@ test("private entry review compares confirmed plans with attributed episode star
   assert.ok(!JSON.stringify(result).includes(wrong.fill));
   assert.deepEqual(result.counts, { early: 1, fulfilled: 1, conflict: 1, simulated: 1, insufficient: 4 });
   assert.equal(result.evaluated, 2);
+  const periods = (await query(0, through, "UTC")).entry_periods;
+  assert.ok(periods);
+  assert.equal(periods.actual, 6);
+  assert.deepEqual(periods.unbucketed, { simulated: 1, missing_entry_fill: 1, unverified_entry: 1, unlinked_commitment: 1, unknown_source: 0 });
+  assert.deepEqual(periods.periods.flatMap(period => period.examples.map(sample => sample.outcome)).sort(),
+    ["conflict", "early", "fulfilled", "insufficient", "no_commitment", "no_commitment"]);
+  assert.ok(!JSON.stringify(periods).includes(wrong.fill));
+  assert.equal((await app.api(`${path}?time_zone=Bad%2FZone`)).status, 400);
   assert.ok(!JSON.stringify(result.cases).includes(later.fill));
   const direct = result.comparisons.find(c => c.episode_ref === later.episode);
   assert.equal(direct?.executions[0]?.refs.fill_ref, later.fill);
@@ -333,14 +393,50 @@ test("private session entry timing survives interpretation changes and rechecks 
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 });
 
-test("private compound entry review refreshes the exact denominator after revocation", { timeout: 360000 }, async t => {
-  const live = process.env.HRAFN_ENTRY_ASTRA === "1";
+test("Core HTTP audits actual entry periods and close-time denominators", async t => {
   const app = await create_core_fixture_for_tests(t);
-  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const model_port = live ? 3425 : await reserve_port_for_tests();
-  const model = live ? "codex/gpt-6.3-astra" : "synthetic-entry-review";
-  const model_url = `http://127.0.0.1:${model_port}`;
-  // The live replay uses the existing Magpie Messages gateway. Guard both roles against market and delivery traffic.
+  await app.start();
+  using db = new DatabaseSync(app.db, { timeout: 2000 });
+  const { seed } = create_entries_for_tests(app, db);
+  const close = Date.now() + 4000;
+  const plan = `等 ${new Date(close).toISOString()} 收盘确认再进场做多`;
+  const early = await seed(plan, close - 100);
+  const kept = await seed(plan, close);
+  const no_wait = await seed("成交后复盘", close);
+  await delay(Math.max(0, close - Date.now() + 1));
+  const url = `${path}?from_ms=${close - 100}&through_ms=${Date.now()}&time_zone=Asia%2FShanghai`;
+  async function audit_for_tests() {
+    const response = await app.api(url);
+    assert.equal(response.status, 200);
+    const { entry_periods } = entry_review.extend({ schema_version: z.literal(1) }).parse(await response.json());
+    assert.ok(entry_periods);
+    return entry_periods;
+  }
+  const before = await audit_for_tests();
+  assert.equal(before.time_zone, "Asia/Shanghai");
+  assert.equal(before.actual, 3);
+  assert.equal(before.periods.reduce((n, row) => n + row.evaluated, 0), 2);
+  assert.equal(before.periods.reduce((n, row) => n + row.early, 0), 1);
+  const examples = before.periods.flatMap(row => row.examples);
+  for (const [sample, outcome] of [[early, "early"], [kept, "fulfilled"], [no_wait, "no_commitment"]] as const) {
+    const item = examples.find(row => row.episode_ref === sample.episode);
+    assert.equal(item?.outcome, outcome);
+    assert.equal(item.fill?.refs.fill_ref, sample.fill);
+    const source = await app.api(item.review_url);
+    assert.equal(source.status, 200);
+    const text = await source.text();
+    assert.ok(text.includes(sample.fill) && text.includes(sample.version));
+  }
+  db.prepare("UPDATE accounts SET read_authorization_json='{}' WHERE id=?").run(early.account);
+  const after = await audit_for_tests();
+  assert.equal(after.actual, 2);
+  assert.equal(after.periods.reduce((n, row) => n + row.evaluated, 0), 1);
+  assert.equal(after.periods.reduce((n, row) => n + row.early, 0), 0);
+  assert.ok(!JSON.stringify(after).includes(early.fill));
+});
+
+function isolate_entry_model_for_tests(model_url: string, tool_port: string) {
+  // Only the test model and the loopback Tool Runtime are reachable from either role.
   const network_guard = `import http from 'node:http'; import https from 'node:https';
     import { syncBuiltinESMExports } from 'node:module';
     const reject = () => { throw new Error('Network disabled in isolated entry review'); };
@@ -350,10 +446,119 @@ test("private compound entry review refreshes the exact denominator after revoca
     const fetch_local = globalThis.fetch;
     globalThis.fetch = (resource, options) => {
       const url = new URL(resource instanceof Request ? resource.url : resource);
-      if (url.href !== '${model_url}/v1/messages' && url.origin !== 'http://127.0.0.1:${tools.TOOL_RUNTIME_PORT}') reject();
+      if (url.href !== '${model_url}/v1/messages' && url.origin !== 'http://127.0.0.1:${tool_port}') reject();
       return fetch_local(resource, { ...options, redirect: 'error' });
     };`;
-  const isolation = live ? { NODE_OPTIONS: `--import=data:text/javascript;base64,${Buffer.from(network_guard).toString("base64")}` } : {};
+  return { NODE_OPTIONS: `--import=data:text/javascript;base64,${Buffer.from(network_guard).toString("base64")}` };
+}
+
+test("Personal and private session answer compound entry periods with current evidence", { timeout: 360000 }, async t => {
+  const live = process.env.HRAFN_ENTRY_ASTRA === "1";
+  const app = await create_core_fixture_for_tests(t);
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const model_port = live ? 3425 : await reserve_port_for_tests();
+  const model = live ? "codex/gpt-6.3-astra" : "synthetic-entry-periods";
+  const model_url = `http://127.0.0.1:${model_port}`;
+  const isolation = isolate_entry_model_for_tests(model_url, tools.TOOL_RUNTIME_PORT);
+  const entry = "src/bootstrap/role-process.ts";
+  const core = app.launch({ ...tools, ...isolation }, entry);
+  await wait_for_for_tests(() => core.stdout.includes('"kind":"core_ready"'), 30000);
+  using db = new DatabaseSync(app.db, { timeout: 2000 });
+  const { post, seed } = create_entries_for_tests(app, db);
+  const close = Date.now() + 8000;
+  const commitment = `等 ${new Date(close).toISOString()} 收盘确认再进场做多`;
+  const early = await seed(commitment, close - 1);
+  const kept = await seed(commitment, close);
+  const no_wait = await seed("人工决定直接入场", close);
+  const unknown = await seed("等收盘确认再进场", close);
+  const simulated = await seed(commitment, close, "demo");
+  const topic = z.uuid().parse((await post("/v1/sessions", { name: "Synthetic entry periods" })).session_ref);
+  await delay(Math.max(0, close - Date.now() + 1));
+  if (!live) {
+    const server = createServer(async (req, res) => {
+      for await (const _chunk of req) { /* Drain the Messages request. */ }
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(), stop_reason: "end_turn",
+        usage: { input_tokens: 30, output_tokens: 10 }, content: [{ type: "text", text: "已收到时段统计。" }] }));
+    });
+    server.listen(model_port, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => { server.close(); server.closeAllConnections(); });
+  }
+  const agent = app.launch({ ...tools, ...isolation, TEST_MODEL: model, TEST_MODEL_URL: model_url,
+    TEST_MODEL_KEY: live ? "model" : randomUUID(), TEST_MODEL_MAX: "4096", TEST_MODEL_TIMEOUT: "120000" }, entry, "agent");
+  await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 30000);
+  const question = "过去48小时按北京时间（UTC+8），我的实际入场集中在哪些时段？哪个时段更容易提前入场？请逐时段给出实际笔数/总笔数、提前/可判定，并列排除项、明确时区和未提前的反例回查链接。";
+  const requests = db.prepare(`SELECT m.request_json,m.model,m.status,m.error_json FROM checkpoints c
+    JOIN model_calls m ON m.input_checkpoint_id=c.id WHERE c.state_json->>'$.active_input_ref'=? ORDER BY c.sequence`);
+  const count = (periods: NonNullable<z.infer<typeof personal_memory>["entry_periods"]>) => ({
+    actual: periods.actual, early: periods.periods.reduce((n, row) => n + row.early, 0),
+    evaluated: periods.periods.reduce((n, row) => n + row.evaluated, 0),
+  });
+  async function ask_for_tests(scope: string, revoked: boolean) {
+    const event = z.uuid().parse((await post(`/v1/messages?scope=${scope}`, { text: question })).event_ref);
+    const input = db.prepare("SELECT source_event_id,received_at FROM inbox_events WHERE id=?").get(event)!;
+    await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event)?.semantic_status !== "pending",
+      live ? 130000 : 20000).catch(error => {
+      t.diagnostic(JSON.stringify({ scope, event, calls: requests.all(event).map(({ model, status, error_json }) => ({ model, status, error_json })),
+        agent: agent.stderr.slice(-3000), core: core.stderr.slice(-3000) }));
+      throw error;
+    });
+    const rows = requests.all(event);
+    assert.ok(rows.length && rows.every(row => row.status === "succeeded" && row.model === model),
+      JSON.stringify(rows.map(({ model, status, error_json }) => ({ model, status, error_json }))));
+    const message = JSON.parse(JSON.parse(String(rows[0]!.request_json)).messages[0].content);
+    const memory = personal_memory.parse((message.context ?? message).personal_memory);
+    const periods = memory.entry_periods;
+    assert.ok(periods);
+    const through_ms = Number(input.received_at);
+    assert.partialDeepStrictEqual(periods, { time_zone: "Asia/Shanghai", from_ms: through_ms - 48 * 3600000, through_ms,
+      unbucketed: { simulated: 1 } });
+    assert.deepEqual(count(periods), revoked ? { actual: 3, early: 0, evaluated: 1 } : { actual: 4, early: 1, evaluated: 2 });
+    const band = periods.periods.find(row => row.examples.some(sample => sample.fill?.refs.fill_ref === kept.fill));
+    assert.ok(band);
+    const counterexample = band.examples.find(sample => sample.outcome === "fulfilled");
+    assert.ok(counterexample);
+    assert.equal(counterexample.commitments[0]?.refs.version_ref, kept.version);
+    assert.deepEqual(band.exclusions, { no_commitment: 1, insufficient: 1, conflict: 0 });
+    assert.deepEqual(band.examples.filter(sample => sample.outcome === "no_commitment" || sample.outcome === "insufficient")
+      .map(sample => sample.fill?.refs.fill_ref).sort(), [no_wait.fill, unknown.fill].sort());
+    assert.equal(periods.unbucketed_examples[0]?.fill?.refs.fill_ref, simulated.fill);
+    if (revoked) assert.ok(rows.every(row => [early.fill, early.episode, early.version].every(ref => !String(row.request_json).includes(ref))));
+    const response = await app.api(`/v1/results/${input.source_event_id}?scope=${scope}`);
+    const answer = z.object({ state: z.literal("reply"), text: z.string() }).parse(await response.json());
+    if (live) {
+      t.diagnostic(JSON.stringify({ model, scope, event, calls: rows.length, count: count(periods), band: { from: band.from_local, until: band.until_local,
+        actual: band.actual, early: band.early, evaluated: band.evaluated }, reply: answer.text }));
+      assert.match(answer.text, /北京时间|Asia\/Shanghai|UTC\s*\+\s*0?8/);
+      assert.match(answer.text, new RegExp(`${band.actual}\\s*[/／]\\s*${periods.actual}`));
+      assert.match(answer.text, new RegExp(`${band.early}\\s*[/／]\\s*${band.evaluated}`));
+      assert.ok(answer.text.includes(kept.episode) || answer.text.includes(kept.fill));
+      if (revoked) assert.ok(!answer.text.includes(early.episode) && !answer.text.includes(early.fill));
+    } else assert.equal(answer.text, "已收到时段统计。");
+    return { event, memory };
+  }
+  const { session_ref: personal_scope } = z.object({ session_ref: z.uuid() }).parse(await (await app.api("/v1/personal/messages?limit=1")).json());
+  await ask_for_tests(`personal:${personal_scope}`, false);
+  const before = await ask_for_tests(`session:${topic}`, false);
+  db.prepare("UPDATE accounts SET read_authorization_json='{}' WHERE id=?").run(early.account);
+  assert.equal(can_read_personal_memory(db, before.memory), false);
+  assert.equal(is_session_personal_memory_current(db, topic, before.event, before.memory), false);
+  await ask_for_tests(`personal:${personal_scope}`, true);
+  await ask_for_tests(`session:${topic}`, true);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM fills").get()?.n, 5);
+  assert.equal(db.prepare("SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json->>'$.channel' IS NOT 'http'").get()?.n, 0);
+});
+
+test("private compound entry review refreshes the exact denominator after revocation", { timeout: 360000 }, async t => {
+  const live = process.env.HRAFN_ENTRY_ASTRA === "1";
+  const app = await create_core_fixture_for_tests(t);
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const model_port = live ? 3425 : await reserve_port_for_tests();
+  const model = live ? "codex/gpt-6.3-astra" : "synthetic-entry-review";
+  const model_url = `http://127.0.0.1:${model_port}`;
+  const isolation = live ? isolate_entry_model_for_tests(model_url, tools.TOOL_RUNTIME_PORT) : {};
   const entry = live ? "src/bootstrap/role-process.ts" : undefined;
   const core = app.launch({ ...tools, ...isolation }, entry);
   await wait_for_for_tests(() => core.stdout.includes('"kind":"core_ready"'), 30000);

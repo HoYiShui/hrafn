@@ -10,6 +10,7 @@ import { memory_correction_source, memory_edit, memory_query, memory_record, per
 import { http_session_input_owner } from "../runtime/session-stop.js";
 import { define_operation } from "../store/db-operation.js";
 import { is_fact_attribution_input } from "../trading/fact-attribution.js";
+import { is_entry_period_query } from "./entry-periods.js";
 import { get_entry_review, get_entry_window, is_entry_timing_review_query } from "./entry-review.js";
 import { get_dialogue_access } from "./dialogue-access.js";
 import { get_personal_access, get_saved_personal_memory, is_personal_input } from "./personal.js";
@@ -76,7 +77,7 @@ function create_record_reader(db: DatabaseSync, binding?: PersonalBinding) {
     }
     return matches;
   }
-  function search_full_text(query: RegExp, limit: number, session_window?: EntryWindow & { active: string }) {
+  function search_full_text(query: RegExp, limit: number, session_window?: Pick<EntryWindow, "from_ms" | "through_ms"> & { active: string }) {
     const matches = [];
     const bounds = session_window ? `AND c.kind='session' AND e.source='http' AND e.id<>:active
       AND json_type(e.payload_json,'$.forum_audience') IS NULL AND e.received_at BETWEEN :from_ms AND :through_ms` : "";
@@ -161,7 +162,7 @@ function get_private_session_memory_query(db: DatabaseSync, session_ref: string,
   if (typeof row?.text !== "string" || is_fact_attribution_input(row.text)) return;
   const text = restore_user_message(row.text).text;
   if (!text) return;
-  const timing_query = is_entry_timing_review_query(text);
+  const timing_query = is_entry_period_query(text) || is_entry_timing_review_query(text);
   const window = timing_query ? get_entry_window(text, Number(row.received_at)) : undefined;
   return { text, timing_query, window };
 }
@@ -186,17 +187,20 @@ export function get_session_personal_memory(db: DatabaseSync, session_ref: strin
   const limit = 6;
   const reader = create_record_reader(db);
   const memories = list_memory_notes(db, reader, terms, limit, false);
-  const records = window ? reader.search_full_text(entry_report, limit, { ...window, active }) : [];
+  const records = window ? reader.search_full_text(entry_report, limit, { from_ms: window.from_ms, through_ms: window.through_ms, active }) : [];
+  const entry_periods = window?.time_zone ? get_entry_review(db, window, true).entry_periods : undefined;
   if (memories.length || window) return { memories: memories.slice(0, limit), records: records.slice(0, limit),
-    more: memories.length > limit || records.length > limit,
-    retrieval: "literal", ...(window && { entry_timing: get_entry_timing(db, window) }) };
+    more: memories.length > limit || records.length > limit, retrieval: "literal",
+    ...(entry_periods && { entry_periods }), ...(window && !window.time_zone && { entry_timing: get_entry_timing(db, window) }) };
 }
 
 export function is_session_personal_memory_current(db: DatabaseSync, session_ref: string, active: string, saved: PersonalMemory) {
   const query = get_private_session_memory_query(db, session_ref, active);
   if (!query?.text || saved.entry_review) return false;
   const { window } = query;
-  if (saved.entry_timing && (!window || !isDeepStrictEqual(saved.entry_timing, get_entry_timing(db, window)))) return false;
+  if (saved.entry_timing && (!window || window.time_zone || !isDeepStrictEqual(saved.entry_timing, get_entry_timing(db, window)))) return false;
+  if (saved.entry_periods && (!window || window.time_zone !== saved.entry_periods.time_zone
+    || window.from_ms !== saved.entry_periods.from_ms || window.through_ms !== saved.entry_periods.through_ms)) return false;
   if (saved.records.some(record => !window || record.origin !== "http" || !record.session_ref || record.event_ref === active
     || record.received_at_ms < window.from_ms || record.received_at_ms > window.through_ms)) return false;
   return can_read_personal_memory(db, saved);
@@ -360,14 +364,20 @@ export function get_personal_memory(db: DatabaseSync, active: string, binding?: 
   // Earlier tool messages in this input may still quote the original snapshot.
   const saved = get_saved_personal_memory(previous);
   if (saved) return can_read_personal_memory(db, saved, binding) ? saved : null;
-  const text = String(db.prepare("SELECT payload_json->>'$.text' text FROM inbox_events WHERE id=?").get(active)?.text);
+  const input = db.prepare("SELECT payload_json->>'$.text' text,received_at FROM inbox_events WHERE id=?").get(active)!;
+  const text = String(input.text);
   const terms = build_personal_memory_terms(text);
   const snapshot = list_memory(db, binding, terms, 6, active);
   const current = get_current_ranking(db, text, binding, ranking?.input_ref === active ? ranking.scored : undefined, active);
   if (current.scoring !== "unavailable") apply_personal_ranking(db, binding, snapshot, current.matches, terms);
   apply_recall_coverage(snapshot, current);
-  const window = get_entry_window(text, Date.now());
-  if (window) snapshot.entry_review = get_entry_review(db, window, true);
+  const period_text = restore_user_message(text).text;
+  const period_query = !!period_text && is_entry_period_query(period_text);
+  const window = period_query ? get_entry_window(period_text, Number(input.received_at)) : get_entry_window(text, Date.now());
+  if (window?.time_zone) {
+    const { entry_periods } = get_entry_review(db, window, true);
+    if (entry_periods) snapshot.entry_periods = entry_periods;
+  } else if (window) snapshot.entry_review = get_entry_review(db, window, true);
   // The authorized read succeeded even if no saved notes or matching originals exist.
   return snapshot;
 }
@@ -376,6 +386,7 @@ export function can_read_personal_memory(db: DatabaseSync, saved: PersonalMemory
   const reader = create_record_reader(db, binding);
   const current = db.prepare(`${current_memory} AND r.id=? AND r.revision=?`);
   if (saved.entry_review && !isDeepStrictEqual(saved.entry_review, get_entry_review(db, saved.entry_review, true))) return false;
+  if (saved.entry_periods && !isDeepStrictEqual(saved.entry_periods, get_entry_review(db, saved.entry_periods, true).entry_periods)) return false;
   return saved.memories.every(item => {
     const row = current.get(item.record_ref, item.revision);
     return !!row && isDeepStrictEqual(item, get_memory(row, reader));

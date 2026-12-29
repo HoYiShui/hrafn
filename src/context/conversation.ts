@@ -880,9 +880,10 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
     function is_history_current(value: unknown) {
       if (typeof value !== "object" || value === null || !("history_query" in value)) return value === snapshot;
       if (!("input_ref" in value) || value.input_ref !== active) return false;
+      const origin = !model_call_ref ? undefined : historical ? { kind: "reply" as const } : { kind: "model" as const, model_call_ref };
       return is_session_history_snapshot_current(db, session, value, {
         read_record, is_reply_current: ref => { quoted.add(ref); return true; },
-      }, batch, memory_successors, model_call_ref ? { historical, model_call_ref } : undefined);
+      }, batch, memory_successors, origin);
     }
     if (!is_history_current(snapshot)) return false;
     if (typeof snapshot === "object" && snapshot !== null && "reported_watch_layer" in snapshot

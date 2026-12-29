@@ -5,6 +5,7 @@ import { define_operation } from "../store/db-operation.js";
 import { get_decision_review_for_entries } from "./decision-review.js";
 import { operator_sessions } from "./dialogue-access.js";
 import { client_principal } from "./dialogue-evidence.js";
+import { build_entry_periods, get_entry_period_time_zone, is_entry_period_query, type EntryPeriodSample } from "./entry-periods.js";
 
 type Review = NonNullable<ReturnType<typeof get_decision_review_for_entries.run>>;
 type Entry = Review["timeline"][number];
@@ -39,17 +40,21 @@ export function get_entry_window(text: string, through_ms: number) {
   const execution = (/成交|进场|开仓|入场|执行/.test(text)
     && /偏差|滑点|偏离|事前|原计划|批准时间|成交差额|计划.{0,12}(差|比较|对比|一致)|对比.{0,12}计划/.test(text))
     || (/减仓|解除套保|解套保|保护线/.test(text) && /复盘|对比|偏差|事前|批准时|原计划/.test(text));
-  if (!execution && !is_entry_timing_review_query(text)) return;
+  const period_query = is_entry_period_query(text);
+  if (!execution && !period_query && !is_entry_timing_review_query(text)) return;
+  const time_zone = period_query ? get_entry_period_time_zone(text) : undefined;
+  if (period_query && !time_zone) return;
+  const period = time_zone ? { time_zone } : {};
   // Parse the whole count so an unsupported explicit duration cannot silently become three months.
   const duration = /(?:最近|过去|近)\s*([\d零〇一二两三四五六七八九十百千万半.点]+)\s*个?\s*(月|周|天|日|年|小时)/.exec(text);
-  if (!duration) return { from_ms: get_month_start(through_ms, 3), through_ms };
+  if (!duration) return { from_ms: get_month_start(through_ms, 3), through_ms, ...period };
   const n = duration_count(duration[1]!);
   if (!Number.isSafeInteger(n) || n <= 0) return;
   const unit = duration[2];
   const hours = unit === "小时" ? 1 : unit === "周" ? 7 * 24 : 24;
   const from_ms = unit === "月" || unit === "年" ? get_month_start(through_ms, n * (unit === "年" ? 12 : 1))
     : Math.max(0, through_ms - n * hours * 3600000);
-  if (Number.isFinite(from_ms)) return { from_ms, through_ms };
+  if (Number.isFinite(from_ms)) return { from_ms, through_ms, ...period };
 }
 
 // Only a prospective entry constraint can supply a deadline. A price condition
@@ -90,7 +95,8 @@ function get_evidence({ kind, at_ms, known_at_ms, text, refs, revision }: Entry)
   return { kind, at_ms, known_at_ms, text, refs, ...(typeof revision === "number" && { revision }) };
 }
 
-function list_session_entries(db: DatabaseSync, review: Review, from_ms: number, through_ms: number) {
+function list_session_entries(db: DatabaseSync, review: Review, from_ms: number, through_ms: number,
+  period_samples?: EntryPeriodSample[]) {
   const { session_ref, timeline } = review;
   const cases: Case[] = [];
   const comparisons: EntryReview["comparisons"] = [];
@@ -142,8 +148,22 @@ function list_session_entries(db: DatabaseSync, review: Review, from_ms: number,
     const row: Case = { session_ref, episode_ref, review_url: `${url}&episode_ref=${episode_ref}`,
       status: "insufficient", reason: "missing_entry_fill", close_at_ms,
       commitments: [...new Set(related.map(c => c.entry))].map(get_evidence), fill: fill ? get_evidence(fill) : null };
-    if (related.some(c => !c.negative)) cases.push(row);
-    if (!fill) continue;
+    const has_commitment = related.some(c => !c.negative);
+    if (has_commitment) cases.push(row);
+    if (!fill) {
+      // The timeline keeps an authorized fill but drops an unproven episode link.
+      // Use its attribution only to explain the exclusion, never as entry evidence.
+      if (timeline.some(e => e.kind === "fill" && e.at_ms === start && e.episode_ref !== episode_ref
+        && e.refs.attribution_record_ref === attribution_record_ref)) {
+        row.reason = "unverified_entry";
+        period_samples?.push({ example: row, fill_source: null, eligibility: "unverified_entry" });
+      } else if (period_samples && !db.prepare(`SELECT 1 FROM fills WHERE attribution_record_id=?
+        AND origin_session_id=? AND executed_at=?`).get(attribution_record_ref, session_ref, start)) {
+        // A recorded start missing from the authorized timeline can be revoked. Do not retain its case.
+        period_samples.push({ example: row, fill_source: null, eligibility: "missing_entry_fill" });
+      }
+      continue;
+    }
     // A manual assignment to an existing episode says nothing about entry.
     // Require the exact fill selected as its start, not a citation or an order.
     const manual = fill.attribution_source === "user" && db.prepare(`SELECT 1 FROM context_records r
@@ -168,9 +188,16 @@ function list_session_entries(db: DatabaseSync, review: Review, from_ms: number,
     if ((!manual && !approved) || (order && !plan)) {
       row.reason = "unverified_entry";
       row.fill = null;
+      period_samples?.push({ example: row, fill_source: null, eligibility: "unverified_entry" });
       continue;
     }
     const simulated = fill.mode === "simulated" || order?.mode === "simulated";
+    if (period_samples) {
+      const fill_source = typeof fill.source === "string" ? fill.source : null;
+      if (simulated) period_samples.push({ example: { ...row, reason: "simulation" }, fill_source, eligibility: "simulated" });
+      else if (fill.mode !== "mainnet") period_samples.push({ example: { ...row, reason: "unknown_source" }, fill_source, eligibility: "unknown_source" });
+      else period_samples.push({ example: row, fill_source, eligibility: "actual", has_commitment });
+    }
     const matches = approved && plan.market === fill.market && plan.side === fill.side;
     const approval = matches ? decision : undefined;
     const cutoff = approval?.at_ms ?? version?.at_ms;
@@ -234,14 +261,18 @@ function list_session_entries(db: DatabaseSync, review: Review, from_ms: number,
   for (const { entry, negative, deadline } of claims) {
     if (negative || used.has(entry) || entry.at_ms < from_ms) continue;
     used.add(entry);
-    cases.push({ session_ref, episode_ref: null, review_url: url, status: "insufficient", reason: "unlinked_commitment",
-      commitments: [get_evidence(entry)], close_at_ms: deadline, fill: null });
+    const example: Case = { session_ref, episode_ref: null, review_url: url, status: "insufficient", reason: "unlinked_commitment",
+      commitments: [get_evidence(entry)], close_at_ms: deadline, fill: null };
+    cases.push(example);
+    // A standing system version has no independent trade instance after its entry is no longer readable.
+    if (entry.kind !== "system_version") period_samples?.push({ example, fill_source: null, eligibility: "unlinked_commitment" });
   }
   return { cases, comparisons };
 }
 
-export function get_entry_review(db: DatabaseSync, { through_ms = Date.now(), from_ms = get_month_start(through_ms, 3) }:
+export function get_entry_review(db: DatabaseSync, { through_ms = Date.now(), from_ms = get_month_start(through_ms, 3), time_zone }:
   z.infer<typeof entry_window>, personal = false): EntryReview {
+  const period_samples: EntryPeriodSample[] | undefined = time_zone ? [] : undefined;
   const counts = { early: 0, fulfilled: 0, insufficient: 0, simulated: 0, conflict: 0 };
   const cases: Case[] = [];
   const comparisons: EntryReview["comparisons"] = [];
@@ -251,7 +282,7 @@ export function get_entry_review(db: DatabaseSync, { through_ms = Date.now(), fr
   for (const row of sessions) {
     const review = get_decision_review_for_entries.run(db, { session_ref: row.id, as_of_ms: through_ms });
     if (!review) continue;
-    const entries = list_session_entries(db, review, from_ms, through_ms);
+    const entries = list_session_entries(db, review, from_ms, through_ms, period_samples);
     comparisons.push(...entries.comparisons);
     order_reviews.push(...review.order_reviews.filter(row => row.approved_at_ms >= from_ms
       || row.executions.some(fill => fill.at_ms >= from_ms)
@@ -263,8 +294,9 @@ export function get_entry_review(db: DatabaseSync, { through_ms = Date.now(), fr
   }
   comparisons.sort((a, b) => b.executions[0]!.at_ms - a.executions[0]!.at_ms);
   order_reviews.sort((a, b) => b.approved_at_ms - a.approved_at_ms);
+  const entry_periods = time_zone && period_samples ? build_entry_periods(period_samples, from_ms, through_ms, time_zone, personal) : undefined;
   return { from_ms, through_ms, counts, comparisons, ...(order_reviews.length > 0 && { order_reviews }), evaluated: counts.early + counts.fulfilled, cases,
-    more: cases.length < Object.values(counts).reduce((a, b) => a + b, 0) };
+    ...(entry_periods && { entry_periods }), more: cases.length < Object.values(counts).reduce((a, b) => a + b, 0) };
 }
 
 export const review_entries = define_operation("read", entry_window, (db, args) => get_entry_review(db, args));

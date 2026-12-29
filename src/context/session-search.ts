@@ -3,7 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { api_principal, get_attachment_lines, is_discussion_only_input, restore_user_message } from "../adapters/http/protocol.js";
-import { candle_reclaim_trigger, channel_close_trigger, cross_interval_close_trigger } from "../contracts/watch.js";
+import { candle_reclaim_trigger, channel_close_trigger, cross_interval_close_trigger, market_watch_source } from "../contracts/watch.js";
+import { is_trend_line_watch, trend_line_origin } from "../watch/trend-line.js";
 import { list_cross_interval_close_checks } from "./cross-interval-check.js";
 import { watch_registration_receipt } from "../contracts/conversation.js";
 import { source_version } from "../contracts/facts.js";
@@ -485,17 +486,19 @@ export function list_input_watch_registrations(db: DatabaseSync, session: string
 
 function list_watches(db: DatabaseSync, session: string, received_at_ms: number, { limit = default_limit, offset = 0, kind, status }:
   Extract<SessionHistoryQuery, { tool_name: "list_watches" }>["args"], batch?: WatchCancellationBatch,
-  prior_page?: { input_ref: string; snapshot: string; by: string | null }, page_version = 3) {
+  prior_page?: { input_ref: string; snapshot: string; by: string | null }, page_version = 3, historical_rows?: string) {
   const legacy = page_version === 1;
   // Reconstruct this batch's input page before filtering and pagination. A later revision invalidates the receipt's match.
-  const watch_status = "(CASE WHEN t.id IS NULL THEN w.status ELSE w.registration_json->>'$.cancellation.previous_status' END)";
+  const watch_status = `(CASE WHEN h.key IS NOT NULL THEN 'active' WHEN t.id IS NULL THEN w.status
+    ELSE w.registration_json->>'$.cancellation.previous_status' END)`;
   const rows = db.prepare(`WITH watch_page_source AS (
     SELECT w.id watch_ref,w.kind,${watch_status} status,
-      w.revision-(t.id IS NOT NULL) revision,
+      coalesce(h.value->>'$.revision',w.revision-(t.id IS NOT NULL)) revision,
       CASE WHEN t.id IS NULL THEN w.next_due_at ELSE w.registration_json->>'$.cancellation.previous_due_at_ms' END due_at_ms,
-      w.created_at created_at_ms,CASE WHEN t.id IS NULL THEN w.finished_at END finished_at_ms,
-      w.pinned_version_id version_ref,v.revision version_revision,w.episode_id episode_ref,w.capability_status
-      ${legacy ? "" : `,CASE WHEN t.id IS NULL THEN ${watch_list_stage}
+      w.created_at created_at_ms,CASE WHEN t.id IS NULL AND h.key IS NULL THEN w.finished_at END finished_at_ms,
+      w.pinned_version_id version_ref,v.revision version_revision,w.episode_id episode_ref,
+      coalesce(h.value->>'$.capability_status',w.capability_status) capability_status
+      ${legacy ? "" : `,CASE WHEN h.key IS NOT NULL THEN NULL WHEN t.id IS NULL THEN ${watch_list_stage}
         WHEN w.registration_json->>'$.paused'=1 THEN 'paused' END stage,
         w.intent_json->>'$.purpose' purpose,w.intent_json->>'$.trigger.kind' trigger,
         w.intent_json->>'$.trigger.price' price,w.intent_json->>'$.trigger.interval' interval,
@@ -504,12 +507,13 @@ function list_watches(db: DatabaseSync, session: string, received_at_ms: number,
         CASE WHEN w.intent_json->>'$.trigger.kind'='channel_close' THEN w.registration_json->>'$.detail' END channel_detail,
         CASE WHEN w.intent_json->>'$.trigger.kind' IN ('channel_close','candle_reclaim') THEN w.intent_json->'$.trigger' END reclaim_trigger_json,
         CASE WHEN w.intent_json->>'$.trigger.kind'='candle_reclaim' THEN w.intent_json->>'$.condition' END reclaim_condition`}
-      ${page_version === 3 ? `,${build_watch_sampling_status_sql(watch_status)} sampling_status,
+      ${page_version === 3 ? `,coalesce(h.value->>'$.sampling_status',${build_watch_sampling_status_sql(watch_status)}) sampling_status,
         w.intent_json->>'$.trigger.instrument' instrument,
         CASE WHEN w.intent_json->>'$.trigger.kind'='cross_interval_close' THEN w.intent_json->'$.trigger' END cross_interval_trigger_json,
         CASE WHEN w.intent_json->>'$.trigger.kind'='cross_interval_close' THEN w.intent_json->>'$.condition' END cross_interval_condition,
         CASE WHEN w.intent_json->>'$.trigger.kind'='cross_interval_close' THEN w.registration_json->>'$.input_ref' END cross_interval_origin` : ""}
     FROM watches w JOIN system_versions v ON v.id=w.pinned_version_id AND v.system_id=w.system_id
+    LEFT JOIN json_each(:historical_rows) h ON h.key=w.id
     ${page_version === 3 ? "LEFT JOIN market_watch_state sampling ON sampling.watch_id=w.id" : ""}
     ${watch_cancellation_join}
     WHERE w.session_id=:session AND (:kind IS NULL OR w.kind=:kind)
@@ -526,7 +530,7 @@ function list_watches(db: DatabaseSync, session: string, received_at_ms: number,
   ) SELECT * FROM watch_page_source WHERE :status IS NULL OR ${legacy ? "status" : "coalesce(stage,status)"}=:status
     ORDER BY created_at_ms DESC,watch_ref DESC LIMIT :limit OFFSET :offset`)
     .all({ session, owner: prior_page?.input_ref ?? null, prior_page: prior_page?.snapshot ?? null,
-      by: prior_page?.by ?? null, kind: kind ?? null, status: status ?? null, limit: limit + 1, offset,
+      historical_rows: historical_rows ?? null, by: prior_page?.by ?? null, kind: kind ?? null, status: status ?? null, limit: limit + 1, offset,
       model: batch?.model_call_ref ?? null, cancellation_input: batch?.input_ref ?? null,
       ...(legacy ? {} : { now: Date.now() }) });
   return { ...(!legacy && { watch_page_version: page_version }),
@@ -649,9 +653,79 @@ function are_search_matches_current(db: DatabaseSync, scope: QueryScope, args: S
       current.some(part => isDeepStrictEqual({ ...source, excerpt: hit.excerpt, partial: hit.partial }, part))));
 }
 
+const sampled_page = z.looseObject({ watches: z.array(z.looseObject({ watch_ref: z.uuid(), revision: z.int().positive() })) });
+
+// Projected prices are absent from the page. A new valid sample can advance the
+// revision during a model turn while the page still has the same visible values.
+function is_trend_line_page_current(db: DatabaseSync, session: string, input: string, saved: unknown, current: unknown) {
+  const before = sampled_page.safeParse(saved).data;
+  const after = sampled_page.safeParse(current).data;
+  if (!before || !after || before.watches.length !== after.watches.length) return false;
+  for (const [index, row] of before.watches.entries()) {
+    const latest = after.watches[index];
+    if (!latest || row.watch_ref !== latest.watch_ref || row.revision > latest.revision) return false;
+    if (row.revision === latest.revision) continue;
+    if (row.status !== "active" || row.sampling_status !== "sampled" || row.capability_status !== "available") return false;
+    const proof = db.prepare(`SELECT count(DISTINCT r.content_json->>'$.watch_revision') n
+      FROM watches w JOIN context_records r ON r.session_id=w.session_id AND r.kind='receipt' AND r.source=:source
+        AND r.scope_json->>'$.watch_ref'=w.id AND r.scope_json->>'$.system_version_ref'=w.pinned_version_id
+      WHERE w.id=:watch AND w.session_id=:session AND w.revision=:latest AND w.status='active'
+        AND w.registration_json->>'$.input_ref'=:input AND coalesce(w.registration_json->>'$.control_revision',0)<=:prior
+        AND ${is_trend_line_watch} AND EXISTS (SELECT 1 ${trend_line_origin})
+        AND r.content_json->>'$.sample.status'='current' AND r.content_json->>'$.stage' IN ('waiting','touched','confirmed')
+        AND r.content_json->>'$.watch_revision'>=:prior AND r.content_json->>'$.watch_revision'<:latest`)
+      .get({ watch: row.watch_ref, source: market_watch_source, session, input, prior: row.revision, latest: latest.revision });
+    if (proof?.n !== latest.revision - row.revision) return false;
+    row.revision = latest.revision;
+  }
+  return isDeepStrictEqual(before, after);
+}
+
+const watch_page = z.object({ watches: z.array(z.object({ watch_ref: z.uuid(), revision: z.int().positive(),
+  status: z.string(), sampling_status: z.string().nullable(), capability_status: z.string() })) });
+
+function list_historical_trend_line_rows(db: DatabaseSync, session: string, input: string, snapshot: unknown) {
+  const page = watch_page.safeParse(snapshot).data;
+  if (!page?.watches.some(row => row.status === "active")) return [];
+  const registrations = new Map(list_input_watch_registrations(db, session, input).map(row => [row.watch_ref, row]));
+  // Each intervening revision must be backed by this Watch's Core receipt. A terminal
+  // revision also needs the exact receipt and outcome committed with the completion.
+  const proof = db.prepare(`SELECT w.id FROM watches w
+    JOIN context_records r ON r.session_id=w.session_id AND r.kind='receipt' AND r.account_id IS NULL AND r.source=:source
+      AND r.scope_json->>'$.watch_ref'=w.id AND r.scope_json->>'$.system_version_ref'=w.pinned_version_id
+      AND r.content_json->>'$.watch_ref'=w.id AND r.content_json->>'$.system_version_ref'=w.pinned_version_id
+      AND r.content_json->'$.trigger'=w.intent_json->'$.trigger'
+      AND r.source_revision=CAST(r.content_json->>'$.slot_ms' AS TEXT) AND r.created_at=r.content_json->>'$.checked_at_ms'
+      AND r.observed_at IS r.content_json->>'$.sample.observed_at_ms'
+    WHERE w.id=:watch AND w.session_id=:session AND w.revision>:prior AND ${applicable} AND ${is_trend_line_watch}
+      AND w.registration_json->>'$.registration'='registered' AND coalesce(w.registration_json->>'$.control_revision',0)<=:prior
+      AND (w.status='completed' AND w.capability_status='available' OR (w.status='active' AND (${watch_list_stage}) IS NULL))
+      AND json_type(r.content_json,'$.watch_revision')='integer'
+      AND r.content_json->>'$.watch_revision'>=:prior AND r.content_json->>'$.watch_revision'<w.revision
+      AND (CASE WHEN w.status='completed' AND r.content_json->>'$.watch_revision'=w.revision-1 THEN
+        r.id=w.registration_json->>'$.terminal_record_ref' AND r.created_at=w.finished_at
+        AND r.content_json->>'$.stage'=w.registration_json->>'$.outcome' AND r.content_json->>'$.sample.status'='current'
+        AND (r.content_json->>'$.stage'='retested' AND r.content_json->>'$.disposition'='triggered'
+          OR r.content_json->>'$.stage'='invalidated' AND r.content_json->>'$.disposition'='invalidated')
+        ELSE (r.content_json->>'$.stage' IN ('waiting','touched','confirmed') AND r.content_json->>'$.sample.status'='current')
+          OR (r.content_json->>'$.stage'='interrupted' AND r.content_json->>'$.disposition'='unknown'
+            AND r.content_json->>'$.sample.status' IN ('current','unknown')) END)
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
+    GROUP BY w.id HAVING count(DISTINCT r.content_json->>'$.watch_revision')=w.revision-:prior`);
+  return page.watches.filter(row => {
+    const registration = registrations.get(row.watch_ref);
+    if (!registration || row.status !== "active") return false;
+    const sampled = row.sampling_status === "sampled" && row.capability_status === "available";
+    const awaiting_first = row.sampling_status === "awaiting_first_sample" && row.capability_status === "degraded"
+      && row.revision === registration.revision + 1;
+    return (sampled || awaiting_first) && !!proof.get({ watch: row.watch_ref, source: market_watch_source,
+      session, prior: row.revision, now: Date.now() });
+  });
+}
+
 export function is_session_history_snapshot_current(db: DatabaseSync, session: string, snapshot: unknown, reader: HistoryReader,
   batch?: WatchCancellationBatch, memory_successors?: ReadonlySet<string>,
-  origin?: { historical: boolean; model_call_ref: string }) {
+  origin?: { kind: "reply" } | { kind: "model"; model_call_ref: string }) {
   if (typeof snapshot !== "object" || snapshot === null || !("history_query" in snapshot)) return true;
   const saved = session_history_snapshot.safeParse(snapshot);
   if (!saved.success) return false;
@@ -670,10 +744,22 @@ export function is_session_history_snapshot_current(db: DatabaseSync, session: s
   const encoded = JSON.stringify(snapshot);
   const watch_page_version = !("watch_page_version" in snapshot) ? 1 : snapshot.watch_page_version;
   if (watch_page_version !== 1 && watch_page_version !== 2 && watch_page_version !== 3) return false;
-  if (JSON.stringify(get_session_history_result(db, session, input_ref, history_query, reader, batch, undefined, watch_page_version)) === encoded) return true;
+  const current = get_session_history_result(db, session, input_ref, history_query, reader, batch, undefined, watch_page_version);
+  if (JSON.stringify(current) === encoded) return true;
+  if (history_query.tool_name !== "list_watches") return false;
+  if (!batch && watch_page_version === 3 && is_trend_line_page_current(db, session, input_ref, snapshot, current)) return true;
+  if (!origin) return false;
+  if (!batch && origin.kind === "reply" && watch_page_version === 3 && current?.access_digest === access_digest) {
+    const rows = list_historical_trend_line_rows(db, session, input_ref, snapshot);
+    const scope = rows.length ? get_query_scope(db, session, input_ref) : undefined;
+    // Restore the proven rows before applying filters and pagination.
+    if (scope) {
+      const historical_rows = JSON.stringify(Object.fromEntries(rows.map(row => [row.watch_ref, row])));
+      if (JSON.stringify({ ...current, ...list_watches(db, session, scope.received_at_ms, history_query.args,
+        undefined, undefined, watch_page_version, historical_rows) }) === encoded) return true;
+    }
+  }
   // A lookup that predates our own pending registrations remains a valid provenance check.
-  // Do not replay this page to the model as the current list, or ignore external mutations.
-  return history_query.tool_name === "list_watches" && !!origin
-    && JSON.stringify(get_session_history_result(db, session, input_ref, history_query, reader, batch,
-      { input_ref, snapshot: encoded, by: origin.historical ? null : origin.model_call_ref }, watch_page_version)) === encoded;
+  return JSON.stringify(get_session_history_result(db, session, input_ref, history_query, reader, batch,
+    { input_ref, snapshot: encoded, by: origin.kind === "reply" ? null : origin.model_call_ref }, watch_page_version)) === encoded;
 }

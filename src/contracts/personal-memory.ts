@@ -1,4 +1,4 @@
-import { entry_review } from "./entry-review.js";
+import { entry_periods, entry_review } from "./entry-review.js";
 import { z } from "zod";
 
 const text = z.string().trim().min(1).max(1000).refine(value => value.isWellFormed() && !value.includes("\0"));
@@ -35,7 +35,8 @@ export const personal_memory = z.strictObject({
   memories: z.array(z.strictObject({ record_ref: z.uuid(), revision: z.int().positive(), kind, text, expires_at_ms,
     sources: z.array(memory_record), counterexamples: z.array(memory_record), correction: memory_record.optional(), created_at_ms: z.int() })),
   records: z.array(memory_record), more: z.boolean(), entry_review: entry_review.optional(),
-  entry_timing: entry_review.omit({ comparisons: true, order_reviews: true }).optional(),
+  entry_timing: entry_review.omit({ comparisons: true, order_reviews: true, entry_periods: true }).optional(),
+  entry_periods: entry_periods.optional(),
 });
 export type PersonalMemory = z.infer<typeof personal_memory>;
 

@@ -241,6 +241,7 @@ export function can_replay_personal_turn(db: DatabaseSync, event_ref: string, cu
   if (envelope && typeof envelope === "object" && "personal_memory" in envelope) {
     const prior = personal_memory.parse(envelope.personal_memory);
     if (prior.entry_review && !isDeepStrictEqual(prior.entry_review, memory?.entry_review)) return false;
+    if (prior.entry_periods && !isDeepStrictEqual(prior.entry_periods, memory?.entry_periods)) return false;
     if (prior.memories.some(old => !memory?.memories.some(item => item.record_ref === old.record_ref && item.revision === old.revision))
       || prior.records.some(old => !memory?.records.some(item => item.event_ref === old.event_ref))) return false;
   }

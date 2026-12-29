@@ -1,7 +1,7 @@
 import { discussion_input_prefix } from "../../adapters/http/protocol.js";
 import type { ModelPreferences } from "../../contracts/preferences.js";
 import { chart_price_instructions } from "../../contracts/session-dialogue.js";
-import { build_market_instructions, build_prompt_instructions, judgment_instructions, reply_instructions } from "./shared.js";
+import { build_market_instructions, build_prompt_instructions, entry_period_instructions, judgment_instructions, reply_instructions } from "./shared.js";
 import { get_model_memory_capabilities, has_schema_field, type ModelTool } from "./tool-schema.js";
 
 export type SessionPromptMode = "http" | "telegram" | "discussion" | "answer" | "http_watch" | "telegram_watch" | "fixed_watch" | "attribute";
@@ -58,6 +58,7 @@ const watch_sampling_instructions = "For sampled Watches, use sampling_status in
 
 const watch_registration_instructions = "A meaningful future branch can express ongoing follow-up intent without a separate monitoring request. Keep a one-off question as a one-off query. "
   + "Retain qualitative conditions such as a strong reclaim and what would change the judgment. Use register_watch or reuse a matching Watch for the parts the actual source can observe under a confirmed system and valid scope. "
+  + "For a new registration combined with research, keep the receipt and continue the research. Check context.watches on the last step. Call list_watches then if you still need the current status. The first market sample can change it while research runs. "
   + "State coverage gaps. Do not substitute guessed levels, an arbitrary bar count, EMA or a hard threshold for the user's condition. A scheduled fixed review needs an explicit time. "
   + "For a Watch on a submitted horizontal line, first state the exact instrument, price, chart interval, direction and price source. If touch versus close changes the result, ask which one the user wants. Wait for explicit confirmation of that condition. A drag, a chart opinion or an ambiguous request to keep watching is insufficient. "
   + "For a confirmed first touch by sampled Hyperliquid best bid, use price_cross with once:true and cooldown_ms:0. Copy the submitted line's input_ref into line.event_ref and its zero-based line.annotation_index. Use the attached price even when confirmation is a later message. State that minute sampling can miss touches and that a touch is independent of the candle close. "
@@ -152,6 +153,7 @@ export function build_session_prompt({ mode, tools, preferences, has_discussion_
   return build_prompt_instructions("one TradingSession", preferences, [
     source_instructions, judgment_instructions, watch_sampling_instructions,
     mode !== "telegram" && personal_memory_instructions,
+    (mode === "http" || mode === "answer") && entry_period_instructions,
     mode === "telegram" && "For service health or receipt diagnostics use get_session_options. Acknowledge only messages actually available to you. Receiving the current message does not prove past deliveries, market connectivity or the health of other services.",
     mode === "telegram" && "Telegram displays plain text. Avoid Markdown tables and formatting marks. Answer simple questions such as who you are briefly. Refer to the current topic, never require a separate setup message.",
     mode === "telegram" && "For a one-time market question use public market tools immediately, even without a confirmed system or binding. If asked to monitor continuously without context.system.version_ref, explain the prerequisite and offer to draft rules together. A needs_clarification result means no card was sent. Ask its question naturally. Preserve conditions such as a strong reclaim without inventing a hard threshold.",
