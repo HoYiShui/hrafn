@@ -132,9 +132,7 @@ impl WatchPanel {
     pub(super) fn remove_dialogue_sources(&mut self, removed: &HashSet<Uuid>) {
         // Discard a read started under the previous grant without dropping
         // unrelated Watch records or their last-sync status.
-        self.generation += 1;
-        self.reading = false;
-        self.next_read = None;
+        self.invalidate_read();
         if let Some((_, snapshot)) = &mut self.last {
             for watch in &mut snapshot.watches {
                 if watch
@@ -176,10 +174,14 @@ impl WatchPanel {
         self.read = ReadState::Failed(WatchReadError::Inaccessible("访问权限已变更".into()));
     }
 
-    pub(super) fn activate(&mut self) {
+    fn invalidate_read(&mut self) {
         self.generation += 1;
         self.reading = false;
         self.next_read = None;
+    }
+
+    pub(super) fn activate(&mut self) {
+        self.invalidate_read();
         self.failures = 0;
         self.read = ReadState::Idle;
     }
@@ -516,6 +518,12 @@ impl Desktop {
         self.read_watch(self.current, true, cx);
     }
 
+    pub(super) fn revalidate_watch_drawings(&mut self, cx: &mut Context<Self>) {
+        // A read started before the history update can still carry the old grant.
+        self.sessions[self.current].watch.invalidate_read();
+        self.read_watch(self.current, false, cx);
+    }
+
     fn read_watch(&mut self, index: usize, manual: bool, cx: &mut Context<Self>) {
         let foreground = index == self.current;
         let session = &mut self.sessions[index];
@@ -590,7 +598,7 @@ impl Desktop {
                     session.watch.apply_read(result, Timestamp::now());
                 }
                 if foreground && changed {
-                    app.check_watch_candles_access(cx);
+                    app.refresh_agent_layer(cx);
                 }
                 if inaccessible || (foreground && changed) {
                     app.refresh_follow_up_rows(index, cx);
@@ -1797,6 +1805,23 @@ mod tests {
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[0].outcomes, [("no_crossing", 2), ("triggered", 1)]);
         assert_eq!(rows[4].sample.price.as_deref(), Some("49174.0"));
+    }
+
+    #[test]
+    fn revalidates_without_accepting_a_late_snapshot_or_clearing_an_outage() {
+        let mut panel = WatchPanel::default();
+        let now = std::time::Instant::now();
+        let at = Timestamp::from_second(100).unwrap();
+        panel.apply_read(Ok(WatchSnapshot::default()), at);
+        panel.apply_read(Err(WatchReadError::Failed("offline".into())), at);
+        let old = panel.begin_read(now, true).unwrap();
+        panel.invalidate_read();
+        let new = panel.begin_read(now, false).unwrap();
+        assert!(!panel.complete_read(old));
+        assert!(panel.reading);
+        assert!(panel.failures > 0);
+        assert!(panel.last.is_some());
+        assert!(panel.complete_read(new));
     }
 
     #[test]

@@ -950,6 +950,12 @@ impl Desktop {
                             s.conversation.newest_history_seq =
                                 latest.messages.last().map(|m| m.seq).or(known);
                         }
+                        let mut missing = std::collections::HashSet::new();
+                        if app.current == index && s.watch.chart_drawings().next().is_some() {
+                            missing.extend(s.conversation.chart_drawings().map(|draw| {
+                                (draw.snapshot.chart_key(), draw.snapshot.drawing_ref)
+                            }));
+                        }
                         for page in pages.into_iter().rev() {
                             for message in page.messages {
                                 s.conversation
@@ -957,6 +963,14 @@ impl Desktop {
                             }
                         }
                         s.remove_unverified_sources(observation);
+                        if !missing.is_empty() {
+                            for draw in s.conversation.chart_drawings() {
+                                missing.remove(&(
+                                    draw.snapshot.chart_key(),
+                                    draw.snapshot.drawing_ref,
+                                ));
+                            }
+                        }
                         // Rebinding can expose older rows after a previously exhausted page.
                         if before.is_none()
                             && (refreshed_cursor.is_none()
@@ -978,6 +992,10 @@ impl Desktop {
                             && let Some(seq) = s.conversation.newest_history_seq
                         {
                             app.mark_personal_conversation_read(index, seq);
+                        }
+                        if !missing.is_empty() {
+                            // Only a fresh follow-up read can establish which Watch sources remain.
+                            app.revalidate_watch_drawings(cx);
                         }
                         app.reconcile_history_receipts(index, cx);
                         if !was_ready {
@@ -1009,6 +1027,10 @@ impl Desktop {
                             }
                         }
                     }
+                }
+                if app.current == index {
+                    // Invalidate cached plots before GPUI draws the updated timeline.
+                    app.refresh_agent_layer(cx);
                 }
                 app.invalidate_timeline(index, cx);
                 cx.notify();
