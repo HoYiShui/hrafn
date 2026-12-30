@@ -14,7 +14,7 @@ mod feedback;
 mod icons;
 
 pub(super) use feedback::ToolbarFeedback;
-use feedback::{ToolbarCoverage, track_toolbar_button};
+use feedback::{ToolbarControl, ToolbarCoverage, track_toolbar_button};
 
 const BUTTON_RADIUS: Pixels = px(12.);
 const ICON_SIZE: Pixels = px(15.);
@@ -286,17 +286,17 @@ impl Desktop {
                         }),
                 )
         };
-        let wrap = |index, id, control, enabled: bool| {
+        let wrap = |index, target: ToolbarControl<Self>, control, enabled: bool| {
             // Pointer hits follow the face through the release rebound too.
             let scale = if enabled && tracking {
-                feedback.scale(id, now, reduced)
+                feedback.scale(target.id(), now, reduced)
             } else {
                 1.
             };
             track_toolbar_button(
                 control,
                 layout.button_bounds(index),
-                id,
+                target,
                 enabled.then_some(scale),
                 coverage,
                 |app| &mut app.navigation.toolbar_feedback,
@@ -323,7 +323,7 @@ impl Desktop {
                     app.navigate_history(direction, window, cx)
                 }))
             });
-            wrap(index, id, control, enabled)
+            wrap(index, ToolbarControl::Standard(id), control, enabled)
         };
         toolbar_row(layout)
             .id(if visible {
@@ -333,7 +333,7 @@ impl Desktop {
             })
             .child(wrap(
                 0,
-                "toggle-sidebar",
+                ToolbarControl::Standard("toggle-sidebar"),
                 tool(
                     0,
                     "toggle-sidebar",
@@ -369,7 +369,14 @@ impl Desktop {
             ))
             .child(wrap(
                 3,
-                "search-sessions",
+                ToolbarControl::Search {
+                    sidebar_visible: visible,
+                    activate: |app, window, cx| {
+                        if !app.navigation.has_overlay() && !app.is_settings_open() {
+                            app.open_session_search(window, cx);
+                        }
+                    },
+                },
                 tool(
                     3,
                     "search-sessions",
@@ -395,7 +402,7 @@ impl Desktop {
             ))
             .child(wrap(
                 4,
-                "new-session",
+                ToolbarControl::Standard("new-session"),
                 tool(
                     4,
                     "new-session",
@@ -461,6 +468,8 @@ mod tests {
             feedback: super::ToolbarFeedback,
             clicks: usize,
             toggle_clicks: usize,
+            sidebar_visible: bool,
+            occluded: bool,
         }
         impl Render for Tool {
             fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -471,13 +480,13 @@ mod tests {
                 }
                 let layout = super::SidebarToolbarLayout::new(px(266.), 1., window.scale_factor());
                 let bounds = layout.button_bounds(3);
-                let scale = self.feedback.scale("search", now, reduced);
+                let scale = self.feedback.scale("search-sessions", now, reduced);
                 let face = self.face.clone();
                 let button = super::position_toolbar_button(
                     super::row()
                         .justify_center()
                         .on_children_prepainted(move |bounds, _, _| face.set(bounds[0]))
-                        .id("search")
+                        .id("search-sessions")
                         .role(Role::Button),
                     bounds.layout,
                 )
@@ -486,12 +495,15 @@ mod tests {
                     bounds.layout.size,
                     scale,
                     rgb(0x303344),
-                    self.feedback.opacity("search", now, reduced),
+                    self.feedback.opacity("search-sessions", now, reduced),
                 ));
                 let button = super::track_toolbar_button(
                     button,
                     bounds,
-                    "search",
+                    super::ToolbarControl::Search {
+                        sidebar_visible: self.sidebar_visible,
+                        activate: |view: &mut Tool, _, _| view.clicks += 1,
+                    },
                     Some(scale),
                     super::ToolbarCoverage::Exposed,
                     |view| &mut view.feedback,
@@ -509,7 +521,7 @@ mod tests {
                 let toggle = super::track_toolbar_button(
                     toggle,
                     toggle_bounds,
-                    "toggle",
+                    super::ToolbarControl::Standard("toggle"),
                     Some(1.),
                     super::ToolbarCoverage::Exposed,
                     |view| &mut view.feedback,
@@ -518,7 +530,15 @@ mod tests {
                 super::row()
                     .items_start()
                     .child(div().w(layout.left()))
-                    .child(super::toolbar_row(layout).child(toggle).child(button))
+                    .child(
+                        super::toolbar_row(layout)
+                            .child(toggle)
+                            .child(button)
+                            .children(
+                                self.occluded
+                                    .then(|| div().absolute().size_full().occlude()),
+                            ),
+                    )
             }
         }
 
@@ -536,6 +556,8 @@ mod tests {
                 feedback: Default::default(),
                 clicks: 0,
                 toggle_clicks: 0,
+                sidebar_visible: true,
+                occluded: false,
             }
         });
         let frame_after = |cx: &mut VisualTestContext, ms| {
@@ -573,7 +595,7 @@ mod tests {
         assert_eq!(face.get(), bounds);
         assert_eq!(
             cx.read(|app| view.read(app).feedback.current),
-            Some("search")
+            Some("search-sessions")
         );
         cx.simulate_mouse_move(edge, left, modifiers);
         frame_after(cx, 160);
@@ -616,10 +638,10 @@ mod tests {
         frame_after(cx, 160);
         cx.read(|app| {
             let feedback = &view.read(app).feedback;
-            assert_eq!(feedback.current, Some("search"));
-            assert!(feedback.allows_tooltip("search"));
+            assert_eq!(feedback.current, Some("search-sessions"));
+            assert!(feedback.allows_tooltip("search-sessions"));
             assert!(!feedback.allows_tooltip("toggle"));
-            assert!(!feedback.shows_tooltip("search"));
+            assert!(!feedback.shows_tooltip("search-sessions"));
             assert!(!feedback.shows_tooltip("toggle"));
         });
         cx.simulate_mouse_up(toggle_left_edge, left, modifiers);
@@ -657,7 +679,7 @@ mod tests {
         cx.read(|app| {
             let tool = view.read(app);
             assert_eq!(tool.clicks, 1);
-            assert!(!tool.feedback.shows_tooltip("search"));
+            assert!(!tool.feedback.shows_tooltip("search-sessions"));
         });
         // Dragging back to the center cannot recover a press that missed.
         cx.simulate_mouse_down(right_inner, left, modifiers);
@@ -668,7 +690,7 @@ mod tests {
 
         frame_after(cx, 160);
         assert!(face.get().contains(&right_inner));
-        assert!(cx.read(|app| view.read(app).feedback.shows_tooltip("search")));
+        assert!(cx.read(|app| view.read(app).feedback.shows_tooltip("search-sessions")));
         cx.simulate_mouse_down(right_inner, left, modifiers);
         cx.simulate_mouse_up(center, left, modifiers);
         assert_eq!(cx.read(|app| view.read(app).clicks), 2);
@@ -722,8 +744,79 @@ mod tests {
         cx.simulate_mouse_move(point(center.x + px(0.5), center.y), None, modifiers);
         assert_eq!(
             cx.read(|app| view.read(app).feedback.current),
-            Some("search")
+            Some("search-sessions")
         );
+
+        cx.update(|_, app| app.set_reduce_motion(false));
+        cx.simulate_mouse_move(center, None, modifiers);
+        frame_after(cx, 200);
+        let clicks = cx.read(|app| view.read(app).clicks);
+        cx.simulate_mouse_down(center, left, modifiers);
+        frame_after(cx, 96);
+        cx.simulate_keystrokes("left");
+        frame_after(cx, 240);
+        assert!(cx.update(|window, _| window.last_input_was_keyboard()));
+        cx.simulate_mouse_up(center, left, modifiers);
+        assert_eq!(
+            cx.read(|app| view.read(app).clicks),
+            clicks + 1,
+            "releasing over the same search button after Left must click exactly once",
+        );
+        frame_after(cx, 160);
+
+        // A keyboard-interrupted release still needs both the original press
+        // and a hit in the rendered frame.
+        for (down, up) in [
+            (center, outside),
+            (center, fringe),
+            (outside, center),
+            (toggle_left_edge, center),
+        ] {
+            cx.simulate_mouse_down(down, left, modifiers);
+            frame_after(cx, 96);
+            cx.simulate_keystrokes("left");
+            frame_after(cx, 240);
+            cx.simulate_mouse_up(up, left, modifiers);
+            assert_eq!(cx.read(|app| view.read(app).clicks), clicks + 1);
+            frame_after(cx, 160);
+        }
+
+        for (occluded, sidebar_visible) in [(true, true), (false, false)] {
+            cx.simulate_mouse_down(center, left, modifiers);
+            cx.update(|_, app| {
+                view.update(app, |tool, cx| {
+                    tool.occluded = occluded;
+                    tool.sidebar_visible = sidebar_visible;
+                    cx.notify();
+                });
+            });
+            cx.simulate_keystrokes("left");
+            frame_after(cx, 240);
+            cx.simulate_mouse_up(center, left, modifiers);
+            assert_eq!(cx.read(|app| view.read(app).clicks), clicks + 1);
+            cx.update(|_, app| {
+                view.update(app, |tool, cx| {
+                    tool.occluded = false;
+                    tool.sidebar_visible = true;
+                    cx.notify();
+                });
+            });
+            frame_after(cx, 160);
+        }
+
+        cx.simulate_mouse_down(center, left, modifiers);
+        cx.simulate_keystrokes("left");
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        frame_after(cx, 240);
+        cx.simulate_mouse_up(center, left, modifiers);
+        assert_eq!(cx.read(|app| view.read(app).clicks), clicks + 1);
+
+        cx.simulate_mouse_down(center, left, modifiers);
+        cx.simulate_keystrokes("left");
+        cx.simulate_mouse_move(point(center.x + px(0.5), center.y), left, modifiers);
+        cx.simulate_mouse_up(center, left, modifiers);
+        assert_eq!(cx.read(|app| view.read(app).clicks), clicks + 2);
     }
 
     #[test]

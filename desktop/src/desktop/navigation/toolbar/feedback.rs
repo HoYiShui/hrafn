@@ -12,12 +12,30 @@ pub(super) enum ToolbarCoverage {
     Restoring,
 }
 
+pub(super) enum ToolbarControl<V> {
+    Standard(&'static str),
+    Search {
+        sidebar_visible: bool,
+        activate: fn(&mut V, &mut Window, &mut Context<V>),
+    },
+}
+
+impl<V> ToolbarControl<V> {
+    pub(super) fn id(&self) -> &'static str {
+        match self {
+            Self::Standard(id) => id,
+            Self::Search { .. } => "search-sessions",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::desktop::navigation) struct ToolbarFeedback {
     pub(super) current: Option<&'static str>,
     pub(super) suspended: bool,
     pub(super) covered: bool,
     pressed: Option<&'static str>,
+    search_press_sidebar: Option<bool>,
     fades: HashMap<&'static str, (ScalarMotion, ScalarMotion)>,
     scales: HashMap<&'static str, ScalarMotion>,
 }
@@ -108,6 +126,7 @@ impl ToolbarFeedback {
         {
             self.retarget_scale(previous, false);
         }
+        self.search_press_sidebar = None;
         self.update_hover(id, true);
         self.retarget_scale(id, true);
     }
@@ -120,6 +139,7 @@ impl ToolbarFeedback {
             return self.retarget_scale(id, inside);
         }
         self.pressed = None;
+        self.search_press_sidebar = None;
         self.retarget_scale(id, false);
         self.update_hover(id, inside);
         true
@@ -129,12 +149,20 @@ impl ToolbarFeedback {
 pub(super) fn track_toolbar_button<V: 'static>(
     control: Stateful<Div>,
     bounds: ToolbarButtonBounds,
-    id: &'static str,
+    target: ToolbarControl<V>,
     enabled_scale: Option<f32>,
     coverage: ToolbarCoverage,
     feedback: fn(&mut V) -> &mut ToolbarFeedback,
     cx: &Context<V>,
 ) -> impl IntoElement {
+    let id = target.id();
+    let search = match target {
+        ToolbarControl::Standard(_) => None,
+        ToolbarControl::Search {
+            sidebar_visible,
+            activate,
+        } => Some((sidebar_visible, activate)),
+    };
     let enabled = enabled_scale.is_some();
     let scale = enabled_scale.unwrap_or(1.);
     let view = cx.weak_entity();
@@ -172,7 +200,9 @@ pub(super) fn track_toolbar_button<V: 'static>(
             cx.listener(move |view, _, window, cx| {
                 window.prevent_default();
                 if enabled && coverage == ToolbarCoverage::Exposed && window.is_window_active() {
-                    feedback(view).start_press(id);
+                    let state = feedback(view);
+                    state.start_press(id);
+                    state.search_press_sidebar = search.map(|(sidebar_visible, _)| sidebar_visible);
                     cx.notify();
                 }
             }),
@@ -240,11 +270,32 @@ pub(super) fn track_toolbar_button<V: 'static>(
                     }
                 });
                 let hitbox = hitbox.clone();
+                let mut search_release = None;
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    if phase == DispatchPhase::Capture {
+                        search_release = None;
+                        if event.button != MouseButton::Left {
+                            return;
+                        }
                         let inside = hitbox.is_hovered_at(event.position, window);
+                        let can_restore_click = enabled
+                            && inside
+                            && window.is_window_active()
+                            && window.last_input_was_keyboard()
+                            && window.captured_hitbox().is_none()
+                            && !cx.has_active_drag();
                         let _ = release_view.update(cx, |view, cx| {
                             let state = feedback(view);
+                            // GPUI discards its pending click in keyboard modality.
+                            // Keep only a release on the same exposed search control.
+                            if can_restore_click
+                                && !state.covered
+                                && state.pressed == Some(id)
+                                && let Some((sidebar_visible, activate)) = search
+                                && state.search_press_sidebar == Some(sidebar_visible)
+                            {
+                                search_release = Some(activate);
+                            }
                             let press_changed = state.update_press(id, inside, false);
                             // The tool under the pointer can claim hover before or
                             // after the pressed tool clears its own hover.
@@ -256,6 +307,8 @@ pub(super) fn track_toolbar_button<V: 'static>(
                                 cx.notify();
                             }
                         });
+                    } else if let Some(activate) = search_release.take() {
+                        let _ = release_view.update(cx, |view, cx| activate(view, window, cx));
                     }
                 });
             }
