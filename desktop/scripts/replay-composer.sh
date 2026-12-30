@@ -31,14 +31,23 @@ two=$'复盘入场的理由\n如果跌破支撑，怎么调整？'
     key,shift-enter commit,复核 $'assert,draft,0,committed,止损\n复核' \
     assert,counts,0,0,0,0,0 key,enter assert,counts,0,0,0,1,0 shot,compact-sent
 "$window" --gpu "$out/resize" \
-    key,cmd-l down,465,680 drag,465,585 up,465,585 wait,260 \
-    assert,editor,0,compact,110,165 shot,manual commit,调整后继续写 wait,230 \
-    assert,editor,0,compact,34,36 assert,draft,0,committed,调整后继续写 \
-    key,cmd-a $'commit,一\n二\n三\n四\n五\n六\n七\n八\n九\n十\n十一\n十二' wait,260 \
+    key,cmd-l commit,调整后继续写 down,465,680 drag,465,370 up,465,370 wait,260 \
+    assert,editor,0,compact,252,252 shot,manual commit,7 wait,230 \
+    assert,editor,0,compact,252,252 assert,draft,0,committed,调整后继续写7 shot,manual-edited \
+    key,backspace wait,230 \
+    assert,editor,0,compact,252,252 assert,draft,0,committed,调整后继续写 shot,manual-deleted \
+    button,session-open-1 wait,250 assert,editor,1,compact,34,36 \
+    button,session-open-0 wait,250 assert,editor,0,compact,252,252 \
+    key,cmd-l assert,draft,0,committed,调整后继续写 \
+    resize,912,624 wait,430 assert,editor,0,compact,252,252 \
+    resize,1184,784 wait,430 assert,editor,0,compact,252,252 \
+    button,send assert,counts,0,0,0,1,0 assert,editor,0,compact,34,36 \
+    assert,draft,0,committed, shot,manual-sent \
+    $'commit,一\n二\n三\n四\n五\n六\n七\n八\n九\n十\n十一\n十二' wait,260 \
     assert,editor,0,compact,108,108 move,905,500 shot,overflow \
     button,composer-expand wait,250 assert,editor,0,expanded,440,540 shot,whole \
     button,composer-expand wait,250 assert,editor,0,compact,108,108 \
-    button,send assert,counts,0,0,0,1,0 assert,draft,0,committed, shot,submitted
+    button,send assert,counts,0,0,0,2,0 assert,draft,0,committed, shot,submitted
 "$window" --gpu "$out/lists" \
     key,cmd-l 'commit,9. 入场条件' key,shift-enter $'assert,draft,0,committed,9. 入场条件\n10. ' \
     commit,检验 button,composer-expand wait,250 key,enter $'assert,draft,0,committed,9. 入场条件\n10. 检验\n11. ' \

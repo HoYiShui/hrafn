@@ -11,7 +11,7 @@ const TEXT_AREA_INSETS: f32 = 2. * 9.75;
 pub(in crate::desktop) struct ComposerSize {
     pub(in crate::desktop) expanded: bool,
     transition: Option<(Instant, f32)>,
-    manual: Option<(u64, f32)>,
+    manual: Option<f32>,
     drag: Option<f32>,
     pub(super) trailing_space: f32,
 }
@@ -21,15 +21,12 @@ impl ComposerSize {
         *self = Self::default();
     }
 
-    fn fit_rows(&mut self, height: f32, edit: u64, reduce_motion: bool) -> (usize, usize) {
+    fn fit_rows(&mut self, height: f32, reduce_motion: bool) -> (usize, usize) {
         let minimum = COMPACT.0 as f32 * LINE;
         let available = height.max(minimum);
-        if self.manual.is_some_and(|(version, _)| version != edit) {
-            self.manual = None;
-        }
         let target = if self.expanded {
             available
-        } else if let Some((_, value)) = self.manual {
+        } else if let Some(value) = self.manual {
             value.clamp(minimum, available)
         } else {
             minimum
@@ -89,9 +86,7 @@ impl Desktop {
         if s.message_actions.draft_field().is_some() {
             height -= 160.;
         }
-        let rows = s
-            .composer_size
-            .fit_rows(height, field.edits().0, cx.reduce_motion());
+        let rows = s.composer_size.fit_rows(height, cx.reduce_motion());
         if s.composer_size.transition.is_some() {
             window.request_animation_frame();
         }
@@ -167,8 +162,7 @@ impl Desktop {
                                     {
                                         let height = (origin - f32::from(event.position.y))
                                             .clamp(64. - TEXT_AREA_INSETS, 280. - TEXT_AREA_INSETS);
-                                        s.composer_size.manual =
-                                            Some((s.field.read(cx).edits().0, height));
+                                        s.composer_size.manual = Some(height);
                                         cx.stop_propagation();
                                     } else {
                                         s.composer_size.drag = None;
@@ -197,22 +191,25 @@ mod tests {
     use super::{ComposerSize, Instant, LINE, TEXT_AREA_INSETS};
 
     #[test]
-    fn editor_respects_space_and_returns_to_autogrow_on_edit() {
+    fn editor_respects_space_and_returns_to_autogrow_on_reset() {
         let mut size = ComposerSize::default();
-        assert_eq!(size.fit_rows(480., 0, false), (2, 6));
-        size.manual = Some((0, 280. - TEXT_AREA_INSETS));
-        assert_eq!(size.fit_rows(480., 0, false), (14, 14));
+        assert_eq!(size.fit_rows(480., false), (2, 6));
+        size.manual = Some(280. - TEXT_AREA_INSETS);
+        assert_eq!(size.fit_rows(480., false), (14, 14));
         assert_eq!(14. * LINE + size.trailing_space + TEXT_AREA_INSETS, 280.);
-        assert_eq!(size.fit_rows(140., 0, false), (7, 7));
+        assert_eq!(size.fit_rows(140., false), (7, 7));
         assert_eq!(7. * LINE + size.trailing_space, 140.);
-        assert_eq!(size.fit_rows(480., 1, false), (2, 6));
+        assert_eq!(size.fit_rows(480., false), (14, 14));
+        assert_eq!(14. * LINE + size.trailing_space + TEXT_AREA_INSETS, 280.);
+        size.reset();
+        assert_eq!(size.fit_rows(480., false), (2, 6));
         assert_eq!(size.trailing_space, 0.);
         size.expanded = true;
         size.transition = Some((Instant::now(), 2. * LINE));
-        assert_eq!(size.fit_rows(480., 2, true), (26, 26));
+        assert_eq!(size.fit_rows(480., true), (26, 26));
         assert_eq!(26. * LINE + size.trailing_space, 480.);
         assert!(size.transition.is_none());
-        assert_eq!(size.fit_rows(-2., 2, true), (2, 2));
+        assert_eq!(size.fit_rows(-2., true), (2, 2));
     }
 
     #[cfg(all(feature = "replay-gpu", target_os = "macos"))]
@@ -283,6 +280,32 @@ mod tests {
         window.read(|desktop, cx| {
             assert_eq!(field.read(cx).committed(), draft);
             assert!(desktop.sessions[0].conversation.messages.is_empty());
+        });
+
+        window.update(|desktop, _, _| {
+            let size = &mut desktop.sessions[0].composer_size;
+            size.transition = None;
+            size.manual = Some(280. - TEXT_AREA_INSETS);
+        });
+        window.draw();
+        window.read(|_, cx| assert_eq!(field.read(cx).rows(), Some((14, 14))));
+        window.simulate_input("7");
+        window.draw();
+        window.read(|_, cx| {
+            let input = field.read(cx);
+            assert_eq!(input.committed(), format!("{draft}7"));
+            assert_eq!(input.rows(), Some((14, 14)), "typing after a manual resize");
+        });
+        window.simulate_keystroke("backspace");
+        window.draw();
+        window.read(|_, cx| {
+            let input = field.read(cx);
+            assert_eq!(input.committed(), draft);
+            assert_eq!(
+                input.rows(),
+                Some((14, 14)),
+                "deleting after a manual resize"
+            );
         });
     }
 }
