@@ -585,6 +585,47 @@ impl Desktop {
     pub(super) fn message(&self, index: usize, n: usize, desktop: &Entity<Self>, cx: &App) -> Div {
         let p = Palette::get(cx);
         let m = &self.sessions[index].conversation.messages[n];
+        let watch_before = self.watch_before_history(index, n, desktop, p);
+        let study = self.study_card(index, m, desktop, p);
+        let watch_after = self.watch_after_message(index, n, desktop, p);
+        let reference = self.render_reference_target(
+            index,
+            n,
+            m,
+            crate::api::DialoguePart::Question,
+            desktop,
+            p,
+        );
+        let plain_question = m.http_identity().is_some()
+            && m.text.as_ref().is_some_and(|text| !text.trim().is_empty())
+            && m.reply_to.is_none()
+            && m.audience.is_none()
+            && m.discussion.is_none()
+            && m.attachment.is_none()
+            && !m.discussion_only
+            && !m.attachment_unavailable
+            && m.evidence.memories.is_empty()
+            && reference.is_none();
+        let (result, compact) = self
+            .render_result(
+                index,
+                n,
+                m,
+                plain_question
+                    && watch_before.is_none()
+                    && study.is_none()
+                    && watch_after.is_none(),
+                desktop,
+                cx,
+            )
+            .map_or((None, false), |(result, compact)| (Some(result), compact));
+        let question_actions =
+            self.render_message_actions(index, m, find::Part::Question, desktop, p);
+        let (receipt_actions, question_actions) = if compact {
+            (question_actions, None)
+        } else {
+            (None, question_actions)
+        };
         let author = div()
             .min_w_0()
             .text_size(px(12.))
@@ -617,8 +658,9 @@ impl Desktop {
             .rounded_tr(px(4.))
             .bg(rgb(p.subtle))
             .px(px(13.))
-            .py(px(9.75))
-            .gap(px(4.875))
+            .pt(px(9.75))
+            .pb(px(if compact { 6. } else { 9.75 }))
+            .gap(px(if compact { 2. } else { 4.875 }))
             .when(self.is_question_target(index, m.id()), |bubble| {
                 bubble.shadow(vec![
                     BoxShadow::new(px(0.), px(0.), rgb(p.focus).into()).spread_radius(px(1.)),
@@ -636,14 +678,7 @@ impl Desktop {
                 self.personal == Some(index),
                 p,
             ))
-            .children(self.render_reference_target(
-                index,
-                n,
-                m,
-                crate::api::DialoguePart::Question,
-                desktop,
-                p,
-            ));
+            .children(reference);
         if let Some(document) = m.question_document() {
             message = message.child(markdown_view::MarkdownText {
                 id: format!("question-{}", m.id()).into(),
@@ -729,7 +764,8 @@ impl Desktop {
                 );
             }
         }
-        message = message.children(self.render_dialogue_evidence(index, m, desktop, p));
+        message =
+            message.children(self.render_dialogue_evidence(index, m, receipt_actions, desktop, p));
         if m.attachment_unavailable {
             let notice = if m.discussion.is_some() {
                 "部分标注无法在此图显示"
@@ -747,8 +783,8 @@ impl Desktop {
             .line_height(px(22.))
             .pt(px(8.))
             .pb(px(16.))
-            .gap(px(16.))
-            .children(self.watch_before_history(index, n, desktop, p))
+            .gap(px(if compact { 4. } else { 16. }))
+            .children(watch_before)
             .when(
                 m.text.is_some()
                     || m.discussion.is_some()
@@ -764,27 +800,13 @@ impl Desktop {
                             .gap(px(4.))
                             .group(conversation_actions::QUESTION_HOVER)
                             .child(message)
-                            .children(self.render_message_actions(
-                                index,
-                                m,
-                                find::Part::Question,
-                                desktop,
-                                p,
-                            )),
+                            .children(question_actions),
                     )
                 },
             )
-            .when_some(m.identity.as_ref(), |item, id| {
-                let result = self
-                    .render_result(index, n, m, desktop, cx)
-                    .children(self.watch_result_links(index, n, desktop, p))
-                    .children(self.chart_drawing_links(index, id.event_ref, desktop, p))
-                    .children(self.study_links(index, m, desktop, p))
-                    .children(self.render_message_actions(index, m, find::Part::Reply, desktop, p));
-                item.child(result)
-            })
-            .children(self.study_card(index, m, desktop, p))
-            .children(self.watch_after_message(index, n, desktop, p))
+            .children(result)
+            .children(study)
+            .children(watch_after)
     }
 }
 

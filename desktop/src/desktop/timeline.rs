@@ -77,6 +77,8 @@ impl Render for Timeline {
             }
         });
         let turn_rail = self.turn_rail(&desktop, cx);
+        // Share the composer's edges, with room inside the scroller for focus outlines.
+        let outline_room = px(4.);
         body = body.child(
             list(scroll.clone(), move |row, _, cx| {
                 desktop
@@ -87,7 +89,8 @@ impl Render for Timeline {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .px(px(4.)),
+            .mx(-outline_room)
+            .px(outline_room),
         );
         body = body.children(turn_rail);
         if disconnected || !following {
@@ -182,12 +185,63 @@ impl Desktop {
         index: usize,
         row_index: usize,
         message: &Message,
+        plain_question: bool,
         desktop: &Entity<Self>,
         cx: &App,
-    ) -> Div {
+    ) -> Option<(Div, bool)> {
+        let id = message.identity.as_ref()?;
         let p = Palette::get(cx);
-        let Some(id) = &message.identity else {
-            return div();
+        let reference = self.render_reference_target(
+            index,
+            row_index,
+            message,
+            crate::api::DialoguePart::Reply,
+            desktop,
+            p,
+        );
+        let activity = super::activity::tool_activity(index, message, desktop, p);
+        let proposal = self.render_order_proposal_entry(index, message, desktop, p);
+        let sources = self.render_web_sources(index, message, desktop, p);
+        let research = self.render_research_skill_entry(index, message, desktop, p);
+        let watch_links = self.watch_result_links(index, row_index, desktop, p);
+        let mut drawing_links = self
+            .chart_drawing_links(index, id.event_ref, desktop, p)
+            .peekable();
+        let study_links = self.study_links(index, message, desktop, p);
+        let mut actions =
+            self.render_message_actions(index, message, find::Part::Reply, desktop, p);
+        let compact = plain_question
+            && matches!(&message.state, MessageState::Reply { text, .. } if !text.trim().is_empty())
+            && !message.has_hidden_reply()
+            && reference.is_none()
+            && activity.is_none()
+            && proposal.is_none()
+            && sources.is_none()
+            && research.is_none()
+            && watch_links.is_empty()
+            && drawing_links.peek().is_none()
+            && study_links.is_none();
+        let author = window_button_probe!(row(), format!("reply-{}", id.event_ref))
+            .min_w_0()
+            .min_h(px(24.))
+            .gap(px(8.))
+            .text_color(rgb(p.text))
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(Self::reply_avatar(cx))
+            .child(if message.is_telegram() {
+                "Hrafn · Telegram"
+            } else {
+                "Hrafn"
+            });
+        let header = if compact {
+            row()
+                .justify_between()
+                .flex_wrap()
+                .child(author)
+                .children(actions.take().map(|bar| bar.self_center()))
+        } else {
+            author
         };
         let mut result = div()
             .group(conversation_actions::REPLY_HOVER)
@@ -195,30 +249,10 @@ impl Desktop {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(8.));
-        result = result.child(
-            window_button_probe!(row(), format!("reply-{}", id.event_ref))
-                .min_w_0()
-                .min_h(px(24.))
-                .gap(px(8.))
-                .text_color(rgb(p.text))
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(Self::reply_avatar(cx))
-                .child(if message.is_telegram() {
-                    "Hrafn · Telegram"
-                } else {
-                    "Hrafn"
-                }),
-        );
-        result = result.children(self.render_reference_target(
-            index,
-            row_index,
-            message,
-            crate::api::DialoguePart::Reply,
-            desktop,
-            p,
-        ));
+            // The header controls and the first line already include vertical padding.
+            .gap(px(if compact { 0. } else { 8. }))
+            .child(header)
+            .children(reference);
         let status = match &message.state {
             MessageState::Received => Some("已收件 · 等待处理"),
             MessageState::Pending => Some("处理中"),
@@ -244,32 +278,45 @@ impl Desktop {
         if matches!(message.state, MessageState::Stopped { .. }) {
             result = result.child(self.render_stopped_text(index, message, desktop, p));
         }
-        result = result.children(super::activity::tool_activity(index, message, desktop, p));
-        if message.has_hidden_reply() {
-            let count = self.sessions[index]
+        result = result.children(activity);
+        let active_observations = if message.has_hidden_reply() {
+            self.sessions[index]
                 .watch
-                .active_observation_count(id.event_ref, id.seq);
-            if count > 0 {
-                return result.child(div().text_size(px(14.)).text_color(rgb(p.muted))
-                    .child(format!("这条消息关联的观察有 {count} 项仍在跟进。原回复已隐藏，最新状态见「跟进」。")));
+                .active_observation_count(id.event_ref, id.seq)
+        } else {
+            0
+        };
+        if active_observations > 0 {
+            result = result.child(div().text_size(px(14.)).text_color(rgb(p.muted))
+                .child(format!("这条消息关联的观察有 {active_observations} 项仍在跟进。原回复已隐藏，最新状态见「跟进」。")));
+        } else {
+            if let Some(document) = message.reply_document() {
+                result = result.child(MarkdownText {
+                    id: format!("reply-{}", id.event_ref).into(),
+                    document,
+                    scroll: self.sessions[index].conversation.scroll.clone(),
+                    find: self.sessions[index].find.marks(
+                        message.id(),
+                        find::Part::Reply,
+                        row_index,
+                    ),
+                    reply: true,
+                    origin: (desktop.downgrade(), message.id()),
+                    watch: false,
+                });
             }
+            result = result
+                .children(proposal)
+                .children(sources)
+                .children(research);
         }
-        if let Some(document) = message.reply_document() {
-            result = result.child(MarkdownText {
-                id: format!("reply-{}", id.event_ref).into(),
-                document,
-                scroll: self.sessions[index].conversation.scroll.clone(),
-                find: self.sessions[index]
-                    .find
-                    .marks(message.id(), find::Part::Reply, row_index),
-                reply: true,
-                origin: (desktop.downgrade(), message.id()),
-                watch: false,
-            });
-        }
-        result
-            .children(self.render_order_proposal_entry(index, message, desktop, p))
-            .children(self.render_web_sources(index, message, desktop, p))
-            .children(self.render_research_skill_entry(index, message, desktop, p))
+        Some((
+            result
+                .children(watch_links)
+                .children(drawing_links)
+                .children(study_links)
+                .children(actions),
+            compact,
+        ))
     }
 }
