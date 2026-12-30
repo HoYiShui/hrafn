@@ -32,14 +32,14 @@ desktop/generation_stop.rs	50	50	报告停止状态待核实并提供重试停�
 desktop/generation_stop.rs	53	53	查看停止生成或等待停止结果	text	text	—
 desktop/generation_stop.rs	55	55	停止当前生成	with_meta	with_meta	—
 desktop/layout/composer/stash.rs	360	367	打开暂存草稿入口	with_meta	with_meta	—
-desktop/layout/composer.rs	183	193	从讨论草稿移除图表附件	text	text	—
-desktop/layout/composer.rs	280	294	重试原发送请求	text	text	—
-desktop/layout/composer.rs	487	544	收起展开的输入框	with_meta	with_meta	—
-desktop/layout/composer.rs	489	546	展开普通输入框	text	text	—
-desktop/layout/composer.rs	531	639	查看编辑区错误全文	text	text	—
-desktop/layout/composer.rs	557	665	解释发送暂不可用	text	text	send
-desktop/layout/composer.rs	559	667	在展开输入框发送消息	with_meta	with_meta	send
-desktop/layout/composer.rs	562	364	在普通输入框发送消息	with_meta	aria-only	send
+desktop/layout/composer.rs	183	189	从讨论草稿移除图表附件	text	text	—
+desktop/layout/composer.rs	280	290	重试原发送请求	text	text	—
+desktop/layout/composer.rs	487	542	收起展开的输入框	with_meta	with_meta	—
+desktop/layout/composer.rs	489	544	展开普通输入框	text	text	—
+desktop/layout/composer.rs	531	637	查看编辑区错误全文	text	text	—
+desktop/layout/composer.rs	557	663	解释发送暂不可用	text	text	send
+desktop/layout/composer.rs	559	665	在展开输入框发送消息	with_meta	with_meta	send
+desktop/layout/composer.rs	562	362	在普通输入框发送消息	with_meta	aria-only	send
 desktop/layout.rs	238	268	打开图表设置	text	text	—
 desktop/layout.rs	578	649	查看用户消息请求 ID	text	text	—
 desktop/layout.rs	655	720	打开对话中的历史图表快照	text	text	—
@@ -65,19 +65,19 @@ desktop/navigation/view.rs	760	708	打开最近访问会话列表	footer-with_me
 desktop/resources.rs	298	299	查看导出产物全名	text	text	—
 desktop/studio.rs	54	55	选择图表绘制工具或执行共享图表操作	text	text	—
 desktop/studio.rs	191	196	显示全部已加载 K 线	text	text	—
-desktop/studio.rs	415	420	切换四线 EMA 显示	text	text	—
-desktop/studio.rs	593	598	查看图表数据时点及来源	text	text	—
-desktop/studio.rs	613	618	返回对话核对标注草稿	text	text	—
+desktop/studio.rs	415	437	切换四线 EMA 显示	text	text	—
+desktop/studio.rs	593	615	查看图表数据时点及来源	text	text	—
+desktop/studio.rs	613	635	返回对话核对标注草稿	text	text	—
 desktop/timeline/turns.rs	124	124	通过时间线标记定位问题轮次	closure	dynamic	—
 desktop/timeline.rs	140	144	跳到会话底部查看最新内容	text	text	—
 desktop/trade_replay.rs	292	293	从当前视口开始逐根回放	text	text	—
 desktop/trade_replay.rs	602	603	查看成交来源	text	text	—
 desktop/watch/close_charts.rs	142	142	查看同刻双图读取错误并重试	text	text	—
-desktop/watch.rs	659	732	关闭盯盘跟进	text	with_meta	—
+desktop/watch.rs	659	735	关闭盯盘跟进	text	with_meta	—
 desktop/browser/view.rs	—	61	浏览器四个按钮启用时的共用入口	—	text	—
 desktop/agent_drawings.rs	—	916	切换原版或我的版本图层显示	—	text	—
 desktop/chrome.rs	—	496	切换标题栏收藏或置顶	—	with_meta	—
 desktop/chrome.rs	—	548	从标题栏打开历史问题	—	text	—
-desktop/layout/composer.rs	—	595	暂存输入文字或恢复暂存文字	—	with_meta	—
-desktop/layout/composer.rs	—	617	从输入框打开历史问题	—	text	—
+desktop/layout/composer.rs	—	593	暂存输入文字或恢复暂存文字	—	with_meta	—
+desktop/layout/composer.rs	—	615	从输入框打开历史问题	—	text	—
 desktop/navigation/view.rs	—	678	打开后台任务	—	text	—
