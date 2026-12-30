@@ -32,14 +32,14 @@ desktop/generation_stop.rs	50	50	报告停止状态待核实并提供重试停�
 desktop/generation_stop.rs	53	53	查看停止生成或等待停止结果	text	text	—
 desktop/generation_stop.rs	55	55	停止当前生成	with_meta	with_meta	—
 desktop/layout/composer/stash.rs	360	367	打开暂存草稿入口	with_meta	with_meta	—
-desktop/layout/composer.rs	183	183	从讨论草稿移除图表附件	text	text	—
-desktop/layout/composer.rs	280	284	重试原发送请求	text	text	—
-desktop/layout/composer.rs	487	511	收起展开的输入框	with_meta	with_meta	—
-desktop/layout/composer.rs	489	513	展开普通输入框	text	text	—
-desktop/layout/composer.rs	531	606	查看编辑区错误全文	text	text	—
-desktop/layout/composer.rs	557	632	解释发送暂不可用	text	text	send
-desktop/layout/composer.rs	559	634	在展开输入框发送消息	with_meta	with_meta	send
-desktop/layout/composer.rs	562	637	在普通输入框发送消息	with_meta	with_meta	send
+desktop/layout/composer.rs	183	184	从讨论草稿移除图表附件	text	text	—
+desktop/layout/composer.rs	280	285	重试原发送请求	text	text	—
+desktop/layout/composer.rs	487	512	收起展开的输入框	with_meta	with_meta	—
+desktop/layout/composer.rs	489	514	展开普通输入框	text	text	—
+desktop/layout/composer.rs	531	607	查看编辑区错误全文	text	text	—
+desktop/layout/composer.rs	557	633	解释发送暂不可用	text	text	send
+desktop/layout/composer.rs	559	635	在展开输入框发送消息	with_meta	with_meta	send
+desktop/layout/composer.rs	562	637	在普通输入框发送消息	with_meta	aria-only	send
 desktop/layout.rs	238	266	打开图表设置	text	text	—
 desktop/layout.rs	578	606	查看用户消息请求 ID	text	text	—
 desktop/layout.rs	655	683	打开对话中的历史图表快照	text	text	—
@@ -73,11 +73,11 @@ desktop/timeline.rs	140	141	跳到会话底部查看最新内容	text	text	—
 desktop/trade_replay.rs	292	293	从当前视口开始逐根回放	text	text	—
 desktop/trade_replay.rs	602	603	查看成交来源	text	text	—
 desktop/watch/close_charts.rs	142	142	查看同刻双图读取错误并重试	text	text	—
-desktop/watch.rs	659	673	关闭盯盘跟进	text	with_meta	—
+desktop/watch.rs	659	681	关闭盯盘跟进	text	with_meta	—
 desktop/browser/view.rs	—	58	浏览器四个按钮启用时的共用入口	—	text	—
 desktop/agent_drawings.rs	—	737	切换原版或我的版本图层显示	—	text	—
 desktop/chrome.rs	—	486	切换标题栏收藏或置顶	—	with_meta	—
 desktop/chrome.rs	—	538	从标题栏打开历史问题	—	text	—
-desktop/layout/composer.rs	—	562	暂存输入文字或恢复暂存文字	—	with_meta	—
-desktop/layout/composer.rs	—	584	从输入框打开历史问题	—	text	—
+desktop/layout/composer.rs	—	563	暂存输入文字或恢复暂存文字	—	with_meta	—
+desktop/layout/composer.rs	—	585	从输入框打开历史问题	—	text	—
 desktop/navigation/view.rs	—	645	打开后台任务	—	text	—

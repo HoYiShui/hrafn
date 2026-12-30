@@ -7,7 +7,7 @@
 | 用例 | 本轮入口与观察目标 | 证据状态 |
 | --- | --- | --- |
 | `attachment` | Alma AX **添加文件**，Hrafn AX **添加附件**。关闭选择器，固定草稿和附件状态，记录回形针提示文案、出现和退出。 | 0.4.3155 Alma 有回形针画面，进入点偏离图标，Preview ROI 未变。3188 与当前 Preview 均实拍显隐。文案、底图和相对位置不同。 |
-| `send` | 当前 AX 为 Alma **发送消息**、隔离 Preview **暂不可发送…**。另测普通与展开模式、空草稿、可发送、排队、停止和上传。 | 0.4.3155 两侧画面变化未确认同态。3188 的 AX 名称分别对应不同状态，提示与负例待取证。 |
+| `send` | 当前 AX 为 Alma **发送消息**、隔离 Preview **暂不可发送…**。另测普通与展开模式、空草稿、可发送、排队、停止和上传。 | 0.4.3155 两侧画面变化未确认同态。在同文、同尺寸、有草稿时，Alma 0.4.3188 与 Preview 均无普通发送提示，展开有提示。Preview 普通回车和展开 ⌘↵ 的[两条正文](../../../../.local/tooltip-parity/evidence/joint37/joint43-keys/results.json)各入库一次。排队等状态另验。 |
 | `model` | Alma 单侧，选择器 `Model: *`。在菜单关闭且有效模型存在时悬停。检查型号、供应商和等宽 ID 的长文换行、最大宽度、方向及退出。 | `UNVERIFIED`。隔离 Preview 的计划暂无对应锚点。 |
 
 ## How to get to it (user POV)
@@ -32,5 +32,5 @@ HRAFN_ACTIVE_HOVER=1 "$V/verify" capture --driver "$RUN/capture" \
 
 ## Gotchas
 
-- AX 名称用于定位。Alma 普通发送允许没有提示，停止、排队、展开分别走独立分支。Hrafn 普通发送有发送与换行说明，展开模式用 `⌘↵`，受阻时提示原因。分别记录变体，再选同态样本。见 [Alma 普通编辑区](../../../../.local/tooltip-parity/source/desktop-native/internal/app/composer.go)、[Alma 展开编辑区](../../../../.local/tooltip-parity/source/desktop-native/internal/app/hdc_composer.go)、[Hrafn 附件](../../../../desktop/src/desktop/attachment.rs)及 [Hrafn 编辑区](../../../../desktop/src/desktop/layout/composer.rs)。
+- AX 名称用于定位。Alma 普通发送允许没有提示，停止、排队、展开分别走独立分支。`d63e0757` 的普通可发态仅保留无障碍名称，展开模式用 `⌘↵`，受阻时提示原因。见[修前、修后、展开对照](../../../../.local/tooltip-parity/evidence/joint42/same/send.png)和[空稿实测](../../../../.local/tooltip-parity/evidence/joint42/same/keyboard.jpg)。分别记录变体，再选同态样本。见 [Alma 普通编辑区](../../../../.local/tooltip-parity/source/desktop-native/internal/app/composer.go)、[Alma 展开编辑区](../../../../.local/tooltip-parity/source/desktop-native/internal/app/hdc_composer.go)、[Hrafn 附件](../../../../desktop/src/desktop/attachment.rs)及 [Hrafn 编辑区](../../../../desktop/src/desktop/layout/composer.rs)。
 - 3188 增加工具分支的权限提示。权限切换、键盘焦点、禁用、选择器和模型菜单的互斥都需对应的真实状态与输入见证。见 [模型提示](../../../../.local/tooltip-parity/source/desktop-native/internal/app/model_tip.go)和[权限提示](../../../../.local/tooltip-parity/source/desktop-native/internal/app/composer_perm.go)。
