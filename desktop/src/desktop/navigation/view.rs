@@ -358,11 +358,12 @@ impl Desktop {
                 }
             },
         };
+        let footer_height = px(51.5);
         let mut footer = row()
             .gap(px(4.875))
             .flex_shrink_0()
             .mx(px(14.5))
-            .h(px(51.5))
+            .h(footer_height)
             .pb(px(4.5))
             .border_t_1()
             .border_color(rgb(p.text).opacity(0.07))
@@ -470,7 +471,13 @@ impl Desktop {
                     )
                 },
             )
-            .child(footer)
+            // Remove footer controls as collapse starts. Preserve the list viewport
+            // so that reversing the transition does not clamp its scroll offset.
+            .child(if self.workspace.sidebar_visible() {
+                footer
+            } else {
+                div().flex_shrink_0().h(footer_height)
+            })
     }
 
     fn session_filters(
