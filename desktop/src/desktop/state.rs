@@ -1,6 +1,10 @@
 use super::chart_state::{ChartWorkspace, deserialize_or_default};
-use crate::api::{ChartContext, DialogueReference, Discussion, read_chart_context};
+use crate::{
+    annotation::Instrument,
+    api::{ChartContext, DialogueReference, Discussion, read_chart_context},
+};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::{
     env,
     fs::{self, DirBuilder, File, OpenOptions},
@@ -79,6 +83,8 @@ impl PendingSend {
     }
 }
 
+pub(super) type UnavailableDrawings = BTreeSet<(Instrument, i64, Uuid, u64)>;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct SessionState {
     schema_version: u8,
@@ -88,6 +94,12 @@ pub(super) struct SessionState {
     pub offline_input_history: Vec<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub read_follow_ups: std::collections::BTreeSet<Uuid>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub unavailable_drawings: UnavailableDrawings,
     #[serde(default, deserialize_with = "deserialize_or_default")]
     pub chart_workspace: ChartWorkspace,
 }
@@ -100,6 +112,7 @@ impl Default for SessionState {
             pending: vec![],
             offline_input_history: Vec::new(),
             read_follow_ups: Default::default(),
+            unavailable_drawings: Default::default(),
             chart_workspace: ChartWorkspace::default(),
         }
     }

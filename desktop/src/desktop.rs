@@ -139,6 +139,7 @@ struct Session {
     ready: bool,
     history_loading: bool,
     history_generation: u64,
+    history_reply_floor: Option<i64>,
     history_error: Option<String>,
     market: online::Market,
     offline_layouts: HashMap<ChartKey, workspace::WorkspaceLayout>,
@@ -401,6 +402,7 @@ impl Desktop {
             ready: local,
             history_loading: false,
             history_generation: 0,
+            history_reply_floor: None,
             history_error: None,
             market,
             offline_layouts: HashMap::new(),
@@ -789,10 +791,17 @@ impl Desktop {
         if !s.continuity.can_edit() || !s.ready || s.field.read(cx).edits().1 {
             return;
         }
-        let discussion = s.draft_discussion(cx);
+        let mut discussion = s.draft_discussion(cx);
+        if let Some(discussion) = &mut discussion {
+            s.conversation.remove_unavailable_adjustments(discussion);
+        }
         let reply_to = s.draft_reference();
-        if let (Some(target), Some(_)) = (reply_to, &discussion)
-            && let Some(error) = s.get_quoted_discussion_block(target)
+        if let Some(target) = reply_to
+            && let Some(error) = if discussion.is_some() {
+                s.get_quoted_discussion_block(target)
+            } else {
+                s.get_unavailable_reference_block(target)
+            }
         {
             s.error = Some(error.into());
             cx.notify();

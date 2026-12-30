@@ -234,8 +234,7 @@ impl Session {
         self.overview = None;
         self.memory = None;
         self.today = Default::default();
-        self.history_generation += 1;
-        self.history_loading = false;
+        self.invalidate_history_read();
         let conversation = &mut self.conversation;
         conversation.source_jump = None;
         conversation.reference = if conversation.reference.is_loading() {
@@ -255,6 +254,19 @@ impl Session {
             let observation = conversation.begin_read();
             self.remove_unverified_sources(observation);
         }
+    }
+
+    fn invalidate_history_read(&mut self) {
+        self.history_generation += 1;
+        self.history_loading = false;
+    }
+
+    fn complete_history_read(&mut self, generation: u64, access_generation: u64) -> bool {
+        if self.history_generation != generation {
+            return false;
+        }
+        self.history_loading = false;
+        self.result_poll.access_generation == access_generation
     }
 
     fn remove_unverified_sources(&mut self, observation: u64) {
@@ -872,6 +884,24 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(super) fn revalidate_dialogue_after_watch_loss(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let session = &mut self.sessions[index];
+        session.invalidate_history_read();
+        session.result_poll.cancel();
+        // Watch absence cannot identify dependent replies. Let dialogue history
+        // revalidate the already loaded replies, including older pages.
+        session.history_reply_floor = session
+            .history_reply_floor
+            .into_iter()
+            .chain(session.conversation.oldest_readable_reply_seq())
+            .min();
+        self.load_history(index, None, cx);
+    }
+
     pub(super) fn load_history(
         &mut self,
         index: usize,
@@ -894,8 +924,9 @@ impl Desktop {
         let observation = s.conversation.begin_read();
         let generation = s.history_generation;
         let oldest = s.conversation.oldest_source_seq();
+        let reply_floor = s.history_reply_floor;
         let task = cx.background_spawn(async move {
-            let floor = known.into_iter().chain(oldest).min();
+            let floor = known.into_iter().chain(oldest).chain(reply_floor).min();
             let mut pages = get_history_pages(&client, id, before, floor)?;
             if let Some(cursor) = before.filter(|_| oldest.is_some()) {
                 // Keep the requested page disjoint from the revalidated range.
@@ -921,11 +952,7 @@ impl Desktop {
             let response = task.await;
             let _ = this.update(cx, |app, cx| {
                 let s = &mut app.sessions[index];
-                if s.history_generation != generation {
-                    return;
-                }
-                s.history_loading = false;
-                if s.result_poll.access_generation != access_generation {
+                if !s.complete_history_read(generation, access_generation) {
                     return;
                 }
                 match response {
@@ -946,16 +973,12 @@ impl Desktop {
                             s.conversation.next_before = latest.next_before;
                         }
                         if before.is_none() {
+                            s.history_reply_floor = None;
                             s.ready = true;
                             s.conversation.newest_history_seq =
                                 latest.messages.last().map(|m| m.seq).or(known);
                         }
-                        let mut missing = std::collections::HashSet::new();
-                        if app.current == index && s.watch.chart_drawings().next().is_some() {
-                            missing.extend(s.conversation.chart_drawings().map(|draw| {
-                                (draw.snapshot.chart_key(), draw.snapshot.drawing_ref)
-                            }));
-                        }
+                        let source_loss = s.conversation.source_loss_revision;
                         for page in pages.into_iter().rev() {
                             for message in page.messages {
                                 s.conversation
@@ -963,14 +986,7 @@ impl Desktop {
                             }
                         }
                         s.remove_unverified_sources(observation);
-                        if !missing.is_empty() {
-                            for draw in s.conversation.chart_drawings() {
-                                missing.remove(&(
-                                    draw.snapshot.chart_key(),
-                                    draw.snapshot.drawing_ref,
-                                ));
-                            }
-                        }
+                        let lost_source = source_loss != s.conversation.source_loss_revision;
                         // Rebinding can expose older rows after a previously exhausted page.
                         if before.is_none()
                             && (refreshed_cursor.is_none()
@@ -993,10 +1009,10 @@ impl Desktop {
                         {
                             app.mark_personal_conversation_read(index, seq);
                         }
-                        if !missing.is_empty() {
-                            // Only a fresh follow-up read can establish which Watch sources remain.
-                            app.revalidate_watch_drawings(cx);
+                        if lost_source {
+                            app.revalidate_watch_sources(index, cx);
                         }
+                        app.save_unavailable_drawings(index, cx);
                         app.reconcile_history_receipts(index, cx);
                         if !was_ready {
                             app.load_market(index, cx);

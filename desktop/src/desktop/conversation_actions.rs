@@ -434,7 +434,13 @@ impl Desktop {
         let body = if text.is_empty() {
             Err("请先填写要重新回答的问题".into())
         } else {
-            build_request(text, draft.attachment.as_ref(), None, None).map(|mut body| {
+            let mut attachment = draft.attachment.clone();
+            if let Some(attachment) = &mut attachment {
+                session
+                    .conversation
+                    .remove_unavailable_adjustments(attachment);
+            }
+            build_request(text, attachment.as_ref(), None, None).map(|mut body| {
                 body["discussion_only"] = json!(true);
                 body.to_string()
             })

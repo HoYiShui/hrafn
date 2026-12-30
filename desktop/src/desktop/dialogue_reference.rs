@@ -124,8 +124,14 @@ impl Session {
         if self.remote.is_none() || self.is_personal() {
             return Some("只有私有交易会话支持引用和图表标注一起发送");
         }
-        // The parent may be on an unloaded page after a restart. Core verifies
-        // the current pairing and delivery for every request, including retries.
+        self.get_unavailable_reference_block(target)
+    }
+
+    pub(super) fn get_unavailable_reference_block(
+        &self,
+        target: DialogueReference,
+    ) -> Option<&'static str> {
+        // Core still verifies a parent on an unloaded page, including after restart.
         self.get_reference_message(target)
             .is_some_and(|message| get_quote_text(message, target.part).is_none())
             .then_some("请选择当前会话已送达的配对 Telegram Topic 原文")

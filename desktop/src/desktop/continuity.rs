@@ -253,6 +253,9 @@ impl Desktop {
                 let s = &mut app.sessions[index];
                 match result {
                     Ok((store, state)) => {
+                        s.conversation
+                            .unavailable_drawings
+                            .extend(state.unavailable_drawings.iter().copied());
                         let text = state.draft.text.clone();
                         s.watch.restore_read_follow_ups(&state.read_follow_ups);
                         s.market.pair = state.chart_workspace.pair.filter(|pair| {
@@ -269,6 +272,7 @@ impl Desktop {
                         if app.current == index {
                             app.restore_workspace(index, cx);
                         }
+                        app.save_unavailable_drawings(index, cx);
                         app.reconcile_history_receipts(index, cx);
                         app.check_pending_receipts(index, cx);
                     }
@@ -407,6 +411,20 @@ impl Desktop {
             state.generation += 1;
             self.save_draft(index, cx);
             cx.notify();
+        }
+    }
+
+    pub(super) fn save_unavailable_drawings(&mut self, index: usize, cx: &mut Context<Self>) {
+        let s = &mut self.sessions[index];
+        if let Some(state) = s.continuity.online_mut()
+            && state.data.unavailable_drawings != s.conversation.unavailable_drawings
+        {
+            state
+                .data
+                .unavailable_drawings
+                .clone_from(&s.conversation.unavailable_drawings);
+            state.generation += 1;
+            self.save_draft(index, cx);
         }
     }
 
