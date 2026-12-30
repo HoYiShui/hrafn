@@ -160,6 +160,9 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
     API_PORT: String(env.port), API_AUTH_TOKEN: env.token, TELEGRAM_ALLOWED_USER_IDS: String(user_id) });
   assert.equal(restarted.kind, "ok");
   assert.equal(restarted.value.kind, "core");
+  // The clarification is visible before Agent finishes its Run and releases the lease.
+  await wait_for_for_tests(() => db.prepare(`SELECT r.status FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
+    WHERE e.source='telegram:781' AND e.source_event_id='3'`).get()?.status === "succeeded");
   await stop_roles();
   const polls = () => tg.calls.filter(call => call.method === "getUpdates").length;
   const before_restart = polls();
