@@ -139,6 +139,7 @@ struct Session {
     ready: bool,
     history_loading: bool,
     history_generation: u64,
+    history_recheck: online::HistoryRecheck,
     history_reply_floor: Option<i64>,
     history_error: Option<String>,
     market: online::Market,
@@ -402,6 +403,7 @@ impl Desktop {
             ready: local,
             history_loading: false,
             history_generation: 0,
+            history_recheck: Default::default(),
             history_reply_floor: None,
             history_error: None,
             market,
@@ -788,7 +790,10 @@ impl Desktop {
         }
         let layout = self.workspace.layout(window.viewport_size().width);
         let s = &mut self.sessions[index];
-        if !s.continuity.can_edit() || !s.ready || s.field.read(cx).edits().1 {
+        if !s.continuity.can_edit()
+            || !s.history_recheck.can_send(s.ready)
+            || s.field.read(cx).edits().1
+        {
             return;
         }
         let mut discussion = s.draft_discussion(cx);

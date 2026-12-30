@@ -332,6 +332,8 @@ impl Desktop {
             Some(ATTACHMENT_LIMIT)
         } else if !s.ready || !s.continuity.can_edit() {
             Some("会话尚未就绪")
+        } else if !s.history_recheck.can_send(s.ready) {
+            Some("正在重新核实会话消息")
         } else if let Some(pending) = state.and_then(|state| state.data.pending_draft()) {
             if pending.rejection.is_some() && pending.message().is_quoted_discussion() {
                 Some("草稿可继续编辑，也可重试原发送")

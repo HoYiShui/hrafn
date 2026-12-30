@@ -617,6 +617,9 @@ impl Desktop {
                 {
                     return;
                 }
+                if matches!(result, Err(WatchReadError::Unavailable(_))) {
+                    app.reload_history_if_overlapping(index, cx);
+                }
                 let inaccessible = matches!(result, Err(WatchReadError::Inaccessible(_)));
                 if inaccessible {
                     if foreground {

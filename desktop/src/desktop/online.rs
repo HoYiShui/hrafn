@@ -221,6 +221,45 @@ impl Session {
 
 const SWITCH_WITH_ATTACHMENTS: &str = "请先发送含标注的草稿或移除标注附件，再切换标的或周期";
 
+#[derive(Default)]
+pub(super) struct HistoryRecheck {
+    replaced_generation: Option<u64>,
+}
+
+impl HistoryRecheck {
+    pub(super) fn start_if_loading(&mut self, loading: bool, generation: u64) -> bool {
+        if !loading || self.replaced_generation.is_some() {
+            return false;
+        }
+        self.replaced_generation = Some(generation);
+        true
+    }
+
+    pub(super) fn can_send(&self, ready: bool) -> bool {
+        ready && self.replaced_generation.is_none()
+    }
+
+    fn complete_read(
+        &mut self,
+        generation: u64,
+        current: u64,
+        response: Result<Vec<SessionPage>, SessionReadError>,
+    ) -> Option<Result<Vec<SessionPage>, SessionReadError>> {
+        // Only a real dialogue denial can supersede the pending replacement.
+        let denied = self.replaced_generation == Some(generation)
+            && response.as_ref().is_err_and(|error| error.inaccessible);
+        if generation != current && !denied {
+            return None;
+        }
+        // A transport failure settles neither access nor the pending recheck.
+        // The next regular history read can still confirm or revoke access.
+        if response.is_ok() || response.as_ref().is_err_and(|error| error.inaccessible) {
+            self.replaced_generation = None;
+        }
+        Some(response)
+    }
+}
+
 impl Session {
     pub(super) fn invalidate_history_sources_for_reconnect(&mut self) {
         self.workspace_authority.revoke();
@@ -261,12 +300,20 @@ impl Session {
         self.history_loading = false;
     }
 
-    fn complete_history_read(&mut self, generation: u64, access_generation: u64) -> bool {
-        if self.history_generation != generation {
-            return false;
+    fn complete_history_read(
+        &mut self,
+        generation: u64,
+        access_generation: u64,
+        response: Result<Vec<SessionPage>, SessionReadError>,
+    ) -> Option<Result<Vec<SessionPage>, SessionReadError>> {
+        if self.history_generation == generation {
+            self.history_loading = false;
         }
-        self.history_loading = false;
-        self.result_poll.access_generation == access_generation
+        if self.result_poll.access_generation != access_generation {
+            return None;
+        }
+        self.history_recheck
+            .complete_read(generation, self.history_generation, response)
     }
 
     fn remove_unverified_sources(&mut self, observation: u64) -> bool {
@@ -886,6 +933,19 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(super) fn reload_history_if_overlapping(&mut self, index: usize, cx: &mut Context<Self>) {
+        let session = &mut self.sessions[index];
+        // A missing watch is compatible with readable dialogue. Replace only the
+        // overlapping request, and let that replacement finish across repeat 404s.
+        if session
+            .history_recheck
+            .start_if_loading(session.history_loading, session.history_generation)
+        {
+            session.invalidate_history_read();
+            self.load_history(index, None, cx);
+        }
+    }
+
     pub(super) fn revalidate_dialogue_after_watch_loss(
         &mut self,
         index: usize,
@@ -955,9 +1015,11 @@ impl Desktop {
             let response = task.await;
             let _ = this.update(cx, |app, cx| {
                 let s = &mut app.sessions[index];
-                if !s.complete_history_read(generation, access_generation) {
+                let Some(response) =
+                    s.complete_history_read(generation, access_generation, response)
+                else {
                     return;
-                }
+                };
                 match response {
                     Ok(pages) => {
                         let was_ready = s.ready;
@@ -1092,12 +1154,98 @@ fn get_history_pages(
 
 #[cfg(test)]
 mod tests {
-    use super::{Market, MarketRequest};
+    use super::{HistoryRecheck, Market, MarketRequest, SessionReadError};
     use crate::{
         annotation::Instrument,
         api::{ChartKey, Interval},
+        desktop::conversation::{Conversation, Message},
     };
+    use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn watch_unavailable_only_pauses_sending_during_an_overlapping_history_recheck() {
+        let page = |seq, text| {
+            Ok(vec![
+                serde_json::from_value(json!({
+                    "schema_version":1, "session_ref":Uuid::nil(), "name":"BTC",
+                    "messages":[{
+                        "session_ref":Uuid::nil(), "event_ref":Uuid::from_u128(seq), "seq":seq,
+                        "request_id":format!("request-{seq}"), "text":text,
+                        "result":{"state":"reply", "text":"回答"}
+                    }]
+                }))
+                .unwrap(),
+            ])
+        };
+        for order in [[7, 8], [8, 7]] {
+            let mut check = HistoryRecheck::default();
+            let mut conversation = Conversation::default();
+            assert!(!check.start_if_loading(false, 7));
+            assert!(check.can_send(true));
+            assert!(!check.can_send(false));
+            assert!(check.start_if_loading(true, 7));
+            assert!(!check.can_send(true));
+            assert!(!check.start_if_loading(true, 8));
+            for generation in order {
+                let response = if generation == 7 {
+                    page(1, "已失权的私下追问")
+                } else {
+                    page(2, "新鲜消息")
+                };
+                if let Some(pages) = check.complete_read(generation, 8, response) {
+                    for row in pages.unwrap().into_iter().flat_map(|page| page.messages) {
+                        conversation.merge(Message::from_history(row, generation));
+                    }
+                }
+                assert_eq!(check.can_send(true), !conversation.messages.is_empty());
+                assert!(
+                    conversation
+                        .messages
+                        .iter()
+                        .all(|row| row.text.as_deref() == Some("新鲜消息"))
+                );
+            }
+            assert_eq!(conversation.messages.len(), 1);
+            assert!(check.can_send(true));
+        }
+    }
+
+    #[test]
+    fn history_recheck_remains_pending_after_transport_failure_until_a_fresh_read() {
+        let mut check = HistoryRecheck::default();
+        assert!(check.start_if_loading(true, 7));
+        let failure = SessionReadError {
+            message: "timeout".into(),
+            inaccessible: false,
+        };
+        assert!(check.complete_read(8, 8, Err(failure)).is_some());
+        assert!(!check.can_send(true));
+        assert!(check.complete_read(7, 9, Ok(vec![])).is_none());
+        assert!(check.complete_read(9, 9, Ok(vec![])).is_some());
+        assert!(check.can_send(true));
+    }
+
+    #[test]
+    fn watch_unavailable_preserves_dialogue_denials_from_either_request() {
+        let denial = || {
+            Err(SessionReadError {
+                message: "404".into(),
+                inaccessible: true,
+            })
+        };
+        for denied in [7, 8] {
+            let mut check = HistoryRecheck::default();
+            assert!(check.start_if_loading(true, 7));
+            assert!(check.complete_read(6, 8, denial()).is_none());
+            assert!(
+                matches!(check.complete_read(denied, 8, denial()), Some(Err(error)) if error.inaccessible)
+            );
+            // The denial invalidates history and revokes readiness.
+            assert!(check.complete_read(8, 9, Ok(vec![])).is_none());
+            assert!(!check.can_send(false));
+        }
+    }
 
     #[test]
     fn only_the_current_market_request_can_complete_after_switching_away_and_back() {
