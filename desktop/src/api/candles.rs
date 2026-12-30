@@ -5,7 +5,7 @@ use serde::Deserialize;
 use ureq::http::StatusCode;
 
 const VISIBLE_BAR_COUNT: usize = 240;
-const EMA_WARMUP_BAR_COUNT: usize = 160;
+pub(crate) const EMA_WARMUP_BAR_COUNT: usize = 160;
 const EMA_PERIOD: usize = 104;
 const HISTORY_BAR_COUNT: usize = VISIBLE_BAR_COUNT + EMA_WARMUP_BAR_COUNT;
 
@@ -80,25 +80,10 @@ pub struct CandleHistory {
 }
 
 impl CandleHistory {
-    pub(super) fn covers_viewport(
-        &self,
-        interval: Interval,
-        (start, end): (i64, i64),
-        cutoff: i64,
-    ) -> bool {
+    fn initial_window_start(&self, interval: Interval) -> i64 {
         let duration = interval.ms();
         let boundary = self.as_of_ms.div_euclid(duration) * duration;
-        let from = self.warmup.and_then(|warmup| warmup.retry).map_or_else(
-            || (boundary - duration * HISTORY_BAR_COUNT as i64).max(0),
-            |retry| retry.before_ms,
-        );
-        // The submitted axis can include empty space beyond the last closed candle.
-        start >= from - duration / 2
-            && end.min(cutoff) <= self.as_of_ms
-            && self
-                .bars
-                .iter()
-                .any(|bar| (start..=end).contains(&bar.time.as_millisecond()))
+        (boundary - duration * HISTORY_BAR_COUNT as i64).max(0)
     }
 }
 
@@ -165,6 +150,7 @@ impl CandleWarmup {
         Self::from_bars(interval, bars, self.as_of_ms, retry)
     }
 
+    #[cfg(any(test, feature = "replay-gpu"))]
     pub(crate) fn label(self) -> String {
         let reason = if self.retry.is_some() {
             "历史行情读取失败"
@@ -293,6 +279,97 @@ impl Client {
             }),
             failure,
         }
+    }
+
+    pub(super) fn restore_snapshot_viewport(
+        &self,
+        key: ChartKey,
+        history: &mut CandleHistory,
+        viewport: (i64, i64),
+        cutoff: i64,
+    ) -> Option<(i64, i64)> {
+        let (start, end) = viewport;
+        let duration = key.interval.ms();
+        // A candle is centered on its open. An exact half-slot margin needs no extra bar.
+        let from = (start + duration / 2).div_euclid(duration) * duration;
+        let last = (end + duration / 2 - 1).div_euclid(duration) * duration;
+        let as_of_ms = (last + duration).min(cutoff);
+        let to = as_of_ms.div_euclid(duration) * duration;
+        if start >= as_of_ms || from >= to {
+            return None;
+        }
+        // EMA is seeded by the first close. Match the live chart's initial window
+        // and whole older pages even when the marker read started off that grid.
+        let boundary = cutoff.div_euclid(duration) * duration;
+        let page_ms = CANDLE_COUNT as i64 * duration;
+        let page_floor = |time: i64| time - (time - boundary).rem_euclid(page_ms);
+        let initial_span = HISTORY_BAR_COUNT as i64 * duration;
+        let target = page_floor(from - EMA_WARMUP_BAR_COUNT as i64 * duration)
+            .min(boundary - initial_span)
+            .max(0);
+
+        // Jump across a gap only if the new window won't repeat the marker read.
+        let window;
+        let base = if to <= history.initial_window_start(key.interval)
+            || target.min(to - initial_span) >= history.as_of_ms
+        {
+            window = self.candle_history(key, Some(as_of_ms)).ok()?;
+            &window
+        } else {
+            &*history
+        };
+        let retry = base.warmup.and_then(|warmup| warmup.retry);
+        if retry.is_some_and(|read| from < read.before_ms) {
+            return None;
+        }
+
+        // Keep the marker fallback intact. Failure in warmup alone need not lose the axis.
+        let mut left = base.initial_window_start(key.interval);
+        let mut pages = Vec::new();
+        while left > target && retry.is_none() {
+            let page = CandlePage {
+                start_ms: page_floor(left - duration).max(0),
+                end_ms: left,
+            };
+            match self.get_candle_page(key, page) {
+                Ok(older) if older.is_empty() => break,
+                Ok(older) => pages.push(older),
+                Err(_) if left <= from => break,
+                Err(_) => return None,
+            }
+            left = page.start_ms;
+        }
+        let mut bars: Vec<_> = pages.into_iter().rev().flatten().collect();
+        let first = base
+            .bars
+            .partition_point(|bar| bar.time.as_millisecond() < target);
+        bars.extend_from_slice(&base.bars[first..]);
+        let mut right = base.as_of_ms.div_euclid(duration) * duration;
+        while right < to {
+            let page = CandlePage {
+                start_ms: right,
+                end_ms: (page_floor(right) + page_ms).min(to),
+            };
+            let newer = self.get_candle_page(key, page).ok()?;
+            if newer.is_empty() && page.end_ms < to {
+                return None;
+            }
+            bars.extend(newer);
+            right = page.end_ms;
+        }
+        if !bars
+            .iter()
+            .any(|bar| (from..to).contains(&bar.time.as_millisecond()))
+        {
+            return None;
+        }
+        let as_of_ms = base.as_of_ms.max(as_of_ms);
+        *history = CandleHistory {
+            warmup: CandleWarmup::from_bars(key.interval, &bars, as_of_ms, retry),
+            bars,
+            as_of_ms,
+        };
+        Some(viewport)
     }
 
     pub(crate) fn get_candle_page(

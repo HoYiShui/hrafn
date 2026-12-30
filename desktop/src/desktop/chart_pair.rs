@@ -299,9 +299,12 @@ impl Desktop {
         let active_interval = active.read(cx).market_key()?.interval;
         let other = pair.other(active_interval)?;
         let companion = session.companion_chart(cx);
-        let has_warmup_notice = std::iter::once(active)
-            .chain(companion)
-            .any(|entity| entity.read(cx).warmup.is_some());
+        let has_warmup_notice = std::iter::once(active).chain(companion).any(|entity| {
+            let chart = entity.read(cx);
+            chart.warmup_loading
+                || chart.warmup.is_some_and(|warmup| warmup.retry.is_some())
+                || layout::studio::get_visible_ema_warmup(chart).is_some()
+        });
         let p = Palette::get(cx);
         let mut plots = row().size_full().items_stretch().gap(px(4.));
         if width < px(850.) {

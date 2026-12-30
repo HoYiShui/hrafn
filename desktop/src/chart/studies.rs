@@ -208,6 +208,29 @@ mod tests {
         assert_eq!(Studies::new(&chart).values[102], [None; 4]);
     }
     #[test]
+    fn zoom_keeps_ema_at_the_same_hour_and_backfill_restores_a_gap() {
+        let mut chart = Chart::example();
+        let open = chart.bars[160].time.as_millisecond();
+        let end = chart.last_closed_ms();
+        chart.restore_review_viewport(open, end);
+        let reading = Studies::new(&chart).values[160];
+        assert!(reading[3].is_some());
+        assert_eq!(chart.visible_warmup_count(), 160);
+        chart.zoom_time(2.);
+        assert_eq!(chart.visible_warmup_count(), 0);
+        assert_eq!(Studies::new(&chart).values[160], reading);
+
+        chart.restore_review_viewport(open, end);
+        let missing = chart.bars.remove(100);
+        assert_eq!(chart.visible_warmup_count(), 59);
+        assert_eq!(chart.bars[159].time.as_millisecond(), open);
+        assert_eq!(Studies::new(&chart).values[159][3], None);
+        assert!(chart.merge_closed_candles(vec![missing], None));
+        assert_eq!(chart.visible_warmup_count(), 160);
+        assert_eq!(Studies::new(&chart).values[160], reading);
+    }
+
+    #[test]
     fn nearby_ema_labels_stay_on_their_own_side_of_the_close() {
         let mut chart = Chart::example();
         chart.bounds = Bounds::new(point(px(0.), px(0.)), size(px(344.), px(560.)));

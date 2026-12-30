@@ -28,7 +28,8 @@ pub(crate) mod web_sources;
 pub(crate) mod workspace_action;
 pub use candles::{CandleHistory, Interval};
 pub(crate) use candles::{
-    CandlePage, CandleWarmup, ChartKey, LiveCandle, LiveCandleStatus, WarmupPages, WarmupRead,
+    CandlePage, CandleWarmup, ChartKey, EMA_WARMUP_BAR_COUNT, LiveCandle, LiveCandleStatus,
+    WarmupPages, WarmupRead,
 };
 pub(crate) use dialogue::{
     AttachmentInfo, ChartContext, ChartDrawing, DialogueAudience, DialogueEvidence, DialoguePart,

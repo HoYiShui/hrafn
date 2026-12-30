@@ -943,7 +943,10 @@ impl Render for Chart {
                     let delta = axis.value(0.) - axis.value(d.x.into());
                     chart.shift_time((axis.domain.0 + delta, axis.domain.1 + delta));
                 } else {
-                    chart.zoom(pos, (-f64::from(f32::from(d.y)) * 0.004).exp());
+                    // A 60 px outward scroll reduces candle spacing by 6%.
+                    // Compose in log space so split events and their inverses agree.
+                    let factor = 0.94_f64.powf(f64::from(f32::from(d.y)) / 60.);
+                    chart.zoom(pos, factor);
                 }
                 chart.hover = Some(pos);
                 cx.emit(ChartPointer(chart.pointer_time()));

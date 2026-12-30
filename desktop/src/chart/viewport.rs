@@ -114,10 +114,19 @@ impl Chart {
     );
 
     pub(super) fn is_near_history_edge(&self) -> bool {
+        let Some((start, _)) = self.view.time else {
+            return false;
+        };
+        // Fetch by time, not by contiguous count. Older pages cannot repair a
+        // gap inside the loaded window and must not be requested indefinitely.
+        let reserve = if self.show_ema || self.indicators.ema {
+            crate::api::EMA_WARMUP_BAR_COUNT as i64
+        } else {
+            12
+        };
+        let first = self.bars[0].time.as_millisecond();
         self.history.is_none()
-            && self.view.time.is_some()
-            && self.visible_range_ms().0
-                <= self.bars[0].time.as_millisecond() + 12 * self.interval_ms
+            && start < (first + reserve * self.interval_ms) as f64 - self.interval_ms as f64 / 2.
     }
 
     pub fn apply_settings(&mut self, settings: Settings) {
@@ -177,7 +186,8 @@ impl Chart {
         let mut low = f64::INFINITY;
         let mut high = f64::NEG_INFINITY;
         let half_bar = self.interval_ms.max(1) as f64 * 0.5;
-        let (start, end) = (start - half_bar, end + half_bar);
+        // A slot touching the viewport with zero overlap cannot affect the scale.
+        let (start, end) = ((start - half_bar).next_up(), (end + half_bar).next_down());
         let forming = self
             .forming
             .filter(|b| (start..=end).contains(&(b.time.as_millisecond() as f64)));
@@ -291,7 +301,8 @@ impl Chart {
         let last = self.displayed_last_candle().time.as_millisecond() as f64;
         let width = end - start;
         let inset = (width * 0.25).min((last - first) / 2.);
-        let mut min = first + inset - width;
+        // A review can reopen at the first candle's left edge, but not before it.
+        let mut min = first - self.interval_ms as f64 / 2.;
         let mut max = last - inset;
         let marks = match &self.history {
             Some(m) => std::slice::from_ref(m),
@@ -299,7 +310,7 @@ impl Chart {
         };
         let edge_pad = (self.interval_ms.max(1) as f64 * 0.5).min(width * 0.25);
         for m in marks {
-            min = min.min(m.start_ms() as f64 - width + edge_pad);
+            min = min.min(m.start_ms() as f64 - edge_pad);
             max = max.max(m.end_ms() as f64 - edge_pad);
         }
         let start = start.clamp(min, max);
@@ -352,14 +363,69 @@ impl Chart {
         self.shift_time((start + shift, end + shift));
     }
 
+    pub(crate) fn visible_warmup_count(&self) -> usize {
+        let (start, end) = self.axes().time.domain;
+        let half = self.interval_ms as f64 / 2.;
+        let index = self
+            .bars
+            .partition_point(|b| b.time.as_millisecond() as f64 + half <= start);
+        let Some(bar) = self.bars.get(index).or(self.forming.as_ref()) else {
+            return 0;
+        };
+        let open = bar.time.as_millisecond();
+        if open as f64 - half >= end || open as f64 + half <= start {
+            return 0;
+        }
+        self.bars[..index]
+            .iter()
+            .rev()
+            .zip(1..)
+            .take_while(|(b, n)| {
+                self.is_closed(b) && b.time.as_millisecond() == open - n * self.interval_ms
+            })
+            .count()
+    }
+
     pub(super) fn scale_time(&mut self, a: Axes, x: f32, factor: f64) {
-        self.shift_time(scaled(
-            a.time,
-            x,
-            factor,
-            (8. * a.interval_ms).min(a.time.domain.1 - a.time.domain.0),
-            240. * a.interval_ms,
-        ));
+        let (lo, hi) = a.time.domain;
+        let left = self.bars[0].time.as_millisecond() as f64 - a.interval_ms / 2.;
+        let right = if self.replaying {
+            self.as_of_ms as f64
+        } else {
+            self.displayed_last_candle().time.as_millisecond() as f64 + a.interval_ms / 2.
+        };
+        let extent = right - left;
+        let (start, end) = scaled(a.time, x, factor, (8. * a.interval_ms).min(hi - lo), extent);
+        // A reciprocal zoom can land one floating-point step before an exact
+        // millisecond, exposing a phantom sliver of the previous candle.
+        let snap_ms = |ms: f64| {
+            if (ms - ms.round()).abs() <= ms.abs() * f64::EPSILON {
+                ms.round()
+            } else {
+                ms
+            }
+        };
+        let (start, end) = (snap_ms(start), snap_ms(end));
+        let width = end - start;
+        if factor > 1. && width == extent {
+            self.view.time = Some((left, right));
+        } else if width == hi - lo {
+            self.view.time = Some(a.time.domain);
+        } else if width > hi - lo {
+            // Future space is a valid part of a live viewport. Constraining it
+            // before reaching the loaded span moves the anchor during paging.
+            let start = if self.replaying {
+                start.min(right - width)
+            } else {
+                start
+            }
+            .max(left);
+            self.view.time = Some((start, start + width));
+        } else if start >= left && start <= self.bars.last().unwrap().time.as_millisecond() as f64 {
+            self.view.time = Some((start, end));
+        } else {
+            self.shift_time((start, end));
+        }
     }
 
     pub(super) fn scale_price(&mut self, a: Axes, y: f32, factor: f64) {
@@ -391,7 +457,172 @@ impl Chart {
 
 #[cfg(test)]
 mod tests {
-    use super::{Chart, HOUR, TimeRange};
+    use super::{Candle, Chart, HOUR, TimeRange, Timestamp};
+    use gpui::{Bounds, point, px, size};
+
+    fn build_hourly_chart_for_tests() -> Chart {
+        let mut chart = Chart::example();
+        chart.bars.drain(..20);
+        chart.bounds = Bounds::new(point(px(0.), px(0.)), size(px(1542.), px(780.)));
+        let first = chart.bars[0].time.as_millisecond();
+        chart.restore_review_viewport(first + 148 * HOUR - HOUR / 2, first + 373 * HOUR - HOUR / 4);
+        chart
+    }
+
+    #[test]
+    fn off_center_zoom_preserves_time_until_the_loaded_boundary() {
+        let mut chart = build_hourly_chart_for_tests();
+        let first = chart.bars[0].time.as_millisecond();
+        let original = chart.axes();
+        assert_eq!(chart.visible_bars(original.time.domain).len(), 225);
+        for x in [737., 291., 1127.] {
+            let anchor = original.time.value(x);
+            for factor in [1.05, 1.05, 1. / 1.05, 1. / 1.05] {
+                chart.zoom((x, 200.), factor);
+                assert!((chart.axes().time.value(x) - anchor).abs() < 1.);
+            }
+            assert!((chart.axes().time.domain.0 - original.time.domain.0).abs() < 1.);
+            assert_eq!(chart.visible_warmup_count(), 148);
+        }
+        chart.zoom((1127., 200.), 10.);
+        let limit = chart.visible_range_ms();
+        assert_eq!(limit, (first - HOUR / 2, chart.as_of_ms - HOUR / 2));
+        assert_eq!(chart.visible_bars(chart.axes().time.domain).len(), 400);
+        assert_eq!(chart.visible_warmup_count(), 0);
+        chart.zoom((291., 200.), 1.1);
+        assert_eq!(chart.visible_range_ms(), limit);
+        let anchor = chart.axes().time.value(291.);
+        chart.zoom((291., 200.), 0.9);
+        assert!((chart.axes().time.value(291.) - anchor).abs() < 1.);
+        assert!(chart.visible_range_ms().0 > limit.0);
+        chart.zoom((291., 200.), 0.001);
+        let (start, end) = chart.visible_range_ms();
+        let domain = chart.axes().time.domain;
+        assert_eq!(domain.1 - domain.0, (8 * HOUR) as f64);
+        assert_eq!(
+            (start, end),
+            (domain.0.floor() as i64, domain.1.ceil() as i64)
+        );
+        chart.zoom((291., 200.), 1.1);
+        assert!(chart.visible_range_ms().0 < start);
+    }
+
+    #[test]
+    fn scrolling_across_a_history_page_keeps_the_hour_under_the_pointer() {
+        let mut chart = build_hourly_chart_for_tests();
+        chart.view.time = None;
+        let pos = (737., 270.);
+        let original = chart.axes().time;
+        let delta = 0.94_f64.powf(-49. / 60.);
+        for step in 0..16 {
+            chart.zoom(pos, if step < 8 { delta } else { delta.recip() });
+            if chart.should_load_older_market() && chart.bars.len() == 400 {
+                let first = chart.bars[0];
+                let page = (1..=100)
+                    .rev()
+                    .map(|n| {
+                        let mut bar = first;
+                        bar.time =
+                            Timestamp::from_millisecond(first.time.as_millisecond() - n * HOUR)
+                                .unwrap();
+                        bar
+                    })
+                    .collect();
+                chart.merge_closed_candles(page, None);
+            }
+            assert!((chart.axes().time.value(pos.0) - original.value(pos.0)).abs() < 1.);
+        }
+        assert_eq!(chart.bars.len(), 500);
+        assert!((chart.axes().time.domain.0 - original.domain.0).abs() < 1.);
+    }
+
+    #[test]
+    fn zoom_buttons_restore_the_default_axis_and_preserve_loaded_gaps() {
+        let mut chart = build_hourly_chart_for_tests();
+        chart.view.time = None;
+        let initial = chart.visible_range_ms();
+        chart.zoom_time(1.25);
+        let wider = chart.visible_range_ms();
+        assert!(wider.1 - wider.0 > 240 * HOUR);
+        chart.zoom_time(0.8);
+        assert_eq!(chart.visible_range_ms(), initial);
+        chart.zoom_time(1.25);
+        chart.zoom_time(1.25);
+        assert!(chart.visible_range_ms().0 < wider.0);
+        assert!(chart.should_load_older_market());
+        let first = chart.bars[0].time.as_millisecond();
+        chart.restore_review_viewport(first + 160 * HOUR - HOUR / 2, initial.1);
+        chart.bars.remove(130);
+        assert_eq!(chart.visible_warmup_count(), 29);
+        assert!(!chart.should_load_older_market());
+    }
+
+    #[test]
+    fn pan_reaches_the_reopen_boundary_and_new_history_extends_zoom() {
+        let mut chart = build_hourly_chart_for_tests();
+        let first = chart.bars[0].time.as_millisecond();
+        let mark = super::Annotation::Horizontal {
+            start_ms: first + HOUR,
+            price: crate::annotation::Price::from_dollars(94_000),
+        };
+        chart.drawings.marks.push(mark);
+        chart.pan_time(-10.);
+        let saved = chart.visible_range_ms();
+        assert_eq!(saved.0, first - HOUR / 2);
+        assert!(chart.should_load_older_market());
+        let mut reopened = build_hourly_chart_for_tests();
+        reopened.locate_snapshot(mark, Some(saved));
+        assert_eq!(reopened.visible_range_ms(), saved);
+        chart.pan_time(10.);
+        assert!(!chart.visible_bars(chart.axes().time.domain).is_empty());
+        assert!(chart.visible_range_ms().1 > chart.as_of_ms);
+        chart.pan_time(-10.);
+        chart.zoom_time(10.);
+        assert_eq!(chart.visible_bars(chart.axes().time.domain).len(), 400);
+        let mut older = chart.bars[0];
+        older.time = Timestamp::from_millisecond(first - HOUR).unwrap();
+        assert!(chart.merge_closed_candles(vec![older], None));
+        chart.zoom_time(1.1);
+        assert_eq!(chart.visible_bars(chart.axes().time.domain).len(), 401);
+        assert_eq!(chart.visible_range_ms().0, first - HOUR - HOUR / 2);
+    }
+
+    #[test]
+    fn zoom_respects_gaps_forming_prices_and_replay_cutoff() {
+        let mut chart = build_hourly_chart_for_tests();
+        let first = chart.bars[0].time.as_millisecond();
+        assert_eq!(chart.visible_warmup_count(), 148);
+        chart.bars.remove(20);
+        assert_eq!(chart.visible_warmup_count(), 127);
+        let cutoff = chart.as_of_ms;
+        let forming = Candle::new(
+            Timestamp::from_millisecond(cutoff).unwrap(),
+            (1., 200000., 1., 2.),
+            1.,
+        );
+        assert!(chart.update_forming_candle(Some(forming), false));
+        chart.zoom((1400., 200.), 5.);
+        let (start, end) = chart.visible_range_ms();
+        assert_eq!(start, first - HOUR / 2);
+        assert_eq!(chart.visible_warmup_count(), 0);
+        assert_eq!(end, cutoff + HOUR / 2);
+        assert!(chart.axes().price.domain.1 > forming.high);
+        chart.restore_review_viewport(first, cutoff - HOUR / 2);
+        assert!(chart.axes().price.domain.1 < forming.high);
+        chart.restore_review_viewport(first, cutoff - HOUR / 2 + 1);
+        assert!(chart.axes().price.domain.1 > forming.high);
+        chart.zoom_time(0.8);
+        chart.pan_time(-0.1);
+        assert!(chart.axes().price.domain.1 < forming.high);
+        assert!(chart.update_forming_candle(None, false));
+        chart.zoom_time(0.7);
+        chart.replaying = true;
+        chart.zoom_time(5.);
+        chart.pan_time(10.);
+        assert_eq!(chart.visible_range_ms().1, cutoff);
+        chart.zoom_time(0.8);
+        assert!(chart.visible_range_ms().1 < cutoff);
+    }
 
     #[test]
     fn historical_ranges_respect_loaded_bounds_and_keep_the_cutoff() {

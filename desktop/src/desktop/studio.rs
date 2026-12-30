@@ -219,6 +219,14 @@ fn candle_warning(c: &Chart, close: i64, window_cutoff_ms: i64) -> Option<&'stat
     (c.bars.len() < 100).then_some("历史行情不足")
 }
 
+pub(in crate::desktop) fn get_visible_ema_warmup(chart: &Chart) -> Option<(usize, usize)> {
+    let group = chart.show_ema.then(|| chart.indicators.group());
+    let single = chart.indicators.ema.then(|| chart.indicators.ema_length());
+    let period = group.into_iter().flatten().chain(single).max()?;
+    let count = chart.visible_warmup_count();
+    (count < period).then_some((count, period))
+}
+
 impl Desktop {
     pub(in crate::desktop) fn candle_warmup_notice(
         &self,
@@ -226,12 +234,21 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Option<Div> {
         let chart = entity.read(cx);
-        let warmup = chart.warmup?;
+        let retry = chart.warmup.and_then(|warmup| warmup.retry);
         let p = Palette::get(cx);
         let message = if chart.warmup_loading {
             "正在补载指标预热…".to_owned()
+        } else if let Some((count, period)) = get_visible_ema_warmup(chart) {
+            let reason = if retry.is_some() {
+                " · 历史行情读取失败"
+            } else {
+                ""
+            };
+            format!("EMA 预热不足 · 可视区前连续 {count}/{period} 根{reason}")
+        } else if retry.is_some() {
+            "更早行情读取失败".to_owned()
         } else {
-            warmup.label()
+            return None;
         };
         let mut notice = row()
             .min_h(px(super::super::chart_pair::WARMUP_ROW_HEIGHT))
@@ -243,7 +260,7 @@ impl Desktop {
             .text_size(px(14.))
             .text_color(rgb(p.warning))
             .child(div().min_w_0().flex_1().child(message));
-        if warmup.retry.is_some() && !chart.warmup_loading {
+        if retry.is_some() && !chart.warmup_loading {
             let interval = chart.market_key()?.interval;
             let entity = entity.clone();
             notice = notice.child(

@@ -644,7 +644,7 @@ impl Client {
         mark: Annotation,
         viewport: Option<(i64, i64)>,
     ) -> Result<(CandleHistory, Option<(i64, i64)>), String> {
-        let history = self.get_discussion_candles(discussion, mark)?;
+        let mut history = self.get_discussion_candles(discussion, mark)?;
         let (Some(viewport), Some(key)) = (viewport, discussion.supported_key()) else {
             return Ok((history, None));
         };
@@ -654,23 +654,9 @@ impl Client {
         {
             return Ok((history, None));
         }
-        let cutoff = discussion.as_of_ms;
-        let covers_viewport =
-            |history: &CandleHistory| history.covers_viewport(key.interval, viewport, cutoff);
-        if covers_viewport(&history) {
-            return Ok((history, Some(viewport)));
-        }
-        // If the marker's read window misses the viewport, try one bounded read around its right edge.
-        let duration = key.interval.ms();
-        let viewport_cutoff = ((viewport.1.div_euclid(duration) + 1) * duration).min(cutoff);
-        if viewport.0 < viewport_cutoff
-            && history.as_of_ms != viewport_cutoff
-            && let Ok(window) = self.candle_history(key, Some(viewport_cutoff))
-            && covers_viewport(&window)
-        {
-            return Ok((window, Some(viewport)));
-        }
-        Ok((history, None))
+        let restored =
+            self.restore_snapshot_viewport(key, &mut history, viewport, discussion.as_of_ms);
+        Ok((history, restored))
     }
 
     /// Every new message has its own key. Reusing the key requires the same body.
@@ -1389,6 +1375,200 @@ mod tests {
             status_error(StatusCode::FORBIDDEN)
         );
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn reopens_wide_and_panned_snapshot_axes_without_repeating_pages() {
+        let hour = Interval::H1.ms();
+        let cutoff = 1_798_614_000_000;
+        let mark = Annotation::Horizontal {
+            start_ms: cutoff - hour,
+            price: crate::annotation::Price::from_dollars(12),
+        };
+        let discussion = Discussion::btc(cutoff, vec![mark]);
+        for (axis, count, warmup) in [
+            ((1_797_172_200_000, 1_798_439_123_077), 600, 200),
+            (
+                (cutoff - 340 * hour - hour / 2, cutoff - 300 * hour),
+                500,
+                160,
+            ),
+            (
+                (cutoff - 401 * hour - hour / 2, cutoff - 350 * hour),
+                600,
+                199,
+            ),
+            (
+                (cutoff - 1024 * hour - hour / 2, cutoff + 15 * hour),
+                1024,
+                0,
+            ),
+        ] {
+            let first = cutoff - count * hour;
+            let mut pages: Vec<_> = (0..count)
+                .step_by(100)
+                .map(|offset| {
+                    candle_page_for_tests(Interval::H1, cutoff - offset * hour, 100, false)
+                })
+                .collect();
+            if count == 1024 {
+                pages[10].2["candles"].as_array_mut().unwrap().drain(..76);
+                pages[10].2["missing_count"] = json!(76);
+                pages.push(empty_candle_page_for_tests(
+                    Interval::H1,
+                    cutoff - 1100 * hour,
+                ));
+            }
+            let (client, worker) = api_for_tests(pages);
+            let (history, viewport) = client
+                .get_snapshot_candles(&discussion, mark, Some(axis))
+                .unwrap();
+            assert_eq!(viewport, Some(axis));
+            assert!(
+                history
+                    .bars
+                    .iter()
+                    .map(|bar| bar.time.as_millisecond())
+                    .eq((0..count).map(|i| first + i * hour))
+            );
+            let mut chart = crate::chart::Chart::from_candle_history(ChartKey::default(), history);
+            chart.locate_snapshot(mark, viewport);
+            assert_eq!(chart.visible_range_ms(), axis);
+            assert_eq!(chart.visible_warmup_count(), warmup);
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn snapshot_fills_both_sides_of_an_off_grid_marker_window() {
+        let hour = Interval::H1.ms();
+        let cutoff = 1_798_614_000_000;
+        let mark = Annotation::Horizontal {
+            start_ms: 1_797_548_400_000,
+            price: crate::annotation::Price::from_dollars(12),
+        };
+        let discussion = Discussion::btc(cutoff, vec![mark]);
+        let axis = (1_797_172_200_000, 1_798_439_123_077);
+        let pages = [
+            (175, 100),
+            (275, 100),
+            (375, 100),
+            (475, 100),
+            (575, 25),
+            (100, 75),
+            (48, 52),
+        ]
+        .into_iter()
+        .map(|(offset, limit)| {
+            candle_page_for_tests(Interval::H1, cutoff - offset * hour, limit, false)
+        })
+        .collect();
+        let (client, worker) = api_for_tests(pages);
+        let (history, viewport) = client
+            .get_snapshot_candles(&discussion, mark, Some(axis))
+            .unwrap();
+        assert_eq!(viewport, Some(axis));
+        assert!(
+            history
+                .bars
+                .iter()
+                .map(|bar| bar.time.as_millisecond())
+                .eq((49..=600).rev().map(|offset| cutoff - offset * hour))
+        );
+        let mut chart = crate::chart::Chart::from_candle_history(ChartKey::default(), history);
+        chart.locate_snapshot(mark, viewport);
+        assert_eq!(chart.visible_range_ms(), axis);
+        assert_eq!(chart.visible_warmup_count(), 200);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn snapshot_trims_an_older_marker_window_to_the_live_ema_seed() {
+        let interval = Interval::H1;
+        let hour = interval.ms();
+        let cutoff = 1_798_614_000_000;
+        let mark = Annotation::Horizontal {
+            start_ms: cutoff - 450 * hour,
+            price: crate::annotation::Price::from_dollars(12),
+        };
+        let discussion = Discussion::btc(cutoff, vec![mark]);
+        let axis = (cutoff - 450 * hour - hour / 2, cutoff - 300 * hour);
+        let mut pages: Vec<_> = (0..4)
+            .map(|i| candle_page_for_tests(interval, cutoff - (329 + i * 100) * hour, 100, false))
+            .collect();
+        pages.push(candle_page_for_tests(
+            interval,
+            cutoff - 300 * hour,
+            29,
+            false,
+        ));
+        pages.push(candle_page_for_tests(
+            interval,
+            cutoff - 299 * hour,
+            1,
+            false,
+        ));
+        let (client, worker) = api_for_tests(pages);
+        let (history, viewport) = client
+            .get_snapshot_candles(&discussion, mark, Some(axis))
+            .unwrap();
+        assert_eq!(viewport, Some(axis));
+        assert_eq!(history.bars[0].time.as_millisecond(), cutoff - 700 * hour);
+        assert_eq!(history.bars.len(), 401);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn snapshot_pages_keep_gaps_and_fall_back_on_failure_or_no_visible_candles() {
+        let interval = Interval::H1;
+        let hour = interval.ms();
+        let cutoff = 1_798_491_600_000;
+        let mark = Annotation::Horizontal {
+            start_ms: cutoff - hour,
+            price: crate::annotation::Price::from_dollars(12),
+        };
+        let discussion = Discussion::btc(cutoff, vec![mark]);
+        let axis = (cutoff - 600 * hour, cutoff - 380 * hour);
+        for (status, expected) in [("current", Some(axis)), ("missing", None), ("denied", None)] {
+            let mut pages: Vec<_> = (0..6)
+                .map(|page| candle_page_for_tests(interval, cutoff - page * 100 * hour, 100, false))
+                .collect();
+            pages[3] = empty_candle_page_for_tests(interval, cutoff - 300 * hour);
+            pages[4].2["candles"].as_array_mut().unwrap().drain(..76);
+            pages[4].2["missing_count"] = json!(76);
+            match status {
+                "current" => {
+                    pages.push((
+                        candle_page_for_tests(interval, cutoff - 600 * hour, 100, false).0,
+                        "403 Forbidden",
+                        json!({}),
+                    ));
+                }
+                "missing" => {
+                    pages.truncate(4);
+                    pages.push(empty_candle_page_for_tests(interval, cutoff - 400 * hour));
+                }
+                _ => pages[5].1 = "403 Forbidden",
+            }
+            let (client, worker) = api_for_tests(pages);
+            let (history, viewport) = client
+                .get_snapshot_candles(&discussion, mark, Some(axis))
+                .unwrap();
+            assert_eq!(viewport, expected);
+            assert_eq!(
+                history.bars.len(),
+                if expected.is_some() { 424 } else { 300 }
+            );
+            assert_eq!(
+                history.bars[history.bars.len() - 300].time.as_millisecond(),
+                cutoff - 300 * hour
+            );
+            if expected.is_some() {
+                assert_eq!(history.bars[0].time.as_millisecond(), cutoff - 600 * hour);
+                assert_eq!(history.bars[100].time.as_millisecond(), cutoff - 424 * hour);
+            }
+            worker.join().unwrap();
+        }
     }
 
     #[test]
