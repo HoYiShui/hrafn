@@ -41,10 +41,6 @@ impl ToolbarFeedback {
         }
     }
 
-    pub(super) fn is_pressed(&self, id: &'static str) -> bool {
-        self.pressed == Some(id)
-    }
-
     pub(super) fn allows_tooltip(&self, id: &'static str) -> bool {
         self.pressed.is_none() || self.pressed == Some(id)
     }
@@ -213,7 +209,6 @@ pub(super) fn track_toolbar_button<V: 'static>(
                             });
                         };
                         // A moving edge can cross a stationary pointer during a press.
-                        // Keep the full hitbox for hover hand-off on release.
                         let face = ToolbarButtonBounds::scaled(hitbox.bounds, scale);
                         if scale < 1. && !is_motion_reduced(cx) {
                             let check_press = update.clone();
@@ -249,7 +244,8 @@ pub(super) fn track_toolbar_button<V: 'static>(
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture && event.button == MouseButton::Left
                             {
-                                let inside = hitbox.is_hovered_at(event.position, window);
+                                let inside = face.contains(&event.position)
+                                    && hitbox.is_hovered_at(event.position, window);
                                 let _ = release_view.update(cx, |view, cx| {
                                     let state = feedback(view);
                                     let press_changed = state.update_press(id, inside, false);

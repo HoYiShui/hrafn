@@ -296,7 +296,8 @@ impl Desktop {
             )
         };
         let wrap = |index, id, control, enabled| {
-            let scale = if enabled && tracking && feedback.is_pressed(id) {
+            // Pointer hits follow the face through the release rebound too.
+            let scale = if enabled && tracking {
                 feedback.scale(id, now, reduced)
             } else {
                 1.
@@ -501,11 +502,7 @@ mod tests {
                         cx,
                     ),
                     true,
-                    if self.feedback.is_pressed("search") {
-                        scale
-                    } else {
-                        1.
-                    },
+                    scale,
                 );
                 let toggle_bounds = layout.button_bounds(0);
                 let toggle = super::position_toolbar_button(
@@ -653,6 +650,41 @@ mod tests {
             cx.simulate_mouse_up(position, left, modifiers);
             assert_eq!(cx.read(|app| view.read(app).clicks), 1);
         }
+
+        let right_inner = point(bounds.right() - px(0.5), center.y);
+        cx.simulate_mouse_move(center, None, modifiers);
+        cx.simulate_mouse_down(center, left, modifiers);
+        frame_after(cx, 160);
+        cx.simulate_mouse_up(right_inner, left, modifiers);
+        assert!(!face.get().contains(&right_inner));
+        assert_eq!(cx.read(|app| view.read(app).clicks), 1);
+
+        // A new press at the same point must still miss while the face rebounds.
+        cx.simulate_mouse_down(right_inner, left, modifiers);
+        cx.simulate_mouse_up(right_inner, left, modifiers);
+        cx.read(|app| {
+            let tool = view.read(app);
+            assert_eq!(tool.clicks, 1);
+            assert!(!tool.feedback.shows_tooltip("search"));
+        });
+
+        frame_after(cx, 160);
+        assert!(face.get().contains(&right_inner));
+        assert!(cx.read(|app| view.read(app).feedback.shows_tooltip("search")));
+        cx.simulate_mouse_down(right_inner, left, modifiers);
+        cx.simulate_mouse_up(center, left, modifiers);
+        assert_eq!(cx.read(|app| view.read(app).clicks), 2);
+
+        // During the same held gesture, the rebound can bring the edge back in.
+        cx.simulate_mouse_down(center, left, modifiers);
+        frame_after(cx, 160);
+        cx.simulate_mouse_move(right_inner, left, modifiers);
+        frame_after(cx, 0);
+        frame_after(cx, 80);
+        assert!(face.get().contains(&right_inner));
+        cx.simulate_mouse_up(right_inner, left, modifiers);
+        assert_eq!(cx.read(|app| view.read(app).clicks), 3);
+        frame_after(cx, 160);
 
         cx.update(|_, app| app.set_reduce_motion(true));
         cx.simulate_mouse_down(center, left, modifiers);
