@@ -4,6 +4,22 @@
 
 ## 联合复验 · 2026-12-30 北京时间
 
+### 搜索、价格网格与签名滚轮 · joint50
+
+**产品、视觉、Tooltip、Topic + Watch 仍 FAIL，Motion 未验完。** [复算入口与原图](../../../.local/tooltip-parity/evidence/joint50/README.md)分开记录原站、独立库、隐藏 Metal 和签名窗口。
+
+`91c47c45` 修复按住搜索后插入 Left 再松手时中心漏点。[修前](../../../.local/tooltip-parity/evidence/joint47/focus/preview/open.png)与[修后](../../../.local/tooltip-parity/evidence/joint47/focus/fixed/open.png)均有同点按松。只在同一搜索控件仍可见、窗口活动、键盘模式、没有捕获或拖动且松手命中时补偿。普通点击沿用原路径。[三组实窗矩阵](../../../.local/tooltip-parity/evidence/joint50/panels.jpg)中 207、219 pt 均打开，221 pt 均未打开。220 pt 结果随采样轮次变化，未取到应用派发松手时的命中框。独立复核和本轮复算均确认 Esc 原位恢复，切窗原位未重显。旧 `fixed` 切窗开局已有遮罩，仅采用 `fixed2`。该批[默认全检](../../../.local/tooltip-parity/evidence/joint47/focus/result.log) 2043/2043，Watch 5638.80825 ms，签名包[离线构建复签](../../../.local/tooltip-parity/evidence/joint47/focus/signed.log)字节相同。
+
+`3609f6cf` 修正价格跨度在步长阈值上因端点舍入而翻倍的问题。[两路隐藏 Metal](../../../.local/tooltip-parity/evidence/joint48/wheel/GRID-RECOVERY.md)恢复后缺六条横线，修前绘图区差 23,916，修后 0。原起点有铺满窗口按钮悬停，清光标后全窗仍差 1,893。[单独空移及同位置对照](../../../.local/tooltip-parity/evidence/joint48/wheel/light-neutral-fixed/)复现全部 1,893，等位置往返两路全窗均归零。独立库浅色往返绘图区差 58,578，保留失败。
+
+[签名图表包](../../../.local/tooltip-parity/evidence/joint50/Hrafn%20Preview.app/)在系统滚轮两段各收 26 条事件。先缩小触及 240 根上限，反向后同光标绘图区差 518,229。先放大再缩小，同光标全窗零差，清光标后绘图区仍有 37,261 个像素相差一级。[目标回执与逐帧结果](../../../.local/tooltip-parity/evidence/joint50/release/metrics.json)保留实际增量、价格轴、时间轴和时刻。直接定向投递虽有回执，未证缩放。[原站逐点读数](../../../.local/tooltip-parity/evidence/joint50/web-01/scan.json)匹配 178 根连续已收盘小时线的 OHLC，其余 35 个采样点未匹配。绘图内部分辨率与视口仍不一致。未向原站提交图形或订单。
+
+[图表批默认检查](../../../.local/tooltip-parity/evidence/joint50/result.log) 2043/2043，Watch 10833.190042 ms。`41e8f0ca` 解除手调高度与草稿编辑版本的绑定。[同稿按拖松和改字](../../../.local/tooltip-parity/evidence/joint50/grip/three.jpg)显示参考顶缘 612.5 pt，修前输入时从 614 跳到 766.5，修后增删均保持 614。原始 21 pt 差和中间拖动偏差保留。[取消讨论草稿确认、切会话和返回](../../../.local/tooltip-parity/evidence/joint50/grip/reentry.jpg)保留原稿。隐藏回放验证本地发送后恢复自动高度。[签名包](../../../.local/tooltip-parity/evidence/joint50/grip/Hrafn%20Preview.app/)与[复签记录](../../../.local/tooltip-parity/evidence/joint50/grip/signed.log)一致。[双特性 Rust](../../../.local/tooltip-parity/evidence/joint50/grip/rust-final.log) 260 过、1 忽略。
+
+**最新默认全检失败。** [抓手批](../../../.local/tooltip-parity/evidence/joint50/grip/check.log) 2042/2043，Topic 15m Watch 在 `watch-market.test.ts:640` 调用第 591 行等待重启后的下一次 15m 评估请求超时，10843.132875 ms。错过时段的记录和无新增事件断言已通过。原因未证。[整文件单跑](../../../.local/tooltip-parity/evidence/joint50/grip/watch-file.log) 7/7，其中该例 3278.2955 ms。未改超时，未以单跑覆盖失败。
+
+[双序撤权交接表](../../../.local/tooltip-parity/evidence/joint49/adoption-handoff.md)含八场按松、响应、模型时间和 24 条原始路径。另在签名窗口补[模拟拒绝时点击与回车](../../../.local/tooltip-parity/evidence/joint50/denied/synced.jpg)，无 POST，保留长稿和标注。仅模拟跟进 GET 403，独立历史仍可返回 200，首次点击前画面已恢复的样本排除。真实授权拒绝下的带稿发送未验。
+
 ### 本批集成复验 · joint47–49
 
 产品代码 `f61a95af`，分支 `test/desktop-tooltip-parity`。[归档签名 Preview](../../../.local/tooltip-parity/evidence/joint47/Hrafn%20Preview.app/) 的可执行文件 SHA-256 为 `a9cc6805d6ba8b23f5ce3e3993b9721c4fe15ac9e2fecea0bcae2498e50fd522`。本批修复已验证，**产品、视觉、Tooltip、Topic + Watch 仍 FAIL，整体动效未验完**。既有三类九维缺口继续有效。

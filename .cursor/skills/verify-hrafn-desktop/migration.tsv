@@ -1,5 +1,5 @@
 file	old_line	current_line	action	old_variant	current_variant	case
-chart/plot.rs	1018	1019	调整 K 线视口	text	text	—
+chart/plot.rs	1018	1027	调整 K 线视口	text	text	—
 desktop/activity.rs	97	97	展开或收起消息内工具调用摘要	with_meta	detail	—
 desktop/activity.rs	347	347	查看单次工具调用状态与耗时	text	text	—
 desktop/agent_drawings.rs	588	836	从对话定位图表标注并查看理由	text	text	—
