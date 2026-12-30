@@ -19,6 +19,11 @@ if (( $# == 1 )); then
 else
     output=$(mktemp -d "$PWD/target/workspace.XXXXXX")
 fi
+if [[ -z ${HRAFN_DESKTOP_STATE_DIR+x} ]]; then
+    HRAFN_DESKTOP_STATE_DIR=$(mktemp -d "$(cd "$output" && pwd -P)/state.XXXXXX")
+    export HRAFN_DESKTOP_STATE_DIR
+fi
+: "${HRAFN_DESKTOP_STATE_DIR:?workspace replay requires a nonempty state directory}"
 printf 'Workspace samples in %s\n' "$output"
 
 # Use native GPUI pointer events for the divider, chart, and composer.

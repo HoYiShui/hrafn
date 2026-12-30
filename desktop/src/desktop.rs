@@ -53,6 +53,7 @@ mod result_poll;
 mod selection;
 mod settings;
 mod state;
+pub(crate) use state::state_root;
 mod strong_text;
 mod studies;
 mod text_recovery;

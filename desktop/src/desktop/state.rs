@@ -185,18 +185,85 @@ impl SessionState {
     }
 }
 
-pub(super) fn state_root() -> io::Result<PathBuf> {
-    if let Some(root) = env::var_os("HRAFN_DESKTOP_STATE_DIR") {
-        if root.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "HRAFN_DESKTOP_STATE_DIR is empty",
-            ));
-        }
-        return Ok(root.into());
+const DAILY_STATE: &str = "Library/Application Support/Hrafn/Desktop";
+const PREVIEW_STATE: &str = "Library/Application Support/Hrafn Preview/Desktop";
+
+fn configured_state_dir() -> io::Result<Option<PathBuf>> {
+    let root = env::var_os("HRAFN_DESKTOP_STATE_DIR");
+    if root.as_ref().is_some_and(|value| value.is_empty()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HRAFN_DESKTOP_STATE_DIR is empty",
+        ));
     }
-    let home = env::home_dir().ok_or_else(|| io::Error::other("Home directory unavailable"))?;
-    Ok(home.join("Library/Application Support/Hrafn/Desktop"))
+    Ok(root.map(PathBuf::from))
+}
+
+fn isolated_state_dir(root: &Path, home: &Path) -> io::Result<PathBuf> {
+    // Check the existing prefix before creating anything, including through symlinks.
+    let daily = home.join(DAILY_STATE);
+    let daily = daily.canonicalize().unwrap_or(daily);
+    let path = std::path::absolute(root)?;
+    if path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(io::Error::other("Ambiguous isolated state directory"));
+    }
+    for prefix in path.ancestors() {
+        match prefix.canonicalize() {
+            Ok(existing) => {
+                let resolved = existing.join(path.strip_prefix(prefix).unwrap());
+                if resolved.starts_with(&daily) || daily.starts_with(&resolved) {
+                    return Err(io::Error::other(
+                        "Refusing daily Desktop state for isolated use",
+                    ));
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("Cannot resolve isolated state directory"))
+}
+
+#[cfg(not(test))]
+pub(crate) fn state_root() -> io::Result<PathBuf> {
+    let root = configured_state_dir()?;
+    if !crate::IS_REPLAY && !cfg!(feature = "local-preview") {
+        return root.map_or_else(|| Ok(desktop_home()?.join(DAILY_STATE)), Ok);
+    }
+    let home = desktop_home()?;
+    let root = match root {
+        Some(path) => path,
+        None if crate::IS_REPLAY => {
+            return Err(io::Error::other("Replay requires HRAFN_DESKTOP_STATE_DIR"));
+        }
+        None => home.join(PREVIEW_STATE),
+    };
+    isolated_state_dir(&root, &home)
+}
+
+fn desktop_home() -> io::Result<PathBuf> {
+    env::home_dir().ok_or_else(|| io::Error::other("Home directory unavailable"))
+}
+
+#[cfg(test)]
+pub(crate) fn state_root() -> io::Result<PathBuf> {
+    // Never share offline keys or navigation state between tests or with the application.
+    thread_local! {
+        static ROOT: io::Result<tempfile::TempDir> = (|| {
+            let parent = configured_state_dir()?.unwrap_or_else(env::temp_dir);
+            let parent = isolated_state_dir(&parent, &desktop_home()?)?;
+            DirBuilder::new().recursive(true).mode(0o700).create(&parent)?;
+            tempfile::Builder::new().prefix("hrafn-test-").tempdir_in(parent)
+        })();
+    }
+    ROOT.with(|root| match root {
+        Ok(dir) => Ok(dir.path().to_owned()),
+        Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+    })
 }
 
 #[derive(Clone)]
@@ -286,6 +353,40 @@ mod tests {
         api::ChartKey,
     };
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn tests_save_offline_drafts_in_private_directories() {
+        let root = state_root().unwrap();
+        let parent = configured_state_dir()
+            .unwrap()
+            .unwrap_or_else(env::temp_dir);
+        assert_eq!(root.parent().unwrap(), parent.canonicalize().unwrap());
+        let other = std::thread::spawn(state_root).join().unwrap().unwrap();
+        assert_ne!(root, other);
+        let (store, mut session) = StateStore::open_offline("draft-safety").unwrap();
+        session.draft.replace("isolation probe".into(), None);
+        store.save(1, &session).unwrap();
+        assert!(root.join("offline/draft-safety.json").is_file());
+        drop(store);
+        assert_eq!(
+            StateStore::open_offline("draft-safety").unwrap().1.draft,
+            session.draft
+        );
+    }
+
+    #[test]
+    fn isolation_rejects_daily_state_and_symlink_aliases() {
+        let home = tempfile::tempdir().unwrap();
+        let daily = home.path().join(DAILY_STATE);
+        fs::create_dir_all(&daily).unwrap();
+        let link = home.path().join("alias");
+        std::os::unix::fs::symlink(&daily, &link).unwrap();
+        for root in [&daily, &link, &link.join("new")] {
+            assert!(isolated_state_dir(root, home.path()).is_err());
+        }
+        assert!(!daily.join("new").exists());
+        assert!(isolated_state_dir(&home.path().join(PREVIEW_STATE), home.path()).is_ok());
+    }
 
     struct TestDirectory(PathBuf);
     impl Drop for TestDirectory {

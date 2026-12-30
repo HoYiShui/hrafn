@@ -664,6 +664,8 @@ macro_rules! window_replay_fixture {
 }
 
 const PREDICTION_SOURCE: &str = "gpui_replay";
+#[cfg(not(test))]
+const IS_REPLAY: bool = true;
 
 mod annotation;
 mod api;
@@ -862,6 +864,10 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
 }
 
 fn main() {
+    if let Err(error) = desktop::state_root() {
+        eprintln!("Cannot start replay: {error}");
+        std::process::exit(2);
+    }
     if std::env::args().nth(1).as_deref() == Some("--discussion-replay") {
         #[cfg(all(feature = "progress-replay", feature = "replay-gpu"))]
         return desktop::replay::run_discussion();

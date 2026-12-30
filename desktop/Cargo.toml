@@ -30,6 +30,7 @@ raw-window-handle = "0.6"
 url = "2"
 
 [features]
+local-preview = []
 progress-replay = []
 replay-gpu = ["gpui_platform/test-support"]
 
