@@ -182,7 +182,8 @@ impl Desktop {
         if s.message_actions.draft_field().is_some() {
             height -= 160.;
         }
-        s.composer_size.fit_viewport(height, cx.reduce_motion());
+        s.composer_size
+            .fit_viewport(height, crate::desktop::motion::is_motion_reduced(cx));
         if s.composer_size.transition.is_some() {
             window.request_animation_frame();
         }

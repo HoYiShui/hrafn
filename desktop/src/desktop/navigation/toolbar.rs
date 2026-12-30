@@ -120,7 +120,7 @@ impl Desktop {
         }
         self.close_session_search(window, cx);
         self.workspace
-            .toggle_sidebar_with_motion(std::time::Instant::now(), cx.reduce_motion());
+            .toggle_sidebar_with_motion(std::time::Instant::now(), is_motion_reduced(cx));
         self.clear_pair_pointer(cx);
         if let Some(chart) = self.sessions[self.current].visible_chart() {
             chart.update(cx, |chart, cx| {
@@ -163,6 +163,10 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let now = cx.background_executor().now();
+        // The toolbar row changes identity when the sidebar switches sides of the transition.
+        let toggle_focus = window.use_keyed_state("sidebar-toggle-focus", cx, |_, cx| {
+            cx.focus_handle().tab_stop(true)
+        });
         let feedback = &self.navigation.toolbar_feedback;
         let reduced = is_motion_reduced(cx);
         let covered = self.navigation.has_overlay() || self.is_settings_open();
@@ -319,8 +323,10 @@ impl Desktop {
             );
             let enabled = next.is_some();
             let control = tool(index, id, label, keys, svg, enabled).when(enabled, |b| {
-                b.on_click(cx.listener(move |app, _, window, cx| {
-                    app.navigate_history(direction, window, cx)
+                b.on_click(cx.listener(move |app, event, window, cx| {
+                    if app.navigation.toolbar_feedback.accepts_click(event, window) {
+                        app.navigate_history(direction, window, cx);
+                    }
                 }))
             });
             wrap(index, ToolbarControl::Standard(id), control, enabled)
@@ -347,8 +353,13 @@ impl Desktop {
                     icons::TOGGLE,
                     true,
                 )
+                .track_focus(toggle_focus.read(cx))
                 .aria_expanded(visible)
-                .on_click(cx.listener(|app, _, window, cx| app.toggle_sidebar(window, cx))),
+                .on_click(cx.listener(|app, event, window, cx| {
+                    if app.navigation.toolbar_feedback.accepts_click(event, window) {
+                        app.toggle_sidebar(window, cx);
+                    }
+                })),
                 true,
             ))
             .child(history(
@@ -391,7 +402,10 @@ impl Desktop {
                     true,
                 )
                 .aria_expanded(searching)
-                .on_click(cx.listener(|app, _, window, cx| {
+                .on_click(cx.listener(|app, event, window, cx| {
+                    if !app.navigation.toolbar_feedback.accepts_click(event, window) {
+                        return;
+                    }
                     if app.navigation.searching {
                         app.close_session_search(window, cx);
                     } else {
@@ -412,7 +426,11 @@ impl Desktop {
                     self.can_create_session(),
                 )
                 .when(self.can_create_session(), |b| {
-                    b.on_click(cx.listener(|app, _, window, cx| app.start_session(window, cx)))
+                    b.on_click(cx.listener(|app, event, window, cx| {
+                        if app.navigation.toolbar_feedback.accepts_click(event, window) {
+                            app.start_session(window, cx);
+                        }
+                    }))
                 }),
                 self.can_create_session(),
             ))
@@ -491,7 +509,11 @@ mod tests {
                         .tab_index(0),
                     bounds.layout,
                 )
-                .on_click(cx.listener(|view, _, _, _| view.clicks += 1))
+                .on_click(cx.listener(|view, event, window, _| {
+                    if view.feedback.accepts_click(event, window) {
+                        view.clicks += 1;
+                    }
+                }))
                 .child(super::toolbar_face(
                     bounds.layout.size,
                     scale,
@@ -814,6 +836,13 @@ mod tests {
         }
 
         cx.simulate_mouse_down(center, left, modifiers);
+        cx.deactivate_window();
+        cx.simulate_mouse_up(center, left, modifiers);
+        cx.update(|window, _| window.activate_window());
+        frame_after(cx, 240);
+        assert_eq!(cx.read(|app| view.read(app).clicks), clicks + 1);
+
+        cx.simulate_mouse_down(center, left, modifiers);
         cx.simulate_keystrokes("left");
         cx.deactivate_window();
         cx.update(|window, _| window.activate_window());
@@ -826,6 +855,15 @@ mod tests {
         cx.simulate_mouse_move(point(center.x + px(0.5), center.y), left, modifiers);
         cx.simulate_mouse_up(center, left, modifiers);
         assert_eq!(cx.read(|app| view.read(app).clicks), clicks + 2);
+        cx.simulate_mouse_down(center, left, modifiers);
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        frame_after(cx, 200);
+        cx.simulate_mouse_up(center, left, modifiers);
+        assert_eq!(cx.read(|app| view.read(app).clicks), clicks + 2);
+        cx.simulate_mouse_down(center, left, modifiers);
+        cx.simulate_mouse_up(center, left, modifiers);
+        assert_eq!(cx.read(|app| view.read(app).clicks), clicks + 3);
     }
 
     #[test]

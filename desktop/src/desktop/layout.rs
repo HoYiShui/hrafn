@@ -983,7 +983,7 @@ impl Render for Desktop {
         );
         if self
             .workspace
-            .update_sidebar_transition(now, cx.reduce_motion())
+            .update_sidebar_transition(now, super::motion::is_motion_reduced(cx))
         {
             window.request_animation_frame();
         }

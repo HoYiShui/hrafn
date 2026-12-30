@@ -59,6 +59,12 @@ impl ToolbarFeedback {
         }
     }
 
+    pub(super) fn accepts_click(&self, event: &gpui::ClickEvent, window: &Window) -> bool {
+        // GPUI may still deliver the paired mouse-up after the window resigns key.
+        !matches!(event, gpui::ClickEvent::Mouse(_))
+            || (window.is_window_active() && !self.suspended)
+    }
+
     pub(super) fn allows_tooltip(&self, id: &'static str) -> bool {
         self.pressed.is_none() || self.pressed == Some(id)
     }
@@ -200,13 +206,13 @@ pub(super) fn track_toolbar_button<V: 'static>(
             cx.listener(move |view, _, window, cx| {
                 let exposed =
                     enabled && coverage == ToolbarCoverage::Exposed && window.is_window_active();
-                // A pointer-opened search returns focus to its button on Escape.
-                // Keyboard search keeps the previously focused editor instead.
-                if search.is_none() || !exposed {
+                // The search and sidebar buttons keep focus after their action.
+                if !exposed || (search.is_none() && id != "toggle-sidebar") {
                     window.prevent_default();
                 }
                 if exposed {
                     let state = feedback(view);
+                    state.suspended = false;
                     state.start_press(id);
                     state.search_press_sidebar = search.map(|(sidebar_visible, _)| sidebar_visible);
                     cx.notify();
