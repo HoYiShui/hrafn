@@ -266,11 +266,12 @@ fn titlebar_button(id: &'static str, label: &'static str, chosen: bool, cx: &App
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
 }
 
-fn secondary(control: Stateful<Div>) -> Stateful<Div> {
+pub(super) fn reveal_on_hover(control: Stateful<Div>, group: &'static str) -> Stateful<Div> {
+    // Invisible controls keep their layout but skip GPUI mouse listeners and tab stops.
     control
-        .opacity(0.)
-        .group_hover("workspace-header", |s| s.opacity(1.))
-        .focus(|s| s.opacity(1.))
+        .invisible()
+        .group_hover(group, |s| s.visible())
+        .focus(|s| s.visible())
 }
 
 impl Desktop {
@@ -400,6 +401,8 @@ impl Desktop {
         let only = layout == Layout::Single(Pane::Chart);
         let mut bar = row()
             .group("workspace-header")
+            // Empty slots left by hidden buttons must not focus the workspace root.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .flex_shrink_0()
             .h(px(45.5))
             .border_b_1()
@@ -554,9 +557,12 @@ impl Desktop {
         }
         if panel.is_some() && !research && !self.sessions[self.current].is_personal() {
             bar = bar.child(
-                secondary(titlebar_button("hide-chat", "隐藏对话", false, cx))
-                    .child(glyph(include_bytes!("../../assets/chat.svg"), 14., p.muted))
-                    .on_click(cx.listener(|app, _, window, cx| app.hide_chat(window, cx))),
+                reveal_on_hover(
+                    titlebar_button("hide-chat", "隐藏对话", false, cx),
+                    "workspace-header",
+                )
+                .child(glyph(include_bytes!("../../assets/chat.svg"), 14., p.muted))
+                .on_click(cx.listener(|app, _, window, cx| app.hide_chat(window, cx))),
             );
         }
         bar = bar.child(self.workspace_menu(research, layout, cx));
@@ -579,5 +585,65 @@ impl Desktop {
                 cx,
             ))
         }
+    }
+}
+
+#[cfg(all(test, feature = "replay-gpu"))]
+mod tests {
+    #[gpui::test]
+    fn hidden_header_button_skips_clicks_and_tab_navigation(cx: &mut gpui::TestAppContext) {
+        use super::{reveal_on_hover, row};
+        use gpui::*;
+        struct Header {
+            first: FocusHandle,
+            secondary: FocusHandle,
+            clicks: usize,
+        }
+        impl Render for Header {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                row()
+                    .group("workspace-header")
+                    .size(px(80.))
+                    .child(div().id("first").size(px(40.)).track_focus(&self.first))
+                    .child(
+                        reveal_on_hover(
+                            div()
+                                .id("hide-chat")
+                                .size(px(40.))
+                                .track_focus(&self.secondary),
+                            "workspace-header",
+                        )
+                        .on_click(cx.listener(|header, _, _, _| header.clicks += 1)),
+                    )
+            }
+        }
+        let (header, cx) = cx.add_window_view(|_, cx| Header {
+            first: cx.focus_handle().tab_stop(true),
+            secondary: cx.focus_handle().tab_stop(true),
+            clicks: 0,
+        });
+        let target = point(px(60.), px(40.));
+        let outside = point(px(100.), px(100.));
+        cx.simulate_mouse_move(outside, None, Modifiers::default());
+        cx.run_until_parked();
+        let tab_to_secondary = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.focus(&header.read(cx).first.clone(), cx);
+                window.focus_next(cx);
+                let focused = header.read(cx).secondary.is_focused(window);
+                window.focus(&header.read(cx).first.clone(), cx);
+                focused
+            })
+        };
+        let hidden_tab = tab_to_secondary(cx);
+        cx.simulate_click(target, Modifiers::default());
+        let clicks = cx.read(|cx| header.read(cx).clicks);
+        assert_eq!((hidden_tab, clicks), (false, 0));
+        cx.simulate_mouse_move(outside, None, Modifiers::default());
+        cx.simulate_mouse_move(target, None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(tab_to_secondary(cx));
+        cx.simulate_click(target, Modifiers::default());
+        assert_eq!(cx.read(|cx| header.read(cx).clicks), 1);
     }
 }

@@ -35,7 +35,7 @@ levels=horizontal:96131/long:96333:96888:96056/short:96735:96255:96975
     assert,layout,0,480 shot,initial \
     down,700,350 drag,650,350 up,650,350 assert,layout,0,530 \
     click,325,705 commit,"$review" assert,draft,0,committed,"$review" \
-    button,hide-chat assert,layout,0,hidden-chat assert,hidden-draft,0,committed,"$review" shot,hidden-chat \
+    pointer-at,move,hide-chat button,hide-chat assert,layout,0,hidden-chat assert,hidden-draft,0,committed,"$review" shot,hidden-chat \
     unhandled-key,enter assert,counts,0,0,0,0,0 assert,hidden-draft,0,committed,"$review" \
     button,show-chat assert,layout,0,530 assert,draft,0,committed,"$review" \
     button,focus-chart assert,layout,0,focused assert,hidden-draft,0,committed,"$review" shot,focused \
@@ -74,7 +74,10 @@ levels=horizontal:96131/long:96333:96888:96056/short:96735:96255:96975
     shot,ime-after-enter assert,draft,0,marked,zhisun \
     button,toggle-chart assert,draft,0,marked,zhisun button,snapshot-0 assert,snapshot,0,last \
     resize,912,624 wait,380 assert,sidebar,0,false,split assert,draft,0,marked,zhisun shot,auto-split \
+    move,300,350 no-button,title-favorite no-button,title-pin no-button,title-history \
+    button,hide-chat no-button,show-chat assert,draft,0,marked,zhisun \
     button,toggle-sidebar wait,380 assert,sidebar,0,true,chat assert,draft,0,marked,zhisun shot,narrow-chat \
+    no-button,hide-chat has-button,title-favorite has-button,title-pin no-button,title-history \
     button,toggle-sidebar wait,380 assert,sidebar,0,false,split assert,draft,0,marked,zhisun assert,snapshot,0,last shot,narrow-split \
     button,toggle-sidebar wait,380 assert,sidebar,0,true,chat assert,draft,0,marked,zhisun \
     button,dock-chart assert,sidebar,0,true,chart assert,draft,0,marked,zhisun shot,narrow-chart \

@@ -398,7 +398,7 @@ async function checkCharts() {
   await inspect('shot,linked-history');
   if (six) {
     assert.equal(snapshot.chart.interval_ms,hour/4);
-    const back = await inspect('button,hide-chat','shot,linked-chart','button,show-chat',
+    const back = await inspect('pointer-at,move,hide-chat','button,hide-chat','shot,linked-chart','button,show-chat',
       'wait,300','no-button,show-chat','shot,linked-message');
     assert.deepEqual(back.chart.history_mark,submitted);
     assert.equal(back.dialogue_target,origin.event_ref);

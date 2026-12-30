@@ -995,7 +995,7 @@ fn main() {
                     cx.update(|cx| cx.set_reduce_motion(reduced));
                     continue;
                 }
-                if command == "select-web-page" {
+                if matches!(command.as_str(), "select-web-page" | "assert-web-hidden" | "assert-web-visible") {
                     use objc2::rc::Retained;
                     use objc2_app_kit::NSView;
                     use objc2_web_kit::WKWebView;
@@ -1003,11 +1003,28 @@ fn main() {
                         let RawWindowHandle::AppKit(raw) = HasWindowHandle::window_handle(window).unwrap().as_raw() else { unreachable!() };
                         // The current GPUI host owns the native subviews on the main thread.
                         let host = unsafe { Retained::<NSView>::retain(raw.ns_view.as_ptr().cast()) }.unwrap();
-                        let pages = host.subviews().iter().filter_map(|view| view.downcast::<WKWebView>().ok())
-                            .filter(|view| !view.isHidden()).collect::<Vec<_>>();
-                        assert_eq!(pages.len(), 1, "expected one visible web page");
-                        pages.into_iter().next().unwrap()
+                        let mut visible = None;
+                        let responder = host.window().unwrap().firstResponder();
+                        for page in host.subviews().iter().filter_map(|view| view.downcast::<WKWebView>().ok()) {
+                            let center = page.frame().mid();
+                            // The live window owns the host hierarchy throughout this main-thread update.
+                            let parent = unsafe { host.superview() };
+                            let hit = host.hitTest(host.convertPoint_toView(center, parent.as_deref()));
+                            assert_eq!(hit.is_some_and(|view| view.isDescendantOf(&page)), !page.isHidden(), "WebKit hit test");
+                            if page.isHidden() {
+                                assert!(!responder.as_ref().and_then(|r| r.downcast_ref::<NSView>())
+                                    .is_some_and(|view| view.isDescendantOf(&page)), "hidden web page retained focus");
+                            } else {
+                                assert!(visible.replace(page).is_none(), "multiple visible web pages");
+                            }
+                        }
+                        assert_eq!(visible.is_some(), command != "assert-web-hidden", "{command}");
+                        visible
                     }).unwrap();
+                    if command != "select-web-page" {
+                        continue;
+                    }
+                    let page = page.unwrap();
                     assert!(page.window().unwrap().makeFirstResponder(Some(&page)));
                     // Send the same AppKit selection action as Command-A to the visible WKWebView.
                     unsafe { let _: () = msg_send![&*page, selectAll: std::ptr::null::<AnyObject>()]; }

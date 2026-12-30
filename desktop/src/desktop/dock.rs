@@ -385,9 +385,7 @@ impl Desktop {
                 .h(px(if open { 22.75 } else { 24. }))
                 .when(selected, |b| b.bg(rgb(p.subtle)).text_color(rgb(p.text)))
                 .when(!open && self.dock_auto_hide && unread == 0, |b| {
-                    b.opacity(0.)
-                        .group_hover("dock-header", |s| s.opacity(1.))
-                        .focus(|s| s.opacity(1.))
+                    super::chrome::reveal_on_hover(b, "dock-header")
                 })
                 .when(!strip.labels, |b| {
                     b.w(px(if open { 26. } else { 24. })).px_0()
