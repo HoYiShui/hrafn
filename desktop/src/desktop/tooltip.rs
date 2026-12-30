@@ -41,6 +41,7 @@ pub(crate) struct Tooltip {
     hover_mode: HoverListenerMode,
     toolbar_bounds: Option<ToolbarButtonBounds>,
     visibility: Option<bool>,
+    keyboard_focused: bool,
 }
 
 impl Tooltip {
@@ -52,6 +53,7 @@ impl Tooltip {
             hover_mode: HoverListenerMode::default(),
             toolbar_bounds: None,
             visibility: None,
+            keyboard_focused: false,
         }
     }
 
@@ -72,11 +74,7 @@ impl Tooltip {
     pub(crate) fn dynamic(build: impl Fn(&mut Window, &mut App) -> String + 'static) -> Self {
         Self {
             label: Label::Dynamic(Box::new(build)),
-            suffix: None,
-            below: false,
-            hover_mode: HoverListenerMode::default(),
-            toolbar_bounds: None,
-            visibility: None,
+            ..Self::text("")
         }
     }
 
@@ -92,6 +90,11 @@ impl Tooltip {
 
     pub(super) fn with_visibility(mut self, visible: bool) -> Self {
         self.visibility = Some(visible);
+        self
+    }
+
+    pub(super) fn with_keyboard_focus(mut self, focused: bool) -> Self {
+        self.keyboard_focused = focused;
         self
     }
 
@@ -226,9 +229,13 @@ impl RenderOnce for Tooltip {
         );
         let progress = pose.opacity;
         // Dismiss the visible panel without removing the button's hover feedback.
-        if !requested && (transition.dismissed || transition.escape.is_some()) {
+        // An adjacent hover temporarily owns the panel. Keep Esc dismissal
+        // until the originating button actually loses keyboard focus.
+        if !requested
+            && ((!self.keyboard_focused && transition.dismissed) || transition.escape.is_some())
+        {
             state.update(cx, |tip, _| {
-                tip.dismissed = false;
+                tip.dismissed &= self.keyboard_focused;
                 tip.escape = None;
             });
         } else if entering && transition.escape.is_none() {

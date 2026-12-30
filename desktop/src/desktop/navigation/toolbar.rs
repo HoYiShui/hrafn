@@ -217,6 +217,7 @@ impl Desktop {
                     && self.get_navigation_unread_count(index) > 0
             });
         let creation = self.session_creation_status();
+        let pointer_moved = !window.last_input_was_keyboard();
         let dark = cx.theme().mode() == ely_core::theme::Mode::Dark;
         let tool = |index: usize,
                     id: &'static str,
@@ -248,7 +249,14 @@ impl Desktop {
             };
             let scale = if enabled && active { press_scale } else { 1. };
             let control = if enabled {
-                toolbar_button(p, id, tracking && keyboard == Some(index), dark)
+                let focus_color = if dark {
+                    0xc6c8ce
+                } else if hovered {
+                    0x45474e
+                } else {
+                    0x8b8c91
+                };
+                toolbar_button(p, id, tracking && keyboard == Some(index), focus_color)
                     .track_focus(&handles[index])
             } else {
                 window_button_probe!(row(), id)
@@ -275,7 +283,13 @@ impl Desktop {
                             .with_toolbar_bounds(bounds)
                             .with_hover_mode(HoverListenerMode::InputModalityIndependent);
                         b.desktop_tip(if enabled {
-                            tip.with_visibility(feedback.shows_button_tip(id, index, keyboard))
+                            tip.with_visibility(feedback.shows_button_tip(
+                                id,
+                                index,
+                                keyboard,
+                                pointer_moved,
+                            ))
+                            .with_keyboard_focus(keyboard == Some(index))
                         } else {
                             tip
                         })
@@ -370,6 +384,7 @@ impl Desktop {
                 .aria_expanded(visible)
                 .on_click(cx.listener(|app, event, window, cx| {
                     if app.navigation.toolbar_feedback.accepts_click(event) {
+                        app.navigation.toolbar_feedback.sidebar_tip_dismissed = true;
                         app.toggle_sidebar(window, cx);
                     }
                 })),
@@ -458,7 +473,7 @@ fn toolbar_button(
     p: &'static Palette,
     id: &'static str,
     focused: bool,
-    dark: bool,
+    focus_color: u32,
 ) -> Stateful<Div> {
     focusable_button(p, id)
         .focus_visible(|style| style)
@@ -475,7 +490,7 @@ fn toolbar_button(
                             transparent_black(),
                             px(2.),
                             // Light is the rendered reference ring converted to sRGB.
-                            rgb(if dark { 0xc6c8ce } else { 0x8b8c91 }),
+                            rgb(focus_color),
                             BorderStyle::Solid,
                         ));
                     },
@@ -585,7 +600,7 @@ mod tests {
                 let palette = super::Palette::sidebar(cx);
                 let opacity = self.feedback.opacity("toggle-sidebar", now, reduced);
                 let toggle = super::position_toolbar_button(
-                    super::toolbar_button(palette, "toggle-sidebar", false, false)
+                    super::toolbar_button(palette, "toggle-sidebar", false, 0x8b8c91)
                         .px_0()
                         .opacity(opacity),
                     toggle_bounds.layout,
@@ -903,6 +918,8 @@ mod tests {
         frame_after(cx, 240);
         cx.simulate_mouse_up(center, left, modifiers);
         assert_eq!(cx.read(|app| view.read(app).clicks), clicks + 1);
+        frame_after(cx, 240);
+        assert!(cx.read(|app| view.read(app).feedback.shows_tooltip("search-sessions")));
 
         cx.simulate_mouse_down(center, left, modifiers);
         cx.simulate_keystrokes("left");
@@ -934,7 +951,7 @@ mod tests {
                     let focused = feedback.keyboard_focus(std::slice::from_ref(&target), window);
                     assert_eq!(focused.is_some(), expected, "{id}");
                     let mut button =
-                        super::toolbar_button(palette, id, expected, false).track_focus(&target);
+                        super::toolbar_button(palette, id, expected, 0x8b8c91).track_focus(&target);
                     let style = button
                         .interactivity()
                         .compute_style(None, None, window, app);
@@ -964,6 +981,8 @@ mod tests {
                 window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), app);
             });
             assert_eq!(cx.read(count), before + 1);
+            check_ring(cx, true);
+            cx.simulate_mouse_move(outside, None, modifiers);
             check_ring(cx, true);
             cx.update(|window, app| window.focus(&previous, app));
             check_ring(cx, false);
@@ -1004,20 +1023,26 @@ mod tests {
                     },
                 ));
                 for (index, id) in ["search-sessions", "new-session"].into_iter().enumerate() {
-                    let visible = self.feedback.shows_button_tip(id, index, keyboard);
+                    let visible = self.feedback.shows_button_tip(
+                        id,
+                        index,
+                        keyboard,
+                        !window.last_input_was_keyboard(),
+                    );
                     row = row.child(
                         super::toolbar_button(
                             super::Palette::sidebar(cx),
                             id,
                             keyboard == Some(index),
-                            false,
+                            0x8b8c91,
                         )
                         .track_focus(&self.handles[index])
                         .size(px(26.))
                         .desktop_tip(
                             Tooltip::with_meta(id, "⌘K")
                                 .below()
-                                .with_visibility(visible),
+                                .with_visibility(visible)
+                                .with_keyboard_focus(keyboard == Some(index)),
                         ),
                     );
                 }

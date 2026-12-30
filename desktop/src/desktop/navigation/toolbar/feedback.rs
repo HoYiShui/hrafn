@@ -50,6 +50,7 @@ impl PressMotion {
 #[derive(Default)]
 pub(in crate::desktop::navigation) struct ToolbarFeedback {
     pointer_focus: Option<&'static str>,
+    pub(super) sidebar_tip_dismissed: bool,
     pub(super) current: Option<&'static str>,
     pub(super) suspended: bool,
     pub(super) covered: bool,
@@ -83,10 +84,8 @@ impl ToolbarFeedback {
 
     pub(super) fn keyboard_focus(&self, handles: &[FocusHandle], window: &Window) -> Option<usize> {
         // Esc can restore pointer focus while GPUI is in keyboard modality.
-        if self.pointer_focus.is_some()
-            || self.pressed.is_some()
-            || !window.last_input_was_keyboard()
-        {
+        // Pointer movement alone does not transfer focus away from the keyboard.
+        if self.pointer_focus.is_some() || self.pressed.is_some() {
             return None;
         }
         handles.iter().position(|handle| handle.is_focused(window))
@@ -94,6 +93,7 @@ impl ToolbarFeedback {
 
     pub(super) fn clear_pointer_focus(&mut self) {
         self.pointer_focus = None;
+        self.sidebar_tip_dismissed = false;
     }
 
     pub(super) fn accepts_click(&mut self, event: &gpui::ClickEvent) -> bool {
@@ -114,7 +114,14 @@ impl ToolbarFeedback {
         id: &'static str,
         index: usize,
         keyboard: Option<usize>,
+        pointer_moved: bool,
     ) -> bool {
+        if self.sidebar_tip_dismissed && id == "toggle-sidebar" {
+            return false;
+        }
+        if pointer_moved && self.current.is_some() {
+            return self.shows_tooltip(id);
+        }
         keyboard.map_or_else(|| self.shows_tooltip(id), |focused| focused == index)
     }
 
@@ -127,6 +134,9 @@ impl ToolbarFeedback {
             return false;
         }
         if let Some(old) = self.current {
+            if old == "toggle-sidebar" {
+                self.sidebar_tip_dismissed = false;
+            }
             self.fade_hover(old, false);
         }
         if inside {
@@ -354,6 +364,27 @@ pub(super) fn track_toolbar_button<V: 'static>(
                             && !cx.has_active_drag();
                         let _ = release_view.update(cx, |view, cx| {
                             let state = feedback(view);
+                            // Cancel the stale click first. Only restore hover after the
+                            // complete release has passed through GPUI's click handler.
+                            if state.suspended && enabled && inside && window.is_window_active() {
+                                let view = release_view.clone();
+                                let hitbox = hitbox.clone();
+                                window.defer(cx, move |window, cx| {
+                                    if window.is_window_active()
+                                        && hitbox.is_hovered_at(window.mouse_position(), window)
+                                        && !cx.has_active_drag()
+                                    {
+                                        let _ = view.update(cx, |view, cx| {
+                                            let state = feedback(view);
+                                            if state.suspended && !state.covered {
+                                                state.suspended = false;
+                                                state.update_hover(id, true);
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                });
+                            }
                             // GPUI discards its pending click in keyboard modality.
                             // Keep only a release on the same exposed search control.
                             if can_restore_click
