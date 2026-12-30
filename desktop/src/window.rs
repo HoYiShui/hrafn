@@ -420,7 +420,8 @@ macro_rules! window_replay_fixture {
                             assert_eq!(self.workspace.sidebar_visible(), !focused);
                             assert!(!self.workspace.is_composer_visible());
                             assert_eq!(self.workspace.layout(width), Layout::Single(Pane::Chart));
-                            let plot_left = if focused { px(62.) } else { px(318.) };
+                            let sidebar = if focused { px(0.) } else { self.workspace.sidebar_width() };
+                            let plot_left = sidebar + px(62.);
                             crate::window_replay::assert_plot_bounds(plot_left, width - px(16.));
                         } else {
                             let chart_width = px(arguments.parse::<f32>().unwrap());
