@@ -10,7 +10,22 @@ const GRIP_START_HEIGHT: f32 = 44.;
 const GRIP_MIN_HEIGHT: f32 = 64.;
 const GRIP_MAX_HEIGHT: f32 = 280.;
 
-type CaretLayout = (Point<Pixels>, Size<Pixels>, bool);
+#[derive(Clone, Copy, PartialEq)]
+struct CaretLayout {
+    relative: Point<Pixels>,
+    viewport: Size<Pixels>,
+    edits: (u64, bool),
+    cursor: usize,
+}
+
+impl CaretLayout {
+    fn has_same_text_position(self, next: Self) -> bool {
+        self.viewport.width == next.viewport.width
+            && self.relative == next.relative
+            && self.edits == next.edits
+            && self.cursor == next.cursor
+    }
+}
 
 #[derive(Default)]
 pub(in crate::desktop) struct ComposerSize {
@@ -64,6 +79,7 @@ impl ComposerSize {
         let scroll = self.scroll.clone();
         let scroll_view = scroll.clone();
         let caret_layout = self.caret_layout.clone();
+        let resizing = self.manual.is_some() && !self.expanded && self.transition.is_none();
         let input = field.clone();
         // Keep the scrollport in border-box units. Ely lays out the complete
         // draft and the GPUI scrollport clips it, including through the padding.
@@ -76,19 +92,41 @@ impl ComposerSize {
                 };
                 let viewport = scroll.bounds();
                 let focused = input.focus().is_focused(window);
-                let layout = (caret.origin - text.origin, viewport.size, focused);
-                if caret_layout.replace(Some(layout)) == Some(layout) {
+                let layout = CaretLayout {
+                    relative: caret.origin - text.origin,
+                    viewport: viewport.size,
+                    edits: input.edits(),
+                    cursor: input.cursor(),
+                };
+                let previous = caret_layout.replace(Some(layout));
+                // Keep the first visible text fixed while dragging. The scrollport
+                // clamps its own offset when more of the document fits.
+                if previous.is_some_and(|old| {
+                    old == layout || (resizing && old.has_same_text_position(layout))
+                }) {
                     return;
                 }
                 let inset = text.top() - viewport.top() - scroll.offset().y;
-                let reveal_bottom = if focused {
+                let editing = previous
+                    .is_some_and(|old| old.cursor != layout.cursor || old.edits != layout.edits);
+                let reveal_bottom = if focused && editing {
                     caret.bottom() + inset
                 } else {
+                    // Restoring a draft or rewrapping it keeps the final baseline
+                    // at the lower edge until the user actually moves the caret.
                     caret.center().y
                 };
-                let dy = (viewport.top() + inset - caret.top()).max(px(0.))
-                    - (reveal_bottom - viewport.bottom()).max(px(0.));
                 let offset = scroll.offset();
+                let rewrapped_end = previous
+                    .is_some_and(|old| old.viewport.width != viewport.size.width && !editing)
+                    && input.cursor() == input.committed().len()
+                    && offset.y < px(0.);
+                let dy = if rewrapped_end {
+                    viewport.bottom() - reveal_bottom
+                } else {
+                    (viewport.top() + inset - caret.top()).max(px(0.))
+                        - (reveal_bottom - viewport.bottom()).max(px(0.))
+                };
                 let y = (offset.y + dy).clamp(-scroll.max_offset().y, px(0.));
                 if y != offset.y {
                     scroll.set_offset(point(offset.x, y));
@@ -280,6 +318,9 @@ mod tests {
         let mut sweep = |start, steps: &[(f32, f32)]| {
             let grip = point(initial.center().x, start - px(GRIP_HEIGHT / 2.));
             window.simulate_mouse_move(grip);
+            let mut previous_height = f32::from(viewport(&mut window).size.height);
+            let mut previous_offset =
+                window.read(|desktop, _| desktop.sessions[0].composer_size.scroll.offset().y);
             window.simulate_mouse_down(grip, MouseButton::Left);
             for &(up, height) in steps {
                 window.simulate_event(MouseMoveEvent {
@@ -289,6 +330,16 @@ mod tests {
                 });
                 window.draw();
                 let bounds = viewport(&mut window);
+                let offset =
+                    window.read(|desktop, _| desktop.sessions[0].composer_size.scroll.offset().y);
+                if height < previous_height {
+                    assert_eq!(
+                        offset, previous_offset,
+                        "reading position when shrinking to {height}"
+                    );
+                }
+                previous_height = height;
+                previous_offset = offset;
                 assert_eq!(bounds.size.height, px(height), "up by {up}");
                 assert_eq!(
                     bounds.top() - initial.top(),
