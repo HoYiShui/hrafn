@@ -14,6 +14,7 @@ use super::mac::{NativeTab, Page, Profile, Surface, is_web_address};
 use crate::{
     desktop::{
         layout::{button, row},
+        motion::HoverFade,
         tooltip::{Tooltip, TooltipExt},
     },
     palette::Palette,
@@ -30,7 +31,7 @@ fn browser_icon_button(
     disabled: bool,
     cx: &App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
+) -> AnyElement {
     let theme = cx.theme();
     let colors = &theme.colors;
     let button = div()
@@ -52,17 +53,24 @@ fn browser_icon_button(
             .aria_description(i18n::text(cx, "state.unavailable", &[]))
             .a11y_synthetic_children(|nodes| nodes.parent_node().set_disabled())
             .opacity(0.45)
-            .cursor_not_allowed();
+            .cursor_not_allowed()
+            .into_any_element();
     }
-    button
-        .desktop_tip(Tooltip::text(label).with_delay(Duration::from_millis(500)))
+    let hover_fill = colors.hover;
+    let button = button
+        .desktop_tip(Tooltip::text(label))
         .cursor_pointer()
         .tab_index(0)
-        .hover(|style| style.bg(colors.hover))
         .active(|style| style.bg(colors.active))
         .focus_ring(cx)
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-        .on_click(on_click)
+        .on_click(on_click);
+    HoverFade {
+        id,
+        duration: Duration::from_millis(120),
+        build: move |progress| button.bg(hover_fill.opacity(progress)),
+    }
+    .into_any_element()
 }
 
 struct Tab {

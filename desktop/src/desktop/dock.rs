@@ -369,7 +369,8 @@ impl Desktop {
             } else {
                 label.to_string()
             };
-            let tab_button = button(p, id, false)
+            let tab_button = focusable_button(p, id)
+                .active(move |s| s.bg(rgb(p.pressed)))
                 .relative()
                 .aria_label(label)
                 .aria_expanded(selected)
@@ -415,7 +416,23 @@ impl Desktop {
                         app.open_dock(tab, window, cx);
                     }
                 }));
-            bar = bar.child(tab_button);
+            bar = bar.child(super::motion::HoverFade {
+                id,
+                duration: std::time::Duration::from_millis(180),
+                build: move |progress| {
+                    let base = if selected { p.text } else { p.muted };
+                    tab_button
+                        .text_color(rgb(base).blend(rgb(p.text).opacity(progress)))
+                        .when(progress > 0., |b| {
+                            let fill = rgb(p.hover).opacity(progress);
+                            b.bg(if selected {
+                                rgb(p.subtle).blend(fill)
+                            } else {
+                                fill
+                            })
+                        })
+                },
+            });
         }
         if !strip.folded.is_empty() || !open {
             bar = bar.child(self.folded_tabs(strip.folded, analysis, cx));

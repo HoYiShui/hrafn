@@ -1,17 +1,22 @@
 use super::*;
 use crate::desktop::{
     layout::*,
+    motion::HoverFade,
     settings::SettingsPage,
     tooltip::{Tooltip, TooltipExt},
 };
 use ely_core::{
     forms::Input,
     menus::{ContextMenu, Menu, MenuItem, menu_under},
+    motion::lerp,
     primitives::{FocusRing, Icon, IconName},
-    theme::{ControlSize, IconSize},
+    theme::{ControlSize, IconSize, Mix},
     typography::tabular,
 };
 use gpui::prelude::FluentBuilder;
+use std::time::Duration;
+
+const FOOTER_FADE: Duration = Duration::from_millis(200);
 
 fn sidebar_palette(cx: &App) -> &'static Palette {
     Palette::sidebar(cx)
@@ -24,19 +29,22 @@ fn sidebar_footer_button(p: &'static Palette, id: &'static str, selected: bool) 
         .px(px(5.5))
         .gap(px(3.))
         .rounded_full()
-        .group(id)
-        .bg(rgb(p.text).opacity(0.045))
-        .when(selected, |b| {
-            b.bg(rgb(p.accent_fill)).text_color(rgb(p.accent))
-        })
-        .hover(move |b| b.bg(rgb(p.text).opacity(0.07)))
+        .when(selected, |b| b.text_color(rgb(p.accent)))
         .active(move |b| b.bg(rgb(p.pressed)))
 }
 
-fn footer_icon(p: &Palette, id: &'static str, name: IconName) -> Div {
+fn footer_fill(p: &Palette, selected: bool, progress: f32) -> Hsla {
+    let idle: Hsla = if selected {
+        rgb(p.accent_fill).into()
+    } else {
+        rgb(p.text).opacity(0.045).into()
+    };
+    idle.mix(&rgb(p.text).opacity(0.07).into(), progress)
+}
+
+fn footer_icon(p: &Palette, name: IconName, progress: f32) -> Div {
     row()
-        .opacity(0.63)
-        .group_hover(id, |icon| icon.opacity(1.))
+        .opacity(lerp(0.63, 1., progress))
         .child(Icon::new(name).size(IconSize::Xs).color(rgb(p.text)))
 }
 
@@ -322,20 +330,33 @@ impl Desktop {
             .aria_expanded(archived)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(|app, _, _, cx| app.toggle_archive_list(cx)));
-        let archive = if archived {
-            archive
-                .aria_label("返回会话")
-                .desktop_tip(Tooltip::text("返回会话"))
-                .child(small_icon(IconName::ArrowLeft, p.accent))
-                .child(auxiliary_text(p.accent).child("归档"))
-        } else {
-            archive
-                .aria_label(format!("已归档 {archive_count}"))
-                .desktop_tip(Tooltip::detail("已归档", archive_count.to_string()))
-                .child(footer_icon(p, "session-archive-list", IconName::Archive))
-                .when(archive_count > 0, |b| {
-                    b.child(auxiliary_text(p.muted).child(archive_count.to_string()))
-                })
+        let archive = HoverFade {
+            id: "session-archive-list",
+            duration: FOOTER_FADE,
+            build: move |progress| {
+                let archive = archive.bg(footer_fill(p, archived, progress));
+                if archived {
+                    archive
+                        .aria_label("返回会话")
+                        .desktop_tip(Tooltip::text("返回会话"))
+                        .child(small_icon(IconName::ArrowLeft, p.accent))
+                        .child(auxiliary_text(p.accent).child("归档"))
+                } else {
+                    archive
+                        .aria_label(format!("已归档 {archive_count}"))
+                        .desktop_tip(Tooltip::detail("已归档", archive_count.to_string()))
+                        .child(footer_icon(p, IconName::Archive, progress))
+                        .when(archive_count > 0, |b| {
+                            b.child(
+                                auxiliary_text(p.muted)
+                                    .text_color(
+                                        Hsla::from(rgb(p.muted)).mix(&rgb(p.text).into(), progress),
+                                    )
+                                    .child(archive_count.to_string()),
+                            )
+                        })
+                }
+            },
         };
         let mut footer = row()
             .gap(px(4.875))
@@ -355,18 +376,23 @@ impl Desktop {
             } else {
                 "刷新会话"
             };
-            footer =
-                footer.child(
-                    sidebar_footer_button(p, "refresh-navigation", false)
-                        .aria_label(label)
-                        .focus_ring(cx)
-                        .desktop_tip(Tooltip::text(label))
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.refresh_navigation_sessions(window, cx)
-                        }))
-                        .child(footer_icon(p, "refresh-navigation", IconName::RefreshCw)),
+            let refresh = sidebar_footer_button(p, "refresh-navigation", false)
+                .aria_label(label)
+                .focus_ring(cx)
+                .desktop_tip(Tooltip::text(label))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(
+                    cx.listener(|app, _, window, cx| app.refresh_navigation_sessions(window, cx)),
                 );
+            footer = footer.child(HoverFade {
+                id: "refresh-navigation",
+                duration: FOOTER_FADE,
+                build: move |progress| {
+                    refresh
+                        .bg(footer_fill(p, false, progress))
+                        .child(footer_icon(p, IconName::RefreshCw, progress))
+                },
+            });
         }
         div()
             .flex()
@@ -639,13 +665,22 @@ impl Desktop {
             "sidebar-tasks-menu".into(),
             &menu,
             move |toggle| {
-                sidebar_footer_button(p, "sidebar-tasks", false)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .aria_label("后台任务")
-                    .desktop_tip(Tooltip::text("后台任务"))
-                    .child(footer_icon(p, "sidebar-tasks", IconName::History))
-                    .on_click(move |event, window, cx| toggle(event, window, cx))
-                    .into_any_element()
+                HoverFade {
+                    id: "sidebar-tasks",
+                    duration: FOOTER_FADE,
+                    build: move |progress| {
+                        sidebar_footer_button(p, "sidebar-tasks", false)
+                            .bg(footer_fill(p, false, progress))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.prevent_default()
+                            })
+                            .aria_label("后台任务")
+                            .desktop_tip(Tooltip::text("后台任务"))
+                            .child(footer_icon(p, IconName::History, progress))
+                            .on_click(move |event, window, cx| toggle(event, window, cx))
+                    },
+                }
+                .into_any_element()
             },
             window,
             cx,
@@ -711,6 +746,7 @@ impl Desktop {
                         sidebar_footer_button(p, "sidebar-more", false)
                             .w(px(26.125))
                             .bg(gpui::transparent_black())
+                            .hover(move |style| style.bg(rgb(p.text).opacity(0.07)))
                             .on_mouse_down(MouseButton::Left, |_, window, _| window
                                 .prevent_default())
                             .aria_label("更多")

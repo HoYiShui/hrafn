@@ -1,5 +1,7 @@
 use ely_core::{motion::lerp, theme::Theme};
-use gpui::App;
+use gpui::{
+    App, Context, Div, IntoElement, RenderOnce, Stateful, StatefulInteractiveElement, Window,
+};
 use std::{
     cell::Cell,
     time::{Duration, Instant},
@@ -78,6 +80,66 @@ impl ScalarMotion {
     }
 }
 
+// Use the original control's hover listener so its hitbox, focus and actions
+// stay with the button while its colors fade.
+#[derive(IntoElement)]
+pub(super) struct HoverFade<F: FnOnce(f32) -> Stateful<Div> + 'static> {
+    pub id: &'static str,
+    pub duration: Duration,
+    pub build: F,
+}
+
+struct HoverFadeState {
+    hovered: bool,
+    active: bool,
+    motion: ScalarMotion,
+}
+
+impl<F: FnOnce(f32) -> Stateful<Div> + 'static> RenderOnce for HoverFade<F> {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(self.id, cx, |window, cx| {
+            cx.observe_window_activation(window, |state: &mut HoverFadeState, window, cx| {
+                state.active = window.is_window_active();
+                cx.notify();
+            })
+            .detach();
+            HoverFadeState {
+                hovered: false,
+                active: window.is_window_active(),
+                motion: ScalarMotion::new(0.),
+            }
+        });
+        let now = cx.background_executor().now();
+        let reduced = is_motion_reduced(cx);
+        let progress = state.update(cx, |state, _| {
+            let progress = state.sample(now, self.duration, reduced);
+            if state.motion.is_animating() {
+                window.request_animation_frame();
+            }
+            progress
+        });
+        (self.build)(progress).on_hover(move |hovered, _, cx| {
+            state.update(cx, |state, cx| {
+                state.set_hovered(*hovered, cx);
+            });
+        })
+    }
+}
+
+impl HoverFadeState {
+    fn sample(&mut self, now: Instant, duration: Duration, reduced: bool) -> f32 {
+        self.motion.retarget(f32::from(self.hovered && self.active));
+        self.motion.sample(now, duration, CSS_EASE, reduced)
+    }
+
+    fn set_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if self.hovered != hovered {
+            self.hovered = hovered;
+            cx.notify();
+        }
+    }
+}
+
 // CSS specifies progress as the y-coordinate for the Bezier's x-coordinate.
 fn cubic_bezier(time: f32, [x1, y1, x2, y2]: [f32; 4]) -> f32 {
     let curve = |t: f32, a, b| {
@@ -94,4 +156,39 @@ fn cubic_bezier(time: f32, [x1, y1, x2, y2]: [f32; 4]) -> f32 {
         }
     }
     curve((lo + hi) / 2., y1, y2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HoverFadeState, ScalarMotion};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn hover_fade_resumes_from_the_last_drawn_color() {
+        for duration in [Duration::from_millis(120), Duration::from_millis(200)] {
+            let start = Instant::now();
+            let mut state = HoverFadeState {
+                hovered: true,
+                active: true,
+                motion: ScalarMotion::new(0.),
+            };
+            assert_eq!(state.sample(start, duration, false), 0.);
+            let mid = start + duration / 2;
+            let entered = state.sample(mid, duration, false);
+            assert!(entered > 0. && entered < 1.);
+            state.hovered = false;
+            let exit = mid + Duration::from_millis(16);
+            assert_eq!(state.sample(exit, duration, false), entered);
+            let interrupted = state.sample(exit + duration / 2, duration, false);
+            assert!(interrupted > 0. && interrupted < entered);
+            state.hovered = true;
+            let reenter = exit + duration / 2 + Duration::from_millis(16);
+            assert_eq!(state.sample(reenter, duration, false), interrupted);
+            assert_eq!(state.sample(reenter + duration, duration, false), 1.);
+            state.active = false;
+            assert_eq!(state.sample(reenter + duration, duration, true), 0.);
+            state.active = true;
+            assert_eq!(state.sample(reenter + duration, duration, true), 1.);
+        }
+    }
 }

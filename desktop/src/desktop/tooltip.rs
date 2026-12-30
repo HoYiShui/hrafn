@@ -38,7 +38,6 @@ pub(crate) struct Tooltip {
     label: Label,
     suffix: Option<Suffix>,
     below: bool,
-    delay: Duration,
     hover_mode: HoverListenerMode,
     toolbar_bounds: Option<ToolbarButtonBounds>,
     visibility: Option<bool>,
@@ -50,7 +49,6 @@ impl Tooltip {
             label: Label::Fixed(label.into()),
             suffix: None,
             below: false,
-            delay: Duration::ZERO,
             hover_mode: HoverListenerMode::default(),
             toolbar_bounds: None,
             visibility: None,
@@ -76,16 +74,10 @@ impl Tooltip {
             label: Label::Dynamic(Box::new(build)),
             suffix: None,
             below: false,
-            delay: Duration::ZERO,
             hover_mode: HoverListenerMode::default(),
             toolbar_bounds: None,
             visibility: None,
         }
-    }
-
-    pub(crate) fn with_delay(mut self, delay: Duration) -> Self {
-        self.delay = delay;
-        self
     }
 
     pub(crate) fn with_hover_mode(mut self, mode: HoverListenerMode) -> Self {
@@ -119,39 +111,61 @@ impl TooltipExt for Stateful<Div> {
     }
 }
 
-struct TooltipState {
-    bounds: Cell<Bounds<Pixels>>,
-    motion: RefCell<ScalarMotion>,
-    visible: bool,
-    pressed: bool,
-    dismissed: bool,
-    escape: Option<Subscription>,
-    pending: Option<Task<()>>,
+struct TooltipPose {
+    opacity: f32,
+    gap: f32,
 }
 
-impl Default for TooltipState {
+struct TooltipMotion {
+    opacity: ScalarMotion,
+    slide: ScalarMotion,
+    gap: f32,
+}
+
+impl Default for TooltipMotion {
     fn default() -> Self {
         Self {
-            bounds: Cell::default(),
-            motion: RefCell::new(ScalarMotion::new(0.)),
-            visible: false,
-            pressed: false,
-            dismissed: false,
-            escape: None,
-            pending: None,
+            opacity: ScalarMotion::new(0.),
+            slide: ScalarMotion::new(0.),
+            gap: 0.,
         }
     }
 }
 
-impl TooltipState {
-    fn progress(&self, visible: bool, now: Instant, reduced: bool) -> f32 {
-        let mut motion = self.motion.borrow_mut();
-        motion.retarget(f32::from(visible));
-        motion.sample(now, Duration::from_millis(150), CSS_EASE, reduced)
+impl TooltipMotion {
+    fn sample(&mut self, visible: bool, now: Instant, reduced: bool) -> TooltipPose {
+        const DURATION: Duration = Duration::from_millis(150);
+        let changed = self.opacity.retarget(f32::from(visible));
+        let opacity = self.opacity.sample(now, DURATION, CSS_EASE, reduced);
+        if visible {
+            self.slide.retarget(6.);
+            self.gap = self.slide.sample(now, DURATION, CSS_EASE, reduced);
+        } else if opacity == 0. {
+            self.slide = ScalarMotion::new(0.);
+            self.gap = 0.;
+        } else if changed {
+            // Fade and zoom in place during exit. Re-entry starts at this gap.
+            self.slide = ScalarMotion::new(self.gap);
+        }
+        TooltipPose {
+            opacity,
+            gap: self.gap,
+        }
     }
+}
 
+#[derive(Default)]
+struct TooltipState {
+    bounds: Cell<Bounds<Pixels>>,
+    motion: RefCell<TooltipMotion>,
+    visible: bool,
+    pressed: bool,
+    dismissed: bool,
+    escape: Option<Subscription>,
+}
+
+impl TooltipState {
     fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        self.pending = None;
         if self.visible != visible {
             self.visible = visible;
             cx.notify();
@@ -198,7 +212,6 @@ impl RenderOnce for Tooltip {
             TooltipState::default()
         });
         let transition = state.read(cx);
-        let delay = self.delay;
         let toolbar_bounds = self.toolbar_bounds;
         let hit_area = move |trigger: Stateful<Div>| match toolbar_bounds {
             Some(button) => button.wrap(trigger).into_any_element(),
@@ -206,11 +219,12 @@ impl RenderOnce for Tooltip {
         };
         let requested = self.visibility.unwrap_or(transition.visible);
         let entering = requested && !transition.dismissed;
-        let progress = transition.progress(
+        let pose = transition.motion.borrow_mut().sample(
             entering,
             cx.background_executor().now(),
             is_motion_reduced(cx),
         );
+        let progress = pose.opacity;
         // Dismiss the visible panel without removing the button's hover feedback.
         if !requested && (transition.dismissed || transition.escape.is_some()) {
             state.update(cx, |tip, _| {
@@ -254,16 +268,10 @@ impl RenderOnce for Tooltip {
                     .hover_listener_mode(self.hover_mode)
                     .on_hover(move |inside, window, cx| {
                         hover.update(cx, |tip, cx| {
-                            if !*inside || !window.is_window_active() || tip.pressed {
-                                tip.set_visible(false, cx);
-                            } else if delay.is_zero() {
-                                tip.set_visible(true, cx);
-                            } else {
-                                tip.pending = Some(cx.spawn(async move |state, cx| {
-                                    cx.background_executor().timer(delay).await;
-                                    let _ = state.update(cx, |tip, cx| tip.set_visible(true, cx));
-                                }));
-                            }
+                            tip.set_visible(
+                                *inside && window.is_window_active() && !tip.pressed,
+                                cx,
+                            );
                         });
                     })
                     .on_any_mouse_down(move |_, _, cx| {
@@ -302,7 +310,7 @@ impl RenderOnce for Tooltip {
             return hit_area(trigger);
         }
         let below = self.below;
-        let gap = px(if entering { 6. * progress } else { 6. });
+        let gap = px(pose.gap);
         let mut panel = self.build_panel(window, cx, progress);
         // Draw in the deferred layer so the tooltip remains outside its
         // trigger's layout and input regions.
@@ -440,7 +448,7 @@ impl Tooltip {
 
 #[cfg(test)]
 mod tests {
-    use super::{TooltipState, position_panel};
+    use super::{TooltipMotion, position_panel};
     use gpui::{Bounds, point, px, size};
     use std::time::{Duration, Instant};
 
@@ -512,30 +520,39 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_fade_resumes_from_current_opacity() {
+    fn interrupted_fade_resumes_from_current_opacity_and_position() {
         let now = Instant::now();
-        let state = TooltipState::default();
-        assert_eq!(state.progress(true, now, false), 0.);
+        let mut motion = TooltipMotion::default();
+        let initial = motion.sample(true, now, false);
+        assert_eq!((initial.opacity, initial.gap), (0., 0.));
         let mid = now + Duration::from_millis(75);
-        let at_exit = state.progress(true, mid, false);
-        assert!(at_exit > 0.5 && at_exit < 1.);
+        let entered = motion.sample(true, mid, false);
+        assert!(entered.opacity > 0.5 && entered.opacity < 1.);
+        assert!(entered.gap > 0. && entered.gap < 6.);
         let next_frame = mid + Duration::from_millis(38);
-        assert_eq!(state.progress(false, next_frame, false), at_exit);
-        let interrupted = state.progress(false, next_frame + Duration::from_millis(50), false);
-        assert!(interrupted > 0. && interrupted < at_exit);
+        let exited = motion.sample(false, next_frame, false);
+        assert_eq!((exited.opacity, exited.gap), (entered.opacity, entered.gap));
+        let interrupted = motion.sample(false, next_frame + Duration::from_millis(50), false);
+        assert!(interrupted.opacity > 0. && interrupted.opacity < exited.opacity);
+        assert_eq!(interrupted.gap, entered.gap);
         let restart = next_frame + Duration::from_millis(65);
-        assert_eq!(state.progress(true, restart, false), interrupted);
+        let resumed = motion.sample(true, restart, false);
         assert_eq!(
-            state.progress(true, restart + Duration::from_millis(150), false),
-            1.
+            (resumed.opacity, resumed.gap),
+            (interrupted.opacity, interrupted.gap)
         );
-        assert_eq!(
-            state.progress(false, restart + Duration::from_millis(165), true),
-            0.
-        );
-        assert_eq!(
-            state.progress(false, restart + Duration::from_millis(181), false),
-            0.
-        );
+        let open = motion.sample(true, restart + Duration::from_millis(150), false);
+        assert_eq!((open.opacity, open.gap), (1., 6.));
+        let exit_at = restart + Duration::from_millis(165);
+        let leaving = motion.sample(false, exit_at, false);
+        assert_eq!((leaving.opacity, leaving.gap), (1., 6.));
+        let gone = motion.sample(false, exit_at + Duration::from_millis(150), false);
+        assert_eq!((gone.opacity, gone.gap), (0., 0.));
+        let fresh = motion.sample(true, exit_at + Duration::from_millis(165), false);
+        assert_eq!((fresh.opacity, fresh.gap), (0., 0.));
+        let reduced = motion.sample(true, exit_at + Duration::from_millis(181), true);
+        assert_eq!((reduced.opacity, reduced.gap), (1., 6.));
+        let gone = motion.sample(false, exit_at + Duration::from_millis(196), true);
+        assert_eq!((gone.opacity, gone.gap), (0., 0.));
     }
 }

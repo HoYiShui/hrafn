@@ -134,11 +134,11 @@ pub(super) fn track_toolbar_button<V: 'static>(
     coverage: ToolbarCoverage,
     feedback: fn(&mut V) -> &mut ToolbarFeedback,
     cx: &Context<V>,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let enabled = enabled_scale.is_some();
     let scale = enabled_scale.unwrap_or(1.);
     let view = cx.weak_entity();
-    control
+    let control = control
         .when(enabled, |control| {
             control
                 .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
@@ -176,97 +176,91 @@ pub(super) fn track_toolbar_button<V: 'static>(
                     cx.notify();
                 }
             }),
-        )
-        .child(
-            canvas(
-                move |layout, window, _| {
-                    window.insert_hitbox(bounds.resolve(layout), HitboxBehavior::Normal)
-                },
-                move |_, hitbox, window, cx| {
-                    if coverage == ToolbarCoverage::Restoring && enabled {
-                        // The just-painted frame is the first one with the modal gone.
-                        // Hit-test that frame before granting either feedback or a tip.
-                        window.defer(cx, move |window, cx| {
-                            if window.is_window_active()
-                                && window.is_window_hovered()
-                                && !cx.has_active_drag()
-                                && hitbox.is_hovered_at(window.mouse_position(), window)
-                            {
-                                let _ = view.update(cx, |view, cx| {
-                                    if feedback(view).update_hover(id, true) {
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        });
-                    } else if coverage == ToolbarCoverage::Exposed {
-                        let release_view = view.clone();
-                        let update = move |inside, held, cx: &mut App| {
-                            let _ = view.update(cx, |view, cx| {
-                                if feedback(view).update_press(id, inside, held) {
-                                    cx.notify();
-                                }
-                            });
-                        };
-                        // A moving edge can cross a stationary pointer during a press.
-                        let face = ToolbarButtonBounds::scaled(hitbox.bounds, scale);
-                        if scale < 1. && !is_motion_reduced(cx) {
-                            let check_press = update.clone();
-                            let pressed_hitbox = hitbox.clone();
-                            window.defer(cx, move |window, cx| {
-                                let point = window.mouse_position();
-                                check_press(
-                                    face.contains(&point)
-                                        && pressed_hitbox.is_hovered_at(point, window),
-                                    true,
-                                    cx,
-                                );
-                            });
-                        }
-                        let move_press = update.clone();
-                        let move_hitbox = hitbox.clone();
-                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                            if phase == DispatchPhase::Capture {
-                                move_press(
-                                    face.contains(&event.position)
-                                        && move_hitbox.is_hovered_at(event.position, window),
-                                    event.pressed_button == Some(MouseButton::Left),
-                                    cx,
-                                );
-                            }
-                        });
-                        let exit_press = update.clone();
-                        window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Capture {
-                                exit_press(false, true, cx);
-                            }
-                        });
-                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
-                            {
-                                let inside = face.contains(&event.position)
-                                    && hitbox.is_hovered_at(event.position, window);
-                                let _ = release_view.update(cx, |view, cx| {
-                                    let state = feedback(view);
-                                    let press_changed = state.update_press(id, inside, false);
-                                    // The tool under the pointer can claim hover before or
-                                    // after the pressed tool clears its own hover.
-                                    let hover_changed = enabled
-                                        && inside
-                                        && window.is_window_active()
-                                        && state.update_hover(id, true);
-                                    if press_changed || hover_changed {
-                                        cx.notify();
-                                    }
-                                });
+        );
+    bounds.wrap_button(
+        control,
+        enabled,
+        scale,
+        move |resting, hitbox, window, cx| {
+            if coverage == ToolbarCoverage::Restoring && enabled {
+                // The just-painted frame is the first one with the modal gone.
+                let hitbox = hitbox.clone();
+                window.defer(cx, move |window, cx| {
+                    if window.is_window_active()
+                        && window.is_window_hovered()
+                        && !cx.has_active_drag()
+                        && hitbox.is_hovered_at(window.mouse_position(), window)
+                    {
+                        let _ = view.update(cx, |view, cx| {
+                            if feedback(view).update_hover(id, true) {
+                                cx.notify();
                             }
                         });
                     }
-                },
-            )
-            .absolute()
-            .inset_0(),
-        )
+                });
+            } else if coverage == ToolbarCoverage::Exposed {
+                let release_view = view.clone();
+                let update = move |inside, held, cx: &mut App| {
+                    let _ = view.update(cx, |view, cx| {
+                        if feedback(view).update_press(id, inside, held) {
+                            cx.notify();
+                        }
+                    });
+                };
+                let reduced = is_motion_reduced(cx);
+                if scale < 1. && !reduced {
+                    let update = update.clone();
+                    let hitbox = hitbox.clone();
+                    window.defer(cx, move |window, cx| {
+                        // Sample the moving edge after GPUI commits the frame.
+                        update(
+                            hitbox.is_hovered_at(window.mouse_position(), window),
+                            true,
+                            cx,
+                        );
+                    });
+                }
+                let move_press = update.clone();
+                let move_hitbox = hitbox.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let held = event.pressed_button == Some(MouseButton::Left);
+                        let inside = move_hitbox.is_hovered(window);
+                        // Like mygo's pressMove, a miss against only the pressed
+                        // transform does not wake a settled hold. A frame that
+                        // does draw will still sample the actual hit.
+                        if !held || reduced || inside || !resting.contains(&event.position) {
+                            move_press(inside, held, cx);
+                        }
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        update(false, true, cx);
+                    }
+                });
+                let hitbox = hitbox.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        let inside = hitbox.is_hovered_at(event.position, window);
+                        let _ = release_view.update(cx, |view, cx| {
+                            let state = feedback(view);
+                            let press_changed = state.update_press(id, inside, false);
+                            // The tool under the pointer can claim hover before or
+                            // after the pressed tool clears its own hover.
+                            let hover_changed = enabled
+                                && inside
+                                && window.is_window_active()
+                                && state.update_hover(id, true);
+                            if press_changed || hover_changed {
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            }
+        },
+    )
 }
 
 #[cfg(test)]

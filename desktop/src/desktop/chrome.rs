@@ -95,6 +95,7 @@ impl ToolbarButtonBounds {
             disabled: false,
             hit_scale: 1.,
             click_target: None,
+            track_hitbox: Some(|_: Bounds<Pixels>, _: &Hitbox, _: &mut Window, _: &mut App| {}),
         }
     }
 
@@ -103,6 +104,7 @@ impl ToolbarButtonBounds {
         control: Stateful<Div>,
         enabled: bool,
         hit_scale: f32,
+        track_hitbox: impl FnOnce(Bounds<Pixels>, &Hitbox, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
         let click_target = enabled.then(|| Rc::new(Cell::new(Point::<Pixels>::default())));
         let control = control.when_some(click_target.clone(), |control, target| {
@@ -135,6 +137,7 @@ impl ToolbarButtonBounds {
             disabled: !enabled,
             hit_scale,
             click_target,
+            track_hitbox: Some(track_hitbox),
         }
     }
 }
@@ -142,12 +145,13 @@ impl ToolbarButtonBounds {
 // GPUI snaps layout and element offsets before Element::prepaint. Pass the
 // logical rectangle directly to Div, keeping its children on their snapped
 // layout. AccessKit keeps the full target while pointer hits follow the pressed face.
-struct ToolbarButtonElement {
+struct ToolbarButtonElement<F> {
     control: Stateful<Div>,
     bounds: ToolbarButtonBounds,
     disabled: bool,
     hit_scale: f32,
     click_target: Option<Rc<Cell<Point<Pixels>>>>,
+    track_hitbox: Option<F>,
 }
 
 struct ToolbarButtonFrame {
@@ -156,7 +160,10 @@ struct ToolbarButtonFrame {
     scale: f32,
 }
 
-impl Element for ToolbarButtonElement {
+impl<F> Element for ToolbarButtonElement<F>
+where
+    F: FnOnce(Bounds<Pixels>, &Hitbox, &mut Window, &mut App) + 'static,
+{
     type RequestLayoutState = <Stateful<Div> as Element>::RequestLayoutState;
     type PrepaintState = ToolbarButtonFrame;
 
@@ -236,6 +243,9 @@ impl Element for ToolbarButtonElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let (Some(track_hitbox), Some(hitbox)) = (self.track_hitbox.take(), &frame.hitbox) {
+            track_hitbox(frame.bounds, hitbox, window, cx);
+        }
         self.control
             .paint(id, inspector, layout, state, &mut frame.hitbox, window, cx);
     }

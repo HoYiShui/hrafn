@@ -244,7 +244,7 @@ impl Desktop {
                     .tab_stop(false)
             };
             let bounds = layout.button_bounds(index);
-            let control = position_toolbar_button(control, bounds.layout)
+            position_toolbar_button(control, bounds.layout)
                 .px_0()
                 .rounded(BUTTON_RADIUS)
                 .aria_label(format!("{label} {keys}"))
@@ -284,27 +284,24 @@ impl Desktop {
                                     .bg(rgb(p.focus)),
                             )
                         }),
-                );
-            track_toolbar_button(
-                control,
-                bounds,
-                id,
-                enabled.then_some(scale),
-                coverage,
-                |app| &mut app.navigation.toolbar_feedback,
-                cx,
-            )
+                )
         };
-        let wrap = |index, id, control, enabled| {
+        let wrap = |index, id, control, enabled: bool| {
             // Pointer hits follow the face through the release rebound too.
             let scale = if enabled && tracking {
                 feedback.scale(id, now, reduced)
             } else {
                 1.
             };
-            layout
-                .button_bounds(index)
-                .wrap_button(control, enabled, scale)
+            track_toolbar_button(
+                control,
+                layout.button_bounds(index),
+                id,
+                enabled.then_some(scale),
+                coverage,
+                |app| &mut app.navigation.toolbar_feedback,
+                cx,
+            )
         };
         let history = |index, id, direction, caption: &str, keys, svg| {
             let next = self.history_target(direction);
@@ -489,39 +486,34 @@ mod tests {
                     bounds.layout.size,
                     scale,
                     rgb(0x303344),
-                    1.,
+                    self.feedback.opacity("search", now, reduced),
                 ));
-                let button = bounds.wrap_button(
-                    super::track_toolbar_button(
-                        button,
-                        bounds,
-                        "search",
-                        Some(scale),
-                        super::ToolbarCoverage::Exposed,
-                        |view| &mut view.feedback,
-                        cx,
-                    ),
-                    true,
-                    scale,
+                let button = super::track_toolbar_button(
+                    button,
+                    bounds,
+                    "search",
+                    Some(scale),
+                    super::ToolbarCoverage::Exposed,
+                    |view| &mut view.feedback,
+                    cx,
                 );
                 let toggle_bounds = layout.button_bounds(0);
                 let toggle = super::position_toolbar_button(
-                    div().id("toggle").role(Role::Button),
+                    div()
+                        .opacity(self.feedback.opacity("toggle", now, reduced))
+                        .id("toggle")
+                        .role(Role::Button),
                     toggle_bounds.layout,
                 )
                 .on_click(cx.listener(|view, _, _, _| view.toggle_clicks += 1));
-                let toggle = toggle_bounds.wrap_button(
-                    super::track_toolbar_button(
-                        toggle,
-                        toggle_bounds,
-                        "toggle",
-                        Some(1.),
-                        super::ToolbarCoverage::Exposed,
-                        |view| &mut view.feedback,
-                        cx,
-                    ),
-                    true,
-                    1.,
+                let toggle = super::track_toolbar_button(
+                    toggle,
+                    toggle_bounds,
+                    "toggle",
+                    Some(1.),
+                    super::ToolbarCoverage::Exposed,
+                    |view| &mut view.feedback,
+                    cx,
                 );
                 super::row()
                     .items_start()
@@ -667,6 +659,12 @@ mod tests {
             assert_eq!(tool.clicks, 1);
             assert!(!tool.feedback.shows_tooltip("search"));
         });
+        // Dragging back to the center cannot recover a press that missed.
+        cx.simulate_mouse_down(right_inner, left, modifiers);
+        cx.simulate_mouse_move(center, left, modifiers);
+        cx.simulate_mouse_up(center, left, modifiers);
+        assert_eq!(cx.read(|app| view.read(app).clicks), 1);
+        cx.simulate_mouse_move(right_inner, None, modifiers);
 
         frame_after(cx, 160);
         assert!(face.get().contains(&right_inner));
@@ -674,15 +672,40 @@ mod tests {
         cx.simulate_mouse_down(right_inner, left, modifiers);
         cx.simulate_mouse_up(center, left, modifiers);
         assert_eq!(cx.read(|app| view.read(app).clicks), 2);
+        frame_after(cx, 200);
 
-        // During the same held gesture, the rebound can bring the edge back in.
+        // Crossing only the transformed edge of a settled, held button does
+        // not itself start a rebound. The display can tick without a new frame.
         cx.simulate_mouse_down(center, left, modifiers);
         frame_after(cx, 160);
-        cx.simulate_mouse_move(right_inner, left, modifiers);
+        frame_after(cx, 0);
+        assert!(!cx.read(|app| view.read(app).feedback.is_animating()));
+        let settled_face = face.get();
+        let fringe = point(
+            settled_face.right() + (bounds.right() - settled_face.right()) / 2.,
+            center.y,
+        );
+        assert!(bounds.contains(&fringe) && !settled_face.contains(&fringe));
+        cx.simulate_mouse_move(fringe, left, modifiers);
+        for elapsed in [0, 40, 40, 80] {
+            frame_after(cx, elapsed);
+            assert_eq!(face.get(), settled_face);
+        }
+        cx.simulate_mouse_up(fringe, left, modifiers);
+        assert_eq!(cx.read(|app| view.read(app).clicks), 2);
+        frame_after(cx, 160);
+
+        // If the window redraws during the held gesture, its committed
+        // transform can bring the same point back into the click target.
+        cx.simulate_mouse_down(center, left, modifiers);
+        frame_after(cx, 160);
+        frame_after(cx, 0);
+        cx.simulate_mouse_move(fringe, left, modifiers);
+        cx.update(|window, _| window.refresh());
         frame_after(cx, 0);
         frame_after(cx, 80);
-        assert!(face.get().contains(&right_inner));
-        cx.simulate_mouse_up(right_inner, left, modifiers);
+        assert!(face.get().contains(&fringe));
+        cx.simulate_mouse_up(fringe, left, modifiers);
         assert_eq!(cx.read(|app| view.read(app).clicks), 3);
         frame_after(cx, 160);
 
@@ -715,7 +738,9 @@ mod tests {
             } else {
                 control
             };
-            let element = bounds.wrap_button(control, enabled, 1.).into_element();
+            let element = bounds
+                .wrap_button(control, enabled, 1., |_, _, _, _| {})
+                .into_element();
             let mut node = accesskit::Node::new(element.a11y_role().unwrap());
             element.write_a11y_info(&mut node);
             assert_eq!(node.role(), Role::Button);
