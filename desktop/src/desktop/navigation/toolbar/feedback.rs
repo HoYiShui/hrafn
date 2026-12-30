@@ -59,10 +59,10 @@ impl ToolbarFeedback {
         }
     }
 
-    pub(super) fn accepts_click(&self, event: &gpui::ClickEvent, window: &Window) -> bool {
-        // GPUI may still deliver the paired mouse-up after the window resigns key.
-        !matches!(event, gpui::ClickEvent::Mouse(_))
-            || (window.is_window_active() && !self.suspended)
+    pub(super) fn accepts_click(&self, event: &gpui::ClickEvent) -> bool {
+        // GPUI retains a pending click across deactivation. A fresh press can
+        // start a new gesture even without an intervening pointer move.
+        !matches!(event, gpui::ClickEvent::Mouse(_)) || !self.suspended
     }
 
     pub(super) fn allows_tooltip(&self, id: &'static str) -> bool {

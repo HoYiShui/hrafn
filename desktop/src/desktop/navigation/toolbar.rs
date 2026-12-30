@@ -324,7 +324,7 @@ impl Desktop {
             let enabled = next.is_some();
             let control = tool(index, id, label, keys, svg, enabled).when(enabled, |b| {
                 b.on_click(cx.listener(move |app, event, window, cx| {
-                    if app.navigation.toolbar_feedback.accepts_click(event, window) {
+                    if app.navigation.toolbar_feedback.accepts_click(event) {
                         app.navigate_history(direction, window, cx);
                     }
                 }))
@@ -356,7 +356,7 @@ impl Desktop {
                 .track_focus(toggle_focus.read(cx))
                 .aria_expanded(visible)
                 .on_click(cx.listener(|app, event, window, cx| {
-                    if app.navigation.toolbar_feedback.accepts_click(event, window) {
+                    if app.navigation.toolbar_feedback.accepts_click(event) {
                         app.toggle_sidebar(window, cx);
                     }
                 })),
@@ -403,7 +403,7 @@ impl Desktop {
                 )
                 .aria_expanded(searching)
                 .on_click(cx.listener(|app, event, window, cx| {
-                    if !app.navigation.toolbar_feedback.accepts_click(event, window) {
+                    if !app.navigation.toolbar_feedback.accepts_click(event) {
                         return;
                     }
                     if app.navigation.searching {
@@ -427,7 +427,7 @@ impl Desktop {
                 )
                 .when(self.can_create_session(), |b| {
                     b.on_click(cx.listener(|app, event, window, cx| {
-                        if app.navigation.toolbar_feedback.accepts_click(event, window) {
+                        if app.navigation.toolbar_feedback.accepts_click(event) {
                             app.start_session(window, cx);
                         }
                     }))
@@ -509,8 +509,8 @@ mod tests {
                         .tab_index(0),
                     bounds.layout,
                 )
-                .on_click(cx.listener(|view, event, window, _| {
-                    if view.feedback.accepts_click(event, window) {
+                .on_click(cx.listener(|view, event, _, _| {
+                    if view.feedback.accepts_click(event) {
                         view.clicks += 1;
                     }
                 }))
