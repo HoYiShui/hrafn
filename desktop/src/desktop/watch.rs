@@ -46,6 +46,7 @@ pub(super) struct WatchPanel {
     read: ReadState,
     last: Option<(Timestamp, WatchSnapshot)>,
     drawings: Vec<SourcedDrawing>,
+    drawing_adoption_pending: bool,
     reading: bool,
     generation: u64,
     next_read: Option<Instant>,
@@ -96,6 +97,7 @@ impl Default for WatchPanel {
             read: ReadState::Idle,
             last: None,
             drawings: Vec::new(),
+            drawing_adoption_pending: false,
             reading: false,
             generation: 0,
             next_read: None,
@@ -202,6 +204,15 @@ impl WatchPanel {
         self.failures > 0 && !self.drawings.is_empty()
     }
 
+    pub(super) fn can_adopt_drawings(&self) -> bool {
+        !self.drawing_adoption_pending
+    }
+
+    fn require_drawing_revalidation(&mut self) {
+        self.drawing_adoption_pending = true;
+        self.invalidate_read();
+    }
+
     fn clear_snapshot(&mut self) {
         self.inbox.clear_publications();
         self.controls = Default::default();
@@ -270,7 +281,8 @@ impl WatchPanel {
         self.read = match result {
             Ok(snapshot) => {
                 lost_publication = self.has_lost_publication(&snapshot);
-                if lost_publication {
+                let revalidated = std::mem::take(&mut self.drawing_adoption_pending);
+                if lost_publication || revalidated {
                     self.invalidate_read();
                 }
                 self.failures = 0;
@@ -553,7 +565,7 @@ impl Desktop {
 
     pub(super) fn revalidate_watch_sources(&mut self, index: usize, cx: &mut Context<Self>) {
         // A read started before the dialogue update can still carry the old grant.
-        self.sessions[index].watch.invalidate_read();
+        self.sessions[index].watch.require_drawing_revalidation();
         if self.current == index {
             self.read_watch(index, false, cx);
         }
@@ -2099,6 +2111,7 @@ mod tests {
         );
         assert_eq!(panel.chart_drawings().count(), 1);
         assert!(panel.chart_drawings_are_stale());
+        assert!(panel.can_adopt_drawings());
         panel.remove_dialogue_sources(&[Uuid::from_u128(2)].into());
         assert_eq!(
             panel
@@ -2199,7 +2212,12 @@ mod tests {
             );
             assert_eq!(panel.get_market_reply_row(watch_id).is_some(), readable);
             assert_eq!(
-                build_watch_layer_hint(panel.chart_drawings(), &viewport, None).is_some(),
+                build_watch_layer_hint(
+                    panel.chart_drawings().filter(|draw| draw.event == watch_id),
+                    &viewport,
+                    None,
+                )
+                .is_some(),
                 readable
             );
         };
@@ -2248,12 +2266,29 @@ mod tests {
             };
             if history_first {
                 hide_dependent(&mut conversation);
-                panel.invalidate_read();
+                panel.require_drawing_revalidation();
                 assert!(!panel.complete_read(old_watch));
                 assert_watch(&panel, true);
-                let fresh = panel.begin_read(super::Instant::now(), false).unwrap();
+                assert!(!panel.can_adopt_drawings());
+                let retry = panel.begin_read(super::Instant::now(), false).unwrap();
+                assert!(panel.complete_read(retry));
+                assert!(!panel.apply_read(Err(WatchReadError::Failed("offline".into())), now));
+                assert_watch(&panel, true);
+                assert!(!panel.can_adopt_drawings());
+                let mut refreshed = follow_up();
+                let independent_watch = Uuid::from_u128(14);
+                refreshed.follow_ups[0].message_ref = independent_watch;
+                refreshed.follow_ups[0].chart_drawings[0].drawing_ref = Uuid::from_u128(15);
+                let fresh = panel.begin_read(super::Instant::now(), true).unwrap();
                 assert!(panel.complete_read(fresh));
-                assert!(panel.apply_read(Ok(WatchSnapshot::default()), now));
+                assert!(panel.apply_read(Ok(refreshed), now));
+                assert!(panel.can_adopt_drawings());
+                assert_eq!(
+                    panel.chart_drawings().next().unwrap().event,
+                    independent_watch
+                );
+                assert!(!panel.complete_read(old_watch));
+                assert!(!panel.complete_read(retry));
             } else {
                 assert!(panel.complete_read(old_watch));
                 assert!(panel.apply_read(Ok(WatchSnapshot::default()), now));

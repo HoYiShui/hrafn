@@ -57,10 +57,21 @@ enum Drag {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentMark {
     pub dialogue: bool,
+    pub can_adjust: bool,
     pub drawing_ref: uuid::Uuid,
     pub revision: u64,
     pub annotation: Annotation,
     pub selected: bool,
+}
+
+impl AgentMark {
+    fn get_adjustment_source(&self) -> Option<crate::annotation::AgentSource> {
+        (self.dialogue && self.can_adjust).then_some(crate::annotation::AgentSource {
+            drawing_ref: self.drawing_ref,
+            revision: self.revision,
+            original: self.annotation,
+        })
+    }
 }
 
 pub(crate) struct AgentMarkClicked(pub uuid::Uuid, pub u64);
@@ -443,6 +454,17 @@ impl Chart {
             .or_else(|| (0..d.marks.len()).rev().find_map(hit))
     }
 
+    pub(crate) fn update_agent_marks(&mut self, marks: Vec<AgentMark>) {
+        if let Some((Drag::Adjust(source), ..)) = self.drag
+            && !marks
+                .iter()
+                .any(|mark| mark.get_adjustment_source() == Some(source))
+        {
+            self.drag = None;
+        }
+        self.agent_marks = marks;
+    }
+
     fn hit_agent_drawing(
         &self,
         axes: Axes,
@@ -451,9 +473,7 @@ impl Chart {
         self.agent_marks
             .iter()
             .filter_map(|mark| {
-                if !mark.dialogue {
-                    return None;
-                }
+                let source = mark.get_adjustment_source()?;
                 let grip = axes
                     .hit_grip(mark.annotation, pos)
                     .or_else(|| axes.hit_mark(mark.annotation, pos, mark.selected))?;
@@ -464,11 +484,6 @@ impl Chart {
                     }
                     (_, Grip::Body) => 6.,
                     _ => 0.,
-                };
-                let source = crate::annotation::AgentSource {
-                    drawing_ref: mark.drawing_ref,
-                    revision: mark.revision,
-                    original: mark.annotation,
                 };
                 if self
                     .drawings
@@ -976,6 +991,7 @@ mod tests {
         let to = (120., from.1 - 40.);
         c.agent_marks.push(super::AgentMark {
             dialogue: false,
+            can_adjust: true,
             drawing_ref: uuid::Uuid::new_v4(),
             revision: 5,
             annotation: origin,
@@ -986,6 +1002,25 @@ mod tests {
         assert!(c.drawings.snapshot().is_empty());
         c.reset();
         c.agent_marks[0].dialogue = true;
+        let mut marks = c.agent_marks.clone();
+        marks[0].can_adjust = false;
+        c.update_agent_marks(marks.clone());
+        c.begin(from);
+        assert!(c.preview(to).is_none());
+        c.finish(to);
+        assert!(c.drawings.snapshot().is_empty());
+        c.reset();
+        marks[0].can_adjust = true;
+        c.update_agent_marks(marks.clone());
+        c.begin(from);
+        assert!(c.preview(to).is_some());
+        marks[0].can_adjust = false;
+        c.update_agent_marks(marks.clone());
+        marks[0].can_adjust = true;
+        c.update_agent_marks(marks);
+        c.finish(to);
+        assert!(c.drawings.snapshot().is_empty());
+        c.reset();
         for end in [from, (300., from.1 + 1.), (-1., 60.)] {
             c.begin(from);
             c.finish(end);
@@ -1602,6 +1637,7 @@ mod tests {
             let id = uuid::Uuid::new_v4();
             chart.agent_marks.push(super::AgentMark {
                 dialogue: true,
+                can_adjust: true,
                 drawing_ref: id,
                 revision: 9,
                 annotation: original,

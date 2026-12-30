@@ -232,6 +232,7 @@ mod tests {
         };
         let mut marks = [true, false].map(|dialogue| AgentMark {
             dialogue,
+            can_adjust: dialogue,
             annotation: trend(48954.),
             drawing_ref: uuid::Uuid::new_v4(),
             revision: 1,

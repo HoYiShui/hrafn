@@ -746,7 +746,13 @@ impl Desktop {
                     .as_ref()
                     .and_then(|_| kind.get_source_url(&original))
                     .map(str::to_owned);
+                let source_loss = session.conversation.source_loss_revision;
                 session.conversation.merge(original);
+                if source_loss != session.conversation.source_loss_revision {
+                    app.revalidate_watch_sources(index, cx);
+                    app.refresh_agent_layer(cx);
+                    cx.notify();
+                }
                 app.invalidate_timeline(index, cx);
                 if workspace.is_some() {
                     let Some(url) = fresh_url else { return };

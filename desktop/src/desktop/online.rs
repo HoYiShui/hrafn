@@ -269,14 +269,16 @@ impl Session {
         self.result_poll.access_generation == access_generation
     }
 
-    fn remove_unverified_sources(&mut self, observation: u64) {
+    fn remove_unverified_sources(&mut self, observation: u64) -> bool {
         let removed = self.conversation.remove_unverified_sources(observation);
-        if !removed.is_empty() {
-            self.watch.remove_dialogue_sources(&removed);
-            self.find.revoke_access();
-            self.agent_layer.clear_source();
-            self.prune_history();
+        if removed.is_empty() {
+            return false;
         }
+        self.watch.remove_dialogue_sources(&removed);
+        self.find.revoke_access();
+        self.agent_layer.clear_source();
+        self.prune_history();
+        true
     }
 
     pub(super) fn clear_resolved_market_notice(&mut self, cx: &App) {
@@ -890,6 +892,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let session = &mut self.sessions[index];
+        session.agent_layer.dialogue_adoption_pending = true;
         session.invalidate_history_read();
         session.result_poll.cancel();
         // Watch absence cannot identify dependent replies. Let dialogue history
@@ -977,6 +980,13 @@ impl Desktop {
                             s.ready = true;
                             s.conversation.newest_history_seq =
                                 latest.messages.last().map(|m| m.seq).or(known);
+                            if s.agent_layer.dialogue_adoption_pending {
+                                // Retire overlapping result and source reads before reopening adoption.
+                                s.invalidate_history_read();
+                                s.result_poll.cancel();
+                            }
+                            s.agent_layer
+                                .confirm_dialogue_drawings(s.conversation.chart_drawings(), &pages);
                         }
                         let source_loss = s.conversation.source_loss_revision;
                         for page in pages.into_iter().rev() {
@@ -985,8 +995,9 @@ impl Desktop {
                                     .merge(Message::from_history(message, observation));
                             }
                         }
-                        s.remove_unverified_sources(observation);
-                        let lost_source = source_loss != s.conversation.source_loss_revision;
+                        let removed_source = s.remove_unverified_sources(observation);
+                        let lost_source =
+                            removed_source || source_loss != s.conversation.source_loss_revision;
                         // Rebinding can expose older rows after a previously exhausted page.
                         if before.is_none()
                             && (refreshed_cursor.is_none()
