@@ -37,7 +37,13 @@ def sign_preview(app):
     app.parent.mkdir(parents=True)
     info = plistlib.loads((TREE/'desktop/packaging/Info.plist').read_bytes())
     info.update(CFBundleIdentifier='app.hrafn.desktop.tooltip', CFBundleDisplayName='Hrafn Preview', CFBundleName='Hrafn Preview')
-    info.pop('CFBundleIconFile',None)
+    resources = contents/'Resources'
+    resources.mkdir()
+    with tempfile.TemporaryDirectory(dir=contents.parent.parent) as work:
+        iconset = P(work)/'Hrafn.iconset'
+        iconset.mkdir()
+        run('swift', TREE/'desktop/packaging/render-icon.swift', iconset)
+        run('iconutil', '-c', 'icns', iconset, '-o', resources/(info['CFBundleIconFile']+'.icns'))
     (contents/'Info.plist').write_bytes(plistlib.dumps(info))
     shutil.copy2(RELEASE,app)
     run('codesign','--force','--sign','-',contents.parent)

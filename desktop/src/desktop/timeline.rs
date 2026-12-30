@@ -228,7 +228,7 @@ impl Desktop {
             .text_color(rgb(p.text))
             .text_size(px(13.))
             .font_weight(FontWeight::SEMIBOLD)
-            .child(Self::reply_avatar(cx))
+            .child(self.render_reply_avatar(index, cx))
             .child(if message.is_telegram() {
                 "Hrafn · Telegram"
             } else {

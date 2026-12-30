@@ -8,6 +8,7 @@ use ely_core::{
 use std::{
     cell::RefCell,
     f32::consts::TAU,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -16,17 +17,11 @@ const RING_GAP: f32 = 2.5;
 const RING_WIDTH: f32 = 1.5;
 const GROW: Duration = Duration::from_millis(260);
 const FRAME: Duration = Duration::from_millis(33);
-const IDLE_SLEEP: Duration = Duration::from_secs(15);
 
 struct Motion {
     from: f32,
     to: f32,
     changed_at: Instant,
-    awake_at: Instant,
-    hovered: bool,
-    focused: bool,
-    working: bool,
-    finished_at: Option<Instant>,
     wake: Option<(Instant, Task<()>)>,
 }
 
@@ -37,11 +32,6 @@ impl Motion {
             from: size,
             to: size,
             changed_at: now,
-            awake_at: now,
-            hovered: false,
-            focused: false,
-            working: false,
-            finished_at: None,
             wake: None,
         }
     }
@@ -90,19 +80,27 @@ impl Motion {
     }
 }
 
-#[derive(Default)]
-struct Pose {
-    gaze: f32,
-    tilt: f32,
-    blink: bool,
-    smile: bool,
-    arc: f32,
+fn render_personal_portrait(size: f32, cx: &App) -> Div {
+    // The first sidebar frame may be the only one drawn in a background window.
+    static IMAGE: OnceLock<Arc<gpui::RenderImage>> = OnceLock::new();
+    let image = IMAGE.get_or_init(|| {
+        cx.svg_renderer()
+            .render_single_frame(include_bytes!("../../../../assets/Hrafn-Personal.svg"), 1.)
+            .expect("valid embedded Personal portrait")
+    });
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .child(gpui::img(image.clone()).size_full())
 }
 
 impl Desktop {
-    pub(in crate::desktop) fn reply_avatar(cx: &App) -> Div {
+    pub(in crate::desktop) fn render_reply_avatar(&self, index: usize, cx: &App) -> Div {
+        if self.sessions[index].is_personal() {
+            return render_personal_portrait(20., cx);
+        }
         let dark = cx.global::<Theme>().mode() == Mode::Dark;
-        portrait(20., dark, &Pose::default())
+        render_reply_bubble(20., dark)
     }
 
     pub(super) fn build_personal_menu(&self, index: usize, cx: &Context<Self>) -> Menu {
@@ -243,7 +241,6 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = sidebar_palette(cx);
-        let dark = cx.global::<Theme>().mode() == Mode::Dark;
         let active = self.current == index;
         let status = self.navigation_row_status(index, cx);
         let still = cx.reduce_motion();
@@ -251,68 +248,14 @@ impl Desktop {
         let motion = window.use_keyed_state(("personal-avatar-motion", index), cx, |_, _| {
             RefCell::new(Motion::new(active, now))
         });
-        let (size, pose) = {
+        let (size, turn) = {
             let mut motion = motion.read(cx).borrow_mut();
-            let focused = window.is_window_active();
-            if focused && !motion.focused || status.running || motion.working {
-                motion.awake_at = now;
-            }
-            if motion.working && !status.running {
-                motion.finished_at = Some(now);
-            }
-            motion.working = status.running;
-            motion.focused = focused;
             let (size, growing) = motion.size(active, still, now);
             if growing {
                 window.request_animation_frame();
             }
-            let awake =
-                motion.hovered || focused && now.duration_since(motion.awake_at) < IDLE_SLEEP;
-            let blink_phase = now.duration_since(motion.awake_at).as_secs_f32() % 4.;
-            let smile = motion
-                .finished_at
-                .is_some_and(|at| now.duration_since(at) < Duration::from_millis(2400));
-            let pose = if still {
-                Pose::default()
-            } else if status.running {
-                let elapsed = motion.changed_at.elapsed().as_secs_f32();
-                Pose {
-                    gaze: -1.2,
-                    tilt: (elapsed * TAU / 2.6).sin() * 1.4,
-                    arc: elapsed / 0.9 % 1.,
-                    ..Pose::default()
-                }
-            } else {
-                Pose {
-                    blink: awake && (1.5..1.64).contains(&blink_phase),
-                    smile,
-                    ..Pose::default()
-                }
-            };
-            let delay = if still {
-                None
-            } else if status.running {
-                Some(FRAME)
-            } else if pose.blink {
-                Some(Duration::from_secs_f32(1.64 - blink_phase))
-            } else if awake {
-                let next_blink = if blink_phase < 1.5 {
-                    1.5 - blink_phase
-                } else {
-                    5.5 - blink_phase
-                };
-                Some(Duration::from_secs_f32(next_blink.min(if smile {
-                    0.15
-                } else {
-                    4.
-                })))
-            } else if smile {
-                Some(Duration::from_millis(150))
-            } else {
-                None
-            };
-            motion.schedule(delay, now, cx);
-            (size, pose)
+            motion.schedule((status.running && !still).then_some(FRAME), now, cx);
+            (size, motion.changed_at.elapsed().as_secs_f32() / 0.9 % 1.)
         };
 
         let name = self.navigation_title(index);
@@ -385,16 +328,6 @@ impl Desktop {
                         ])
                     })
                     .rounded(px(12.))
-                    .on_hover(cx.listener(move |_, hovered, _, cx| {
-                        motion.update(cx, |motion, _| {
-                            let motion = motion.get_mut();
-                            motion.hovered = *hovered;
-                            if *hovered {
-                                motion.awake_at = Instant::now();
-                            }
-                        });
-                        cx.notify();
-                    }))
                     .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if app.personal == Some(index)
@@ -426,10 +359,10 @@ impl Desktop {
                                     .rounded_full()
                                     .size(px(ring_size - 2. * RING_WIDTH))
                                     .bg(rgb(p.sidebar))
-                                    .child(portrait(size, dark, &pose)),
+                                    .child(render_personal_portrait(size, cx)),
                             )
                             .when(status.running && !still, |d| {
-                                d.child(working_arc(pose.arc, selected))
+                                d.child(working_arc(turn, selected))
                             }),
                     ),
             )
@@ -458,7 +391,7 @@ impl Desktop {
     }
 }
 
-fn portrait(size: f32, dark: bool, pose: &Pose) -> Div {
+fn render_reply_bubble(size: f32, dark: bool) -> Div {
     let unit = size / 64.;
     let disc = if dark { 0x2d2d33 } else { 0xe9e9ee };
     let bubble = if dark { 0xdadbe1 } else { 0x36363f };
@@ -473,7 +406,7 @@ fn portrait(size: f32, dark: bool, pose: &Pose) -> Div {
             div()
                 .absolute()
                 .size_full()
-                .top(px(pose.tilt * unit))
+                .top_0()
                 .child(glyph(
                     include_bytes!("../../../../assets/personal-avatar.svg"),
                     size,
@@ -483,24 +416,12 @@ fn portrait(size: f32, dark: bool, pose: &Pose) -> Div {
                     div()
                         .absolute()
                         .left(px(x * unit))
-                        .top(px((28. + pose.gaze) * unit))
+                        .top(px(28. * unit))
                         .w(px(4.6 * unit))
-                        .h(px(if pose.blink { 1.5 } else { 6. } * unit))
+                        .h(px(6. * unit))
                         .rounded_full()
                         .bg(rgb(eye))
-                }))
-                .when(pose.smile, |face| {
-                    face.child(
-                        div()
-                            .absolute()
-                            .left(px(26. * unit))
-                            .top(px(37. * unit))
-                            .w(px(12. * unit))
-                            .h(px(5. * unit))
-                            .rounded_b(px(6. * unit))
-                            .bg(rgb(eye)),
-                    )
-                }),
+                })),
         )
 }
 
