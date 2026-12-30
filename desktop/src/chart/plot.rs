@@ -298,7 +298,15 @@ impl Chart {
     fn price_ticks(&self, a: Axes) -> impl Iterator<Item = f64> + use<> {
         let (low, high) = a.price.domain;
         let count = ((a.price.range.0 - a.price.range.1) / 44.).max(2.) as usize;
-        let step = nice_step(high - low, count).max(self.price_resolution((low, high)));
+        let span = high - low;
+        // Roundoff in the price endpoints can push an exact span over a step threshold.
+        let roundoff = low.abs().max(high.abs()) * f64::EPSILON;
+        let span = if span > roundoff {
+            span - roundoff
+        } else {
+            span
+        };
+        let step = nice_step(span, count).max(self.price_resolution((low, high)));
         let start = (low / step).ceil();
         (0..=count)
             .map(move |i| (start + i as f64) * step)
@@ -1655,6 +1663,25 @@ mod tests {
         assert_eq!(gap.price.unwrap().0, 100.);
         c.hover = Some((a.time.range.1 + 2., 100.));
         assert!(c.reading(a).is_none());
+    }
+
+    #[test]
+    fn price_ticks_keep_the_step_for_roundoff_and_switch_above_the_threshold() {
+        let chart = Chart::example();
+        let mut axes = chart.axes();
+        axes.price.range = (528.5, 0.);
+        let mut ticks = |high| {
+            axes.price.domain = (49_400., high);
+            chart.price_ticks(axes).collect::<Vec<_>>()
+        };
+        let high = 50_600_f64;
+        let expected: Vec<_> = (494..=506).map(|i| f64::from(i) * 100.).collect();
+        assert_eq!(ticks(high), expected);
+        assert_eq!(ticks(high.next_up()), expected);
+        assert_eq!(
+            ticks(high + 1.),
+            expected.iter().copied().step_by(2).collect::<Vec<_>>()
+        );
     }
 
     #[test]
