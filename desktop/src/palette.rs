@@ -225,18 +225,25 @@ impl Palette {
         elevation: OverlayElevation,
         scale: f32,
         opacity: f32,
-    ) -> [BoxShadow; 2] {
-        let dark = cx.theme().mode() == Mode::Dark;
+    ) -> Vec<BoxShadow> {
+        elevation.build_shadows(cx.theme().mode(), scale, opacity)
+    }
+}
+
+impl OverlayElevation {
+    fn build_shadows(self, mode: Mode, scale: f32, opacity: f32) -> Vec<BoxShadow> {
+        let dark = mode == Mode::Dark;
         let (drop_y, drop_sigma, spread, contact_sigma, drop_alpha, contact_alpha) =
-            match (elevation, dark) {
+            match (self, dark) {
                 (OverlayElevation::Compact, true) => (2., 3., -1., 1., 0.25, 0.18),
-                (OverlayElevation::Compact, false) => (2., 3., -1., 1., 0.12, 0.06),
+                // In light mode the tooltip border alone separates it from the surface.
+                (OverlayElevation::Compact, false) => return Vec::new(),
                 (OverlayElevation::Floating, true) => (4., 6., -3., 1.5, 0.28, 0.16),
                 (OverlayElevation::Floating, false) => (4., 6., -3., 1.5, 0.12, 0.06),
             };
         let tint = rgb(if dark { 0x000000 } else { 0x14161e });
         // The native reference specifies a CSS blur length, while GPUI takes sigma.
-        [
+        vec![
             BoxShadow::new(
                 px(0.),
                 px(drop_y * scale),
@@ -252,7 +259,9 @@ impl Palette {
             .blur_radius(px(contact_sigma * scale)),
         ]
     }
+}
 
+impl Palette {
     pub(crate) fn sidebar(cx: &App) -> &'static Self {
         match cx.try_global::<Theme>().map_or(Mode::Light, Theme::mode) {
             Mode::Light => &SIDEBAR_LIGHT,
@@ -302,6 +311,21 @@ impl Palette {
         colors.tooltip_bg = rgb(self.overlay).into();
         colors.tooltip_fg = rgb(self.text).into();
         colors
+    }
+}
+
+#[test]
+fn only_light_compact_overlays_omit_shadows() {
+    use OverlayElevation::{Compact, Floating};
+    for (mode, elevation, count) in [
+        (Mode::Light, Compact, 0),
+        (Mode::Dark, Compact, 2),
+        (Mode::Light, Floating, 2),
+        (Mode::Dark, Floating, 2),
+    ] {
+        for (scale, opacity) in [(1., 1.), (0.96, 0.2)] {
+            assert_eq!(elevation.build_shadows(mode, scale, opacity).len(), count);
+        }
     }
 }
 

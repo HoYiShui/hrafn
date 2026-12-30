@@ -29,20 +29,40 @@ impl<V> ToolbarControl<V> {
     }
 }
 
+struct PressMotion {
+    held: bool,
+    motion: std::cell::RefCell<ScalarMotion>,
+}
+
+impl PressMotion {
+    fn sample(&self, now: Instant, reduced: bool) -> f32 {
+        let mut motion = self.motion.borrow_mut();
+        // mygo advances the old curve to this frame before reversing it.
+        let value = motion.sample(now, PRESS, PRESS_EASE, reduced);
+        if motion.retarget(if self.held { PRESSED_SCALE } else { 1. }) {
+            motion.sample(now, PRESS, PRESS_EASE, reduced)
+        } else {
+            value
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::desktop::navigation) struct ToolbarFeedback {
+    pointer_focus: Option<&'static str>,
     pub(super) current: Option<&'static str>,
     pub(super) suspended: bool,
     pub(super) covered: bool,
     pressed: Option<&'static str>,
     search_press_sidebar: Option<bool>,
     fades: HashMap<&'static str, (ScalarMotion, ScalarMotion)>,
-    scales: HashMap<&'static str, ScalarMotion>,
+    scales: HashMap<&'static str, PressMotion>,
 }
 
 impl ToolbarFeedback {
     pub(in crate::desktop::navigation) fn suspend(&mut self) {
         *self = Self {
+            pointer_focus: self.pointer_focus,
             suspended: true,
             covered: self.covered,
             ..Self::default()
@@ -51,15 +71,35 @@ impl ToolbarFeedback {
 
     pub(super) fn set_covered(&mut self, covered: bool) {
         if self.covered != covered {
-            *self = Self {
-                covered,
-                suspended: self.suspended,
-                ..Self::default()
-            };
+            self.covered = covered;
+            self.current = None;
+            self.fades.clear();
+            self.search_press_sidebar = None;
+            if let Some(id) = self.pressed.take() {
+                self.retarget_scale(id, false);
+            }
         }
     }
 
-    pub(super) fn accepts_click(&self, event: &gpui::ClickEvent) -> bool {
+    pub(super) fn keyboard_focus(&self, handles: &[FocusHandle], window: &Window) -> Option<usize> {
+        // Esc can restore pointer focus while GPUI is in keyboard modality.
+        if self.pointer_focus.is_some()
+            || self.pressed.is_some()
+            || !window.last_input_was_keyboard()
+        {
+            return None;
+        }
+        handles.iter().position(|handle| handle.is_focused(window))
+    }
+
+    pub(super) fn clear_pointer_focus(&mut self) {
+        self.pointer_focus = None;
+    }
+
+    pub(super) fn accepts_click(&mut self, event: &gpui::ClickEvent) -> bool {
+        if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+            self.clear_pointer_focus();
+        }
         // GPUI retains a pending click across deactivation. A fresh press can
         // start a new gesture even without an intervening pointer move.
         !matches!(event, gpui::ClickEvent::Mouse(_)) || !self.suspended
@@ -67,6 +107,15 @@ impl ToolbarFeedback {
 
     pub(super) fn allows_tooltip(&self, id: &'static str) -> bool {
         self.pressed.is_none() || self.pressed == Some(id)
+    }
+
+    pub(super) fn shows_button_tip(
+        &self,
+        id: &'static str,
+        index: usize,
+        keyboard: Option<usize>,
+    ) -> bool {
+        keyboard.map_or_else(|| self.shows_tooltip(id), |focused| focused == index)
     }
 
     pub(super) fn shows_tooltip(&self, id: &'static str) -> bool {
@@ -111,19 +160,23 @@ impl ToolbarFeedback {
     pub(super) fn scale(&self, id: &'static str, now: Instant, reduced: bool) -> f32 {
         self.scales
             .get(id)
-            .map_or(1., |scale| scale.sample(now, PRESS, PRESS_EASE, reduced))
+            .map_or(1., |scale| scale.sample(now, reduced))
     }
 
     pub(super) fn is_animating(&self) -> bool {
         self.fades.values().any(|(fade, _)| fade.is_animating())
-            || self.scales.values().any(ScalarMotion::is_animating)
+            || self
+                .scales
+                .values()
+                .any(|scale| scale.motion.borrow().is_animating())
     }
 
     fn retarget_scale(&mut self, id: &'static str, inside: bool) -> bool {
-        self.scales
-            .entry(id)
-            .or_insert_with(|| ScalarMotion::new(1.))
-            .retarget(if inside { PRESSED_SCALE } else { 1. })
+        let scale = self.scales.entry(id).or_insert_with(|| PressMotion {
+            held: false,
+            motion: std::cell::RefCell::new(ScalarMotion::new(1.)),
+        });
+        std::mem::replace(&mut scale.held, inside) != inside
     }
 
     fn start_press(&mut self, id: &'static str) {
@@ -213,6 +266,9 @@ pub(super) fn track_toolbar_button<V: 'static>(
                 if exposed {
                     let state = feedback(view);
                     state.suspended = false;
+                    if search.is_some() || id == "toggle-sidebar" {
+                        state.pointer_focus = Some(id);
+                    }
                     state.start_press(id);
                     state.search_press_sidebar = search.map(|(sidebar_visible, _)| sidebar_visible);
                     cx.notify();
@@ -372,6 +428,30 @@ mod tests {
         assert!(feedback.shows_tooltip("search"));
         assert_eq!(feedback.opacity("search", now, false), 0.6);
         assert_eq!(feedback.opacity("search", now, true), 1.);
+    }
+
+    #[test]
+    fn rebound_advances_at_reversal_and_survives_search_coverage() {
+        let start = Instant::now();
+        for id in ["search-sessions", "toggle-sidebar"] {
+            let mut feedback = ToolbarFeedback::default();
+            feedback.start_press(id);
+            assert_eq!(feedback.scale(id, start, false), 1.);
+            let release = start + PRESS / 2;
+            feedback.update_press(id, true, false);
+            feedback.set_covered(true);
+            let scale = feedback.scale(id, release, false);
+            assert!((scale - 0.905392).abs() < 0.00001);
+            assert!(feedback.is_animating());
+            feedback.set_covered(false);
+            feedback.start_press(id);
+            let reentry = release + PRESS / 2;
+            assert!((feedback.scale(id, reentry, false) - 0.994899).abs() < 0.00001);
+            assert_eq!(feedback.scale(id, reentry + PRESS, false), 0.9);
+            feedback.set_covered(true);
+            assert_eq!(feedback.scale(id, reentry + PRESS, true), 1.);
+            assert!(!feedback.is_animating());
+        }
     }
 
     #[test]

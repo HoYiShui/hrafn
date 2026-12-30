@@ -413,7 +413,7 @@ impl Tooltip {
             .bg(rgb(fill))
             .border_1()
             .border_color(rgb(border))
-            .shadow(Palette::overlay_shadows(cx, OverlayElevation::Compact, scale, 1.).to_vec())
+            .shadow(Palette::overlay_shadows(cx, OverlayElevation::Compact, scale, 1.))
             .child(
                 div()
                     .min_w_0()

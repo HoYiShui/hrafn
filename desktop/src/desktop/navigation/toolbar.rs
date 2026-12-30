@@ -5,7 +5,10 @@ use crate::desktop::{
     layout::{focusable_button, glyph, row},
     motion::is_motion_reduced,
 };
-use ely_core::{primitives::FocusRing, theme::ActiveTheme};
+use ely_core::{
+    primitives::{FocusNext, FocusPrev},
+    theme::ActiveTheme,
+};
 use gpui::prelude::FluentBuilder;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -138,7 +141,15 @@ impl Desktop {
     }
 
     pub(super) fn toolbar_actions(&self, root: Div, cx: &Context<Self>) -> Div {
-        root.on_mouse_down(
+        root.capture_action(cx.listener(|app, _: &FocusNext, _, cx| {
+            app.navigation.toolbar_feedback.clear_pointer_focus();
+            cx.notify();
+        }))
+        .capture_action(cx.listener(|app, _: &FocusPrev, _, cx| {
+            app.navigation.toolbar_feedback.clear_pointer_focus();
+            cx.notify();
+        }))
+        .on_mouse_down(
             MouseButton::Navigate(NavigationDirection::Back),
             cx.listener(|app, _, window, cx| app.navigate_history(Direction::Back, window, cx)),
         )
@@ -164,8 +175,8 @@ impl Desktop {
     ) -> impl IntoElement {
         let now = cx.background_executor().now();
         // The toolbar row changes identity when the sidebar switches sides of the transition.
-        let toggle_focus = window.use_keyed_state("sidebar-toggle-focus", cx, |_, cx| {
-            cx.focus_handle().tab_stop(true)
+        let handles = window.use_keyed_state("sidebar-toolbar-focus", cx, |_, cx| {
+            std::array::from_fn::<_, 5, _>(|_| cx.focus_handle().tab_stop(true))
         });
         let feedback = &self.navigation.toolbar_feedback;
         let reduced = is_motion_reduced(cx);
@@ -185,10 +196,12 @@ impl Desktop {
             });
         }
         let active = window.is_window_active();
-        let tracking = active && !feedback.suspended && coverage == ToolbarCoverage::Exposed;
-        if tracking && !reduced && feedback.is_animating() {
-            window.request_animation_frame();
-        }
+        let handles = handles.read(cx);
+        let keyboard = feedback.keyboard_focus(handles, window);
+        // A reactivated window can receive Tab before the pointer moves.
+        let tracking = active
+            && coverage == ToolbarCoverage::Exposed
+            && (!feedback.suspended || keyboard.is_some());
         let p = if self.workspace.sidebar_visible() {
             Palette::sidebar(cx)
         } else {
@@ -204,7 +217,8 @@ impl Desktop {
                     && self.get_navigation_unread_count(index) > 0
             });
         let creation = self.session_creation_status();
-        let tool = |index,
+        let dark = cx.theme().mode() == ely_core::theme::Mode::Dark;
+        let tool = |index: usize,
                     id: &'static str,
                     label: String,
                     keys: &'static str,
@@ -223,11 +237,7 @@ impl Desktop {
                 0.6
             };
             let fill = if history && enabled && tracking {
-                let alpha = if cx.theme().mode() == ely_core::theme::Mode::Dark {
-                    0.09
-                } else {
-                    0.06
-                };
+                let alpha = if dark { 0.09 } else { 0.06 };
                 rgb(p.text).opacity(alpha * feedback.history_fill(id, now, reduced))
             } else if hovered {
                 rgb(Palette::muted_fill(cx))
@@ -236,9 +246,10 @@ impl Desktop {
             } else {
                 transparent_black().into()
             };
-            let scale = if enabled && tracking { press_scale } else { 1. };
+            let scale = if enabled && active { press_scale } else { 1. };
             let control = if enabled {
-                focusable_button(p, id)
+                toolbar_button(p, id, tracking && keyboard == Some(index), dark)
+                    .track_focus(&handles[index])
             } else {
                 window_button_probe!(row(), id)
                     .id(id)
@@ -253,20 +264,23 @@ impl Desktop {
                 .rounded(BUTTON_RADIUS)
                 .aria_label(format!("{label} {keys}"))
                 .when(
-                    tracking && (enabled || id == "new-session" && feedback.allows_tooltip(id)),
+                    tracking
+                        && (enabled
+                            || id == "new-session"
+                                && keyboard.is_none()
+                                && feedback.allows_tooltip(id)),
                     |b| {
                         let tip = Tooltip::with_meta(label, keys)
                             .below()
                             .with_toolbar_bounds(bounds)
                             .with_hover_mode(HoverListenerMode::InputModalityIndependent);
                         b.desktop_tip(if enabled {
-                            tip.with_visibility(feedback.shows_tooltip(id))
+                            tip.with_visibility(feedback.shows_button_tip(id, index, keyboard))
                         } else {
                             tip
                         })
                     },
                 )
-                .focus_ring(cx)
                 .child(
                     toolbar_face(bounds.layout.size, scale, fill, opacity)
                         .child(glyph(svg, f32::from(ICON_SIZE * scale), p.text).when(
@@ -292,7 +306,7 @@ impl Desktop {
         };
         let wrap = |index, target: ToolbarControl<Self>, control, enabled: bool| {
             // Pointer hits follow the face through the release rebound too.
-            let scale = if enabled && tracking {
+            let scale = if enabled && active {
                 feedback.scale(target.id(), now, reduced)
             } else {
                 1.
@@ -331,7 +345,7 @@ impl Desktop {
             });
             wrap(index, ToolbarControl::Standard(id), control, enabled)
         };
-        toolbar_row(layout)
+        let tools = toolbar_row(layout)
             .id(if visible {
                 "sidebar-open-tools"
             } else {
@@ -353,7 +367,6 @@ impl Desktop {
                     icons::TOGGLE,
                     true,
                 )
-                .track_focus(toggle_focus.read(cx))
                 .aria_expanded(visible)
                 .on_click(cx.listener(|app, event, window, cx| {
                     if app.navigation.toolbar_feedback.accepts_click(event) {
@@ -433,8 +446,44 @@ impl Desktop {
                     }))
                 }),
                 self.can_create_session(),
-            ))
+            ));
+        if active && !reduced && feedback.is_animating() {
+            window.request_animation_frame();
+        }
+        tools
     }
+}
+
+fn toolbar_button(
+    p: &'static Palette,
+    id: &'static str,
+    focused: bool,
+    dark: bool,
+) -> Stateful<Div> {
+    focusable_button(p, id)
+        .focus_visible(|style| style)
+        .when(focused, |button| {
+            // MyGo draws a 2 px ring outside a 1 px gap. Paint only, so the
+            // expanded outline never participates in transformed pointer hits.
+            button.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        window.paint_quad(quad(
+                            bounds.dilate(px(3.)),
+                            BUTTON_RADIUS + px(3.),
+                            transparent_black(),
+                            px(2.),
+                            // Light is the rendered reference ring converted to sRGB.
+                            rgb(if dark { 0xc6c8ce } else { 0x8b8c91 }),
+                            BorderStyle::Solid,
+                        ));
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+        })
 }
 
 fn toolbar_row(layout: SidebarToolbarLayout) -> Div {
@@ -493,12 +542,12 @@ mod tests {
             fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let now = cx.background_executor().now();
                 let reduced = cx.reduce_motion();
-                if self.feedback.is_animating() && !reduced {
-                    window.request_animation_frame();
-                }
                 let layout = super::SidebarToolbarLayout::new(px(266.), 1., window.scale_factor());
                 let bounds = layout.button_bounds(3);
                 let scale = self.feedback.scale("search-sessions", now, reduced);
+                if self.feedback.is_animating() && !reduced {
+                    window.request_animation_frame();
+                }
                 let face = self.face.clone();
                 let button = super::position_toolbar_button(
                     super::row()
@@ -533,18 +582,23 @@ mod tests {
                     cx,
                 );
                 let toggle_bounds = layout.button_bounds(0);
+                let palette = super::Palette::sidebar(cx);
+                let opacity = self.feedback.opacity("toggle-sidebar", now, reduced);
                 let toggle = super::position_toolbar_button(
-                    div()
-                        .opacity(self.feedback.opacity("toggle", now, reduced))
-                        .id("toggle")
-                        .role(Role::Button),
+                    super::toolbar_button(palette, "toggle-sidebar", false, false)
+                        .px_0()
+                        .opacity(opacity),
                     toggle_bounds.layout,
                 )
-                .on_click(cx.listener(|view, _, _, _| view.toggle_clicks += 1));
+                .on_click(cx.listener(|view, event, _, _| {
+                    if view.feedback.accepts_click(event) {
+                        view.toggle_clicks += 1;
+                    }
+                }));
                 let toggle = super::track_toolbar_button(
                     toggle,
                     toggle_bounds,
-                    super::ToolbarControl::Standard("toggle"),
+                    super::ToolbarControl::Standard("toggle-sidebar"),
                     Some(1.),
                     super::ToolbarCoverage::Exposed,
                     |view| &mut view.feedback,
@@ -671,16 +725,16 @@ mod tests {
             let feedback = &view.read(app).feedback;
             assert_eq!(feedback.current, Some("search-sessions"));
             assert!(feedback.allows_tooltip("search-sessions"));
-            assert!(!feedback.allows_tooltip("toggle"));
+            assert!(!feedback.allows_tooltip("toggle-sidebar"));
             assert!(!feedback.shows_tooltip("search-sessions"));
-            assert!(!feedback.shows_tooltip("toggle"));
+            assert!(!feedback.shows_tooltip("toggle-sidebar"));
         });
         cx.simulate_mouse_up(toggle_left_edge, left, modifiers);
         frame_after(cx, 200);
         cx.read(|app| {
             let tool = view.read(app);
-            assert_eq!(tool.feedback.current, Some("toggle"));
-            assert!(tool.feedback.shows_tooltip("toggle"));
+            assert_eq!(tool.feedback.current, Some("toggle-sidebar"));
+            assert!(tool.feedback.shows_tooltip("toggle-sidebar"));
             assert_eq!(tool.clicks, 1);
             assert_eq!(tool.toggle_clicks, 1);
         });
@@ -864,6 +918,147 @@ mod tests {
         cx.simulate_mouse_down(center, left, modifiers);
         cx.simulate_mouse_up(center, left, modifiers);
         assert_eq!(cx.read(|app| view.read(app).clicks), clicks + 3);
+
+        for (id, position, key) in [
+            ("search-sessions", center, "enter"),
+            ("toggle-sidebar", toggle_left_edge, "space"),
+        ] {
+            cx.simulate_mouse_move(position, None, modifiers);
+            cx.simulate_mouse_down(position, left, modifiers);
+            cx.simulate_mouse_up(position, left, modifiers);
+            let target = cx.update(|window, app| window.focused(app).unwrap());
+            let check_ring = |cx: &mut VisualTestContext, expected| {
+                cx.draw(bounds.origin, bounds.size, |window, app| {
+                    let palette = super::Palette::sidebar(app);
+                    let feedback = &view.read(app).feedback;
+                    let focused = feedback.keyboard_focus(std::slice::from_ref(&target), window);
+                    assert_eq!(focused.is_some(), expected, "{id}");
+                    let mut button =
+                        super::toolbar_button(palette, id, expected, false).track_focus(&target);
+                    let style = button
+                        .interactivity()
+                        .compute_style(None, None, window, app);
+                    assert!(
+                        style.box_shadow.is_empty() && style.background.is_none(),
+                        "{id}"
+                    );
+                    div()
+                });
+            };
+            cx.update(|window, app| window.focus(&previous, app));
+            cx.simulate_keystrokes("escape");
+            cx.update(|window, app| window.focus(&target, app));
+            check_ring(cx, false);
+            let count = |app: &App| {
+                let tool = view.read(app);
+                if id == "search-sessions" {
+                    tool.clicks
+                } else {
+                    tool.toggle_clicks
+                }
+            };
+            let before = cx.read(count);
+            cx.update(|window, app| {
+                let keystroke = Keystroke::parse_with_os(key, OperatingSystem::Mac).unwrap();
+                window.dispatch_keystroke(keystroke.clone(), app);
+                window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), app);
+            });
+            assert_eq!(cx.read(count), before + 1);
+            check_ring(cx, true);
+            cx.update(|window, app| window.focus(&previous, app));
+            check_ring(cx, false);
+            cx.simulate_keystrokes("escape");
+            cx.update(|window, app| window.focus(&target, app));
+            check_ring(cx, true);
+        }
+    }
+
+    #[cfg(feature = "replay-gpu")]
+    #[test]
+    fn keyboard_tip_follows_tab_and_escape_keeps_focus() {
+        use super::{Tooltip, TooltipExt};
+        use gpui::*;
+        use std::sync::Arc;
+
+        struct Tools {
+            handles: [FocusHandle; 3],
+            feedback: super::ToolbarFeedback,
+            escapes: usize,
+        }
+        impl Render for Tools {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let keyboard = self.feedback.keyboard_focus(&self.handles[..2], window);
+                let mut row = super::row().on_key_down(cx.listener(
+                    |view, event: &KeyDownEvent, window, cx| match event.keystroke.key.as_str() {
+                        "tab" => {
+                            view.feedback.clear_pointer_focus();
+                            if event.keystroke.modifiers.shift {
+                                window.focus_prev(cx);
+                            } else {
+                                window.focus_next(cx);
+                            }
+                            cx.notify();
+                        }
+                        "escape" => view.escapes += 1,
+                        _ => {}
+                    },
+                ));
+                for (index, id) in ["search-sessions", "new-session"].into_iter().enumerate() {
+                    let visible = self.feedback.shows_button_tip(id, index, keyboard);
+                    row = row.child(
+                        super::toolbar_button(
+                            super::Palette::sidebar(cx),
+                            id,
+                            keyboard == Some(index),
+                            false,
+                        )
+                        .track_focus(&self.handles[index])
+                        .size(px(26.))
+                        .desktop_tip(
+                            Tooltip::with_meta(id, "⌘K")
+                                .below()
+                                .with_visibility(visible),
+                        ),
+                    );
+                }
+                row.child(
+                    div()
+                        .id("outside")
+                        .track_focus(&self.handles[2])
+                        .size(px(26.)),
+                )
+            }
+        }
+        let mut app = TestApp::with_text_system_and_assets(
+            Arc::new(NoopTextSystem::new()),
+            Arc::new(ely_core::Assets),
+        );
+        app.update(|cx| ely_core::theme::Theme::init(cx));
+        let mut window = app.open_window(|_, cx| Tools {
+            handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            feedback: Default::default(),
+            escapes: 0,
+        });
+        window.update(|view, window, cx| window.focus(&view.handles[0], cx));
+        window.draw();
+        for (keys, focused, escapes) in [
+            ("tab", 1, 0),
+            ("shift-tab", 0, 0),
+            ("escape", 0, 0),
+            ("escape", 0, 1),
+            ("tab", 1, 1),
+            ("tab", 2, 1),
+            ("escape", 2, 2),
+            ("shift-tab", 1, 2),
+            ("escape", 1, 2),
+        ] {
+            window.simulate_keystrokes(keys);
+            window.draw();
+            window.update(|view, window, _| {
+                assert!(view.handles[focused].is_focused(window), "{keys}");
+                assert_eq!(view.escapes, escapes, "{keys}");
+            });
+        }
     }
 
     #[test]
