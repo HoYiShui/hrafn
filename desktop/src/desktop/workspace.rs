@@ -31,7 +31,9 @@ pub(super) enum Layout {
 // toolbar usable and interpolate the margins while the divider is dragged.
 pub(super) fn chat_gutter(width: Pixels) -> Pixels {
     let fraction = ((f32::from(width) - 720.) / 240.).clamp(0., 1.);
-    px(9.75 + 26. * fraction).max((width - px(968.5)) / 2.)
+    // Standard chat column, including the two 35.75 pt inner margins.
+    let readable = px(820. - 2. * 35.75);
+    px(9.75 + 26. * fraction).max((width - readable) / 2.)
 }
 
 pub(super) struct Workspace {
@@ -345,10 +347,9 @@ mod tests {
     fn chat_column_reserves_toolbar_space_and_caps_wide_lines() {
         assert_eq!(chat_gutter(CHAT_MIN), px(9.75));
         assert_eq!(chat_gutter(px(720.)), px(9.75));
-        assert_eq!(chat_gutter(px(840.)), px(22.75));
-        assert_eq!(chat_gutter(px(960.)), px(35.75));
-        for width in [1040., 1352., 1920.] {
-            assert_eq!(px(width) - chat_gutter(px(width)) * 2., px(968.5));
+        assert_eq!(chat_gutter(px(744.)), px(12.35));
+        for width in [800., 840., 960., 1040., 1352., 1920.] {
+            assert_eq!(px(width) - chat_gutter(px(width)) * 2., px(748.5));
         }
     }
 
