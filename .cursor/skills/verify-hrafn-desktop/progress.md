@@ -4,6 +4,20 @@
 
 ## 联合复验 · 2026-12-30 北京时间
 
+### 本批集成复验 · joint47–49
+
+产品代码 `f61a95af`，分支 `test/desktop-tooltip-parity`。[归档签名 Preview](../../../.local/tooltip-parity/evidence/joint47/Hrafn%20Preview.app/) 的可执行文件 SHA-256 为 `a9cc6805d6ba8b23f5ce3e3993b9721c4fe15ac9e2fecea0bcae2498e50fd522`。本批修复已验证，**产品、视觉、Tooltip、Topic + Watch 仍 FAIL，整体动效未验完**。既有三类九维缺口继续有效。
+
+**已确认失效后的采纳。** [逐场时序、原图、请求和接收记录](../../../.local/tooltip-parity/evidence/joint49/README.md)按历史先回和跟进先回分别保留失效后直点、失效前按下再释放。修前 4/4 将依赖线作为无来源的普通标注送入模型活动输入，最终包 0/4。两次补读断连后，再等旧成功响应回来，原位实点仍未写入。复核通过的 3470.5 和手绘的同价 3476.5 随原稿入模。按来源、图形版本和读取代次复核，已附草稿保留。首次离线未知仍无即时判定。隔离 Core 和 Agent 实际运行，本地模型端点只证明收到输入。未测试正式渠道、交易或生产模型如何利用图形。
+
+**阅读与输入。** `6cdcbc3b`。[最终包数据](../../../.local/tooltip-parity/evidence/joint47/release.json)与[同文对照](../../../.local/tooltip-parity/evidence/joint47/layout.jpg)显示正文与输入起点右偏 3 pt 消失，回复首行仍在 147 pt，凭据展开折叠时正文框顶部 141 → 196 → 141 pt。两行输入从低 1.5/1 pt 变为 0/0.5 pt。回复后两行仍早 0.5 pt，问题早 2 pt。消息和输入初始整窗差从 1,225,497 和 1,225,121 变为 1,206,746 和 1,206,554。作者、凭据、交易风险与复杂消息保持分段规则。[长稿原图及收件](../../../.local/tooltip-parity/evidence/joint47/merged/preview-keys/)和[逐行记录](../../../.local/tooltip-parity/evidence/joint47/long.json)覆盖展开、⌘↓、⌘→、键入、Shift↵、退格、Esc 后继续输入。收起从 5 行改到 6 行。展开 12 行首行从 279.5 对齐 276.5 pt，前 11 行墨迹间隔中位数为参考 17.5、旧包 17、新包 18 pt。末行顶缘参考 469、旧包 466.5、新包 471.5 pt，含光标的检测框会受闪烁影响。末行字形和折行仍有差异。行段检测会计入部分可见行及光标，不能直接等同行数。
+
+**按压与退场。** `082605d7`。[目标事件和原图](../../../.local/tooltip-parity/evidence/joint47/phase.json)中右内缘 220 pt 拖后停留 188.52/190.82 ms 时参考与最终包都未开，219 pt 均开。最终包的[首段](../../../.local/tooltip-parity/evidence/joint47/release/)在短停组因前窗变化退出，重新绑定隔离窗口并清理遗留按压后[补齐后段](../../../.local/tooltip-parity/evidence/joint47/resume/)。六组按松和三组再按结果一致。另补了[原包干净二按](../../../.local/tooltip-parity/evidence/joint47/old/prior-edge7/trace.json)，无多余松手。旧包、参考和最终包分别在 8.90/9.19/9.44 ms 二按均未开，不能将该路径归为新修复。悬停提示整体仍未通过。
+
+[退场对照](../../../.local/tooltip-parity/evidence/joint47/buttons.png)及[事件分段](../../../.local/tooltip-parity/evidence/joint47/transitions.json)覆盖浏览器入口、新标签、禁用后退、任务到归档、快速移出再入。浏览器入口旧包退场第二帧即恢复静止，新包有多个中间值，底栏打断后恢复，禁用后退按钮局部无变化。参考新标签、图标、阴影、色阶和时长仍有差异。底栏参考沿用 joint34 深色，当前录制为浅色，仅比较各自的状态变化。未以帧号或局部恢复推断跨端流畅度。[独立库图表](../../../.local/tooltip-parity/evidence/joint48/README.md)使用同一份 400 根 BTC 小时线，2060×1057 物理像素，2×，同时间与价格范围。深浅静帧分别差 82,409 和 82,393 像素。双方离开均恢复初始图，同向拖动 80 pt 位移不同。独立库及隐藏 Metal 回放不能替代 Supercharts 与签名端的同源实机验收。
+
+**检查。** `cb82b82e` 在停机前等澄清事件对应 Run 成功，保留真实重启和 7 秒。[Watch 文件](../../../.local/tooltip-parity/evidence/joint47/watch-market.log) 7/7。14:44:24–14:59:10 默认 `mise exec -- pnpm check` 单次退出 0，[六组结果](../../../.local/tooltip-parity/evidence/joint47/result.log)与[完整日志](../../../.local/tooltip-parity/evidence/joint47/check.log)为 2,043/2,043，Watch 5058.910791 ms。启动时为 `cb82b82e` 加未提交桌面改动，`git diff cb82b82e f61a95af -- desktop tests | shasum -a 256` 与启动记录一致。保留 [joint44 初次超时](../../../.local/tooltip-parity/evidence/joint44/check.log)、[joint45 默认 2,042/2,043](../../../.local/tooltip-parity/evidence/joint45/check.log)、[joint46 并发 3 单次全过](../../../.local/tooltip-parity/evidence/joint46/README.md)。旧失败未唯一归因。[Rust](../../../.local/tooltip-parity/evidence/joint47/full-final.log) 259 通过，1 项依赖真实 BEA 数据忽略。导航[单特性运行](../../../.local/tooltip-parity/evidence/joint47/metal.log)缺少 `progress-replay` 标题探针失败，按项目双特性编译后[导航](../../../.local/tooltip-parity/evidence/joint47/metal-combined.log)及[编辑器](../../../.local/tooltip-parity/evidence/joint47/composer.log)均过。
+
 ### 七阶段联合裁决 · 2026-12-30 北京时间
 
 **Product 与 Tooltip 均为 FAIL。** 七阶段的首批改动都已进入原生 Preview。独立实机复验覆盖运行包 `1fe7060c` 的 16 条轨迹，后续独立审查复算既有原图与原请求。`ae2a6e03` 已在签名 Preview 复走图形管理、来源和草稿操作，独立复算覆盖图形管理与前一版附件、分组和复焦。整体验收仍未通过。所有阶段沿用相同的视觉、交互和动效判据。以下证据可以复现已测行为，不能把一条操作路径外推到全部状态。
