@@ -95,7 +95,12 @@ impl RenderOnce for SettingsDialog {
             .bg(rgb(p.overlay))
             .border_1()
             .border_color(rgb(Palette::overlay_border(cx)))
-            .shadow(Palette::overlay_shadows(cx, OverlayElevation::Floating, 1., 1.))
+            .shadow(Palette::overlay_shadows(
+                cx,
+                OverlayElevation::Floating,
+                1.,
+                1.,
+            ))
             .child(
                 div()
                     .text_size(theme.text_size(TextSize::Lg))
