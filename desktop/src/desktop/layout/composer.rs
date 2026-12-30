@@ -634,9 +634,7 @@ impl Desktop {
                                     None if expanded => {
                                         b.desktop_tip(Tooltip::with_meta("发送消息", "⌘↵"))
                                     }
-                                    None => {
-                                        b.desktop_tip(Tooltip::with_meta("发送消息 · ⇧↵ 换行", "↵"))
-                                    }
+                                    None => b,
                                 })
                                 .child(send_button),
                         )
