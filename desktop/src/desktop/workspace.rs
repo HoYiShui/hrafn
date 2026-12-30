@@ -27,13 +27,16 @@ pub(super) enum Layout {
     Split { chart_width: Pixels },
 }
 
-// The transcript and the composer share a reading column. Keep the narrow
-// toolbar usable and interpolate the margins while the divider is dragged.
-pub(super) fn chat_gutter(width: Pixels) -> Pixels {
+// Center the standard list inside the available pane, then align the shared
+// column to the reply inset on the left and the question inset on the right.
+// Ease both margins out of the way in a narrow pane to leave room for the toolbar.
+pub(super) fn chat_gutters(width: Pixels) -> (Pixels, Pixels) {
+    const STANDARD_WIDTH: Pixels = px(820.);
+    const NARROW_INSET: Pixels = px(9.75);
     let fraction = ((f32::from(width) - 720.) / 240.).clamp(0., 1.);
-    // Standard chat column, including the two 35.75 pt inner margins.
-    let readable = px(820. - 2. * 35.75);
-    px(9.75 + 26. * fraction).max((width - readable) / 2.)
+    let outer = (width - STANDARD_WIDTH) / 2.;
+    let inset = |inner| (NARROW_INSET + (inner - NARROW_INSET) * fraction).max(outer + inner);
+    (inset(px(19.5 + 13.)), inset(px(39.)))
 }
 
 pub(super) struct Workspace {
@@ -345,12 +348,30 @@ mod tests {
 
     #[test]
     fn chat_column_reserves_toolbar_space_and_caps_wide_lines() {
-        assert_eq!(chat_gutter(CHAT_MIN), px(9.75));
-        assert_eq!(chat_gutter(px(720.)), px(9.75));
-        assert_eq!(chat_gutter(px(744.)), px(12.35));
-        for width in [800., 840., 960., 1040., 1352., 1920.] {
-            assert_eq!(px(width) - chat_gutter(px(width)) * 2., px(748.5));
+        for width in [CHAT_MIN, px(720.)] {
+            assert_eq!(chat_gutters(width), (px(9.75), px(9.75)));
         }
+        assert_eq!(chat_gutters(px(744.)), (px(12.025), px(12.675)));
+        for width in [800., 840., 960., 1040., 1352., 1920.] {
+            let width = px(width);
+            let (left, right) = chat_gutters(width);
+            assert_eq!(width - left - right, px(748.5));
+            assert_eq!(right - left, px(6.5));
+        }
+    }
+
+    #[test]
+    fn chat_column_follows_the_visible_sidebar_without_changing_line_width() {
+        let mut workspace = Workspace::default();
+        let width = px(1618.);
+        let column_left = |workspace: &Workspace| {
+            workspace.sidebar_extent() + chat_gutters(workspace.content_width(width)).0
+        };
+        let open = column_left(&workspace);
+        workspace.set_sidebar_width(SIDEBAR + px(48.));
+        assert_eq!(column_left(&workspace), open + px(24.));
+        workspace.toggle_sidebar();
+        assert_eq!(column_left(&workspace), open - SIDEBAR / 2.);
     }
 
     #[test]

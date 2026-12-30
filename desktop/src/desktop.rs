@@ -342,7 +342,7 @@ impl Desktop {
         let local = remote.is_none();
         let field = cx.new(|cx| {
             let mut field = TextInput::new(window, cx)
-                .multi_line(2, 5)
+                .multi_line(layout::COMPOSER_ROWS.0, layout::COMPOSER_ROWS.1)
                 .label("输入消息")
                 .placeholder(if local {
                     "写下讨论内容"

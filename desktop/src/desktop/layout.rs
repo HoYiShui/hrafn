@@ -5,7 +5,9 @@ mod composer;
 mod ghost_icon;
 #[path = "studio.rs"]
 pub(super) mod studio;
-pub(super) use composer::{ComposerSize, INPUT_HISTORY_LIMIT, InputHistoryItem, PromptStash};
+pub(super) use composer::{
+    COMPOSER_ROWS, ComposerSize, INPUT_HISTORY_LIMIT, InputHistoryItem, PromptStash,
+};
 use ely_core::{
     buttons::{Button, ButtonVariant},
     forms::{Enter, Submit, Switch},
@@ -1016,18 +1018,20 @@ impl Render for Desktop {
             return self.render_trade_replay(replay, window.viewport_size().width, cx);
         }
         let content_width = self.workspace.content_width(width);
-        let gutter = match layout {
-            Layout::Single(Pane::Chat) => workspace::chat_gutter(
+        let (left_gutter, right_gutter) = match layout {
+            Layout::Single(Pane::Chat) => workspace::chat_gutters(
                 content_width
                     - analysis
                         .as_ref()
                         .map_or(px(0.), |(_, width)| *width + DIVIDER),
             ),
             Layout::Split { chart_width } => {
-                workspace::chat_gutter(content_width - chart_width - DIVIDER)
+                workspace::chat_gutters(content_width - chart_width - DIVIDER)
             }
-            Layout::Single(Pane::Chart) if !self.workspace.is_composer_visible() => px(16.),
-            Layout::Single(Pane::Chart) => px(24.),
+            Layout::Single(Pane::Chart) if !self.workspace.is_composer_visible() => {
+                (px(16.), px(16.))
+            }
+            Layout::Single(Pane::Chart) => (px(24.), px(24.)),
         };
         self.fit_composer(window, cx);
         self.refresh_agent_layer(cx);
@@ -1069,7 +1073,7 @@ impl Render for Desktop {
         let content = if layout == Layout::Single(Pane::Chart) {
             panel_view
                 .take()
-                .unwrap_or_else(|| self.chart(content_width - gutter * 2., cx))
+                .unwrap_or_else(|| self.chart(content_width - left_gutter - right_gutter, cx))
         } else {
             self.chat(cx)
         };
@@ -1081,7 +1085,8 @@ impl Render for Desktop {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .px(gutter)
+                .pl(left_gutter)
+                .pr(right_gutter)
                 .pb(px(if layout == Layout::Single(Pane::Chart) {
                     24.
                 } else {

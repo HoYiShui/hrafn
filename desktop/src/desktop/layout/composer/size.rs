@@ -1,10 +1,11 @@
 use super::*;
 use std::time::Instant;
 
-// GPUI rounds the line box to a whole logical pixel. Use the same unit for sizing.
-pub(super) const LINE: f32 = 17.;
-// Five visible lines plus the vertical insets approximate Alma’s six-line border-box cap.
-const COMPACT: (usize, usize) = (2, 5);
+// GPUI rounds the 17.5 pt line box to 18 pt. Size the viewport in the same units.
+pub(super) const LINE: f32 = 18.;
+pub(in crate::desktop) const COMPACT: (usize, usize) = (2, 6);
+pub(super) const GRIP_HEIGHT: f32 = 5.;
+const TEXT_AREA_INSETS: f32 = 2. * 9.75;
 
 #[derive(Default)]
 pub(in crate::desktop) struct ComposerSize {
@@ -12,6 +13,7 @@ pub(in crate::desktop) struct ComposerSize {
     transition: Option<(Instant, f32)>,
     manual: Option<(u64, f32)>,
     drag: Option<f32>,
+    pub(super) trailing_space: f32,
 }
 
 impl ComposerSize {
@@ -19,42 +21,43 @@ impl ComposerSize {
         *self = Self::default();
     }
 
-    fn rows(&mut self, height: f32, edit: u64, reduce_motion: bool) -> (usize, usize) {
-        let available = (height / LINE).floor().max(2.) as usize;
+    fn fit_rows(&mut self, height: f32, edit: u64, reduce_motion: bool) -> (usize, usize) {
+        let minimum = COMPACT.0 as f32 * LINE;
+        let available = height.max(minimum);
         if self.manual.is_some_and(|(version, _)| version != edit) {
             self.manual = None;
         }
         let target = if self.expanded {
             available
         } else if let Some((_, value)) = self.manual {
-            ((value / LINE).round() as usize)
-                .clamp(3, 15)
-                .min(available)
+            value.clamp(minimum, available)
         } else {
-            COMPACT.0
+            minimum
         };
+        let mut height = target;
         if let Some((start, from)) = self.transition {
             let t = start.elapsed().as_secs_f32() / 0.2;
             if !reduce_motion && t < 1. {
-                let rows =
-                    (from + (target as f32 - from) * (1. - (1. - t).powi(3))).round() as usize;
-                let rows = rows.clamp(2, available);
-                return (
-                    rows,
-                    if self.expanded {
-                        rows
-                    } else {
-                        rows.max(COMPACT.1.min(available))
-                    },
-                );
+                height =
+                    (from + (target - from) * (1. - (1. - t).powi(3))).clamp(minimum, available);
+            } else {
+                self.transition = None;
             }
-            self.transition = None;
         }
-        if self.expanded || self.manual.is_some() {
-            (target, target)
+        let rows = (height / LINE).floor() as usize;
+        let max = if self.expanded || self.manual.is_some() {
+            rows
         } else {
-            (COMPACT.0, COMPACT.1.min(available))
-        }
+            rows.max(COMPACT.1.min((available / LINE).floor() as usize))
+        };
+        // Ely sizes auto-growing rows from the actual text. Adding the animated
+        // fraction there would repeatedly grow a full draft as it collapses.
+        self.trailing_space = if rows == max {
+            height - rows as f32 * LINE
+        } else {
+            0.
+        };
+        (rows, max)
     }
 }
 
@@ -70,7 +73,7 @@ impl Desktop {
         let field = s.field.read(cx);
         // Keep at least 96 pt for the conversation and account for the toolbar and insets.
         let room = (viewport_height - 96. - stash_height).max(0.);
-        let mut height = ((room * 0.75).min(room - 96.) - 20. + LINE / 2.).min(room - 20.);
+        let mut height = (room * 0.75).min(room - 96.) - EDITOR_FRAME;
         if s.draft_discussion(cx).is_some() {
             height -= 176.;
         }
@@ -88,7 +91,7 @@ impl Desktop {
         }
         let rows = s
             .composer_size
-            .rows(height, field.edits().0, cx.reduce_motion());
+            .fit_rows(height, field.edits().0, cx.reduce_motion());
         if s.composer_size.transition.is_some() {
             window.request_animation_frame();
         }
@@ -105,9 +108,9 @@ impl Desktop {
         size.manual = None;
         size.drag = None;
         let input = s.field.read(cx);
-        let from = input
-            .bounds()
-            .map_or(2., |b| f32::from(b.size.height) / LINE);
+        let from = input.bounds().map_or(COMPACT.0 as f32 * LINE, |bounds| {
+            f32::from(bounds.size.height) + size.trailing_space
+        });
         size.transition = Some((Instant::now(), from));
         window.focus(&input.focus().clone(), cx);
         cx.notify();
@@ -123,7 +126,7 @@ impl Desktop {
         div()
             .id("composer-grip")
             .w_full()
-            .h(px(5.))
+            .h(px(GRIP_HEIGHT))
             .flex_shrink_0()
             .cursor(CursorStyle::ResizeUpDown)
             .rounded_full()
@@ -139,7 +142,8 @@ impl Desktop {
                         .read(cx)
                         .bounds()
                         .map_or(LINE * 2., |r| f32::from(r.size.height));
-                    s.composer_size.drag = Some(f32::from(event.position.y) + height);
+                    s.composer_size.drag =
+                        Some(f32::from(event.position.y) + height + s.composer_size.trailing_space);
                     cx.notify();
                 }),
             )
@@ -161,8 +165,8 @@ impl Desktop {
                                     if event.pressed_button == Some(MouseButton::Left)
                                         && app.current == index
                                     {
-                                        let height =
-                                            (origin - f32::from(event.position.y)).clamp(64., 280.);
+                                        let height = (origin - f32::from(event.position.y))
+                                            .clamp(64. - TEXT_AREA_INSETS, 280. - TEXT_AREA_INSETS);
                                         s.composer_size.manual =
                                             Some((s.field.read(cx).edits().0, height));
                                         cx.stop_propagation();
@@ -190,20 +194,95 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPACT, ComposerSize, Instant};
+    use super::{ComposerSize, Instant, LINE, TEXT_AREA_INSETS};
 
     #[test]
     fn editor_respects_space_and_returns_to_autogrow_on_edit() {
         let mut size = ComposerSize::default();
-        assert_eq!(size.rows(480., 0, false), COMPACT);
-        size.manual = Some((0, 280.));
-        assert_eq!(size.rows(480., 0, false), (15, 15));
-        assert_eq!(size.rows(140., 0, false), (8, 8));
-        assert_eq!(size.rows(480., 1, false), COMPACT);
+        assert_eq!(size.fit_rows(480., 0, false), (2, 6));
+        size.manual = Some((0, 280. - TEXT_AREA_INSETS));
+        assert_eq!(size.fit_rows(480., 0, false), (14, 14));
+        assert_eq!(14. * LINE + size.trailing_space + TEXT_AREA_INSETS, 280.);
+        assert_eq!(size.fit_rows(140., 0, false), (7, 7));
+        assert_eq!(7. * LINE + size.trailing_space, 140.);
+        assert_eq!(size.fit_rows(480., 1, false), (2, 6));
+        assert_eq!(size.trailing_space, 0.);
         size.expanded = true;
-        size.transition = Some((Instant::now(), 2.));
-        assert_eq!(size.rows(480., 2, true), (28, 28));
+        size.transition = Some((Instant::now(), 2. * LINE));
+        assert_eq!(size.fit_rows(480., 2, true), (26, 26));
+        assert_eq!(26. * LINE + size.trailing_space, 480.);
         assert!(size.transition.is_none());
-        assert_eq!(size.rows(-2., 2, true), (2, 2));
+        assert_eq!(size.fit_rows(-2., 2, true), (2, 2));
+    }
+
+    #[cfg(all(feature = "replay-gpu", target_os = "macos"))]
+    #[test]
+    fn mixed_draft_keeps_its_caret_and_focus_when_the_composer_changes_size() {
+        use crate::desktop::{Desktop, SessionOrigin, navigation};
+        use gpui::{NoopTextSystem, TestApp, px};
+        use std::sync::Arc;
+
+        let mut app = TestApp::with_text_system_and_assets(
+            Arc::new(NoopTextSystem::new()),
+            Arc::new(ely_core::Assets),
+        );
+        app.update(|cx| {
+            ely_core::theme::Theme::init(cx);
+            ely_core::forms::bind_keys(cx);
+            navigation::bind_navigation_keys(cx);
+        });
+        let mut window = app.open_window(|window, cx| {
+            let mut desktop = Desktop::empty(window, cx);
+            desktop.add_session(
+                "Composer test".into(),
+                SessionOrigin::Offline("composer-mixed-draft-test"),
+                window,
+                cx,
+            );
+            desktop.workspace.close_dock();
+            window.focus(&desktop.focus, cx);
+            desktop
+        });
+        let draft =
+            "复盘 BTC 🐦\nentry=42.25\n- 保留标注\nRisk/Reward 1:2\n第五行\nSixth line\n末行 Draft";
+        let field = window.update(|desktop, _, cx| {
+            let field = desktop.sessions[0].field.clone();
+            field.update(cx, |input, cx| input.set_text(draft, cx));
+            field
+        });
+        window.draw();
+        window.simulate_keystroke("cmd-l");
+        window.update(|desktop, window, cx| {
+            let input = field.read(cx);
+            assert!(input.focus().is_focused(window));
+            assert_eq!(input.bounds().unwrap().size.height, px(6. * LINE));
+            desktop.toggle_composer_size(window, cx);
+        });
+        window.draw();
+        window.simulate_keystroke("cmd-up");
+        window.read(|desktop, cx| {
+            assert!(desktop.sessions[0].composer_size.expanded);
+            assert_eq!(field.read(cx).cursor(), 0);
+        });
+        window.simulate_keystroke("cmd-down");
+        window.read(|_, cx| assert_eq!(field.read(cx).cursor(), draft.len()));
+        window.simulate_keystrokes("enter shift-enter");
+        window.read(|desktop, cx| {
+            assert_eq!(field.read(cx).committed(), format!("{draft}\n\n"));
+            assert!(desktop.sessions[0].conversation.messages.is_empty());
+        });
+        window.simulate_keystrokes("backspace backspace escape");
+        window.draw();
+        window.update(|desktop, window, cx| {
+            let input = field.read(cx);
+            assert!(input.focus().is_focused(window));
+            assert_eq!(input.cursor(), draft.len());
+            assert!(!desktop.sessions[0].composer_size.expanded);
+        });
+        window.simulate_keystroke("cmd-enter");
+        window.read(|desktop, cx| {
+            assert_eq!(field.read(cx).committed(), draft);
+            assert!(desktop.sessions[0].conversation.messages.is_empty());
+        });
     }
 }

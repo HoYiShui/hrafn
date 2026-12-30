@@ -35,9 +35,9 @@ two=$'复盘入场的理由\n如果跌破支撑，怎么调整？'
     assert,editor,0,compact,110,165 shot,manual commit,调整后继续写 wait,230 \
     assert,editor,0,compact,34,36 assert,draft,0,committed,调整后继续写 \
     key,cmd-a $'commit,一\n二\n三\n四\n五\n六\n七\n八\n九\n十\n十一\n十二' wait,260 \
-    assert,editor,0,compact,85,85 move,905,500 shot,overflow \
+    assert,editor,0,compact,108,108 move,905,500 shot,overflow \
     button,composer-expand wait,250 assert,editor,0,expanded,440,540 shot,whole \
-    button,composer-expand wait,250 assert,editor,0,compact,85,85 \
+    button,composer-expand wait,250 assert,editor,0,compact,108,108 \
     button,send assert,counts,0,0,0,1,0 assert,draft,0,committed, shot,submitted
 "$window" --gpu "$out/lists" \
     key,cmd-l 'commit,9. 入场条件' key,shift-enter $'assert,draft,0,committed,9. 入场条件\n10. ' \

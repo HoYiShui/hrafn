@@ -6,8 +6,14 @@ mod newline;
 mod size;
 mod stash;
 pub(in crate::desktop) use history::{INPUT_HISTORY_LIMIT, InputHistoryItem};
-pub(in crate::desktop) use size::ComposerSize;
+pub(in crate::desktop) use size::{COMPACT as COMPOSER_ROWS, ComposerSize};
 pub(in crate::desktop) use stash::PromptStash;
+
+const CARD_TOP: f32 = 2.;
+const CARD_GAP: f32 = 4.;
+const EDITOR_TOP: f32 = 2.75;
+const EDITOR_BOTTOM: f32 = 8.75;
+const EDITOR_FRAME: f32 = 1. + CARD_TOP + size::GRIP_HEIGHT + CARD_GAP + EDITOR_TOP + EDITOR_BOTTOM;
 
 impl Desktop {
     fn can_edit_visible_composer(&self) -> bool {
@@ -94,12 +100,12 @@ impl Desktop {
             .border_1()
             .rounded(px(18.875))
             .px(px(6.))
-            .pt(px(2.))
+            .pt(px(CARD_TOP))
             .pb(px(3.225))
             .bg(rgb(p.surface))
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(px(CARD_GAP))
             .border_color(rgb(if field.focus().is_focused(window) {
                 p.border_strong
             } else {
@@ -119,6 +125,9 @@ impl Desktop {
                     .on_drop(cx.listener(Self::drop_attachment))
                 },
             )
+            .when(expanded, |card| {
+                card.child(div().h(px(size::GRIP_HEIGHT)).flex_shrink_0())
+            })
             .when(!expanded, |card| card.child(self.composer_grip(p, cx)));
         let index = self.current;
         let discussion = s.draft_discussion(cx);
@@ -421,19 +430,42 @@ impl Desktop {
                     .relative()
                     .w_full()
                     .pl(px(3.8))
-                    .pr(px(23.))
-                    .pt(px(5.))
-                    .pb(px(8.5))
+                    .pr(px(21.))
+                    .pt(px(EDITOR_TOP))
+                    .pb(px(EDITOR_BOTTOM + s.composer_size.trailing_space))
                     .text_size(px(12.5))
                     .line_height(px(size::LINE))
                     .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
                         let s = &app.sessions[app.current];
-                        if event.keystroke.key == "escape"
-                            && event.keystroke.modifiers == Modifiers::default()
-                            && !s.field.read(cx).edits().1
-                            && s.field.read(cx).focus().is_focused(window)
-                            && !s.find.is_overlay_open()
+                        let field = s.field.read(cx);
+                        if field.edits().1
+                            || !field.focus().is_focused(window)
+                            || s.find.is_overlay_open()
                         {
+                            return;
+                        }
+                        let key = &event.keystroke;
+                        if cfg!(target_os = "macos")
+                            && key.modifiers
+                                == (Modifiers {
+                                    platform: true,
+                                    ..Modifiers::default()
+                                })
+                            && app.can_edit_visible_composer()
+                        {
+                            let edge = match key.key.as_str() {
+                                "up" => Some(0),
+                                "down" => Some(field.committed().len()),
+                                _ => None,
+                            };
+                            if let Some(edge) = edge {
+                                s.field.update(cx, |input, cx| input.select(edge..edge, cx));
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                return;
+                            }
+                        }
+                        if key.key == "escape" && key.modifiers == Modifiers::default() {
                             let expanded = s.composer_size.expanded;
                             if event.is_held || app.close_stash_menu(cx) {
                                 cx.stop_propagation();
