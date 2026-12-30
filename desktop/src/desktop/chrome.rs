@@ -144,7 +144,7 @@ impl ToolbarButtonBounds {
 
 // GPUI snaps layout and element offsets before Element::prepaint. Pass the
 // logical rectangle directly to Div, keeping its children on their snapped
-// layout. AccessKit keeps the full target while pointer hits follow the pressed face.
+// layout. AccessKit and pointer hits follow the same pressed face.
 struct ToolbarButtonElement<F> {
     control: Stateful<Div>,
     bounds: ToolbarButtonBounds,
@@ -191,7 +191,7 @@ where
         frame: &mut ToolbarButtonFrame,
         builder: &mut A11ySubtreeBuilder,
     ) {
-        let bounds = frame.bounds;
+        let bounds = ToolbarButtonBounds::scaled(frame.bounds, self.hit_scale);
         let [x0, y0, x1, y1] = [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
             .map(|edge| f64::from(f32::from(edge)) * f64::from(frame.scale));
         builder

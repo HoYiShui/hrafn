@@ -198,8 +198,14 @@ pub(super) fn track_toolbar_button<V: 'static>(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |view, _, window, cx| {
-                window.prevent_default();
-                if enabled && coverage == ToolbarCoverage::Exposed && window.is_window_active() {
+                let exposed =
+                    enabled && coverage == ToolbarCoverage::Exposed && window.is_window_active();
+                // A pointer-opened search returns focus to its button on Escape.
+                // Keyboard search keeps the previously focused editor instead.
+                if search.is_none() || !exposed {
+                    window.prevent_default();
+                }
+                if exposed {
                     let state = feedback(view);
                     state.start_press(id);
                     state.search_press_sidebar = search.map(|(sidebar_visible, _)| sidebar_visible);

@@ -78,6 +78,10 @@ impl Desktop {
         let field = s.field.read(cx);
         let expanded = s.composer_size.expanded;
         let tall = s.composer_size.viewport().size.height >= px(66.);
+        // Ely subtracts a snapped caret width before wrapping. Borrow that
+        // space from the card's outer padding and keep the button clear.
+        let caret = window.pixel_snap(cx.theme().caret_width().to_pixels(window.rem_size()));
+        let expand_size = px(21.);
         let mut composer = div()
             .group("composer-card")
             .on_mouse_down(
@@ -428,7 +432,7 @@ impl Desktop {
                     .relative()
                     .w_full()
                     .pl(px(3.8))
-                    .pr(px(21.))
+                    .pr(expand_size - caret)
                     .mt(px(-CARD_GAP))
                     .mb(px(EDITOR_TOOLBAR_GAP - CARD_GAP))
                     .text_size(px(12.5))
@@ -527,9 +531,9 @@ impl Desktop {
                         editor.child(
                             button(p, "composer-expand", false)
                                 .absolute()
-                                .right_0()
+                                .right(-caret)
                                 .top(px(5.))
-                                .size(px(21.))
+                                .size(expand_size)
                                 .px_0()
                                 .rounded(px(5.))
                                 .aria_expanded(expanded)

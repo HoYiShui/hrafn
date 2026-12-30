@@ -4,6 +4,9 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 pub(super) const REFERENCE_LINE: f32 = 17.5;
 pub(super) const GRIP_HEIGHT: f32 = 4.875;
 pub(super) const TEXT_INSET: f32 = 9.75;
+// GPUI rounds the line height to whole points. Move the excess leading
+// below the text without changing the scrollport's total padding.
+const EXTRA_LEADING: f32 = REFERENCE_LINE.round() - REFERENCE_LINE;
 pub(in crate::desktop) const COMPACT: (usize, usize) = (2, usize::MAX);
 const AUTO_MAX_HEIGHT: f32 = 6. * REFERENCE_LINE;
 const GRIP_START_HEIGHT: f32 = 44.;
@@ -109,12 +112,20 @@ impl ComposerSize {
                 let inset = text.top() - viewport.top() - scroll.offset().y;
                 let editing = previous
                     .is_some_and(|old| old.cursor != layout.cursor || old.edits != layout.edits);
+                // A wheel gesture may leave a visible row inside the padding.
+                // Don't restore that padding on each edit or IME update.
+                if previous.is_some_and(|old| {
+                    old.edits != layout.edits && old.relative.y == layout.relative.y
+                }) && caret.top() >= viewport.top()
+                    && caret.bottom() <= viewport.bottom()
+                {
+                    return;
+                }
                 let reveal_bottom = if focused && editing {
                     caret.bottom() + inset
                 } else {
-                    // Restoring a draft or rewrapping it keeps the final baseline
-                    // at the lower edge until the user actually moves the caret.
-                    caret.center().y
+                    // Keep the same leading correction at the draft's end.
+                    caret.center().y + px(EXTRA_LEADING)
                 };
                 let offset = scroll.offset();
                 let rewrapped_end = previous
@@ -138,7 +149,8 @@ impl ComposerSize {
             .max_h(px(self.limits.1))
             .overflow_y_scroll()
             .track_scroll(&scroll)
-            .py(px(TEXT_INSET))
+            .pt(px(TEXT_INSET - EXTRA_LEADING))
+            .pb(px(TEXT_INSET + EXTRA_LEADING))
             .child(field.clone())
     }
 }
@@ -315,6 +327,36 @@ mod tests {
         };
         let initial = viewport(&mut window);
         assert_eq!(initial.size.height, px(105.));
+        window.update(|desktop, window, cx| {
+            use crate::desktop::workspace::chat_gutters;
+            use ely_core::theme::ActiveTheme;
+
+            let pane = desktop
+                .workspace
+                .content_width(window.viewport_size().width);
+            let (left, right) = chat_gutters(pane);
+            let card = pane - left - right;
+            let caret = window.pixel_snap(cx.theme().caret_width().to_pixels(window.rem_size()));
+            // Deduct the card edges, left inset and button once. Ely reserves
+            // the caret inside the viewport before shaping the line.
+            let expected = card - px(2. * (1. + 6.) + 3.8 + 21.);
+            let wrap = initial.size.width - caret;
+            assert!(
+                (wrap - expected).abs() <= px(1.),
+                "{wrap:?} vs {expected:?}"
+            );
+        });
+        window.draw();
+        window.read(|desktop, cx| {
+            let input = desktop.sessions[0].field.read(cx);
+            let caret = input.caret_bounds().unwrap();
+            // The visible part of the final row loses one rounding increment
+            // if we anchor using only GPUI's rounded line center.
+            assert_eq!(
+                initial.bottom() - caret.center().y,
+                caret.size.height - px(super::REFERENCE_LINE)
+            );
+        });
         let mut sweep = |start, steps: &[(f32, f32)]| {
             let grip = point(initial.center().x, start - px(GRIP_HEIGHT / 2.));
             window.simulate_mouse_move(grip);
@@ -332,6 +374,9 @@ mod tests {
                 let bounds = viewport(&mut window);
                 let offset =
                     window.read(|desktop, _| desktop.sessions[0].composer_size.scroll.offset().y);
+                if start < initial.top() {
+                    assert_eq!(offset, px(0.), "second sweep must stay at the draft head");
+                }
                 if height < previous_height {
                     assert_eq!(
                         offset, previous_offset,
@@ -358,12 +403,20 @@ mod tests {
                 (20., 64.),
                 (30., 74.),
                 (60., 104.),
+                (90., 134.),
                 (150., 194.),
+                (210., 254.),
                 (236., 280.),
+                (270., 280.),
                 (310., 280.),
                 (290., 280.),
+                (236., 280.),
                 (150., 194.),
+                (60., 104.),
+                (12., 64.),
                 (-12., 64.),
+                (30., 74.),
+                (150., 194.),
                 (310., 280.),
             ],
         );
@@ -371,12 +424,16 @@ mod tests {
             initial.top() - px(175.),
             &[
                 (-5., 275.),
+                (-30., 250.),
+                (-60., 220.),
                 (-150., 130.),
                 (-216., 64.),
                 (-248., 64.),
                 (-220., 64.),
                 (-150., 130.),
+                (-60., 220.),
                 (0., 280.),
+                (30., 280.),
             ],
         );
         window.update(|desktop, window, cx| desktop.toggle_composer_size(window, cx));
@@ -393,7 +450,7 @@ mod tests {
     #[test]
     fn mixed_draft_keeps_its_caret_and_focus_when_the_composer_changes_size() {
         use crate::desktop::{Desktop, SessionOrigin, navigation};
-        use gpui::{NoopTextSystem, TestApp, px};
+        use gpui::{EntityInputHandler, NoopTextSystem, TestApp, point, px};
         use std::sync::Arc;
 
         let mut app = TestApp::with_text_system_and_assets(
@@ -491,6 +548,47 @@ mod tests {
                 px(280.),
                 "deleting after a manual resize"
             );
+        });
+
+        window.update(|desktop, _, _| desktop.sessions[0].composer_size.manual = Some(64.));
+        window.draw();
+        window.simulate_keystroke("cmd-up");
+        window.draw();
+        let scroll = window.read(|desktop, _| desktop.sessions[0].composer_size.scroll.clone());
+        assert_eq!(scroll.offset().y, px(0.));
+        // Scroll partway through the padding, leaving the first row fully visible.
+        window.simulate_scroll(scroll.bounds().center(), point(px(0.), px(-5.)));
+        window.draw();
+        let reading = scroll.offset();
+        assert_eq!(reading.y, px(-5.));
+        window.update(|_, window, cx| {
+            field.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "pin", None, window, cx);
+                assert!(input.edits().1);
+                assert_eq!(input.committed(), draft);
+            });
+        });
+        window.draw();
+        assert_eq!(scroll.offset(), reading, "marked text moved a visible row");
+        window.update(|_, window, cx| {
+            field.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "拼", window, cx);
+                assert!(!input.edits().1);
+                assert_eq!(input.committed(), format!("拼{draft}"));
+            });
+        });
+        window.draw();
+        assert_eq!(scroll.offset(), reading);
+        window.simulate_keystroke("backspace");
+        window.draw();
+        assert_eq!(scroll.offset(), reading);
+        window.simulate_keystroke("cmd-down");
+        window.draw();
+        window.read(|_, cx| {
+            let input = field.read(cx);
+            assert_eq!(input.committed(), draft);
+            assert_eq!(input.cursor(), draft.len());
+            assert!(input.caret_bounds().unwrap().bottom() <= scroll.bounds().bottom());
         });
     }
 }

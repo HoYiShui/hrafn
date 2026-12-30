@@ -487,7 +487,8 @@ mod tests {
                         .justify_center()
                         .on_children_prepainted(move |bounds, _, _| face.set(bounds[0]))
                         .id("search-sessions")
-                        .role(Role::Button),
+                        .role(Role::Button)
+                        .tab_index(0),
                     bounds.layout,
                 )
                 .on_click(cx.listener(|view, _, _, _| view.clicks += 1))
@@ -582,7 +583,15 @@ mod tests {
         cx.simulate_mouse_move(center, None, modifiers);
         frame_after(cx, 200);
         assert_eq!(face.get(), bounds);
+        let previous = cx.update(|window, app| {
+            let focus = app.focus_handle();
+            window.focus(&focus, app);
+            focus
+        });
         cx.simulate_mouse_down(center, left, modifiers);
+        assert!(
+            cx.update(|window, app| { window.focused(app).is_some_and(|focus| focus != previous) })
+        );
         assert_eq!(face.get(), bounds);
         frame_after(cx, 16);
         assert!(face.get().size.width < px(26.) && face.get().size.width > px(23.5));
