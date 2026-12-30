@@ -19,7 +19,7 @@ desktop/chart_pair.rs	284	284	切换单图和双图	text	text	—
 desktop/chrome.rs	26	255	操作对话与图表标题栏	text	text	—
 desktop/conversation_actions.rs	159	159	查看问题接收时间	text	text	—
 desktop/conversation_actions.rs	220	220	操作问题或回答原文	text	text	—
-desktop/conversation_actions.rs	611	611	解释仅讨论草稿暂不可重新回答	text	text	—
+desktop/conversation_actions.rs	611	617	解释仅讨论草稿暂不可重新回答	text	text	—
 desktop/dock.rs	139	140	操作工作区工具条	text	text	edge
 desktop/dock.rs	367	378	打开或切换工作区标签页	text	expression	dock
 desktop/evidence/web_sources.rs	464	464	复制证据中的网页链接	text	text	—
@@ -41,9 +41,9 @@ desktop/layout/composer.rs	557	633	解释发送暂不可用	text	text	send
 desktop/layout/composer.rs	559	635	在展开输入框发送消息	with_meta	with_meta	send
 desktop/layout/composer.rs	562	637	在普通输入框发送消息	with_meta	aria-only	send
 desktop/layout.rs	238	266	打开图表设置	text	text	—
-desktop/layout.rs	578	606	查看用户消息请求 ID	text	text	—
-desktop/layout.rs	655	683	打开对话中的历史图表快照	text	text	—
-desktop/layout.rs	816	844	调整对话与图表的分隔宽度	text	text	—
+desktop/layout.rs	578	647	查看用户消息请求 ID	text	text	—
+desktop/layout.rs	655	718	打开对话中的历史图表快照	text	text	—
+desktop/layout.rs	816	866	调整对话与图表的分隔宽度	text	text	—
 desktop/navigation/toolbar.rs	183	258	开合侧栏、遍历会话历史、搜索或新建会话	with_meta	expression	toggle
 desktop/navigation/toolbar.rs	184	258	覆盖导航顶栏提示的显示延迟	delay-override	zero-default	toggle
 desktop/navigation/view/personal.rs	206	341	打开个人会话的更多操作	text	text	—
@@ -69,11 +69,11 @@ desktop/studio.rs	415	420	切换四线 EMA 显示	text	text	—
 desktop/studio.rs	593	598	查看图表数据时点及来源	text	text	—
 desktop/studio.rs	613	618	返回对话核对标注草稿	text	text	—
 desktop/timeline/turns.rs	124	124	通过时间线标记定位问题轮次	closure	dynamic	—
-desktop/timeline.rs	140	141	跳到会话底部查看最新内容	text	text	—
+desktop/timeline.rs	140	144	跳到会话底部查看最新内容	text	text	—
 desktop/trade_replay.rs	292	293	从当前视口开始逐根回放	text	text	—
 desktop/trade_replay.rs	602	603	查看成交来源	text	text	—
 desktop/watch/close_charts.rs	142	142	查看同刻双图读取错误并重试	text	text	—
-desktop/watch.rs	659	681	关闭盯盘跟进	text	with_meta	—
+desktop/watch.rs	659	720	关闭盯盘跟进	text	with_meta	—
 desktop/browser/view.rs	—	58	浏览器四个按钮启用时的共用入口	—	text	—
 desktop/agent_drawings.rs	—	737	切换原版或我的版本图层显示	—	text	—
 desktop/chrome.rs	—	486	切换标题栏收藏或置顶	—	with_meta	—

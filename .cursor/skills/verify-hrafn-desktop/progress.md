@@ -18,6 +18,35 @@
 | 6 Workspace Dock | [十标签](../../../.local/tooltip-parity/evidence/joint5/tabs.jpg)切换保稿，[网页焦点](../../../.local/tooltip-parity/evidence/joint3/web-key.json)下切走再恢复原页。 | 浏览器新标签退场差 7,383 / 7,505 / 7,505。参考端加载、上限与快捷键未完整实测。 |
 | 7 Chart | [两版草稿](../../../.local/tooltip-parity/evidence/joint14/jumps.jpg)定位各自来源。HTTP 私有修订与 Watch 同次进入模型。 | 缺相同主题和视口的 TradingView 参考。有效 Watch 与 Topic 引用同发受当前路由限制，历史行没有 Watch 投影。 |
 
+### 双向补读、同文问答及回弹 · joint44–45
+
+`test/desktop-tooltip-parity` 从 `7c259df6` 接续。`8991f846` 修来源失效，`fb4f9320` 调整普通问答，`e77e7670` 修回弹命中。[签名 Preview](../../../.local/tooltip-parity/evidence/joint45/Hrafn%20Preview.app/) 用锁定依赖离线增量构建，提交后复建、严格验签和复签字节比对通过。[窗口身份](../../../.local/tooltip-parity/evidence/joint45/final/doctor/preview.json)为 SHA-256 `c5841e51826fde2a70318f1a1f4bea25f52954d8429d1086da72eacb05dcbf8e`。本轮沿用隔离 Alma、合成数据和回环网络，未改授权或共享设置。视觉、Tooltip、Topic 同发仍为 **FAIL**，Motion 仍未验全。
+
+**两路先后顺序。** 在 `ef5c5b83` 回环夹具中，先序列化旧授权下的一路真实响应，再经正式入口撤权并回读版本 2。先放另一侧新响应，给补读设置约 800 ms 的延迟，再于约 1,550 ms 放旧响应。仅控制发回时机。每场的零点是首个有效 200 在 Core 端完成写出的时刻，精度 1 ms。下表时间均相对该零点，屏幕列为首张持续收敛图片的采集区间。截图和 AX 查询均可能跨过一次刷新，不能据此确定 GPUI 收件或提交的精确时刻。[双序列对照](../../../.local/tooltip-parity/evidence/joint44/orders.jpg)上排跟进先回，下排历史先回，依次为中间、收敛与旧响应晚到后。
+
+| 场次 | 首个有效 200，北京时间 | 对侧新读到达 Core | 双读齐 | 旧响应写出 | 首张收敛图 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [修前未发稿](../../../.local/tooltip-parity/evidence/joint44/before-draft/measure.json) | 跟进 09:24:53.675 | 6,072 ms，周期读 | 6,080 ms | 1,547 ms | 6,094–6,198 ms |
+| [新版未发稿](../../../.local/tooltip-parity/evidence/joint44/after-draft/measure.json) | 跟进 09:39:44.039 | 2 ms | 785 ms | 1,530 ms | 877–2,953 ms，慢截图 |
+| [新版未发稿加密采样](../../../.local/tooltip-parity/evidence/joint44/dense-draft/measure.json) | 跟进 09:43:44.424 | 同毫秒 | 797 ms | 1,547 ms | 846–861 ms |
+| [修前待发](../../../.local/tooltip-parity/evidence/joint44/before-pending/measure.json) | 历史 09:28:53.002 | 同毫秒 | 795 ms | 1,543 ms | 866–999 ms |
+| [新版待发](../../../.local/tooltip-parity/evidence/joint44/after-pending/measure.json) | 历史 09:42:37.436 | 1 ms | 788 ms | 1,538 ms | 738–1,006 ms |
+
+- 跟进先回时，旧 Watch 详情和采纳消失，普通发送仍可用。历史补读前还可见原答及其依赖线。补采的[第 5 帧](../../../.local/tooltip-parity/evidence/joint44/dense-draft/burst/5.png)覆盖 797–816 ms，[第 6 帧](../../../.local/tooltip-parity/evidence/joint44/dense-draft/burst/6.png)已隐藏正文，图层仅剩独立线。最迟在双读后 64 ms 观察到收敛。
+- 历史先回时，原答已换成安全摘要，依赖图和旧价退出。跟进未回的[中间画面](../../../.local/tooltip-parity/evidence/joint44/after-pending/burst/2.png)仍有 Watch 详情、原文与启用的[采纳按钮](../../../.local/tooltip-parity/evidence/joint44/after-pending/burst/ax2.json)，同时保留重试。未实点此时尚待核实的采纳。[第 4 帧](../../../.local/tooltip-parity/evidence/joint44/after-pending/burst/4.png)已收起 Watch 和采纳，双读后至多 218 ms。新版三场在双读完成且旧响应写出之后的稳定样本共 127 帧，均未见受限图文恢复。
+- **未知依赖与离线边界。** 单页缺席不能确定其他来源已撤权。当前接口没有共同失效版本或完整跨来源依赖关系。两路各自撤下已知失效内容，同时作废相关旧请求并补读对侧。窗口关闭期间首次失效、断网且从未收到失效依据的版本，仍依赖 Core 在请求时复核。测试没有证明两路同帧切换或任意断网时长下的收敛上限。
+- **新稿与待发原体分开核。** [重开新发](../../../.local/tooltip-parity/evidence/joint44/after-draft/new-send.json)的五份草稿完全一致。一次点击产生一个 588 字节 POST，201、序号 10，两个用户价格 3480.5、3467.6 均在。新请求和模型输入均不再含失效图编号，模型第 9 次调用只核验独立的 3470.5 → 3467.6，没有 Watch。另一场[待发重开](../../../.local/tooltip-parity/evidence/joint44/after-pending/reopened.jpg)五次核对原键与 802 字节原体一致，自动 POST 为零。未重复手动重试。五场授权版本均为 1 → 2 → 3，交易尝试为零。窗口未前置、旧窗号、旧目录及坐标参数错误均在发送前被拒，按实际成功的收件和 Core 回执统计。
+
+**同文问答。** 普通问答将操作与凭据、作者同排，移除独占的操作行和重复上下间距。带交易信息、工具、图表或跟进的消息保留分段。[原图对照](../../../.local/tooltip-parity/evidence/joint45/layout.jpg)依次为 Alma、joint42 和最终包。[实测](../../../.local/tooltip-parity/evidence/joint45/measured.json)首行墨迹 205.5 → 147 pt，与参考相同，后两段均高 0.5 pt。凭据[展开](../../../.local/tooltip-parity/evidence/joint45/final/receipt.png)和[收起](../../../.local/tooltip-parity/evidence/joint45/final/collapsed.png)时回复框顶点 141 → 196 → 141 pt，作者、盈亏比和手续费滑点说明仍可见。问题、回复和输入文字相对参考均右移 3 pt，输入首行低 1.5 pt，第二行低 1 pt。[展开与 Esc](../../../.local/tooltip-parity/evidence/joint45/expand.jpg)保留草稿，展开后顶部消息可见范围仍不同。消息与输入进入前整窗差分别为 1,261,626 → 1,225,497 和 1,261,240 → 1,225,121。普通输入移出后 Preview 输入区仍差 102 像素。此次覆盖 165 帧问答、180 帧输入、188 帧展开与收回，未覆盖所有窄窗、DPI 或减少动态效果。
+
+**右内缘。** 搜索全尺寸横向区间为 `[194.5, 220.5)`，按到 0.9 倍时右边界为 219.2 pt。Alma 按已提交的控件变换判定，GPUI 候选由按下决定，释放要在实际命中区。新包让回弹中再次按下与释放后的悬停也跟随缩放。稳定按住后拖到 220 立即松手均未开。松手后分别在 10.38 / 14.16 ms 再按边缘拖回中心均未开，258.79 / 257.82 ms 再按均打开，见[目标进程收件及画面差](../../../.local/tooltip-parity/evidence/joint45/measured.json)。
+
+[持续按住的六组手势](../../../.local/tooltip-parity/evidence/joint45/phase.json)均有目标进程按、拖、松、Esc 收件。中心和 219 均开，193 起按拖入均未开。到 220 后约 40、96 ms 释放，参考和最终包均未开。约 188 ms 释放时，Alma 仍未开，旧包与最终包均打开。中间包约 108 ms 释放也打开。最后一次拖动至释放的时长接近，不能证明两端释放时提交的边界一致。连续回弹仍 **FAIL**，保留[参考](../../../.local/tooltip-parity/evidence/joint45/before/alma-207-220-430/trace.json)和[新版](../../../.local/tooltip-parity/evidence/joint45/final/preview-207-220-430/trace.json)原始轨迹。没有用固定缩小热区规避差异。
+
+**命中证据的边界。** 初版分析用大于 3 阶的阈值，实际只量到图标。按钮中线背景红通道只差 3 阶。用[修正后的分析](../../../.local/tooltip-parity/evidence/joint45/phase_report.py)重算原图，在中间 10 行取红通道相对外侧底色的差值中位数，按至少 2 阶统计可见填色宽度。约 188 ms 这组在 Alma、旧包和最终包的松手前末帧分别为 50、49、49 个设备像素，采集结束距松手投递约 10.75、13.85、6.52 ms。这个差值不足以判断事件分发时的逻辑边界。旧包另补的[快速再按](../../../.local/tooltip-parity/evidence/joint45/before/prior-edge7/trace.json)在起按前混入一次松手，且工作区开合状态不同，排除该样本。前窗随后切换，未取得干净的旧包快速再按对照。
+
+**检查。** Rust 格式通过，[完整特性测试](../../../.local/tooltip-parity/evidence/joint45/full.log)通过 254 项，忽略 1 项需真实 Core 导出的 BEA 历史。[Metal 导航](../../../.local/tooltip-parity/evidence/joint45/metal.log)通过 1 项。`mise exec -- pnpm check` [首轮](../../../.local/tooltip-parity/evidence/joint44/check.log)在 recovery 停止，`deployment.test.ts:104` 和 `service-continuity.test.ts:88` 等待 Core 回环启动超时。[两个文件](../../../.local/tooltip-parity/evidence/joint45/recovery.log)单跑 5/5。最终源码[全仓重跑](../../../.local/tooltip-parity/evidence/joint45/check.log)恢复批次 393/393，全仓 **2,042/2,043，退出 1**。`tests/scenarios/watch-market.test.ts:668` 的 Topic Watch 用例于第 170 行 `llm.next(3)` 超时，Core 与 Agent 重启后本地模型夹具 7 秒内未等到第四次请求。该文件[单独复测](../../../.local/tooltip-parity/evidence/joint45/watch-market.log)7/7。两轮失败均保留，原因未证，未修改超时或断言。
+
 ### 原生同文复验与交付 · joint42
 
 `test/desktop-tooltip-parity` 的代码截至 `d63e0757`。[签名 Preview](../../../.local/tooltip-parity/evidence/joint42/Hrafn%20Preview.app/)为本地临时签名。提交后以锁定依赖增量复建，复签所得主程序 SHA-256 为 `aa9b339d71ff52f1842c055aef71424e5f26269dc97e650db63a603447a1b6d7`，与[运行记录](../../../.local/tooltip-parity/evidence/joint42/same/doctor/preview.json)及归档包相同。前版的[提交和四次启动核对](../../../.local/tooltip-parity/evidence/joint41/build-identity.json)单独保留。两版均非从空缓存独立构建。
