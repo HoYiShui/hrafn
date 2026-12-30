@@ -9,11 +9,9 @@ pub(in crate::desktop) use history::{INPUT_HISTORY_LIMIT, InputHistoryItem};
 pub(in crate::desktop) use size::{COMPACT as COMPOSER_ROWS, ComposerSize};
 pub(in crate::desktop) use stash::PromptStash;
 
-const CARD_TOP: f32 = 2.;
 const CARD_GAP: f32 = 4.;
-const EDITOR_TOP: f32 = 2.75;
-const EDITOR_BOTTOM: f32 = 8.75;
-const EDITOR_FRAME: f32 = 1. + CARD_TOP + size::GRIP_HEIGHT + CARD_GAP + EDITOR_TOP + EDITOR_BOTTOM;
+const EDITOR_TOOLBAR_GAP: f32 = 3.;
+const EDITOR_FRAME: f32 = 1. + size::GRIP_HEIGHT;
 
 impl Desktop {
     fn can_edit_visible_composer(&self) -> bool {
@@ -79,9 +77,7 @@ impl Desktop {
         let s = &self.sessions[self.current];
         let field = s.field.read(cx);
         let expanded = s.composer_size.expanded;
-        let tall = field
-            .bounds()
-            .is_some_and(|b| b.size.height >= px(3. * size::LINE - 0.5));
+        let tall = s.composer_size.viewport().size.height >= px(66.);
         let mut composer = div()
             .group("composer-card")
             .on_mouse_down(
@@ -91,6 +87,7 @@ impl Desktop {
                         && app.sessions[app.current].continuity.can_edit()
                     {
                         app.focus_composer(window, cx);
+                        window.prevent_default();
                     }
                 }),
             )
@@ -100,7 +97,6 @@ impl Desktop {
             .border_1()
             .rounded(px(18.875))
             .px(px(6.))
-            .pt(px(CARD_TOP))
             .pb(px(3.225))
             .bg(rgb(p.surface))
             .flex()
@@ -431,10 +427,10 @@ impl Desktop {
                     .w_full()
                     .pl(px(3.8))
                     .pr(px(21.))
-                    .pt(px(EDITOR_TOP))
-                    .pb(px(EDITOR_BOTTOM + s.composer_size.trailing_space))
+                    .mt(px(-CARD_GAP))
+                    .mb(px(EDITOR_TOOLBAR_GAP - CARD_GAP))
                     .text_size(px(12.5))
-                    .line_height(px(size::LINE))
+                    .line_height(px(size::REFERENCE_LINE))
                     .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
                         let s = &app.sessions[app.current];
                         let field = s.field.read(cx);
@@ -524,7 +520,7 @@ impl Desktop {
                             app.send(window, cx);
                         }
                     }))
-                    .child(s.field.clone())
+                    .child(s.composer_size.editor_viewport(&s.field))
                     .when(s.continuity.can_edit(), |editor| {
                         editor.child(
                             button(p, "composer-expand", false)

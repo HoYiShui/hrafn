@@ -369,12 +369,27 @@ macro_rules! window_replay_fixture {
                         let (mode, range) = arguments.split_once(',').unwrap();
                         let (min, max) = range.split_once(',').unwrap();
                         assert_eq!(session.composer_size.expanded, mode == "expanded");
-                        let field = session.field.read(cx);
-                        let bounds = field.bounds().expect("editor laid out");
+                        let bounds = session.composer_size.viewport();
                         let height = f32::from(bounds.size.height);
                         assert!((min.parse::<f32>().unwrap()..=max.parse::<f32>().unwrap()).contains(&height), "editor height {height} for {command}");
                         assert!(bounds.top() >= px(60.) && bounds.bottom() < window.viewport_size().height - px(26.), "editor outside conversation {bounds:?}");
-                        println!("editor actual height {height}");
+                        println!("editor actual height {height} at {}", f32::from(bounds.top()));
+                    }
+                    "editor-content" => {
+                        let viewport = session.composer_size.viewport();
+                        let field = session.field.read(cx);
+                        let first = field.bounds_for(0).expect("first row laid out");
+                        let last = field.bounds_for(field.text().len()).expect("last row laid out");
+                        let contains = |row: Bounds<Pixels>| {
+                            row.top() >= viewport.top() && row.bottom() <= viewport.bottom()
+                        };
+                        let visible = match arguments {
+                            "head" => contains(first) && last.top() >= viewport.bottom(),
+                            "tail" => contains(last) && first.bottom() <= viewport.top(),
+                            "whole" => contains(first) && contains(last),
+                            _ => panic!("unknown editor content assertion {arguments}"),
+                        };
+                        assert!(visible, "unexpected {arguments} rows {first:?} and {last:?} in {viewport:?}");
                     }
                     "draft" | "hidden-draft" => {
                         let (marked, text) = arguments.split_once(',').unwrap();
@@ -708,6 +723,12 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
     }
     let mut args = cmd.split(',');
     let action = args.next().unwrap();
+    let relative = matches!(action, "drag-by" | "up-by");
+    let action = match action {
+        "drag-by" => "drag",
+        "up-by" => "up",
+        action => action,
+    };
     if action == "stroke" {
         let stroke = Keystroke::parse_with_os(args.next().unwrap(), OperatingSystem::Mac).unwrap();
         window.dispatch_event(
@@ -746,7 +767,10 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
         return None;
     }
     let mut value = || args.next().unwrap().parse::<f32>().unwrap();
-    let position = point(px(value()), px(value()));
+    let mut position = point(px(value()), px(value()));
+    if relative {
+        position += window.mouse_position();
+    }
     let button = if action == "right" {
         MouseButton::Right
     } else {
