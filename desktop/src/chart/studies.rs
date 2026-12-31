@@ -166,7 +166,7 @@ impl Studies {
         for (k, &value) in values.iter().enumerate() {
             let Some(value) = value else { continue };
             let y = a.price.at(value);
-            let text = price(instrument, value);
+            let text = axis_price(a, instrument, value);
             if (top + LABEL_HEIGHT / 2. ..=bottom - LABEL_HEIGHT / 2.).contains(&y)
                 && reserved
                     .iter()

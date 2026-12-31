@@ -451,8 +451,6 @@ impl Desktop {
         let accessible = !self.is_navigation_revoked(self.current);
         let group = group.filter(|_| room >= px(370.));
         let show_marks = accessible && room >= px(245.);
-        let turns = session.conversation.messages.len();
-        let show_count = accessible && room >= px(350.) && turns > 0;
         bar = bar.pl(padding).gap(px(3.25)).child(
             ely_core::shell::drag_region("header-drag", window, cx)
                 .flex_1()
@@ -534,26 +532,6 @@ impl Desktop {
                     })),
                 );
             }
-        }
-        if show_count {
-            let count = if session.conversation.next_before.is_some() {
-                format!("已加载 {turns} 轮")
-            } else {
-                format!("{turns} 轮对话")
-            };
-            bar = bar.child(
-                button(p, "title-history", false)
-                    .h(px(24.))
-                    .px(px(4.))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::NORMAL)
-                    .aria_label(format!("历史问题，{count}"))
-                    .desktop_tip(Tooltip::text("历史问题").below())
-                    .child(count)
-                    .on_click(
-                        cx.listener(|app, _, window, cx| app.toggle_question_history(window, cx)),
-                    ),
-            );
         }
         if panel.is_some() && !research && !self.sessions[self.current].is_personal() {
             bar = bar.child(

@@ -254,8 +254,9 @@ fn restore_button(cx: &Context<Desktop>) -> Stateful<Div> {
         .on_click(cx.listener(|app, _, _, cx| app.restore_chart(cx)))
 }
 
-fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
+fn chart_settings(chart: &Entity<Chart>, paired: Option<bool>, cx: &Context<Desktop>) -> Popover {
     let p = Palette::get(cx);
+    let desktop = cx.weak_entity();
     let trigger = button(p, "chart-settings-trigger", false)
         .w(px(32.))
         .px_0()
@@ -300,6 +301,34 @@ fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
+                .when_some(paired, |menu, paired| {
+                    menu.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .pb(px(8.))
+                            .border_b_1()
+                            .border_color(rgb(p.border))
+                            .child(
+                                Switch::new("chart-pair", paired)
+                                    .label("双图布局")
+                                    .on_change(move |enabled, _, cx| {
+                                        let _ = desktop.update(cx, |app, cx| {
+                                            app.set_chart_pair(enabled, cx);
+                                        });
+                                    }),
+                            )
+                            .when(paired, |group| {
+                                group.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(p.muted))
+                                        .child("按 UTC 联动，Shift + 点击固定时刻"),
+                                )
+                            }),
+                    )
+                })
                 .child(switch(
                     "monochrome",
                     "灰阶蜡烛",
@@ -466,7 +495,7 @@ impl Desktop {
         Some(strip)
     }
 
-    fn chat(&self, cx: &Context<Self>) -> AnyElement {
+    fn chat(&self, gutters: (Pixels, Pixels), cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::get(cx);
         let s = &self.sessions[self.current];
         let mut chat = div()
@@ -581,8 +610,24 @@ impl Desktop {
                 )
                 .into_any_element();
         }
-        chat.child(div().flex_1().min_h_0().min_w_0().child(s.timeline.clone()))
-            .into_any_element()
+        let timeline = &s.timeline;
+        if timeline.read(cx).reading_gutters != gutters {
+            timeline.update(cx, |timeline, cx| {
+                timeline.reading_gutters = gutters;
+                cx.notify();
+            });
+        }
+        // Give the timeline the whole pane so it can place the rail in its own strip.
+        chat.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .ml(-gutters.0)
+                .mr(-gutters.1)
+                .child(timeline.clone()),
+        )
+        .into_any_element()
     }
     pub(super) fn message(&self, index: usize, n: usize, desktop: &Entity<Self>, cx: &App) -> Div {
         let p = Palette::get(cx);
@@ -1070,12 +1115,13 @@ impl Render for Desktop {
             None
         };
         let mut panel_view = panel_view;
+        let chart_only = layout == Layout::Single(Pane::Chart) && panel_view.is_none();
         let content = if layout == Layout::Single(Pane::Chart) {
             panel_view
                 .take()
-                .unwrap_or_else(|| self.chart(content_width - left_gutter - right_gutter, cx))
+                .unwrap_or_else(|| self.chart(content_width, cx))
         } else {
-            self.chat(cx)
+            self.chat((left_gutter, right_gutter), cx)
         };
         let mut body = row().flex_1().min_h_0().child(
             div()
@@ -1085,21 +1131,33 @@ impl Render for Desktop {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .pl(left_gutter)
-                .pr(right_gutter)
-                .pb(px(if layout == Layout::Single(Pane::Chart) {
-                    24.
-                } else {
-                    13.
-                }))
+                .when(!chart_only, |pane| {
+                    pane.pl(left_gutter).pr(right_gutter).pb(px(
+                        if layout == Layout::Single(Pane::Chart) {
+                            24.
+                        } else {
+                            13.
+                        },
+                    ))
+                })
                 .child(content)
                 .when(docked || self.workspace.is_composer_visible(), |pane| {
-                    pane.children(
-                        (layout != Layout::Single(Pane::Chart))
-                            .then(|| self.discussion_draft_panel(cx))
-                            .flatten(),
-                    )
-                    .child(self.composer(window, cx))
+                    let draft = (layout != Layout::Single(Pane::Chart))
+                        .then(|| self.discussion_draft_panel(cx))
+                        .flatten();
+                    let composer = self.composer(window, cx);
+                    if chart_only {
+                        pane.child(
+                            div()
+                                .flex_shrink_0()
+                                .pl(left_gutter)
+                                .pr(right_gutter)
+                                .pb(px(24.))
+                                .child(composer),
+                        )
+                    } else {
+                        pane.children(draft).child(composer)
+                    }
                 }),
         );
         if let Some((view, chart_width)) = analysis {
@@ -1129,8 +1187,7 @@ impl Render for Desktop {
                     .w(chart_width)
                     .h_full()
                     .overflow_hidden()
-                    .when(panel_view.is_none(), |p| p.px(px(16.)).pb(px(24.)))
-                    .child(panel_view.unwrap_or_else(|| self.chart(chart_width - px(32.), cx))),
+                    .child(panel_view.unwrap_or_else(|| self.chart(chart_width, cx))),
             );
         } else {
             self.workspace.end_resize();

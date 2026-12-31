@@ -37,7 +37,7 @@ const first = '  第一份草稿\n保留空格  ';
 replay('stash', 'stash-state',
   'key,从对话开始', 'assert,draft,0,committed,从对话开始', 'nav,focus,composer',
   'key,cmd-a', `commit,${first}`, 'stroke,cmd-s', 'assert,draft,0,committed,',
-  'button,stash-toggle', 'key,escape', 'stroke,cmd-s', `assert,draft,0,committed,${first}`,
+  'no-button,composer-stash', 'no-button,stash-toggle', 'stroke,cmd-s', `assert,draft,0,committed,${first}`,
   'stroke,cmd-enter', 'assert,counts,0,0,0,0,0', 'stroke,cmd-s',
   'commit,第二份草稿', 'stroke,cmd-s', 'assert,draft,0,committed,',
   'mark,zhisun', 'stroke,cmd-s', 'assert,draft,0,marked,zhisun', 'no-button,stash-restore-0',
@@ -47,7 +47,8 @@ replay('stash', 'stash-state',
 replay('stash-reopen', 'stash-state',
   'assert,hidden-draft,0,committed,第二份草稿', 'key,cmd-l',
   'assert,draft,0,committed,第二份草稿', 'button,session-open-1', 'key,cmd-l',
-  'commit,另一会话现有草稿', 'button,stash-toggle', 'button,stash-restore-1',
+  'no-button,stash-toggle', 'stroke,cmd-s', 'key,escape', 'no-button,stash-restore-1',
+  'stroke,cmd-s', 'commit,另一会话现有草稿', 'button,stash-restore-1',
   `assert,draft,1,committed,另一会话现有草稿\n\n${first}`, 'assert,counts,1,0,0,0,0', 'shot,stash-restored');
 
 replay('stash-attachment', 'attachment-state',

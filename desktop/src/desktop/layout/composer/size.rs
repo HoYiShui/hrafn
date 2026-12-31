@@ -170,7 +170,10 @@ impl Desktop {
         if s.draft_discussion(cx).is_some() {
             height -= 176.;
         }
-        if !matches!(s.attachment, attachment::Attachment::Empty) {
+        if !matches!(
+            s.attachment,
+            attachment::Attachment::Empty | attachment::Attachment::Picking
+        ) {
             height -= 156.;
         }
         if s.continuity

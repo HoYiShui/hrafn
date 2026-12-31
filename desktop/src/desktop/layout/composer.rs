@@ -1,6 +1,5 @@
 use super::*;
 use crate::desktop::tooltip::{Tooltip, TooltipExt};
-use ely_core::primitives::{Icon, IconName};
 mod history;
 mod newline;
 mod size;
@@ -14,7 +13,11 @@ const EDITOR_TOOLBAR_GAP: f32 = 3.;
 const EDITOR_FRAME: f32 = 1. + size::GRIP_HEIGHT;
 
 impl Desktop {
-    fn can_edit_visible_composer(&self) -> bool {
+    pub(in crate::desktop) fn can_edit_visible_composer(&self) -> bool {
+        self.can_edit_composer_draft() && !self.sessions[self.current].find.is_overlay_open()
+    }
+
+    pub(in crate::desktop) fn can_edit_composer_draft(&self) -> bool {
         let index = self.current;
         let s = &self.sessions[index];
         self.workspace.is_composer_visible()
@@ -22,7 +25,6 @@ impl Desktop {
             && !self.is_navigation_revoked(index)
             && !self.is_session_navigation_open()
             && !self.is_settings_open()
-            && !s.find.is_overlay_open()
             && s.continuity.can_edit()
     }
 
@@ -112,8 +114,7 @@ impl Desktop {
                 p.border
             }))
             .when(
-                s.continuity.can_edit()
-                    && !self.is_shared_personal_archive(self.current)
+                self.can_edit_visible_composer()
                     && matches!(
                         s.attachment,
                         attachment::Attachment::Empty | attachment::Attachment::Failed(_)
@@ -348,6 +349,8 @@ impl Desktop {
             Some("请先确认输入法候选文字")
         } else if s.attachment.is_full() && discussion.is_some() {
             Some("全文附件和图表标注须分开发送")
+        } else if matches!(s.attachment, attachment::Attachment::Picking) {
+            Some("正在选择附件")
         } else if !s.attachment.can_send(field.committed()) {
             Some("请完成或移除当前附件")
         } else if discussion.is_none()
@@ -582,54 +585,6 @@ impl Desktop {
                     .line_height(px(18.))
                     .text_color(rgb(p.muted))
                     .child(self.attachment_button(cx))
-                    .when(self.can_use_prompt_stash(cx), |bar| {
-                        let label = if field.committed().trim().is_empty() {
-                            "恢复暂存文字"
-                        } else {
-                            "暂存输入文字"
-                        };
-                        bar.child(
-                            button(p, "composer-stash", false)
-                                .size(px(26.))
-                                .px_0()
-                                .focus_ring(cx)
-                                .aria_label(label)
-                                .desktop_tip(Tooltip::with_meta(label, "⌘S"))
-                                .child(
-                                    Icon::new(IconName::Archive)
-                                        .size(IconSize::Sm)
-                                        .color(rgb(p.muted)),
-                                )
-                                .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
-                                .on_click(cx.listener(move |app, _, window, cx| {
-                                    if app.current == index {
-                                        app.toggle_prompt_stash(window, cx);
-                                    }
-                                })),
-                        )
-                    })
-                    .when(!self.is_navigation_revoked(index), |bar| {
-                        bar.child(
-                            button(p, "composer-questions", s.find.show_questions)
-                                .size(px(26.))
-                                .px_0()
-                                .focus_ring(cx)
-                                .aria_label("历史问题")
-                                .aria_expanded(s.find.show_questions)
-                                .desktop_tip(Tooltip::text("历史问题"))
-                                .child(
-                                    Icon::new(IconName::History)
-                                        .size(IconSize::Sm)
-                                        .color(rgb(p.muted)),
-                                )
-                                .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
-                                .on_click(cx.listener(move |app, _, window, cx| {
-                                    if app.current == index && !app.is_navigation_revoked(index) {
-                                        app.toggle_question_history(window, cx);
-                                    }
-                                })),
-                        )
-                    })
                     .child(
                         div()
                             .id("draft-hint")

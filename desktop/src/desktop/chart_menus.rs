@@ -18,7 +18,7 @@ impl ParameterEditor {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(heading(p, "自定义指标 · 多个周期用 / 分隔"));
+            .child(heading(p, "自定义指标 · 多个周期用 / 分隔").flex_shrink_0());
         for (index, label) in [
             "EMA 四线",
             "EMA 单线",
@@ -35,6 +35,7 @@ impl ParameterEditor {
         {
             form = form.child(
                 row()
+                    .flex_shrink_0()
                     .child(div().w(px(148.)).text_size(px(14.)).child(label))
                     .child(
                         window_button_probe!(div(), format!("indicator-field-{index}"))
@@ -49,16 +50,20 @@ impl ParameterEditor {
             );
         }
         let cancel = editor.clone();
-        form.child(heading(
-            p,
-            if self.error.is_empty() {
-                "连续数据不足时显示 —"
-            } else {
-                self.error
-            },
-        ))
+        form.child(
+            heading(
+                p,
+                if self.error.is_empty() {
+                    "连续数据不足时显示 —"
+                } else {
+                    self.error
+                },
+            )
+            .flex_shrink_0(),
+        )
         .child(
             row()
+                .flex_shrink_0()
                 .gap(px(8.))
                 .child(button(p, "indicator-cancel", false).child("取消").on_click(
                     move |_, _, cx| {
@@ -242,7 +247,7 @@ pub(super) fn instruments(current: Instrument, compact: bool, cx: &Context<Deskt
     )
 }
 
-pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &App) -> Popover {
+pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, cx: &App) -> Popover {
     let p = Palette::get(cx);
     let chart = entity.clone();
     let opening = entity.clone();
@@ -255,10 +260,9 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
     .aria_label("技术指标")
     .tab_index(0)
     .focus_ring(cx)
-    .px(px(if compact { 4. } else { 8. }))
+    .w(px(34.))
+    .px_0()
     .child(glyph(INDICATORS, 21., p.text))
-    .when(!compact, |b| b.child("指标"))
-    .child(glyph(CHEVRON, 14., p.muted))
     .desktop_tip(Tooltip::text("技术指标 · 按已收盘 K 线计算"));
     Popover::with_opener(
         ("chart-indicators", entity.entity_id()),
@@ -278,24 +282,62 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                 window.use_keyed_state(("indicator-editor", chart.entity_id()), cx, |_, _| {
                     None::<ParameterEditor>
                 });
+            let viewport = window.viewport_size();
             if let Some(draft) = editor.read(cx) {
-                return draft.render(editor.clone(), chart, p);
+                return div().child(
+                    draft
+                        .render(editor.clone(), chart, p)
+                        .id("indicator-parameter-form")
+                        .max_w(viewport.width - px(28.))
+                        .max_h(viewport.height - px(124.))
+                        .overflow_y_scroll(),
+                );
             }
-            let option = |id: &'static str, title: &'static str, on, set: fn(&mut Chart, bool)| {
+            let search = window.use_keyed_state(
+                ("indicator-search", chart.entity_id()),
+                cx,
+                |window, cx| TextInput::new(window, cx).placeholder("搜索指标"),
+            );
+            let query = search.read(cx).committed().trim().to_lowercase();
+            let sections =
+                window.use_keyed_state(("indicator-sections", chart.entity_id()), cx, |_, _| {
+                    [true; 2]
+                });
+            let study = |id: &'static str,
+                         title: &'static str,
+                         on: bool,
+                         set: fn(&mut Chart, bool),
+                         controls: Div| {
                 let target = chart.clone();
-                button(p, id, on)
+                let toggle = button(p, id, on)
                     .flex_1()
+                    .min_w_0()
                     .h(px(32.))
                     .justify_start()
                     .gap(px(8.))
-                    .child(div().w(px(14.)).child(if on { "✓" } else { "" }))
-                    .child(title)
+                    .aria_label(title)
+                    .aria_selected(on)
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .flex_shrink_0()
+                            .child(if on { "✓" } else { "" }),
+                    )
+                    .child(div().min_w_0().truncate().child(title))
                     .on_click(move |_, _, cx| {
                         target.update(cx, |c, cx| {
                             set(c, !on);
                             cx.notify();
                         });
-                    })
+                    });
+                (
+                    title,
+                    row()
+                        .flex_shrink_0()
+                        .gap(px(4.))
+                        .child(toggle)
+                        .child(controls.flex_shrink_0()),
+                )
             };
             let preset =
                 |id: &'static str, value: String, hint: &'static str, next: fn(&mut Chart)| {
@@ -325,134 +367,179 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                     |c| c.indicators.average_period.next(),
                 )
             };
-            div()
-                .w(px(280.))
+            let main = [
+                study(
+                    "study-ema",
+                    "EMA  均线组",
+                    c.show_ema,
+                    |c, v| c.show_ema = v,
+                    div()
+                        .text_size(px(14.))
+                        .child(i.group().map(|n| n.to_string()).join(" / ")),
+                ),
+                study(
+                    "study-ema-single",
+                    "EMA  单线",
+                    i.ema,
+                    |c, v| c.indicators.ema = v,
+                    row().child(preset(
+                        "ema-length",
+                        i.ema_length().to_string(),
+                        "指数均线周期 · 20 / 9 / 50",
+                        |c| c.indicators.ema_period.next(),
+                    )),
+                ),
+                study(
+                    "study-vwap",
+                    "VWAP  成交量加权均价",
+                    i.vwap,
+                    |c, v| c.indicators.vwap = v,
+                    row().child(preset(
+                        "vwap-anchor",
+                        i.anchor_label(),
+                        "按 UTC 日 / 周一 / 月初重算 · 缺口后重新累计",
+                        |c| c.indicators.vwap_anchor.next(),
+                    )),
+                ),
+                study(
+                    "study-sma",
+                    "SMA  简单均线",
+                    i.sma,
+                    |c, v| c.indicators.sma = v,
+                    row().child(length("sma-length")),
+                ),
+                study(
+                    "study-boll",
+                    "BOLL  布林带",
+                    i.boll,
+                    |c, v| c.indicators.boll = v,
+                    row().gap(px(4.)).child(length("boll-length")).child(preset(
+                        "boll-range",
+                        format!("{}σ", i.deviations()),
+                        "标准差倍数 · 2 / 1.5 / 2.5",
+                        |c| c.indicators.band_width.next(),
+                    )),
+                ),
+                study(
+                    "study-vol",
+                    "VOL  成交量",
+                    c.show_volume,
+                    |c, v| c.show_volume = v,
+                    row().child(preset(
+                        "vol-length",
+                        format!("MA {}", i.volume_length()),
+                        "平均成交量周期 · 20 / 5 / 10",
+                        |c| c.indicators.volume_period.next(),
+                    )),
+                ),
+            ];
+            let lower = [
+                study(
+                    "study-rsi",
+                    "RSI  相对强弱",
+                    i.rsi,
+                    |c, v| c.indicators.rsi = v,
+                    row().child(preset(
+                        "rsi-length",
+                        i.rsi_length().to_string(),
+                        "RSI 周期 · 14 / 7 / 21",
+                        |c| c.indicators.rsi_period.next(),
+                    )),
+                ),
+                study(
+                    "study-macd",
+                    "MACD",
+                    i.macd,
+                    |c, v| c.indicators.macd = v,
+                    row().child(preset(
+                        "macd-length",
+                        format!("{fast} / {slow} / {signal}"),
+                        "快线 / 慢线 / 信号线 · 点击切换预设",
+                        |c| c.indicators.macd_periods.next(),
+                    )),
+                ),
+                study(
+                    "study-atr",
+                    "ATR  平均真实波幅",
+                    i.atr,
+                    |c, v| c.indicators.atr = v,
+                    row().child(preset(
+                        "atr-length",
+                        i.atr_length().to_string(),
+                        "Wilder 平滑周期 · 14 / 7 / 21",
+                        |c| c.indicators.atr_period.next(),
+                    )),
+                ),
+            ];
+            let mut list = div()
+                .id("indicator-list")
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(heading(p, "主图 · 已收盘 K 线"))
-                .child(
-                    option("study-ema", "EMA  均线组", c.show_ema, |c, v| {
-                        c.show_ema = v
+                .max_h((viewport.height - px(192.)).clamp(px(96.), px(420.)))
+                .overflow_y_scroll();
+            let mut has_results = false;
+            for (index, (label, studies)) in [
+                ("主图 · 已收盘 K 线", Vec::from(main)),
+                ("副图 · 共用时间轴", Vec::from(lower)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut results = studies
+                    .into_iter()
+                    .filter(|(title, _)| {
+                        let title = title.to_lowercase();
+                        query.split_whitespace().all(|term| title.contains(term))
                     })
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .child(i.group().map(|n| n.to_string()).join(" / ")),
-                    ),
-                )
+                    .map(|(_, study)| study)
+                    .peekable();
+                if results.peek().is_none() {
+                    continue;
+                }
+                has_results = true;
+                if query.is_empty() {
+                    let expanded = sections.read(cx)[index];
+                    let sections = sections.clone();
+                    list = list.child(
+                        button(p, ("indicator-section", index), false)
+                            .w_full()
+                            .justify_start()
+                            .aria_expanded(expanded)
+                            .child(if expanded { "▾" } else { "▸" })
+                            .child(label)
+                            .on_click(move |_, _, cx| {
+                                sections.update(cx, |sections, cx| {
+                                    sections[index] = !sections[index];
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                    if !expanded {
+                        continue;
+                    }
+                } else {
+                    list = list.child(heading(p, label).flex_shrink_0());
+                }
+                list = list.children(results);
+            }
+            div()
+                .w(px(280.))
+                .max_w(viewport.width - px(28.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
                 .child(
-                    row()
-                        .gap(px(4.))
-                        .child(option("study-ema-single", "EMA  单线", i.ema, |c, v| {
-                            c.indicators.ema = v
-                        }))
-                        .child(preset(
-                            "ema-length",
-                            i.ema_length().to_string(),
-                            "指数均线周期 · 20 / 9 / 50",
-                            |c| c.indicators.ema_period.next(),
-                        )),
+                    div()
+                        .bg(rgb(p.subtle))
+                        .rounded(px(6.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .child(search),
                 )
-                .child(
-                    row()
-                        .gap(px(4.))
-                        .child(option(
-                            "study-vwap",
-                            "VWAP  成交量加权均价",
-                            i.vwap,
-                            |c, v| c.indicators.vwap = v,
-                        ))
-                        .child(preset(
-                            "vwap-anchor",
-                            i.anchor_label(),
-                            "按 UTC 日 / 周一 / 月初重算 · 缺口后重新累计",
-                            |c| c.indicators.vwap_anchor.next(),
-                        )),
-                )
-                .child(
-                    row()
-                        .gap(px(4.))
-                        .child(option("study-sma", "SMA  简单均线", i.sma, |c, v| {
-                            c.indicators.sma = v
-                        }))
-                        .child(length("sma-length")),
-                )
-                .child(
-                    row()
-                        .gap(px(4.))
-                        .child(option("study-boll", "BOLL  布林带", i.boll, |c, v| {
-                            c.indicators.boll = v
-                        }))
-                        .child(length("boll-length"))
-                        .child(preset(
-                            "boll-range",
-                            format!("{}σ", i.deviations()),
-                            "标准差倍数 · 2 / 1.5 / 2.5",
-                            |c| c.indicators.band_width.next(),
-                        )),
-                )
-                .child(
-                    row()
-                        .gap(px(4.))
-                        .child(option(
-                            "study-vol",
-                            "VOL  成交量",
-                            c.show_volume,
-                            |c, v| c.show_volume = v,
-                        ))
-                        .child(preset(
-                            "vol-length",
-                            format!("MA {}", i.volume_length()),
-                            "平均成交量周期 · 20 / 5 / 10",
-                            |c| c.indicators.volume_period.next(),
-                        )),
-                )
-                .child(div().h(px(1.)).bg(rgb(p.border)).my(px(4.)))
-                .child(heading(p, "副图 · 共用时间轴"))
-                .child(
-                    row()
-                        .gap(px(4.))
-                        .child(option("study-rsi", "RSI  相对强弱", i.rsi, |c, v| {
-                            c.indicators.rsi = v
-                        }))
-                        .child(preset(
-                            "rsi-length",
-                            i.rsi_length().to_string(),
-                            "RSI 周期 · 14 / 7 / 21",
-                            |c| c.indicators.rsi_period.next(),
-                        )),
-                )
-                .child(
-                    row()
-                        .gap(px(4.))
-                        .child(option("study-macd", "MACD", i.macd, |c, v| {
-                            c.indicators.macd = v
-                        }))
-                        .child(preset(
-                            "macd-length",
-                            format!("{fast} / {slow} / {signal}"),
-                            "快线 / 慢线 / 信号线 · 点击切换预设",
-                            |c| c.indicators.macd_periods.next(),
-                        )),
-                )
-                .child(
-                    row()
-                        .gap(px(4.))
-                        .child(option(
-                            "study-atr",
-                            "ATR  平均真实波幅",
-                            i.atr,
-                            |c, v| c.indicators.atr = v,
-                        ))
-                        .child(preset(
-                            "atr-length",
-                            i.atr_length().to_string(),
-                            "Wilder 平滑周期 · 14 / 7 / 21",
-                            |c| c.indicators.atr_period.next(),
-                        )),
-                )
+                .child(list.when(!has_results, |list| {
+                    list.child(heading(p, "没有匹配的指标"))
+                }))
                 .child(
                     button(p, "indicator-edit", false)
                         .child("自定义参数…")

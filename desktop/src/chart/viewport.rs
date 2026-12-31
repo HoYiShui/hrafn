@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    price_axis::{PriceAxis, PriceScale},
+    *,
+};
 
 pub(super) const PRICE_GUTTER: f32 = 76.;
 
@@ -61,7 +64,7 @@ pub(super) struct View {
 #[derive(Clone, Copy)]
 pub(super) struct Axes {
     pub time: Linear,
-    pub price: Linear,
+    pub price: PriceAxis,
     interval_ms: f64,
 }
 
@@ -131,7 +134,7 @@ impl Chart {
 
     pub fn apply_settings(&mut self, settings: Settings) {
         if settings.auto_scale != self.settings.auto_scale {
-            self.view.price = (!settings.auto_scale).then(|| self.axes().price.domain);
+            self.set_auto_scale(settings.auto_scale);
         }
         self.settings = settings;
     }
@@ -171,13 +174,19 @@ impl Chart {
             domain
         };
         let time = Linear::new(domain, (0., width));
+        let scale = self.price_scale_for_time(domain);
         let price = self
             .view
             .price
-            .unwrap_or_else(|| self.visible_prices(domain));
+            .filter(|&(low, _)| scale != PriceScale::Log || low > 0.)
+            .unwrap_or_else(|| self.visible_prices(domain, scale));
         Axes {
             time,
-            price: Linear::new(price, (bottom, top)),
+            price: PriceAxis {
+                domain: price,
+                range: (bottom, top),
+                scale,
+            },
             interval_ms,
         }
     }
@@ -205,7 +214,13 @@ impl Chart {
             .max(magnitude * f64::EPSILON)
     }
 
-    fn visible_prices(&self, (start, end): (f64, f64)) -> (f64, f64) {
+    fn visible_prices(&self, (start, end): (f64, f64), scale: PriceScale) -> (f64, f64) {
+        // Percent is affine, so the same raw extent fits candles in both modes.
+        let fit_scale = if scale == PriceScale::Log {
+            scale
+        } else {
+            PriceScale::Linear
+        };
         let (low, high) = self.visible_candle_prices((start, end)).unwrap_or_else(|| {
             // Keep a usable price scale when panning through a gap.
             let center = (start + end) / 2.;
@@ -214,52 +229,61 @@ impl Chart {
                 .min_by_key(|b| b.time.as_millisecond().abs_diff(center as i64))
                 .map_or((0., 20.), |bar| (bar.low, bar.high))
         });
-        let width = (high - low).max(20. * self.price_resolution((low, high))) / 0.7;
+        let (low, high) = if fit_scale == PriceScale::Log && low <= 0. {
+            let high = if high > 0. { high } else { 20. };
+            (self.instrument.price_step(0.).min(high / 2.), high)
+        } else {
+            (low, high)
+        };
+        let resolution = fit_scale.step_at(high, self.price_resolution((low, high)));
+        let (low, high) = (fit_scale.coordinate(low), fit_scale.coordinate(high));
+        let width = (high - low).max(20. * resolution) / 0.7;
         let mut range = (low - width * 0.1, high + width * 0.2);
+        let mut fit = |lo: f64, hi: f64| {
+            if fit_scale != PriceScale::Log || lo > 0. {
+                range.0 = range.0.min(fit_scale.coordinate(lo) - width * 0.04);
+            }
+            if fit_scale != PriceScale::Log || hi > 0. {
+                range.1 = range.1.max(fit_scale.coordinate(hi) + width * 0.04);
+            }
+        };
         if self.indicators.has_overlays() {
             for (bar, reading) in self.bars.iter().zip(self.indicator_series()) {
                 if !(start..=end).contains(&(bar.time.as_millisecond() as f64)) {
                     continue;
                 }
                 for value in [reading.ema, reading.vwap].into_iter().flatten() {
-                    range.0 = range.0.min(value - width * 0.04);
-                    range.1 = range.1.max(value + width * 0.04);
+                    fit(value, value);
                 }
                 if let Some(mean) = reading.sma {
                     let [lower, upper] = reading.bands.unwrap_or([mean; 2]);
-                    range.0 = range.0.min(lower - width * 0.04);
-                    range.1 = range.1.max(upper + width * 0.04);
+                    fit(lower, upper);
                 }
             }
         }
-        for &mark in &self.drawings.marks {
-            let left = mark.start_ms() as f64;
-            let right = mark.end_ms() as f64;
-            let (lo, hi) = match mark {
-                Annotation::Horizontal { price, .. } => (price.as_f64(), price.as_f64()),
-                _ if left > end || right < start => continue,
-                Annotation::Trend {
-                    start_price,
-                    end_price,
-                    ..
-                } if right > left => {
-                    // Only the visible portion of a long diagonal affects the price scale.
-                    let at = |ms: f64| {
-                        let fraction = (ms.clamp(left, right) - left) / (right - left);
-                        start_price.as_f64() + end_price.difference(start_price).as_f64() * fraction
-                    };
-                    let (a, b) = (at(start), at(end));
-                    (a.min(b), a.max(b))
+        let mut fit_mark = |mark| {
+            if let Some((lo, hi)) = annotation_price_extent(mark, (start, end), fit_scale) {
+                fit(lo, hi);
+            }
+        };
+        if let Some(mark) = self.history {
+            if !self.hide_adjusted {
+                fit_mark(mark);
+            }
+            if let Some(original) = self.history_original.filter(|_| !self.hide_original) {
+                fit_mark(original);
+            }
+        } else {
+            for (index, &mark) in self.drawings.marks.iter().enumerate() {
+                if !self.hide_adjusted || self.drawings.agent_source(index).is_none() {
+                    fit_mark(mark);
                 }
-                _ => {
-                    let (lo, hi) = mark.price_range();
-                    (lo.as_f64(), hi.as_f64())
-                }
-            };
-            range.0 = range.0.min(lo - width * 0.04);
-            range.1 = range.1.max(hi + width * 0.04);
+            }
+            for mark in self.agent_marks.iter().filter(|mark| mark.selected) {
+                fit_mark(mark.annotation);
+            }
         }
-        range
+        (fit_scale.price(range.0), fit_scale.price(range.1))
     }
 
     pub(crate) fn locate_linked_time(&mut self, time_ms: i64) {
@@ -429,12 +453,18 @@ impl Chart {
     }
 
     pub(super) fn scale_price(&mut self, a: Axes, y: f32, factor: f64) {
-        let min = 12. * self.price_resolution(a.price.domain);
-        let max = (2. * self.displayed_last_candle().close.abs()).max(min);
-        self.view.price = Some(scaled(a.price, y, factor, min, max));
-        if self.history.is_none() {
-            self.settings.auto_scale = false;
+        let (low, high) = a.price.domain;
+        let scale = a.price.scale;
+        let min = 12. * scale.step_at(high, self.price_resolution((low, high)));
+        let last = self.displayed_last_candle().close.abs();
+        let max = match scale {
+            PriceScale::Log => scale.step_at(self.instrument.price_step(0.), 2. * last),
+            _ => scale.step_at(high, 2. * last),
         }
+        .max(min);
+        let (low, high) = scaled(a.price.coordinates(), y, factor, min, max);
+        self.view.price = Some((scale.price(low), scale.price(high)));
+        self.settings.auto_scale = false;
     }
 
     pub(super) fn zoom(&mut self, (x, y): (f32, f32), factor: f64) {
@@ -455,6 +485,47 @@ impl Chart {
     }
 }
 
+pub(super) fn annotation_price_extent(
+    mark: Annotation,
+    (start, end): (f64, f64),
+    scale: PriceScale,
+) -> Option<(f64, f64)> {
+    let left = mark.start_ms() as f64;
+    let right = mark.end_ms() as f64;
+    if let Annotation::Horizontal { price, .. } = mark {
+        return Some((price.as_f64(), price.as_f64()));
+    }
+    // Fibonacci's horizontal levels extend from the left anchor to the plot edge.
+    if left > end || (right < start && !matches!(mark, Annotation::Fibonacci(_))) {
+        return None;
+    }
+    match mark {
+        Annotation::Trend {
+            start_price,
+            end_price,
+            ..
+        } if right > left => {
+            // Fit the same projected segment that the plot clips to this window.
+            let at = |ms: f64| {
+                let fraction = (ms.clamp(left, right) - left) / (right - left);
+                scale.interpolate(start_price.as_f64(), end_price.as_f64(), fraction)
+            };
+            let (a, b) = (at(start), at(end));
+            Some((a.min(b), a.max(b)))
+        }
+        Annotation::Channel(channel) => {
+            let [lower, upper] = channel.rails();
+            let (low, _) = annotation_price_extent(lower, (start, end), scale)?;
+            let (_, high) = annotation_price_extent(upper, (start, end), scale)?;
+            Some((low, high))
+        }
+        _ => {
+            let (lo, hi) = mark.price_range();
+            Some((lo.as_f64(), hi.as_f64()))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Candle, Chart, HOUR, TimeRange, Timestamp};
@@ -467,6 +538,45 @@ mod tests {
         let first = chart.bars[0].time.as_millisecond();
         chart.restore_review_viewport(first + 148 * HOUR - HOUR / 2, first + 373 * HOUR - HOUR / 4);
         chart
+    }
+
+    #[test]
+    fn log_auto_scale_fits_only_the_projected_segment_inside_the_time_window() {
+        use super::{Annotation, PriceScaleMode};
+        use crate::annotation::{ParallelChannel, Price};
+
+        let start = 100 * HOUR;
+        let center = start + 50 * HOUR;
+        let candle = Candle::new(
+            Timestamp::from_millisecond(center).unwrap(),
+            (250., 255., 245., 250.),
+            1.,
+        );
+        let mut chart = Chart::new(vec![candle], center + HOUR);
+        chart.bounds = Bounds::new(point(px(0.), px(0.)), size(px(904.), px(480.)));
+        chart.set_price_scale_mode(PriceScaleMode::Log);
+        chart.view.time = Some(((start + 46 * HOUR) as f64, (start + 54 * HOUR) as f64));
+        let trend = Annotation::Trend {
+            start_ms: start,
+            end_ms: start + 100 * HOUR,
+            start_price: Price::from_dollars(100),
+            end_price: Price::from_dollars(400),
+        };
+        let left = 100. * 4_f64.powf(0.46);
+        let right = 100. * 4_f64.powf(0.54);
+        assert!(chart.axes().price.domain.0 > right);
+        chart.drawings.add(trend);
+        let (low, high) = chart.axes().price.domain;
+        assert!(100. < low && low < left);
+        assert!(255. < high && high < 400.);
+
+        let width = Price::from_dollars(200).difference_units(Price::from_dollars(100));
+        let channel = ParallelChannel::from_trend(trend, width, chart.instrument).unwrap();
+        chart.drawings.marks[0] = Annotation::Channel(channel);
+        let (low, high) = chart.axes().price.domain;
+        let upper_right = 200. * 2.5_f64.powf(0.54);
+        assert!(100. < low && low < left);
+        assert!(upper_right < high && high < 400.);
     }
 
     #[test]

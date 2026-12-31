@@ -741,6 +741,10 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             let (response, discussion) = task.await;
             let _ = this.update(cx, |app, cx| {
+                let zone = app.sessions[index]
+                    .chart
+                    .as_ref()
+                    .map(|chart| chart.read(cx).time_zone().clone());
                 let Some(snapshot) = app.sessions[index]
                     .history_chart
                     .as_mut()
@@ -752,6 +756,9 @@ impl Desktop {
                     Ok((history, viewport)) => {
                         snapshot.window_cutoff_ms = history.as_of_ms;
                         let mut chart = Chart::from_candle_history(key, history);
+                        if let Some(zone) = zone {
+                            chart.set_time_zone(zone);
+                        }
                         chart.as_of_ms = snapshot.as_of_ms;
                         chart.history_original = original;
                         chart.locate_snapshot(mark, viewport);
@@ -946,6 +953,7 @@ impl Session {
             return Err("该截止时间没有已收盘的本地 K 线".into());
         }
         let mut chart = Chart::new_market_chart(key, bars, as_of_ms);
+        chart.set_time_zone(current.time_zone().clone());
         chart.locate(mark);
         Ok(chart)
     }

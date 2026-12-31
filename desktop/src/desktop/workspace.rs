@@ -27,16 +27,16 @@ pub(super) enum Layout {
     Split { chart_width: Pixels },
 }
 
-// Center the standard list inside the available pane, then align the shared
-// column to the reply inset on the left and the question inset on the right.
-// Ease both margins out of the way in a narrow pane to leave room for the toolbar.
+pub(super) const TURN_RAIL_WIDTH: Pixels = px(16.);
+pub(super) const TURN_RAIL_RESERVE: Pixels = px(20.);
+
 pub(super) fn chat_gutters(width: Pixels) -> (Pixels, Pixels) {
-    const STANDARD_WIDTH: Pixels = px(820.);
-    const NARROW_INSET: Pixels = px(9.75);
-    let fraction = ((f32::from(width) - 720.) / 240.).clamp(0., 1.);
-    let outer = (width - STANDARD_WIDTH) / 2.;
-    let inset = |inner| (NARROW_INSET + (inner - NARROW_INSET) * fraction).max(outer + inner);
-    (inset(px(19.5 + 13.)), inset(px(39.)))
+    // The rail occupies the trailing gutter, not an extra column beside it.
+    const MAX_READING_WIDTH: Pixels = px(820.);
+    let available = (width - TURN_RAIL_RESERVE).max(px(0.));
+    let elastic = ((f32::from(available) - 420.) * 0.055).clamp(0., 20.);
+    let margin = px(18. + elastic).max((width - MAX_READING_WIDTH) / 2.);
+    (margin, margin.max(TURN_RAIL_RESERVE + px(4.)))
 }
 
 pub(super) struct Workspace {
@@ -347,16 +347,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chat_column_reserves_toolbar_space_and_caps_wide_lines() {
-        for width in [CHAT_MIN, px(720.)] {
-            assert_eq!(chat_gutters(width), (px(9.75), px(9.75)));
-        }
-        assert_eq!(chat_gutters(px(744.)), (px(12.025), px(12.675)));
-        for width in [800., 840., 960., 1040., 1352., 1920.] {
+    fn chat_column_reserves_the_rail_and_caps_wide_lines() {
+        assert_eq!(
+            chat_gutters(CHAT_MIN),
+            (px(18.), TURN_RAIL_RESERVE + px(4.)),
+        );
+        let (elastic, _) = chat_gutters(px(720.));
+        assert!(elastic > px(18.));
+        for width in [960., 1040., 1352., 1920.] {
             let width = px(width);
             let (left, right) = chat_gutters(width);
-            assert_eq!(width - left - right, px(748.5));
-            assert_eq!(right - left, px(6.5));
+            assert_eq!(width - left - right, px(820.));
+            assert_eq!(left, right);
         }
     }
 

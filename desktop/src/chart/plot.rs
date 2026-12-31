@@ -1,8 +1,8 @@
-use super::{viewport::PRICE_GUTTER, *};
+use super::{price_axis::PriceScale, time_axis::time_ticks, viewport::PRICE_GUTTER, *};
 use crate::annotation::{DrawingStyle, Price, StrokePattern};
 use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use crate::palette::{ChartPalette, Palette};
-use ely_charts::{Rect, nice_step, place};
+use ely_charts::{Rect, place};
 use ely_core::typography::tabular;
 #[path = "agent_layer.rs"]
 mod agent_layer;
@@ -45,12 +45,6 @@ fn price_label(p: &Palette, x: f32, y: f32, text: String) -> Div {
         .text_right()
 }
 
-fn clock(ms: i64, format: &str) -> String {
-    Timestamp::from_millisecond(ms)
-        .map(|t| t.strftime(format).to_string())
-        .unwrap_or_default()
-}
-
 fn direction_ink(p: &Palette, rose: bool) -> u32 {
     if rose { p.positive } else { p.negative }
 }
@@ -65,6 +59,22 @@ fn candle_ink(rose: bool) -> u32 {
 
 fn price(instrument: Instrument, value: f64) -> String {
     group_price(&instrument.format_price(value))
+}
+
+fn axis_price(a: Axes, instrument: Instrument, value: f64) -> String {
+    let scale = a.price.scale;
+    if !matches!(scale, PriceScale::Percent(_)) {
+        return price(instrument, value);
+    }
+    let percent = scale.coordinate(value);
+    let step = scale.step_at(value, instrument.price_step(value));
+    let digits = (-step.log10().floor()).clamp(2., 8.) as usize;
+    let percent = if percent.abs() < 0.5 * 10_f64.powi(-(digits as i32)) {
+        0.
+    } else {
+        percent
+    };
+    format!("{percent:.digits$}%")
 }
 
 fn group_price(value: &str) -> String {
@@ -106,84 +116,12 @@ fn candle_widths(spacing: f32, scale: f32, mono: bool) -> (f32, f32) {
     (body / scale, wick / scale)
 }
 
-fn time_ticks(time: Linear, interval: i64) -> Vec<(f32, String, bool)> {
-    let min_step = (time.domain.1 - time.domain.0) * 72. / f64::from(time.range.1);
-    if interval >= 24 * HOUR && time.domain.1 - time.domain.0 >= (60 * 24 * HOUR) as f64 {
-        let step = [1, 2, 3, 6, 12, 24, 60]
-            .into_iter()
-            .find(|&months| (months * 28 * 24 * HOUR) as f64 >= min_step)
-            .unwrap_or(60);
-        if let Some(mut month) = Timestamp::from_millisecond(time.domain.0 as i64)
-            .ok()
-            .and_then(|start| {
-                start
-                    .to_zoned(jiff::tz::TimeZone::UTC)
-                    .first_of_month()
-                    .ok()
-            })
-            .and_then(|start| start.start_of_day().ok())
-        {
-            let mut ticks = Vec::new();
-            while month.timestamp().as_millisecond() as f64 <= time.domain.1 {
-                let x = time.at(month.timestamp().as_millisecond() as f64);
-                let index = i64::from(month.year()) * 12 + i64::from(month.month()) - 1;
-                if (24. ..=time.range.1 - 24.).contains(&x) && index.rem_euclid(step) == 0 {
-                    let year = month.month() == 1;
-                    let text = month.strftime(if step >= 12 || year { "%Y" } else { "%b" });
-                    ticks.push((x, text.to_string(), year));
-                }
-                let Ok(next) = month.checked_add(jiff::Span::new().months(1)) else {
-                    break;
-                };
-                month = next;
-            }
-            return ticks;
-        }
-    }
-    let step = [
-        1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 72, 96, 144, 192, 288, 480, 672, 960, 1344, 2016,
-        2688, 4032, 5376, 8064, 12096, 16128, 24192, 32256, 48384, 64512, 96768, 129024, 193536,
-    ]
-    .into_iter()
-    .map(|n: i64| n * (HOUR / 4))
-    .find(|&n| n as f64 >= min_step && n % interval == 0)
-    .unwrap_or_else(|| ((min_step / interval as f64).ceil() as i64).max(1) * interval);
-    let first = (time.domain.0 as i64).div_euclid(step) * step;
-    (first..=time.domain.1 as i64)
-        .step_by(step as usize)
-        .filter_map(|ms| {
-            let x = time.at(ms as f64);
-            let day = ms.rem_euclid(24 * HOUR) == 0;
-            let text = clock(ms, if day { "%m/%d" } else { "%H:%M" });
-            (x >= 24. && x <= time.range.1 - 24.).then_some((x, text, day))
-        })
-        .collect()
-}
-
 #[derive(Clone, Copy)]
 struct Reading {
     x: f32,
     ms: i64,
     price: Option<(f32, f64)>,
     bar: Option<Candle>,
-}
-
-fn instrument_header(p: &Palette, instrument: Instrument, interval: i64, right: f32) -> Div {
-    let name = match instrument {
-        Instrument::Btc => "Bitcoin",
-        Instrument::Eth => "Ethereum",
-        Instrument::Sol => "Solana",
-    };
-    let interval = crate::api::Interval::from_ms(interval).map_or("", |iv| iv.chart_label());
-    let title = if right < 300. {
-        instrument.label()
-    } else {
-        name
-    };
-    label(p, 8., 13., format!("{title} · {interval}"))
-        .text_color(rgb(p.text))
-        .text_size(px(15.))
-        .font_weight(FontWeight::MEDIUM)
 }
 
 fn quote(
@@ -197,7 +135,7 @@ fn quote(
     let narrow = right < 355.;
     let ink = direction_ink(p, b.rose());
     let mut info = tabular(
-        rect(8., 23., right - 12., 18.)
+        rect(8., 3., right - 12., 18.)
             .flex()
             .items_center()
             .overflow_hidden()
@@ -296,21 +234,7 @@ impl Chart {
     }
 
     fn price_ticks(&self, a: Axes) -> impl Iterator<Item = f64> + use<> {
-        let (low, high) = a.price.domain;
-        let count = ((a.price.range.0 - a.price.range.1) / 44.).max(2.) as usize;
-        let span = high - low;
-        // Roundoff in the price endpoints can push an exact span over a step threshold.
-        let roundoff = low.abs().max(high.abs()) * f64::EPSILON;
-        let span = if span > roundoff {
-            span - roundoff
-        } else {
-            span
-        };
-        let step = nice_step(span, count).max(self.price_resolution((low, high)));
-        let start = (low / step).ceil();
-        (0..=count)
-            .map(move |i| (start + i as f64) * step)
-            .take_while(move |&p| p <= high)
+        a.price.ticks(self.price_resolution(a.price.domain))
     }
 
     window_replay_fixture!(
@@ -636,8 +560,8 @@ impl Chart {
             );
         // A snapped crosshair can have the same displayed price as the last trade.
         // Keep the live line in place, but don't draw a second, displaced copy of its label.
-        let cursor_text = cursor_price.map(|(_, value)| price(self.instrument, value));
-        let last_text = price(self.instrument, last.close);
+        let cursor_text = cursor_price.map(|(_, value)| axis_price(a, self.instrument, value));
+        let last_text = axis_price(a, self.instrument, last.close);
         let show_tag =
             show_last && cursor_y != Some(last_tag_y) && cursor_text.as_ref() != Some(&last_text);
         let studies = Studies::new(self);
@@ -673,11 +597,12 @@ impl Chart {
                 && ema_tags.iter().all(|(tag, _, _)| (tag - y).abs() >= 20.)
             {
                 root = root.child(
-                    price_label(p, right, y, price(self.instrument, value)).text_color(rgb(p.text)),
+                    price_label(p, right, y, axis_price(a, self.instrument, value))
+                        .text_color(rgb(p.text)),
                 );
             }
         }
-        for (x, text, day) in time_ticks(a.time, self.interval_ms) {
+        for (x, text, day) in time_ticks(a.time, self.interval_ms, self.time_zone()) {
             if self.settings.grid {
                 content = content.child(rect(x, top, 1., bottom - top).bg(rgb(p.chart.grid)));
             }
@@ -695,13 +620,7 @@ impl Chart {
         }
         root = root
             .child(rect(right, 0., 1., self.time_axis_y()).bg(rgb(p.chart.axis)))
-            .child(rect(left, self.time_axis_y(), right + PRICE_GUTTER, 1.).bg(rgb(p.chart.axis)))
-            .child(instrument_header(
-                p,
-                self.instrument,
-                self.interval_ms,
-                right,
-            ));
+            .child(rect(left, self.time_axis_y(), right + PRICE_GUTTER, 1.).bg(rgb(p.chart.axis)));
         let bar = if reading.is_some() || self.linked_time().is_some() {
             reading.and_then(|r| r.bar)
         } else {
@@ -738,7 +657,7 @@ impl Chart {
                     p,
                     self.instrument,
                     i,
-                    if self.settings.ohlc { 42. } else { 24. },
+                    if self.settings.ohlc { 22. } else { 4. },
                     right + PRICE_GUTTER,
                 ));
             }
@@ -775,7 +694,7 @@ impl Chart {
                     p,
                     time_label_x(r.x) - 56.,
                     self.time_axis_y() + 16.,
-                    clock(
+                    self.format_axis_time(
                         r.ms,
                         if self.interval_ms >= 24 * HOUR {
                             "%a %d %b '%y"
@@ -959,29 +878,6 @@ impl Chart {
                             false,
                             |c| c.pan_time(0.15),
                         )),
-                );
-            }
-            if self.history.is_none() {
-                root = root.child(
-                    rect(
-                        right + PRICE_GUTTER / 2. - 12.,
-                        self.time_axis_y() + 2.,
-                        24.,
-                        24.,
-                    )
-                    .child(view_button(
-                        p,
-                        cx,
-                        "chart-auto-scale",
-                        "A",
-                        "价格轴自动缩放",
-                        self.settings.auto_scale,
-                        |chart| {
-                            let mut settings = chart.settings;
-                            settings.auto_scale = !settings.auto_scale;
-                            chart.apply_settings(settings);
-                        },
-                    )),
                 );
             }
         }
@@ -1723,7 +1619,7 @@ mod tests {
             for factor in [1., 0.01, 100.] {
                 c.zoom((260., 125.), factor);
                 let time = c.axes().time;
-                let ticks = time_ticks(time, c.interval_ms);
+                let ticks = time_ticks(time, c.interval_ms, &super::TimeZone::UTC);
                 assert!(ticks.len() >= min_ticks);
                 assert!(ticks.windows(2).all(|t| t[1].0 - t[0].0 >= 71.99));
                 for (x, text, day) in ticks {

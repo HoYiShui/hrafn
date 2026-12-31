@@ -1,4 +1,4 @@
-use super::{Annotation, Axes, Chart, Grip, Instrument, Tool};
+use super::{Annotation, Axes, Chart, Grip, Instrument, Tool, price_axis::PriceScale};
 use crate::annotation::{Fibonacci, ParallelChannel, Position, Price};
 
 use crate::annotation::DrawingStyle;
@@ -387,8 +387,16 @@ impl Chart {
             return None;
         };
         let time = axes.time.value(pos.0);
+        let scale = axes.price.scale;
         let fraction = (time - start_ms as f64) / (end_ms - start_ms) as f64;
-        let on_rail = start_price.as_f64() + fraction * end_price.difference(start_price).as_f64();
+        // Outside a logarithmic rail's span, set the width at its nearest endpoint.
+        let fraction = if scale == PriceScale::Log {
+            fraction.clamp(0., 1.)
+        } else {
+            fraction
+        };
+        let (start, end) = (start_price.as_f64(), end_price.as_f64());
+        let on_rail = scale.interpolate(start, end, fraction);
         if (axes.price.at(on_rail) - pos.1).abs() < 1. {
             return None;
         }
@@ -400,11 +408,29 @@ impl Chart {
             true,
         );
         let reference = start_price.max(end_price);
-        let shifted = self
+        let shifted = if scale == PriceScale::Log {
+            // Both anchors receive one raw-price offset. Solve for the offset whose
+            // projected rail crosses the chosen price at this time.
+            let (low, high) = (start.min(end), start.max(end));
+            let mut min_offset = (price - high).max(-low);
+            let mut max_offset = price - low;
+            for _ in 0..64 {
+                let offset = min_offset.midpoint(max_offset);
+                if scale.interpolate(start + offset, end + offset, fraction) < price {
+                    min_offset = offset;
+                } else {
+                    max_offset = offset;
+                }
+            }
+            reference.as_f64() + min_offset.midpoint(max_offset)
+        } else {
+            reference.as_f64() + (price - on_rail)
+        };
+        let offset = self
             .instrument
-            .round_price(reference.as_f64() + (price - on_rail))?;
-        ParallelChannel::from_trend(trend, shifted.difference_units(reference), self.instrument)
-            .map(Annotation::Channel)
+            .round_price(shifted)?
+            .difference_units(reference);
+        ParallelChannel::from_trend(trend, offset, self.instrument).map(Annotation::Channel)
     }
 
     pub(super) fn preview_drawing(
@@ -467,9 +493,13 @@ impl Chart {
                     end.ms
                 };
                 let take_profit = if distance(from, to) < DRAG_THRESHOLD {
-                    let span = (axes.price.domain.1 - axes.price.domain.0) * 0.20;
-                    self.instrument
-                        .round_price(start.price.as_f64() + direction.sign() as f64 * span)?
+                    let height = (axes.price.range.0 - axes.price.range.1) * 0.20;
+                    let target = from.1 - direction.sign() as f32 * height;
+                    self.instrument.round_price(axes.price.shift_price(
+                        start.price.as_f64(),
+                        from.1,
+                        target,
+                    ))?
                 } else {
                     end.price
                 };
@@ -530,7 +560,6 @@ impl Chart {
             return Some(edit.base);
         }
         let dt = (axes.time.value(to.0) - axes.time.value(from.0)).round() as i64;
-        let dp = axes.price.value(to.1) - axes.price.value(from.1);
         let mut anchor = grip_anchor(edit.base, edit.grip);
         let horizontal_body = edit.grip == Grip::Body
             && matches!(edit.base, Annotation::Horizontal { .. })
@@ -545,10 +574,57 @@ impl Chart {
             Grip::Corner { .. } => (true, true),
         };
         // Leave an untouched coordinate intact, even if the original value is off-grid.
-        let (time, price) = (time && dt != 0, price && dp != 0.);
+        let (time, price) = (time && dt != 0, price && to.1 != from.1);
         let ms = anchor.ms.checked_add(if time { dt } else { 0 })?;
-        let value = anchor.price.as_f64() + if price { dp } else { 0. };
+        let scale = axes.price.scale;
+        let source = if scale == PriceScale::Log
+            && edit.grip == Grip::Body
+            && !self.drawings.is_text(edit.id)
+        {
+            axes.price.value(from.1)
+        } else {
+            anchor.price.as_f64()
+        };
+        let value = if price {
+            axes.price.shift_price(source, from.1, to.1)
+        } else {
+            source
+        };
         let (ms, value) = self.snap_anchor(axes, ms, value, time, price);
+        let dt = ms.checked_sub(anchor.ms)?;
+        if price && scale == PriceScale::Log {
+            let delta = scale.coordinate(value) - scale.coordinate(source);
+            let shift = |price: Price| {
+                self.instrument
+                    .round_price(scale.price(scale.coordinate(price.as_f64()) + delta))
+            };
+            if let Annotation::Channel(channel) = edit.base
+                && edit.grip == Grip::Body
+            {
+                // Keep the grabbed rail under the pointer and rebuild the other
+                // rail with the channel's stored raw-price width.
+                let fraction = ((axes.time.value(from.0) - channel.start_ms as f64)
+                    / (channel.end_ms - channel.start_ms) as f64)
+                    .clamp(0., 1.);
+                let rail_y = |start: Price, end: Price| {
+                    axes.price
+                        .at(scale.interpolate(start.as_f64(), end.as_f64(), fraction))
+                };
+                let upper = (rail_y(channel.upper_start_price, channel.upper_end_price) - from.1)
+                    .abs()
+                    < (rail_y(channel.lower_start_price, channel.lower_end_price) - from.1).abs();
+                let rail = channel.rails()[usize::from(upper)];
+                let offset = if upper {
+                    -channel.width()
+                } else {
+                    channel.width()
+                };
+                let moved = shift_mark_by(rail, edit.grip, dt, shift, self.instrument)?;
+                return ParallelChannel::from_trend(moved, offset, self.instrument)
+                    .map(Annotation::Channel);
+            }
+            return shift_mark_by(edit.base, edit.grip, dt, shift, self.instrument);
+        }
         let dp = if price {
             self.instrument
                 .round_price(value)?
@@ -556,13 +632,7 @@ impl Chart {
         } else {
             0
         };
-        shift_mark(
-            edit.base,
-            edit.grip,
-            ms.checked_sub(anchor.ms)?,
-            dp,
-            self.instrument,
-        )
+        shift_mark(edit.base, edit.grip, dt, dp, self.instrument)
     }
 }
 
@@ -573,10 +643,17 @@ pub(super) fn shift_mark(
     dp: i128,
     instrument: Instrument,
 ) -> Option<Annotation> {
-    let shift = |price: Price| {
-        let shifted = price.checked_shift(dp)?;
-        shifted.rounded(instrument)
-    };
+    shift_mark_by(mark, grip, dt, |price| price.checked_shift(dp), instrument)
+}
+
+fn shift_mark_by(
+    mark: Annotation,
+    grip: Grip,
+    dt: i64,
+    shift_price: impl Fn(Price) -> Option<Price> + Copy,
+    instrument: Instrument,
+) -> Option<Annotation> {
+    let shift = |price| shift_price(price)?.rounded(instrument);
     let next = match mark {
         Annotation::Position(mut p) => {
             match grip {
@@ -599,17 +676,18 @@ pub(super) fn shift_mark(
         Annotation::Channel(channel) => {
             let [lower, _] = channel.rails();
             let (trend, width) = if grip == Grip::ChannelWidth {
-                (lower, channel.width().checked_add(dp)?)
+                let upper = shift_price(channel.upper_end_price)?;
+                (lower, upper.difference_units(channel.lower_end_price))
             } else {
                 let trend = if grip == Grip::Body {
                     Annotation::Trend {
                         start_ms: channel.start_ms.checked_add(dt)?,
                         end_ms: channel.end_ms.checked_add(dt)?,
-                        start_price: channel.lower_start_price.checked_shift(dp)?,
-                        end_price: channel.lower_end_price.checked_shift(dp)?,
+                        start_price: shift_price(channel.lower_start_price)?,
+                        end_price: shift_price(channel.lower_end_price)?,
                     }
                 } else {
-                    shift_mark(lower, grip, dt, dp, instrument)?
+                    shift_mark_by(lower, grip, dt, shift_price, instrument)?
                 };
                 (trend, channel.width())
             };

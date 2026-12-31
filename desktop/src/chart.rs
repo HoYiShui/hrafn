@@ -2,7 +2,7 @@ use crate::annotation::{Annotation, Drawings, Grip, HOUR, Instrument, Tool};
 use ely_charts::Linear;
 use ely_finance::Candle;
 use gpui::*;
-use jiff::Timestamp;
+use jiff::{Timestamp, tz::TimeZone};
 
 mod drawing;
 mod drawing_controls;
@@ -13,6 +13,9 @@ mod market;
 mod persistence;
 pub(crate) use persistence::ChartPreferences;
 mod plot;
+mod price_axis;
+pub(crate) use price_axis::PriceScaleMode;
+mod time_axis;
 mod viewport;
 use drawing::{Anchor, Edit, Measurement};
 
@@ -103,6 +106,8 @@ pub struct Chart {
     pub show_ema: bool,
     pub show_volume: bool,
     pub(crate) indicators: IndicatorSettings,
+    price_scale_mode: PriceScaleMode,
+    time_zone: TimeZone,
     view: View,
     original: Option<View>,
     bounds: Bounds<Pixels>,
@@ -126,6 +131,8 @@ impl Chart {
     pub fn new(bars: Vec<Candle>, as_of_ms: i64) -> Self {
         Self {
             settings: Settings::default(),
+            price_scale_mode: PriceScaleMode::Linear,
+            time_zone: TimeZone::system(),
             view: View::default(),
             bars,
             forming: None,
@@ -236,31 +243,51 @@ impl Chart {
             let half = ((end - start) * 1.125).max(12. * self.interval_ms.max(1) as f64);
             (center - half, center + half)
         };
-        let (low, high) = mark.price_range();
+        let scale = if self.price_scale_mode == PriceScaleMode::Log {
+            price_axis::PriceScale::Log
+        } else {
+            price_axis::PriceScale::Linear
+        };
+        let extent = |mark: Annotation| {
+            viewport::annotation_price_extent(mark, time, scale).unwrap_or_else(|| {
+                let (low, high) = mark.price_range();
+                (low.as_f64(), high.as_f64())
+            })
+        };
+        let (low, high) = extent(mark);
         let (low, high) = if let Some(original) = self.history_original {
-            let (min, max) = original.price_range();
+            let (min, max) = extent(original);
             (low.min(min), high.max(max))
         } else {
             (low, high)
         };
-        let (low, high) = (low.as_f64(), high.as_f64());
-        let (low, high, margin) = self
-            .visible_candle_prices(time)
-            .map_or((low, high, 0.4), |(candle_low, candle_high)| {
+        let (low, high, margin) = self.visible_candle_prices(time).map_or(
+            (low, high, 0.4),
+            |(candle_low, candle_high)| {
+                let candle_low = if scale == price_axis::PriceScale::Log && candle_low <= 0. {
+                    low
+                } else {
+                    candle_low
+                };
                 (low.min(candle_low), high.max(candle_high), 0.12)
-            });
-        let pad = ((high - low) * margin).max(12. * self.price_resolution((low, high)));
-        let price = (low - pad, high + pad);
+            },
+        );
+        let resolution = scale.step_at(high, self.price_resolution((low, high)));
+        let (low, high) = (scale.coordinate(low), scale.coordinate(high));
+        let pad = ((high - low) * margin).max(12. * resolution);
+        let price = (scale.price(low - pad), scale.price(high + pad));
         self.view = View {
             time: Some(time),
             price: Some(price),
         };
+        self.settings.auto_scale = false;
     }
     #[cfg(test)]
     pub fn restore(&mut self) {
         self.history = None;
         if let Some(v) = self.original.take() {
             self.view = v;
+            self.settings.auto_scale = v.price.is_none();
         }
         self.cancel();
     }
@@ -588,7 +615,6 @@ impl Chart {
             return;
         };
         let dt = axes.time.value(x) - axes.time.value(x0);
-        let dp = axes.price.value(y) - axes.price.value(y0);
         match drag {
             Drag::Pan => {
                 if dt != 0. || self.view.time.is_some() {
@@ -596,8 +622,7 @@ impl Chart {
                     self.shift_time((start - dt, end - dt));
                 }
                 if y0 <= axes.price.range.0 && self.view.price.is_some() {
-                    let (low, high) = axes.price.domain;
-                    self.view.price = Some((low - dp, high - dp));
+                    self.view.price = Some(axes.price.pan_domain(y0, y));
                 }
             }
             Drag::Price if y == y0 && self.view.price.is_none() => (),
@@ -871,8 +896,7 @@ impl Render for Chart {
                         && chart.history.is_none()
                     {
                         if (axes.price.range.1..=axes.price.range.0).contains(&pos.1) {
-                            chart.view.price = None;
-                            chart.settings.auto_scale = true;
+                            chart.set_auto_scale(true);
                         }
                     } else if e.click_count == 2 && chart.tool.is_none() {
                         if chart.can_edit_drawings
@@ -1214,6 +1238,38 @@ mod tests {
         assert_eq!(c.axes().time, after.time);
         assert!(c.view.price.is_none());
         assert!(c.settings.auto_scale);
+    }
+
+    #[test]
+    fn locating_a_mark_switches_auto_off_until_refitted_or_restored() {
+        let mut chart = chart_for_tests();
+        let mark = Annotation::Horizontal {
+            start_ms: chart.as_of_ms - HOUR,
+            price: Price::from_dollars(50_000),
+        };
+        assert!(chart.is_auto_scale());
+        chart.reveal_annotation(mark);
+        assert!(chart.view.price.is_some());
+        assert!(!chart.is_auto_scale());
+        chart.set_auto_scale(true);
+        assert!(chart.view.price.is_none());
+
+        chart.locate(mark);
+        assert!(!chart.is_auto_scale());
+        chart.set_auto_scale(true);
+        assert!(chart.axes().price.domain.0 < mark.price_range().0.as_f64());
+        let axes = chart.axes();
+        chart.zoom(
+            (
+                axes.time.range.1 + 10.,
+                axes.price.range.0.midpoint(axes.price.range.1),
+            ),
+            0.8,
+        );
+        assert!(!chart.is_auto_scale());
+        chart.restore();
+        assert!(chart.is_auto_scale());
+        assert!(chart.view.price.is_none());
     }
 
     #[test]
@@ -1704,6 +1760,72 @@ mod tests {
                 ),
                 (0, id, 9)
             );
+        }
+    }
+
+    #[test]
+    fn log_rectangle_body_drag_moves_each_edge_by_the_pointer_delta() {
+        let mut chart = chart_for_tests();
+        chart.settings.magnet = false;
+        chart.set_price_scale_mode(super::PriceScaleMode::Log);
+        chart.set_auto_scale(false);
+        chart.view.price = Some((50., 800.));
+        let axes = chart.axes();
+        let mark = Annotation::Rectangle {
+            start_ms: axes.time.value(200.).round() as i64,
+            end_ms: axes.time.value(600.).round() as i64,
+            start_price: Price::from_dollars(100),
+            end_price: Price::from_dollars(400),
+        };
+        chart.drawings.add(mark);
+        chart.begin((400., axes.price.at(400.)));
+        chart.finish((400., axes.price.at(600.)));
+        let moved = chart.drawings.marks[0];
+        assert_eq!(moved.start_ms(), mark.start_ms());
+        assert_eq!(moved.end_ms(), mark.end_ms());
+        assert_eq!(
+            moved.price_range(),
+            (Price::from_dollars(150), Price::from_dollars(600))
+        );
+    }
+
+    #[test]
+    fn log_channel_width_click_places_the_other_rail_at_the_pointer() {
+        let mut chart = chart_for_tests();
+        chart.settings.magnet = false;
+        chart.set_price_scale_mode(super::PriceScaleMode::Log);
+        chart.set_auto_scale(false);
+        chart.view.price = Some((25., 800.));
+        let axes = chart.axes();
+        let start_ms = axes.time.value(200.).round() as i64;
+        let end_ms = axes.time.value(600.).round() as i64;
+        let trend = Annotation::Trend {
+            start_ms,
+            end_ms,
+            start_price: Price::from_dollars(100),
+            end_price: Price::from_dollars(400),
+        };
+        let x = axes.time.at(start_ms.midpoint(end_ms) as f64);
+        assert!(
+            chart
+                .preview_channel(axes, trend, (x, axes.price.at(200.)))
+                .is_none()
+        );
+        for (start, end, index) in [(200., 500., 1), (50., 350., 0)] {
+            let y = axes.price.at(start).midpoint(axes.price.at(end));
+            let Some(Annotation::Channel(channel)) = chart.preview_channel(axes, trend, (x, y))
+            else {
+                panic!("expected a channel through the width click");
+            };
+            let rails = channel.rails();
+            assert_eq!(rails[1 - index], trend);
+            let (low, high) = rails[index].price_range();
+            assert_eq!((low.as_f64(), high.as_f64()), (start, end));
+            let rail_midpoint = axes
+                .price
+                .at(low.as_f64())
+                .midpoint(axes.price.at(high.as_f64()));
+            assert!((rail_midpoint - y).abs() < 0.01);
         }
     }
 

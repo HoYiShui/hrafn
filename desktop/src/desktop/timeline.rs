@@ -14,6 +14,8 @@ mod turns;
 pub(super) struct Timeline {
     desktop: WeakEntity<Desktop>,
     session: usize,
+    pub(super) reading_gutters: (Pixels, Pixels),
+    turn_preview: Option<Uuid>,
     unseen_updates: bool,
 }
 
@@ -22,6 +24,8 @@ impl Timeline {
         Self {
             desktop,
             session,
+            reading_gutters: (px(0.), px(0.)),
+            turn_preview: None,
             unseen_updates: false,
         }
     }
@@ -30,13 +34,7 @@ impl Timeline {
 impl Render for Timeline {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
-        let mut body = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .size_full()
-            .min_h_0()
-            .min_w_0();
+        let mut body = div().flex().flex_col().size_full().min_h_0().min_w_0();
         let Some(desktop) = self.desktop.upgrade() else {
             return body;
         };
@@ -47,14 +45,11 @@ impl Render for Timeline {
         let following = scroll.is_following_tail();
         // Opening evidence may resize the list. Pausing follow during a selection
         // must leave the text under the pointer at its original position.
-        if session
+        let evidence_open = session
             .conversation
             .messages
             .iter()
-            .any(|m| m.evidence_open || m.web_source_open.is_some())
-        {
-            body = body.pb(px(40.));
-        }
+            .any(|m| m.evidence_open || m.web_source_open.is_some());
         if following {
             self.unseen_updates = false;
         }
@@ -77,34 +72,42 @@ impl Render for Timeline {
             }
         });
         let turn_rail = self.turn_rail(&desktop, cx);
-        // Share the composer's edges, with room inside the scroller for focus outlines.
-        let outline_room = px(4.);
+        let (left, right) = self.reading_gutters;
         body = body.child(
-            list(scroll.clone(), move |row, _, cx| {
-                desktop
-                    .read(cx)
-                    .message(index, row, &desktop, cx)
-                    .into_any_element()
-            })
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .mx(-outline_room)
-            .px(outline_room),
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .when(evidence_open, |area| area.pb(px(40.)))
+                .child(
+                    list(scroll.clone(), move |row, _, cx| {
+                        desktop
+                            .read(cx)
+                            .message(index, row, &desktop, cx)
+                            .into_any_element()
+                    })
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .pl(left)
+                    .pr(right),
+                )
+                .children(turn_rail),
         );
-        body = body.children(turn_rail);
         if disconnected || !following {
             body = body.child(
                 row()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom(px(18.))
-                    .px(px(8.))
+                    .flex_shrink_0()
+                    .pl(left)
+                    .pr(right)
+                    .pt(px(4.))
                     .flex_col()
                     .gap(px(5.))
                     .justify_center()
-                    .child(if disconnected {
+                    .children(disconnected.then(|| {
                         let notice = div()
                             .relative()
                             .rounded(px(8.))
@@ -118,9 +121,7 @@ impl Render for Timeline {
                                 notice.child(paint_probe(PaintedKind::Reconnecting, "正在重连"));
                         });
                         notice
-                    } else {
-                        div()
-                    })
+                    }))
                     .children((!following).then(|| {
                         let label = if self.unseen_updates {
                             "有新内容 · 回到底部"

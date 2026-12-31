@@ -81,7 +81,7 @@ impl IndicatorPlot {
     pub(super) fn volume_average(&self, p: &Palette, axis: Linear, content: Div) -> Div {
         content.child(plot_series(
             self.samples.clone(),
-            axis,
+            move |value| axis.at(value),
             vec![(|v| v.volume_ma, p.chart.rsi)],
             None,
         ))
@@ -96,7 +96,14 @@ impl IndicatorPlot {
         if c.indicators.ema {
             lines.push((|v| v.ema, p.chart.macd));
         }
-        let mut content = content.child(plot_series(self.samples.clone(), a.price, lines, None));
+        let price_y = move |value| {
+            if a.price.scale == PriceScale::Log && value <= 0. {
+                f32::NAN
+            } else {
+                a.price.at(value)
+            }
+        };
+        let mut content = content.child(plot_series(self.samples.clone(), price_y, lines, None));
         if c.indicators.vwap {
             // Break the line at the UTC session boundary without dropping its first bar.
             let mut samples = Vec::new();
@@ -111,7 +118,7 @@ impl IndicatorPlot {
             }
             content = content.child(plot_series(
                 samples,
-                a.price,
+                price_y,
                 vec![(|v| v.vwap, p.positive)],
                 None,
             ));
@@ -244,7 +251,7 @@ impl IndicatorPlot {
                     .map_or_else(|| "—".to_owned(), |n| format!("{n:.digits$}"));
                 body = body.child(plot_series(
                     self.samples.clone(),
-                    y,
+                    move |value| y.at(value),
                     vec![(|v| v.atr, p.chart.signal)],
                     None,
                 ));
@@ -280,7 +287,7 @@ impl IndicatorPlot {
                     .map_or_else(|| "—".to_owned(), |n| format!("{n:.2}"));
                 body = body.child(plot_series(
                     self.samples.clone(),
-                    y,
+                    move |value| y.at(value),
                     vec![(|v| v.rsi, p.chart.rsi)],
                     None,
                 ));
@@ -307,7 +314,7 @@ impl IndicatorPlot {
                     .child(rect(0., y.at(0.), right, 1.).bg(rgb(p.chart.axis)))
                     .child(plot_series(
                         self.samples.clone(),
-                        y,
+                        move |value| y.at(value),
                         vec![(|v| v.macd, p.chart.macd), (|v| v.signal, p.chart.signal)],
                         Some(a.spacing()),
                     ));
@@ -358,7 +365,7 @@ impl IndicatorPlot {
 
 fn plot_series(
     samples: Vec<Sample>,
-    axis: Linear,
+    y_at: impl Fn(f64) -> f32 + 'static,
     lines: Vec<Line>,
     histogram: Option<f32>,
 ) -> impl IntoElement {
@@ -367,12 +374,12 @@ fn plot_series(
         move |bounds, _, window, _| {
             if let Some(spacing) = histogram {
                 let w = (spacing * 0.68).clamp(0.75, 16.);
-                let zero = axis.at(0.);
+                let zero = y_at(0.);
                 for s in &samples {
                     let Some(value) = s.values.histogram else {
                         continue;
                     };
-                    let y = axis.at(value);
+                    let y = y_at(value);
                     let rect = Rect {
                         x: s.x - w / 2.,
                         y: zero.min(y),
@@ -395,6 +402,11 @@ fn plot_series(
                         open = false;
                         continue;
                     };
+                    let y = y_at(value);
+                    if !y.is_finite() {
+                        open = false;
+                        continue;
+                    }
                     // A daily VWAP on daily bars has just one sample per session.
                     if !open
                         && samples
@@ -405,14 +417,14 @@ fn plot_series(
                     {
                         let marker = Rect {
                             x: sample.x - 1.5,
-                            y: axis.at(value) - 1.5,
+                            y: y - 1.5,
                             w: 3.,
                             h: 3.,
                         };
                         window.paint_quad(fill(place(bounds.origin, marker), rgb(color)));
                         continue;
                     }
-                    let pt = bounds.origin + point(px(sample.x), px(axis.at(value)));
+                    let pt = bounds.origin + point(px(sample.x), px(y));
                     if open {
                         path.line_to(pt);
                         segments = true;
