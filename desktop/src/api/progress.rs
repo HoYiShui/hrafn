@@ -29,10 +29,46 @@ pub enum ProgressStage {
 #[derive(Debug, Deserialize)]
 pub struct SessionProgress {
     pub stage: ProgressStage,
+    pub turn_ref: Option<Uuid>,
+    pub reply_ref: Option<Uuid>,
+    #[serde(default)]
+    pub events: Vec<ProgressEvent>,
+    #[serde(default)]
+    pub events_pending: bool,
     pub tools: Vec<ToolProgress>,
     pub preview: Option<ReplyPreview>,
     #[serde(default)]
     pub can_stop: bool,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub struct ProgressEvent {
+    pub seq: u64,
+    pub at_ms: i64,
+    pub kind: ProgressEventKind,
+    pub tool_call_ref: Option<Uuid>,
+    tool_name: Option<String>,
+    pub next_reply_ref: Option<Uuid>,
+    result_code: Option<ToolResultCode>,
+}
+
+impl ProgressEvent {
+    pub fn skipped_tool_label(&self) -> Option<&'static str> {
+        ToolProgress::visible_label(self.tool_name.as_deref()?)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressEventKind {
+    ToolStarted,
+    ToolFinished,
+    ToolSkipped,
+    AutoContinue,
+    Retry,
+    Steered,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -44,17 +80,36 @@ pub enum ToolStatus {
     ResponseLost,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ToolResultCode {
+    SourceUnavailable,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub struct ToolProgress {
     pub tool_call_ref: Uuid,
     tool_name: String,
     label: String,
     pub status: ToolStatus,
+    result_code: Option<ToolResultCode>,
     pub started_at_ms: i64,
     pub finished_at_ms: Option<i64>,
 }
 
 impl ToolProgress {
+    pub(crate) fn is_source_unavailable(&self, events: &[ProgressEvent]) -> bool {
+        self.status == ToolStatus::Succeeded
+            && (self.result_code == Some(ToolResultCode::SourceUnavailable)
+                || events.iter().any(|event| {
+                    event.kind == ProgressEventKind::ToolFinished
+                        && event.tool_call_ref == Some(self.tool_call_ref)
+                        && event.result_code == Some(ToolResultCode::SourceUnavailable)
+                }))
+    }
+
     pub(crate) fn is_web_source(&self) -> bool {
         matches!(
             self.tool_name.as_str(),
@@ -64,7 +119,12 @@ impl ToolProgress {
 
     // Keep the public projection aligned with the Core allowlist.
     pub fn label(&self) -> Option<&str> {
-        let label = match self.tool_name.as_str() {
+        let label = Self::visible_label(&self.tool_name)?;
+        (self.label == label).then_some(label)
+    }
+
+    fn visible_label(name: &str) -> Option<&'static str> {
+        Some(match name {
             "web_search" => "检索公开公告与市场事件",
             "web_fetch" => "核对公开来源原文",
             "read_web_fetch" => "续读已取得的公开来源正文",
@@ -108,8 +168,7 @@ impl ToolProgress {
             "cancel_watch" => "取消观察",
             "record_clarification_resolution" => "记录澄清结论",
             _ => return None,
-        };
-        (self.label == label).then_some(label)
+        })
     }
 }
 
@@ -216,6 +275,7 @@ mod tests {
                 tool_name: name.into(),
                 label: label.into(),
                 status: ToolStatus::Succeeded,
+                result_code: None,
                 started_at_ms: 1,
                 finished_at_ms: Some(2),
             };

@@ -414,14 +414,21 @@ fn read_sent_delivery<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D:
 enum PrivateSubmission {
     Standard,
     QuotedDiscussion,
+    Steer,
 }
 
 fn get_private_submission(body: &str, personal: bool) -> Option<PrivateSubmission> {
     let serde_json::Value::Object(fields) = serde_json::from_str(body).ok()? else {
         return None;
     };
-    if fields.contains_key("audience") || !fields.get("text").is_some_and(|text| text.is_string()) {
+    let text = fields.get("text")?.as_str()?;
+    if fields.contains_key("audience") {
         return None;
+    }
+    if let Some(event) = fields.get("steer_event_ref") {
+        let target = event.as_str()?.parse::<Uuid>().ok()?;
+        return (!personal && fields.len() == 2 && !target.is_nil() && !text.trim().is_empty())
+            .then_some(PrivateSubmission::Steer);
     }
     let Some(parent) = fields.get("reply_to") else {
         return (!personal || fields.len() == 1).then_some(PrivateSubmission::Standard);
@@ -696,6 +703,18 @@ impl Client {
                     (PrivateSubmission::QuotedDiscussion, StatusCode::NOT_FOUND) => {
                         "找不到已送达的配对 Topic 原文，或当前无权引用。".into()
                     }
+                    (PrivateSubmission::Steer, StatusCode::BAD_REQUEST) => {
+                        "插话请求格式被拒绝（HTTP 400）".into()
+                    }
+                    (PrivateSubmission::Steer, StatusCode::UNAUTHORIZED) => {
+                        "插话鉴权失败（HTTP 401）".into()
+                    }
+                    (PrivateSubmission::Steer, StatusCode::NOT_FOUND) => {
+                        "插话目标不匹配或当前无权访问（HTTP 404）".into()
+                    }
+                    (PrivateSubmission::Steer, StatusCode::CONFLICT) => {
+                        "目标回复已结束或已不可插话（HTTP 409）".into()
+                    }
                     (_, StatusCode::CONFLICT) if self.personal_conversations => {
                         "个人主会话状态已变化，请刷新会话后重试".into()
                     }
@@ -803,7 +822,7 @@ mod tests {
 
     struct Exchange {
         path: String,
-        submission: Option<(Uuid, String)>,
+        submission: Option<(Option<Uuid>, String)>,
         response: Option<(&'static str, serde_json::Value)>,
     }
 
@@ -916,7 +935,7 @@ mod tests {
             let (client, worker) = serve_for_tests(vec![Exchange {
                 path: format!("/v1/sessions/{session}"),
                 submission: Some((
-                    request,
+                    Some(request),
                     format!(r#"{{"kind":"{wire_kind}","input_ref":"{input}"}}"#),
                 )),
                 response: Some(("200 OK", response)),
@@ -970,9 +989,13 @@ mod tests {
                         .any(|line| line.eq_ignore_ascii_case("authorization: Bearer synthetic"))
                 );
                 if let Some((request, body)) = exchange.submission {
-                    assert!(headers.iter().any(|line| {
-                        line.eq_ignore_ascii_case(&format!("Idempotency-Key: {request}"))
-                    }));
+                    let key = headers.iter().find_map(|line| {
+                        let (header, value) = line.split_once(':')?;
+                        header
+                            .eq_ignore_ascii_case("Idempotency-Key")
+                            .then(|| value.trim())
+                    });
+                    assert_eq!(key, request.map(|request| request.to_string()).as_deref());
                     let len = headers
                         .iter()
                         .find_map(|line| {
@@ -1954,7 +1977,7 @@ mod tests {
             "scope_ref":Uuid::new_v4(), "event_ref":event});
         let exchange = |status, reply| Exchange {
             path: format!("/v1/messages?scope={scope}"),
-            submission: Some((request, body.clone())),
+            submission: Some((Some(request), body.clone())),
             response: Some((status, reply)),
         };
         let (client, worker) = serve_for_tests(vec![
@@ -2059,7 +2082,7 @@ mod tests {
         let (client, worker) = serve_for_tests(vec![
             Exchange {
                 path: format!("/v1/messages?scope=session:{session}"),
-                submission: Some((request, body.into())),
+                submission: Some((Some(request), body.into())),
                 response: None,
             },
             Exchange {
@@ -2085,13 +2108,143 @@ mod tests {
     }
 
     #[test]
+    fn steer_rejects_personal_and_non_text_submissions() {
+        let body = json!({"text":"请先确认成交量", "steer_event_ref":Uuid::new_v4()});
+        assert_eq!(
+            get_private_submission(&body.to_string(), false),
+            Some(PrivateSubmission::Steer)
+        );
+        assert_eq!(get_private_submission(&body.to_string(), true), None);
+        for field in [
+            "audience",
+            "reply_to",
+            "attachment",
+            "discussion",
+            "chart_context",
+            "watch_layer",
+            "discussion_only",
+        ] {
+            let mut combined = body.clone();
+            combined[field] = json!(null);
+            assert_eq!(get_private_submission(&combined.to_string(), false), None);
+        }
+        for invalid in [json!(null), json!("not-an-event"), json!(Uuid::nil())] {
+            let mut invalid_target = body.clone();
+            invalid_target["steer_event_ref"] = invalid;
+            assert_eq!(
+                get_private_submission(&invalid_target.to_string(), false),
+                None
+            );
+        }
+        let mut blank = body;
+        blank["text"] = json!(" ");
+        assert_eq!(get_private_submission(&blank.to_string(), false), None);
+    }
+
+    #[test]
+    fn steer_posts_a_new_request_without_changing_queue_or_stop() {
+        let session = Uuid::new_v4();
+        let active_event = Uuid::new_v4();
+        let active_request = Uuid::new_v4().to_string();
+        let steer_event = Uuid::new_v4();
+        let queued_event = Uuid::new_v4();
+        let steer_request = Uuid::new_v4();
+        let expired_request = Uuid::new_v4();
+        let queued_request = Uuid::new_v4();
+        let body = json!({"text":"请先确认成交量", "steer_event_ref":active_event}).to_string();
+        let queued_body = r#"{"text":"请先确认成交量"}"#;
+        let message_path = format!("/v1/messages?scope=session:{session}");
+        let post_steer = |request, status, response| Exchange {
+            path: message_path.clone(),
+            submission: Some((Some(request), body.clone())),
+            response: Some((status, response)),
+        };
+        let accepted = |event_ref, seq| {
+            json!({
+                "schema_version":1,"kind":"accepted","scope_ref":"test-scope","event_ref":event_ref,"seq":seq,
+            })
+        };
+        let (client, worker) = serve_for_tests(vec![
+            post_steer(steer_request, "201 Created", accepted(steer_event, 2)),
+            post_steer(expired_request, "409 Conflict", json!({})),
+            Exchange {
+                path: format!("/v1/receipts/{expired_request}?scope=session:{session}"),
+                submission: None,
+                response: Some(("404 Not Found", json!({}))),
+            },
+            post_steer(expired_request, "409 Conflict", json!({})),
+            Exchange {
+                path: message_path,
+                submission: Some((Some(queued_request), queued_body.into())),
+                response: Some(("201 Created", accepted(queued_event, 3))),
+            },
+            Exchange {
+                path: format!("/v1/sessions/{session}/messages/stop"),
+                submission: Some((
+                    None,
+                    json!({"request_id":active_request, "event_ref":active_event}).to_string(),
+                )),
+                response: Some((
+                    "200 OK",
+                    json!({
+                        "schema_version":1,"kind":"stop_generation","session_ref":session,
+                        "request_id":active_request,"event_ref":active_event,"state":"inactive",
+                    }),
+                )),
+            },
+        ]);
+        assert!(matches!(
+            client.send(session, steer_request, &body),
+            SendOutcome::Accepted(receipt) if receipt.event_ref == steer_event
+        ));
+        assert!(matches!(
+            client.send(session, expired_request, &body),
+            SendOutcome::Rejected(error) if error.contains("HTTP 409")
+        ));
+        assert!(matches!(
+            client.retry_submission(session, expired_request, &body),
+            SendOutcome::Rejected(error) if error.contains("HTTP 409")
+        ));
+        assert!(matches!(
+            client.send(session, queued_request, queued_body),
+            SendOutcome::Accepted(receipt) if receipt.event_ref == queued_event
+        ));
+        client
+            .stop_generation(session, &active_request, active_event)
+            .unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn steer_rejections_never_resend_as_queued_messages() {
+        let session = Uuid::new_v4();
+        let body = json!({"text":"请先确认成交量", "steer_event_ref":Uuid::new_v4()}).to_string();
+        for (status, expected) in [
+            ("400 Bad Request", "插话请求格式被拒绝（HTTP 400）"),
+            ("401 Unauthorized", "插话鉴权失败（HTTP 401）"),
+            ("404 Not Found", "插话目标不匹配或当前无权访问（HTTP 404）"),
+            ("409 Conflict", "目标回复已结束或已不可插话（HTTP 409）"),
+        ] {
+            let request = Uuid::new_v4();
+            let (client, worker) = serve_for_tests(vec![Exchange {
+                path: format!("/v1/messages?scope=session:{session}"),
+                submission: Some((Some(request), body.clone())),
+                response: Some((status, json!({}))),
+            }]);
+            assert!(matches!(client.send(session, request, &body),
+                SendOutcome::Rejected(error) if error == expected));
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
     fn explicit_http_rejection_has_a_distinct_outcome() {
         let session = Uuid::new_v4();
         let request = Uuid::new_v4();
         let body = r#"{"text":"原问题 A"}"#;
         let (client, worker) = serve_for_tests(vec![Exchange {
             path: format!("/v1/messages?scope=session:{session}"),
-            submission: Some((request, body.into())),
+            submission: Some((Some(request), body.into())),
             response: Some(("400 Bad Request", json!({"error":"INVALID_MESSAGE"}))),
         }]);
         assert!(
@@ -2123,7 +2276,7 @@ mod tests {
             receipt("404 Not Found", json!({"error":"NOT_FOUND"})),
             Exchange {
                 path: format!("/v1/messages?scope=session:{session}"),
-                submission: Some((request, body.into())),
+                submission: Some((Some(request), body.into())),
                 response: Some((
                     "201 Created",
                     json!({"schema_version":1,"kind":"accepted",

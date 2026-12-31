@@ -56,6 +56,7 @@ pub(super) struct PendingSend {
 #[derive(Deserialize)]
 pub(super) struct SubmittedMessage {
     pub reply_to: Option<DialogueReference>,
+    pub steer_event_ref: Option<Uuid>,
     #[serde(default, deserialize_with = "super::attachment::deserialize_info")]
     pub attachment: Option<crate::api::AttachmentInfo>,
     pub text: String,
@@ -120,9 +121,10 @@ impl Default for SessionState {
 
 impl SessionState {
     pub fn pending_draft(&self) -> Option<&PendingSend> {
-        self.pending
-            .iter()
-            .find(|pending| pending.draft_revision == Some(self.draft.revision))
+        self.pending.iter().find(|pending| {
+            pending.draft_revision == Some(self.draft.revision)
+                && !(pending.rejection.is_some() && pending.message().steer_event_ref.is_some())
+        })
     }
 
     pub fn has_pending_draft(&self) -> bool {
@@ -132,6 +134,13 @@ impl SessionState {
     pub fn queue_submission(&mut self, body: String) -> Option<PendingSend> {
         if self.has_pending_draft() {
             return None;
+        }
+        // An explicitly sent draft takes ownership from a rejected steer. Its
+        // original request can still be retried without clearing this draft.
+        for pending in &mut self.pending {
+            if pending.draft_revision == Some(self.draft.revision) {
+                pending.draft_revision = None;
+            }
         }
         Some(self.queue_pending(body, Some(self.draft.revision)))
     }
@@ -592,6 +601,46 @@ mod tests {
         assert!(restored.set_rejection(request, None));
         assert!(!restored.reconcile_receipt(request, false).unwrap().1);
         assert_eq!(restored.draft.text, "新草稿 B");
+    }
+
+    #[test]
+    fn expired_steer_keeps_its_draft_and_request_across_restart() {
+        let root = state_root().unwrap();
+        let session = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let text = "请先确认成交量";
+        let body = super::super::build_steer_request(text, target).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"text":text, "steer_event_ref":target})
+        );
+        let (store, mut state) = StateStore::open(&root, 18000, session).unwrap();
+        state.draft.replace(text.into(), None);
+        let steer = state.queue_submission(body.clone()).unwrap();
+        assert!(state.has_pending_draft());
+        let error = "目标回复已结束或已不可插话（HTTP 409）";
+        assert!(state.set_rejection(steer.request_id, Some(error.into())));
+        store.save(1, &state).unwrap();
+        drop(store);
+
+        let (_, mut state) = StateStore::open(&root, 18000, session).unwrap();
+        assert_eq!(state.draft.text, text);
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[0].body, body);
+        assert_eq!(state.pending[0].request_id, steer.request_id);
+        assert_eq!(state.pending[0].message().steer_event_ref, Some(target));
+        assert_eq!(state.pending[0].rejection.as_deref(), Some(error));
+
+        let queued_body = serde_json::json!({"text":text}).to_string();
+        let queued = state.queue_submission(queued_body).unwrap();
+        assert_ne!(queued.request_id, steer.request_id);
+        assert_eq!(queued.message().steer_event_ref, None);
+        let (original, cleared) = state.reconcile_receipt(steer.request_id, false).unwrap();
+        assert_eq!(original.body, body);
+        assert!(!cleared);
+        assert_eq!(state.draft.text, text);
+        assert!(state.reconcile_receipt(queued.request_id, false).unwrap().1);
+        assert!(state.draft.text.is_empty());
     }
 
     #[test]

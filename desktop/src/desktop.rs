@@ -212,6 +212,12 @@ fn build_request(
     Ok(value)
 }
 
+fn build_steer_request(text: &str, target: Uuid) -> Result<String, String> {
+    let mut body = build_request(text, None, None, None)?;
+    body["steer_event_ref"] = json!(target);
+    Ok(body.to_string())
+}
+
 impl Desktop {
     fn empty(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
@@ -789,6 +795,39 @@ impl Desktop {
             self.restore_market_workspace(self.current, key);
         }
         cx.notify();
+    }
+
+    fn get_steer_target(&self, cx: &App) -> Option<Uuid> {
+        let s = &self.sessions[self.current];
+        let field = s.field.read(cx);
+        let target = s.stoppable_input()?;
+        (self.can_edit_visible_composer()
+            && s.history_recheck.can_send(s.ready)
+            && !field.edits().1
+            && !field.committed().trim().is_empty()
+            && matches!(s.attachment, attachment::Attachment::Empty)
+            && s.draft_reference().is_none()
+            && s.draft_discussion(cx).is_none())
+        .then_some(target.event_ref)
+    }
+
+    fn send_steer(&mut self, index: usize, target: Uuid, cx: &mut Context<Self>) {
+        if self.current != index {
+            return;
+        }
+        let request = if self.get_steer_target(cx) == Some(target) {
+            let text = self.sessions[index].field.read(cx).committed().trim();
+            build_steer_request(text, target)
+        } else {
+            Err("当前回复已无法插话，草稿已保留".into())
+        };
+        match request {
+            Ok(body) => self.queue_submission(index, body, cx),
+            Err(error) => {
+                self.sessions[index].error = Some(error);
+                cx.notify();
+            }
+        }
     }
 
     fn send(&mut self, window: &Window, cx: &mut Context<Self>) {

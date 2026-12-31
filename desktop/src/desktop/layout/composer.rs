@@ -244,6 +244,7 @@ impl Desktop {
                     .as_ref()
                     .or_else(|| state.send_errors.get(&request));
                 let quoted_discussion = submitted.is_quoted_discussion();
+                let steer = submitted.steer_event_ref.is_some();
                 let mut receipt_status = match send_error {
                     Some(error) => format!("{error} · 请求 {request}"),
                     None => format!("请求 {request}"),
@@ -263,7 +264,13 @@ impl Desktop {
                     (false, false, true) => "发送被拒绝",
                     (false, false, false) => "收件待核实",
                 };
-                let status = if submitted.reply_to.is_some() {
+                let status = if steer {
+                    match (sending, pending.rejection.is_some()) {
+                        (true, _) => "正在提交插话".into(),
+                        (false, true) => "插话被拒绝".into(),
+                        (false, false) => "插话收件待核实".into(),
+                    }
+                } else if submitted.reply_to.is_some() {
                     format!("私下追问 · {status}")
                 } else {
                     status.to_owned()
@@ -303,7 +310,9 @@ impl Desktop {
                             )
                         }),
                 );
-                if quoted_discussion && let Some(error) = &pending.rejection {
+                if (quoted_discussion || steer)
+                    && let Some(error) = &pending.rejection
+                {
                     pending_list = pending_list.child(
                         div()
                             .text_color(rgb(p.negative))
@@ -363,10 +372,31 @@ impl Desktop {
         };
         let ready = blocked.is_none();
         let stop = self.generation_stop_button(cx);
+        let steer_target = if ready {
+            self.get_steer_target(cx)
+        } else {
+            None
+        };
+        let steer = steer_target.map(|target| {
+            button(p, "steer", true)
+                .h(px(26.))
+                .rounded_full()
+                .aria_label("插话到当前回复")
+                .desktop_tip(Tooltip::text("插话到当前回复 · 仅发送文字"))
+                .child("插话")
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(cx.listener(move |app, _, _, cx| app.send_steer(index, target, cx)))
+        });
+        let queues = ready && stop.is_some();
+        let send_label = if queues {
+            "排队发送"
+        } else {
+            "发送消息"
+        };
         let show_send = ready || stop.is_none();
         let send_button = base_button("send")
             .role(Role::Button)
-            .aria_label("发送消息")
+            .aria_label(send_label)
             .size(px(26.))
             .px_0()
             .rounded_full()
@@ -380,6 +410,14 @@ impl Desktop {
                 16.,
                 if ready { p.on_accent } else { p.muted },
             ))
+            .when(queues, |b| {
+                b.w_auto()
+                    .px(px(8.))
+                    .gap(px(4.))
+                    .text_size(px(12.))
+                    .text_color(rgb(p.on_accent))
+                    .child("排队")
+            })
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .when(!ready, |b| b.cursor(CursorStyle::Arrow))
             .when(ready, |b| {
@@ -598,7 +636,11 @@ impl Desktop {
                             }),
                     )
                     .when(expanded && error.is_none(), |bar| {
-                        bar.child(div().min_w_0().truncate().child("⌘↵ 发送"))
+                        bar.child(div().min_w_0().truncate().child(if queues {
+                            "⌘↵ 排队"
+                        } else {
+                            "⌘↵ 发送"
+                        }))
                     })
                     .when(!status.is_empty(), |bar| {
                         bar.child(
@@ -609,6 +651,7 @@ impl Desktop {
                                 .child(status),
                         )
                     })
+                    .children(steer)
                     .children(stop)
                     .when(show_send, |bar| {
                         bar.child(
@@ -621,7 +664,10 @@ impl Desktop {
                                 .map(|b| match blocked {
                                     Some(reason) => b.desktop_tip(Tooltip::text(reason)),
                                     None if expanded => {
-                                        b.desktop_tip(Tooltip::with_meta("发送消息", "⌘↵"))
+                                        b.desktop_tip(Tooltip::with_meta(send_label, "⌘↵"))
+                                    }
+                                    None if queues => {
+                                        b.desktop_tip(Tooltip::with_meta(send_label, "↵"))
                                     }
                                     None => b,
                                 })

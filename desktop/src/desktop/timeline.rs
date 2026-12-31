@@ -211,8 +211,13 @@ impl Desktop {
         let study_links = self.study_links(index, message, desktop, p);
         let mut actions =
             self.render_message_actions(index, message, find::Part::Reply, desktop, p);
+        // Keep the same action slots while streaming and after the handoff.
+        // Switching to compact layout only on completion moves both messages.
+        let answering =
+            matches!(message.state, MessageState::Pending) && message.progress.preview().is_some();
         let compact = plain_question
-            && matches!(&message.state, MessageState::Reply { text, .. } if !text.trim().is_empty())
+            && (answering
+                || matches!(&message.state, MessageState::Reply { text, .. } if !text.trim().is_empty()))
             && !message.has_hidden_reply()
             && reference.is_none()
             && activity.is_none()
@@ -234,6 +239,16 @@ impl Desktop {
                 "Hrafn · Telegram"
             } else {
                 "Hrafn"
+            })
+            .when(answering, |author| {
+                author.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(rgb(p.accent))
+                        .child("正在回答…"),
+                )
             });
         let header = if compact {
             row()
@@ -256,6 +271,7 @@ impl Desktop {
             .children(reference);
         let status = match &message.state {
             MessageState::Received => Some("已收件 · 等待处理"),
+            MessageState::Pending if answering || activity.is_some() => None,
             MessageState::Pending => Some("处理中"),
             MessageState::Unavailable => Some("当前无法读取回复"),
             MessageState::Failed { notice } => Some(notice.as_deref().unwrap_or("处理失败")),

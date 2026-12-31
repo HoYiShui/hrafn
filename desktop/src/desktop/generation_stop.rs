@@ -10,7 +10,7 @@ pub(super) struct GenerationStop {
 }
 
 impl Session {
-    fn stoppable_input(&self) -> Option<&MessageIdentity> {
+    pub(super) fn stoppable_input(&self) -> Option<&MessageIdentity> {
         self.remote
             .as_ref()
             .filter(|(client, _)| !client.personal)?;

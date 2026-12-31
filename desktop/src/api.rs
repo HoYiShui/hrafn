@@ -40,8 +40,8 @@ pub use dialogue::{
     SessionActivity, SessionListing, SessionPage, SessionReadError,
 };
 pub use progress::{
-    ProgressStage, ReplyPreview, ResultProtocol, ResultRead, SessionProgress, ToolProgress,
-    ToolStatus,
+    ProgressEvent, ProgressEventKind, ProgressStage, ReplyPreview, ResultProtocol, ResultRead,
+    SessionProgress, ToolProgress, ToolStatus,
 };
 pub(crate) use session_creation::SessionCreationError;
 pub(crate) use text_recovery::{TextRecovery, TextRecoveryKind, TextRecoveryOffer};

@@ -295,8 +295,7 @@ impl Message {
             return false;
         }
         if observation < self.observation
-            || (self.state == MessageState::Withdrawn
-                && matches!(state, MessageState::NoReply | MessageState::Reply { .. }))
+            || self.rejects_late_reply(&state)
             || (!self.state.is_pending()
                 && self.state != MessageState::Unavailable
                 && state.is_pending())
@@ -318,6 +317,13 @@ impl Message {
         true
     }
 
+    fn rejects_late_reply(&self, state: &MessageState) -> bool {
+        matches!(
+            self.state,
+            MessageState::Withdrawn | MessageState::Stopped { .. }
+        ) && matches!(state, MessageState::NoReply | MessageState::Reply { .. })
+    }
+
     fn apply_result(&mut self, result: MessageResult, observation: u64) -> bool {
         if observation <= self.observation
             || (!self.state.is_pending() && result.state.is_pending())
@@ -334,14 +340,11 @@ impl Message {
             }
             _ => {}
         }
-        if self.state == MessageState::Withdrawn
-            && matches!(state, MessageState::NoReply | MessageState::Reply { .. })
-        {
+        if self.rejects_late_reply(&state) {
             return false;
         }
         self.observation = observation;
         let checked_stopped = !self.result_checked && matches!(state, MessageState::Stopped { .. });
-        self.result_checked = !state.is_pending();
         let changed = self.state != state || checked_stopped;
         if self.state != state {
             self.study_links.clear();
@@ -351,6 +354,8 @@ impl Message {
         let progress_changed = self
             .progress
             .apply_snapshot(snapshot, self.state.is_pending());
+        // A steered reply may close while one of its tools is still running.
+        self.result_checked = !self.state.is_pending() && !self.progress.events_pending;
         changed || progress_changed
     }
 }
@@ -826,7 +831,15 @@ impl Conversation {
         let was_readable = message.has_readable_reply();
         let mut drawings = Vec::new();
         let changed = match read {
-            ResultRead::Found(mut result) if result.event_ref == event_ref => {
+            ResultRead::Found(mut result)
+                if result.event_ref == event_ref
+                    && result.progress.as_ref().is_none_or(|p| {
+                        p.reply_ref.is_none_or(|reply| reply == event_ref)
+                            && p.turn_ref
+                                .zip(message.progress.turn_ref)
+                                .is_none_or(|(turn, previous)| turn == previous)
+                    }) =>
+            {
                 drawings = std::mem::take(&mut result.chart_drawings);
                 message.apply_result(*result, observation)
             }
@@ -898,6 +911,7 @@ impl Conversation {
                     .tools
                     .iter()
                     .any(|tool| !tool.is_web_source() || message.state.is_pending())
+                    || !message.progress.events.is_empty()
                     || !message.web_sources().is_empty())
         }) {
             message.progress.expanded = !message.progress.expanded;
@@ -1157,6 +1171,162 @@ mod tests {
             ResultProtocol::Progress,
             observation,
         )
+    }
+
+    #[test]
+    fn terminal_snapshot_keeps_fast_tools_and_separates_replies_within_a_turn() {
+        let mut c = Conversation::default();
+        let turn = Uuid::from_u128(200);
+        let tool = Uuid::from_u128(201);
+        for id in [1, 2] {
+            c.merge(message_for_tests(id, json!({"state":"pending"}), 1));
+        }
+        let update = |c: &mut Conversation, id: u128, observation, progress: serde_json::Value| {
+            c.update_result(
+                &format!("request-{id}"),
+                Uuid::from_u128(id),
+                result_for_tests(
+                    id,
+                    json!({"state":"reply","text":"最终正文","progress":progress}),
+                ),
+                ResultProtocol::Progress,
+                observation,
+            )
+        };
+        let start = json!({"seq":1,"kind":"tool_started","at_ms":8,"tool_call_ref":tool});
+        let end = json!({"seq":2,"kind":"tool_finished","at_ms":9,"tool_call_ref":tool});
+        let mut progress = json!({"turn_ref":turn,"reply_ref":Uuid::from_u128(1),"stage":"completed",
+            "events":[end,start,start],"tools":[{"tool_call_ref":tool,"tool_name":"list_watches",
+            "label":"列出观察","started_at_ms":8,"finished_at_ms":9,"status":"succeeded"}],
+            "preview":{"attempt":Uuid::from_u128(900),"revision":5,"text":"不显示"}});
+        assert!(!update(&mut c, 2, 2, progress.clone()));
+        assert!(update(&mut c, 1, 3, progress.clone()));
+        assert!(!update(&mut c, 1, 4, progress.clone()));
+        assert!(c.messages[0].progress.preview().is_none());
+        assert_eq!(
+            c.messages[0]
+                .progress
+                .events
+                .iter()
+                .map(|item| item.seq)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        progress["reply_ref"] = json!(Uuid::from_u128(2));
+        progress["events"] = json!([{"seq":1,"at_ms":10,"kind":"auto_continue"}]);
+        progress["tools"] = json!([]);
+        assert!(update(&mut c, 2, 5, progress));
+        assert!(c.toggle_activity(Uuid::from_u128(2)));
+        assert_eq!(c.messages[1].progress.events.len(), 1);
+        assert_eq!(c.messages[0].progress.events.len(), 2);
+        assert_eq!(c.messages.len(), 2);
+    }
+
+    #[test]
+    fn steered_reply_follows_pending_events_through_the_last_tool_result() {
+        let mut c = Conversation::default();
+        let (old, next, tool) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        c.merge(message_for_tests(1, json!({"state":"pending"}), 1));
+        let mut progress = json!({"stage":"completed","turn_ref":Uuid::from_u128(4),"reply_ref":old,
+            "events_pending":true,"events":[
+                {"seq":1,"at_ms":1,"kind":"tool_started","tool_call_ref":tool},
+                {"seq":2,"at_ms":2,"kind":"steered","next_reply_ref":next},
+                {"seq":3,"at_ms":2,"kind":"tool_skipped","tool_call_ref":Uuid::from_u128(5),"tool_name":"list_watches"}],
+            "tools":[{"tool_call_ref":tool,"tool_name":"get_candles","label":"查询 K 线","status":"running","started_at_ms":1}]});
+        let update = |c: &mut Conversation, observation, p: &serde_json::Value| {
+            c.update_result(
+                "request-1",
+                old,
+                result_for_tests(1, json!({"state":"no_reply","progress":p})),
+                ResultProtocol::Progress,
+                observation,
+            )
+        };
+        assert!(update(&mut c, 2, &progress));
+        assert!(!c.messages[0].result_checked);
+        assert!(c.messages[0].progress.events_pending);
+        assert!(c.toggle_activity(old));
+        assert!(!update(&mut c, 3, &progress));
+        assert!(!c.messages[0].result_checked);
+        let late = progress.clone();
+        progress.as_object_mut().unwrap().remove("events_pending");
+        progress["events"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"seq":4,"at_ms":5,"kind":"tool_finished","tool_call_ref":tool}));
+        progress["tools"][0]["status"] = json!("succeeded");
+        progress["tools"][0]["finished_at_ms"] = json!(5);
+        assert!(update(&mut c, 5, &progress));
+        assert!(!update(&mut c, 4, &late));
+        assert!(c.messages[0].result_checked);
+        assert!(!c.messages[0].progress.events_pending);
+        assert!(c.messages[0].progress.expanded);
+        assert_eq!(c.messages[0].progress.events.len(), 4);
+        assert_eq!(
+            c.messages[0].progress.tools[0].status,
+            crate::api::ToolStatus::Succeeded
+        );
+    }
+
+    #[test]
+    fn authorized_tail_stays_visible_until_reply_but_missing_progress_retires_it() {
+        for withdraw in [false, true] {
+            let mut c = Conversation::default();
+            c.merge(message_for_tests(1, json!({"state":"pending"}), 1));
+            let preview =
+                json!({"attempt":Uuid::from_u128(10),"revision":250,"text":"四、晚霞  \n夜幕。"});
+            for observation in 2..=4 {
+                let visible = !withdraw || observation == 2;
+                let value = if withdraw && observation == 3 {
+                    json!(null)
+                } else {
+                    preview.clone()
+                };
+                update_progress_for_tests(
+                    &mut c,
+                    1,
+                    observation,
+                    json!({"state":"pending"}),
+                    "processing",
+                    json!([]),
+                    value,
+                );
+                assert_eq!(c.messages[0].progress.preview().is_some(), visible);
+            }
+            if !withdraw {
+                assert!(update_progress_for_tests(
+                    &mut c,
+                    1,
+                    5,
+                    json!({"state":"reply","text":preview["text"]}),
+                    "completed",
+                    json!([]),
+                    json!(null)
+                ));
+                assert_eq!(c.messages.len(), 1);
+                assert!(c.messages[0].progress.preview().is_none());
+                assert!(
+                    matches!(&c.messages[0].state,MessageState::Reply{text,..} if text.as_str()=="四、晚霞  \n夜幕。")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_reply_cannot_be_replaced_by_late_output_or_history() {
+        let mut c = Conversation::default();
+        c.merge(message_for_tests(1, json!({"state":"stopped"}), 1));
+        let late = json!({"state":"reply","text":"迟到的正文"});
+        c.merge(message_for_tests(1, late.clone(), 2));
+        assert!(!c.update_result(
+            "request-1",
+            Uuid::from_u128(1),
+            result_for_tests(1, late),
+            ResultProtocol::Progress,
+            3
+        ));
+        assert!(matches!(c.messages[0].state, MessageState::Stopped { .. }));
+        assert!(c.messages[0].reply_document().is_none());
     }
 
     #[test]
