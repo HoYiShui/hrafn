@@ -15,42 +15,25 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-pub(super) struct Draft {
-    pub text: String,
-    pub discussion: Option<Discussion>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_to: Option<DialogueReference>,
-    revision: u64,
-}
+use hrafn_client::conversation::submission::{self, Submission};
 
-impl Draft {
-    pub fn set_reply_to(&mut self, target: Option<DialogueReference>) {
-        if self.reply_to != target {
-            self.reply_to = target;
-            self.revision += 1;
-        }
-    }
-
-    pub fn replace(&mut self, text: String, discussion: Option<Discussion>) -> bool {
-        if self.text == text && self.discussion == discussion {
-            return false;
-        }
-        self.revision += 1;
-        self.text = text;
-        self.discussion = discussion;
-        true
-    }
-}
+pub(super) type Draft = submission::Draft<Discussion, DialogueReference>;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub(super) struct PendingSend {
-    pub request_id: Uuid,
-    pub body: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rejection: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    draft_revision: Option<u64>,
+#[serde(transparent)]
+pub(super) struct PendingSend(Submission);
+
+impl AsRef<Submission> for PendingSend {
+    fn as_ref(&self) -> &Submission {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for PendingSend {
+    type Target = Submission;
+    fn deref(&self) -> &Submission {
+        &self.0
+    }
 }
 
 #[derive(Deserialize)]
@@ -87,10 +70,30 @@ impl PendingSend {
 pub(super) type UnavailableDrawings = BTreeSet<(Instrument, i64, Uuid, u64)>;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(super) struct WorkspaceReceipt {
+    #[serde(flatten)]
+    pub submitted: hrafn_client::workspace::Submitted,
+    // Older receipts only recorded the link. Never infer an old price from the live chart.
+    #[serde(default)]
+    pub annotation: Option<crate::annotation::Annotation>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct SessionState {
     schema_version: u8,
     pub draft: Draft,
+    // Resolve quote text from authorized history when displaying or sending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http_quotes: Vec<DialogueReference>,
     pub pending: Vec<PendingSend>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub workspace_attachments: std::collections::BTreeMap<Uuid, Vec<Uuid>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub workspace_receipts: std::collections::BTreeMap<Uuid, WorkspaceReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub workspace_ids: BTreeSet<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offline_input_history: Vec<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -110,7 +113,12 @@ impl Default for SessionState {
         Self {
             schema_version: 1,
             draft: Draft::default(),
+            http_quotes: Vec::new(),
             pending: vec![],
+            workspace_attachments: Default::default(),
+            workspace_receipts: Default::default(),
+            workspace_subject: None,
+            workspace_ids: Default::default(),
             offline_input_history: Vec::new(),
             read_follow_ups: Default::default(),
             unavailable_drawings: Default::default(),
@@ -120,6 +128,15 @@ impl Default for SessionState {
 }
 
 impl SessionState {
+    pub fn update_http_quotes(&mut self, quotes: Vec<DialogueReference>) -> bool {
+        if self.http_quotes == quotes {
+            return false;
+        }
+        self.http_quotes = quotes;
+        self.draft.revision += 1;
+        true
+    }
+
     pub fn pending_draft(&self) -> Option<&PendingSend> {
         self.pending.iter().find(|pending| {
             pending.draft_revision == Some(self.draft.revision)
@@ -139,7 +156,7 @@ impl SessionState {
         // original request can still be retried without clearing this draft.
         for pending in &mut self.pending {
             if pending.draft_revision == Some(self.draft.revision) {
-                pending.draft_revision = None;
+                pending.0.draft_revision = None;
             }
         }
         Some(self.queue_pending(body, Some(self.draft.revision)))
@@ -150,12 +167,7 @@ impl SessionState {
     }
 
     fn queue_pending(&mut self, body: String, draft_revision: Option<u64>) -> PendingSend {
-        let pending = PendingSend {
-            request_id: Uuid::new_v4(),
-            body,
-            rejection: None,
-            draft_revision,
-        };
+        let pending = PendingSend(Submission::new(Uuid::new_v4(), body, draft_revision));
         self.pending.push(pending.clone());
         pending
     }
@@ -167,16 +179,8 @@ impl SessionState {
         if pending.rejection == rejection {
             return false;
         }
-        pending.rejection = rejection;
+        pending.0.rejection = rejection;
         true
-    }
-
-    fn remove_pending(&mut self, request_id: Uuid) -> Option<PendingSend> {
-        let index = self
-            .pending
-            .iter()
-            .position(|pending| pending.request_id == request_id)?;
-        Some(self.pending.remove(index))
     }
 
     pub fn reconcile_receipt(
@@ -184,13 +188,16 @@ impl SessionState {
         request_id: Uuid,
         composing: bool,
     ) -> Option<(PendingSend, bool)> {
-        let pending = self.remove_pending(request_id)?;
-        let clear_draft = pending.draft_revision == Some(self.draft.revision) && !composing;
-        if clear_draft {
-            self.draft.set_reply_to(None);
-            self.draft.replace(String::new(), None);
+        let result = submission::reconcile_receipt(
+            &mut self.draft,
+            &mut self.pending,
+            request_id,
+            composing,
+        )?;
+        if result.1 {
+            self.update_http_quotes(Vec::new());
         }
-        Some((pending, clear_draft))
+        Some(result)
     }
 }
 

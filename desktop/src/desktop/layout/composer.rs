@@ -131,11 +131,16 @@ impl Desktop {
             })
             .when(!expanded, |card| card.child(self.composer_grip(p, cx)));
         let index = self.current;
-        let discussion = s.draft_discussion(cx);
+        let discussion = s.ready.then(|| s.draft_discussion(cx)).flatten();
         let reference = s.draft_reference();
         let quoted_discussion_block = reference
             .filter(|_| discussion.is_some())
             .and_then(|target| s.get_quoted_discussion_block(target));
+        if s.ready {
+            for (i, &target) in s.http_quotes().iter().enumerate() {
+                composer = composer.child(self.render_http_quote(target, i, p, cx));
+            }
+        }
         if let Some(target) = reference {
             composer = composer.child(self.render_draft_reference(target, p, cx));
         }
@@ -363,6 +368,7 @@ impl Desktop {
         } else if !s.attachment.can_send(field.committed()) {
             Some("请完成或移除当前附件")
         } else if discussion.is_none()
+            && s.http_quotes().is_empty()
             && field.committed().trim().is_empty()
             && matches!(s.attachment, attachment::Attachment::Empty)
         {
@@ -461,6 +467,7 @@ impl Desktop {
             .and_then(|state| state.saving_error.as_ref())
             .or(s.error.as_ref().filter(|e| e.as_str() != ATTACHMENT_LIMIT));
         composer
+            .children(self.workspace_notice(index, cx))
             .children(self.attachment_preview(cx))
             .children(self.message_action_notice().map(|notice| {
                 div()

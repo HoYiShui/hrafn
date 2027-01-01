@@ -37,20 +37,20 @@ impl ReferenceNavigation {
         let Self::Loading { from, target } = self else {
             return Ok(false);
         };
-        let messages = || pages.iter().flat_map(|page| &page.messages);
-        if !messages().any(|m| m.event_ref == from && m.reply_to == Some(target)) {
-            return Err("这条引用已不存在或当前无权查看");
-        }
-        let Some(m) = messages().find(|m| m.event_ref == target.event_ref) else {
-            return Ok(false);
-        };
-        if has_original_part(target.part, m.text.as_deref(), &m.result.state) {
-            Ok(true)
-        } else {
-            Err(match target.part {
+        use hrafn_client::conversation::resource::{ReferenceRead, get_reference_in_history};
+        match get_reference_in_history(
+            pages.iter().flat_map(|page| &page.messages),
+            |m| m.event_ref == from && m.reply_to == Some(target),
+            |m| m.event_ref == target.event_ref,
+            |m| has_original_part(target.part, m.text.as_deref(), &m.result.state),
+        ) {
+            ReferenceRead::MissingSource => Err("这条引用已不存在或当前无权查看"),
+            ReferenceRead::LoadEarlier => Ok(false),
+            ReferenceRead::Located => Ok(true),
+            ReferenceRead::Inaccessible => Err(match target.part {
                 DialoguePart::Question => "原问题正文当前不可查看",
                 DialoguePart::Reply => "原回答正文当前不可查看",
-            })
+            }),
         }
     }
 }

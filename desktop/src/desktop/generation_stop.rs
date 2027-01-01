@@ -3,11 +3,7 @@ use crate::api::{ResultProtocol, ResultRead};
 use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use gpui::prelude::FluentBuilder;
 
-#[derive(Default)]
-pub(super) struct GenerationStop {
-    pending: Option<Uuid>,
-    error: Option<(Uuid, String)>,
-}
+pub(super) use hrafn_client::conversation::control::GenerationStop;
 
 impl Session {
     pub(super) fn stoppable_input(&self) -> Option<&MessageIdentity> {
@@ -30,7 +26,7 @@ impl Desktop {
         let target = session.stoppable_input()?;
         let event = target.event_ref;
         let stop = &session.generation_stop;
-        let pending = stop.pending.is_some();
+        let pending = stop.is_pending();
         let error = stop.error.as_ref().filter(|(failed, _)| *failed == event);
         let label = if pending {
             "正在停止…"
@@ -85,7 +81,7 @@ impl Desktop {
         let Some(event) = s.stoppable_input().map(|target| target.event_ref) else {
             return false;
         };
-        if s.generation_stop.pending.is_none() {
+        if !s.generation_stop.is_pending() {
             self.stop_generation(index, event, window, cx);
         }
         true
@@ -99,22 +95,18 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let session = &mut self.sessions[index];
-        let Some(target) = session
-            .stoppable_input()
-            .filter(|target| target.event_ref == event)
-        else {
+        let Some(target) = session.stoppable_input() else {
             return;
         };
         let Some((client, session_ref)) = session.remote.clone() else {
             return;
         };
-        if session.generation_stop.pending.is_some() {
+        let request = target.request_id.clone();
+        let stoppable = target.event_ref;
+        if !session.generation_stop.start_if_current(event, stoppable) {
             return;
         }
-        let request = target.request_id.clone();
         session.workspace_authority.revoke();
-        session.generation_stop.pending = Some(event);
-        session.generation_stop.error = None;
         let access_generation = session.result_poll.access_generation;
         let observation = session.conversation.begin_read();
         cx.notify();
@@ -132,7 +124,10 @@ impl Desktop {
                 if session.result_poll.access_generation != access_generation {
                     return;
                 }
-                session.generation_stop.pending = None;
+                let error = result.as_ref().err().cloned();
+                if !session.generation_stop.finish_if_current(event, error) {
+                    return;
+                }
                 match result {
                     Ok((ResultRead::Inaccessible, _)) => {
                         session.revoke_conversation_access();
@@ -152,7 +147,7 @@ impl Desktop {
                         // The clock represents all work in this session, not just this input.
                         app.refresh_navigation_sessions(window, cx);
                     }
-                    Err(error) => session.generation_stop.error = Some((event, error)),
+                    Err(_) => {}
                 }
                 cx.notify();
             });
