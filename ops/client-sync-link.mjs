@@ -55,8 +55,13 @@ try {
     const upstream = request({ hostname: host, port: original.port, path: req.url, method: req.method, headers }, response => {
       const status = response.statusCode;
       if (!operation || status !== 200) {
-        if (operation || req.url.startsWith(path)) emit({ client, method: req.method, status,
-          resource: req.url === path ? 'snapshot' : req.url.split('?')[0].slice(path.length + 1).split('/')[0] });
+        if (req.url.startsWith(path)) {
+          const suffix = req.url.slice(path.length);
+          const after = /^\/changes\?after=(\d{1,16})$/.exec(suffix)?.[1];
+          const op_id = /^\/operations\/([0-9a-f-]{36})$/i.exec(suffix)?.[1];
+          const resource = /^\/(changes|operations|watches)(?:[/?]|$)/.exec(suffix)?.[1] ?? (suffix ? 'unknown' : 'snapshot');
+          emit({ client, method: req.method, status, resource, after, op_id });
+        }
         res.writeHead(status, response.headers);
         response.pipe(res);
         return;
