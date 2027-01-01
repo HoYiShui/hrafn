@@ -1,7 +1,7 @@
 use super::*;
+use crate::bridge::Client;
 use control::*;
 use follow::*;
-use progress::ProgressStore;
 use resource::*;
 use serde_json::{Value, json};
 use submission::*;
@@ -12,11 +12,11 @@ const REQUEST: Uuid = Uuid::from_u128(3);
 const NEXT: Uuid = Uuid::from_u128(4);
 
 fn snapshot(observation: u64, state: &str) -> Value {
-    json!({"kind":"progress","session_ref":SESSION,"event_ref":EVENT,"request_id":REQUEST,
+    json!({"type":"progress","session_ref":SESSION,"event_ref":EVENT,"request_id":REQUEST,
         "observation":observation,"state":state,"progress":{"stage":"processing","tools":[],"reply_ref":EVENT}})
 }
 
-fn apply(store: &mut ProgressStore, input: &Value) -> Value {
+fn apply(store: &mut Client, input: &Value) -> Value {
     store.event(input.to_string().as_bytes()).unwrap()
 }
 
@@ -72,7 +72,7 @@ fn only_an_accepted_matching_revision_clears_an_idle_composer() {
 
 #[test]
 fn ordered_json_retired_attempts_and_switched_window() {
-    let mut store = ProgressStore::default();
+    let mut store = Client::default();
     let mut authority = WorkspaceAuthority::default();
     authority.start_submission(SESSION, REQUEST);
     authority.bind_receipt_if_current(SESSION, REQUEST, EVENT, Some("epoch".into()));
@@ -123,7 +123,7 @@ fn ordered_json_retired_attempts_and_switched_window() {
 
 #[test]
 fn steer_follows_old_tools_after_no_reply_and_keeps_next_input_independent() {
-    let mut store = ProgressStore::default();
+    let mut store = Client::default();
     let call = Uuid::from_u128(10);
     let turn = Uuid::from_u128(11);
     let mut original = snapshot(1, "pending");
@@ -167,9 +167,46 @@ fn stop_race_reads_original_result_and_limits_recovery_to_the_offered_input() {
         ("inactive", ReplyState::Reply),
         ("stopped", ReplyState::Stopped),
     ] {
-        let stop: StopReceipt=serde_json::from_value(json!({"schema_version":1,"kind":"stop_generation","session_ref":SESSION,"request_id":REQUEST,"event_ref":EVENT,"state":receipt})).unwrap();
-        match stop.verify(SESSION, &REQUEST.to_string(), EVENT).unwrap() {
-            StopState::Inactive => assert_eq!(state, ReplyState::Reply),
+        let mut control = GenerationStop::default();
+        let mut client = Client::default();
+        let mut input = snapshot(1, "pending");
+        input["progress"]["can_stop"] = json!(true);
+        input["progress"]["tools"] = json!([{
+            "tool_call_ref":NEXT,"started_at_ms":1,"status":"succeeded",
+            "tool_name":"get_candles","label":"查询 K 线"
+        }]);
+        assert_eq!(apply(&mut client, &input)["can_stop"], true);
+        assert!(!control.start_if_current(NEXT, EVENT));
+        assert!(control.start_if_current(EVENT, EVENT));
+        assert!(!control.start_if_current(EVENT, EVENT));
+        assert!(!control.finish_if_current(NEXT, None));
+        let stop: StopReceipt = serde_json::from_value(json!({
+            "schema_version":1,"kind":"stop_generation","session_ref":SESSION,
+            "request_id":REQUEST,"event_ref":EVENT,"state":receipt
+        }))
+        .unwrap();
+        let outcome = stop.verify(SESSION, &REQUEST.to_string(), EVENT).unwrap();
+        assert!(control.finish_if_current(EVENT, None));
+        input["observation"] = json!(2);
+        input["state"] = json!(state);
+        input["progress"]["stage"] = json!(if state == ReplyState::Reply {
+            "completed"
+        } else {
+            "stopped"
+        });
+        if state == ReplyState::Reply {
+            input["text"] = json!("committed");
+        }
+        let result = apply(&mut client, &input);
+        assert_eq!(result["can_stop"], false);
+        assert_eq!(result["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(result["tools"][0]["status"], "succeeded");
+        assert_eq!(
+            apply(&mut client, &snapshot(3, "pending"))["state"],
+            json!(state)
+        );
+        match outcome {
+            StopState::Inactive => assert_eq!(result["text"], "committed"),
             StopState::Stopped => {
                 assert!(!state.can_apply(2, ReplyState::Reply, Observation::Result(3)));
                 let offer: TextRecoveryOffer =
@@ -199,7 +236,7 @@ fn stop_race_reads_original_result_and_limits_recovery_to_the_offered_input() {
 
 #[test]
 fn revoked_sources_and_closed_panels_ignore_old_results() {
-    let mut store = ProgressStore::default();
+    let mut store = Client::default();
     let mut reply = snapshot(1, "reply");
     reply["text"] = json!("restricted");
     apply(&mut store, &reply);
@@ -308,7 +345,7 @@ fn polling_prioritizes_follow_and_keeps_only_unfinished_log_tails() {
 
 #[test]
 fn mismatched_turn_and_delayed_snapshots_cannot_clear_a_newer_preview() {
-    let mut store = ProgressStore::default();
+    let mut store = Client::default();
     let mut input = snapshot(3, "pending");
     input["progress"]["turn_ref"] = json!(SESSION);
     input["progress"]["preview"] = json!({"attempt":EVENT,"revision":1,"text":"visible"});
