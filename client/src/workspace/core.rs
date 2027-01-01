@@ -429,6 +429,15 @@ impl Core {
         }
         Ok(())
     }
+    pub(super) fn restore_after_read_failure(&mut self, previous: Stored) {
+        self.state = previous;
+        self.dirty = false;
+        self.failed_save = false;
+        self.disconnect(Connection::Retry);
+        self.watches.clear();
+        self.reads.clear();
+        self.reverify = self.state.has_restricted_sources();
+    }
     pub fn save_failed(&mut self) {
         self.failed_save = true;
         if self.state.unsaved.is_none() {

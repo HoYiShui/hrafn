@@ -23,6 +23,9 @@ pub struct Client {
     epoch: u64,
 }
 impl Client {
+    pub fn chart(&self) -> &Chart {
+        &self.chart
+    }
     pub fn event(&mut self, bytes: &[u8]) -> Result<Value, &'static str> {
         #[derive(serde::Deserialize)]
         struct Tag<'a> {
@@ -36,12 +39,20 @@ impl Client {
             );
         }
         if tag.r#type == "progress" {
-            if self.workspace.as_ref().is_some_and(|w| {
-                w.view().access != Access::Authorized || tag.epoch != Some(self.epoch)
-            }) {
+            let input: crate::conversation::progress::ProgressEventInput =
+                serde_json::from_slice(bytes).map_err(|_| "invalid_event")?;
+            if let Some(w) = &self.workspace {
+                if w.scope().session_ref != input.session_ref
+                    || w.view().access != Access::Authorized
+                    || tag.epoch != Some(self.epoch)
+                {
+                    return Err("unauthorized");
+                }
+            } else if self.epoch != 0 {
+                // Opening a different workspace failed. A late response cannot become standalone.
                 return Err("unauthorized");
             }
-            return self.progress.event(bytes);
+            return self.progress.apply_result(input);
         }
         let input: Input = serde_json::from_slice(bytes).map_err(|_| "invalid_event")?;
         let market = matches!(input, Input::Candles { .. });

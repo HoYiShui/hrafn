@@ -565,6 +565,65 @@ fn workspace_scope_and_stale_writer_cannot_overwrite_another_queue() {
     assert_eq!(json!(r.view())["pending"][0]["status"], "pending");
 }
 
+#[test]
+fn workspace_source_requires_exact_authorized_version_for_the_intended_use() {
+    let v = value("3450.5");
+    let source = v.source.unwrap();
+    let historical = SourceRead::Historical(source);
+    assert_eq!(v.source_for_history(historical), SourceStatus::Exact);
+    assert_eq!(
+        v.source_for_discussion(historical),
+        SourceStatus::Unverified
+    );
+    assert_eq!(
+        v.source_for_discussion(SourceRead::Current(source)),
+        SourceStatus::Exact
+    );
+    assert_eq!(
+        v.source_for_discussion(SourceRead::Current(Source {
+            revision: 4,
+            ..source
+        })),
+        SourceStatus::Changed
+    );
+    assert_eq!(
+        v.source_for_history(SourceRead::Unavailable),
+        SourceStatus::Inaccessible
+    );
+    assert_eq!(v.source, Some(source));
+}
+
+#[test]
+fn workspace_failed_page_does_not_publish_or_persist_its_cursor() {
+    let file = File::new();
+    let mut r = file.open();
+    r.dispatch(Event::Authorized).unwrap();
+    let get = r.dispatch(Event::Connect).unwrap().unwrap();
+    let changes = reply(&mut r, get, json!({"items":[],"cursor":0})).unwrap();
+    file.db().execute_batch("CREATE TRIGGER fail_page BEFORE UPDATE ON workspace_state BEGIN SELECT RAISE(ABORT,'page failed'); END;").unwrap();
+    let page = json!({"cursor":1,"changes":[item(1,1,"3470.5")],"has_more":false});
+    assert!(matches!(
+        r.dispatch(changes.response(200, page.to_string().as_bytes())),
+        Err(Error::Database(_))
+    ));
+    assert_eq!(r.view().cursor, Some(0));
+    assert!(r.view().visible.is_empty());
+    assert!(!r.view().caught_up);
+    drop(r);
+    let mut r = file.open();
+    r.dispatch(Event::Authorized).unwrap();
+    let get = r.dispatch(Event::Connect).unwrap().unwrap();
+    assert!(get.path.ends_with("after=0"));
+    let gap = reply(
+        &mut r,
+        get,
+        json!({"cursor":2,"changes":[item(2,2,"3470.5")],"has_more":false}),
+    )
+    .unwrap();
+    assert!(gap.path.ends_with("/workspace"));
+    assert_eq!(r.view().cursor, Some(0));
+}
+
 #[cfg(all(feature = "commit-probe", unix))]
 #[test]
 fn workspace_commit_probe_only_aborts_new_matching_edit() {
