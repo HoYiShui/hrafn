@@ -4,7 +4,7 @@ use crate::annotation::{Annotation, Grip, Instrument, Price};
 use crate::geometry::{grip_anchor, grips, segment_distance, shift_mark};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[repr(C)]
 pub struct Command {
     pub kind: u32,

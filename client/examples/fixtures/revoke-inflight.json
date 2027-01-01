@@ -1,0 +1,290 @@
+{
+  "scale": 3,
+  "steps": [
+    {
+      "event": {
+        "type": "workspace_open",
+        "scope": {
+          "session_ref": "a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3",
+          "device": "ios-17",
+          "subject": "operator"
+        }
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "authorized"
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "connect"
+      }
+    },
+    {
+      "reply_to": 0,
+      "status": 200,
+      "body": {
+        "cursor": 8,
+        "items": [
+          {
+            "op_id": "5fa74159-c01e-4fde-860d-f8a7e6ced0e7",
+            "annotation_ref": "80358a3a-8cf0-4c24-92d4-ac2d8c2ad696",
+            "revision": 8,
+            "cursor": 8,
+            "deleted": false,
+            "value": {
+              "instrument": "ETH",
+              "interval": "1h",
+              "as_of_ms": 1798794000000,
+              "annotation": {
+                "kind": "horizontal_line",
+                "start_ms": 1798765200000,
+                "price": "3450.5"
+              },
+              "submitted": {
+                "event_ref": "475bf27c-046a-4514-af61-55fdf282863c",
+                "annotation_index": 0
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "/result/effect/path": "/v1/sessions/a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3/workspace/changes?after=8"
+      }
+    },
+    {
+      "reply_to": 1,
+      "status": 200,
+      "body": {
+        "changes": [],
+        "cursor": 8,
+        "has_more": false
+      },
+      "expect": {
+        "/result/effect/path": "/v1/sessions/a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3/workspace/watches?event_ref=475bf27c-046a-4514-af61-55fdf282863c&annotation_index=0"
+      }
+    },
+    {
+      "reply_to": 2,
+      "status": 200,
+      "body": {
+        "watches": [
+          {
+            "watch_ref": "7709ed9d-0184-452d-9b5b-d2c5d24bebbb",
+            "revision": 4,
+            "name": "ETH 跌破提醒",
+            "status": "completed",
+            "price": "3470.5",
+            "direction": "down"
+          }
+        ]
+      }
+    },
+    {
+      "event": {
+        "type": "candles",
+        "width": 360,
+        "height": 400,
+        "scale": 3,
+        "generation": 1
+      },
+      "page_file": "eth-1h.json",
+      "expect": {
+        "/result/view/watches/80358a3a-8cf0-4c24-92d4-ac2d8c2ad696/0/price": "3470.5",
+        "/result/view/cursor": 8
+      },
+      "draft": {
+        "text": "复盘草稿，核对 ETH 原支撑位。",
+        "discussion": {
+          "venue": "hyperliquid",
+          "network": "MAINNET",
+          "instrument": "ETH",
+          "instrument_type": "perpetual",
+          "interval": "1h",
+          "as_of_ms": 1798794000000,
+          "annotations": [
+            {
+              "kind": "horizontal_line",
+              "start_ms": 1798765200000,
+              "price": "3470.5"
+            },
+            {
+              "kind": "horizontal_line",
+              "start_ms": 1798772400000,
+              "price": "3470.5"
+            }
+          ]
+        },
+        "reply_to": {
+          "event_ref": "475bf27c-046a-4514-af61-55fdf282863c",
+          "part": "question"
+        },
+        "revision": 1
+      }
+    },
+    {
+      "event": {
+        "type": "layout",
+        "width": 360,
+        "height": 400,
+        "low": "3400",
+        "high": "3500"
+      },
+      "png": "before-revoke",
+      "expect": {
+        "/overlay/0/y1": 198,
+        "/draft/discussion/annotations/1/price": "3470.5",
+        "/has_reply": true
+      }
+    },
+    {
+      "event": {
+        "type": "select",
+        "x": 180,
+        "y": 198,
+        "tolerance": 12,
+        "frame": "current"
+      },
+      "png": "selected",
+      "expect": {
+        "/selection/price": "3450.5",
+        "/overlay/1/layer": 3
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "refresh"
+      },
+      "expect": {
+        "/result/effect/path": "/v1/sessions/a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3/workspace/changes?after=8"
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "revoked"
+      },
+      "png": "revoked",
+      "expect": {
+        "/result/view/access": "denied",
+        "/result/view/visible": {},
+        "/result/view/remote": {},
+        "/result/view/watches": {},
+        "/result/effect": null,
+        "/selection": null,
+        "/overlay": [],
+        "/posts": 0,
+        "/draft/text": "复盘草稿，核对 ETH 原支撑位。",
+        "/draft/discussion": null,
+        "/has_reply": false
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": {
+          "read_watches": {
+            "event_ref": "475bf27c-046a-4514-af61-55fdf282863c",
+            "annotation_index": 0
+          }
+        }
+      },
+      "error": "unavailable",
+      "expect": {
+        "/result/view/access": "denied",
+        "/result/view/visible": {},
+        "/result/view/remote": {},
+        "/result/view/watches": {},
+        "/result/effect": null,
+        "/selection": null,
+        "/overlay": [],
+        "/posts": 0,
+        "/draft/text": "复盘草稿，核对 ETH 原支撑位。",
+        "/draft/discussion": null,
+        "/has_reply": false
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": {
+          "put": {
+            "annotation_ref": "80358a3a-8cf0-4c24-92d4-ac2d8c2ad696",
+            "op_id": "11111111-1111-4111-8111-111111111111",
+            "value": {
+              "instrument": "ETH",
+              "interval": "1h",
+              "as_of_ms": 1798794000000,
+              "annotation": {
+                "kind": "horizontal_line",
+                "start_ms": 1798765200000,
+                "price": "3450.5"
+              },
+              "submitted": {
+                "event_ref": "475bf27c-046a-4514-af61-55fdf282863c",
+                "annotation_index": 0
+              }
+            }
+          }
+        }
+      },
+      "error": "unavailable",
+      "expect": {
+        "/result/view/access": "denied",
+        "/result/view/visible": {},
+        "/result/view/remote": {},
+        "/result/view/watches": {},
+        "/result/effect": null,
+        "/selection": null,
+        "/overlay": [],
+        "/posts": 0,
+        "/draft/text": "复盘草稿，核对 ETH 原支撑位。",
+        "/draft/discussion": null,
+        "/has_reply": false
+      }
+    },
+    {
+      "reply_to": 3,
+      "status": 200,
+      "body": {
+        "changes": [],
+        "cursor": 8,
+        "has_more": false
+      },
+      "error": "stale_response",
+      "expect": {
+        "/overlay": [],
+        "/posts": 0,
+        "/draft/text": "复盘草稿，核对 ETH 原支撑位。",
+        "/draft/discussion": null,
+        "/has_reply": false,
+        "/effects": 4
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "connect"
+      },
+      "expect": {
+        "/result/view/access": "denied",
+        "/result/view/visible": {},
+        "/result/view/remote": {},
+        "/result/view/watches": {},
+        "/result/effect": null,
+        "/selection": null,
+        "/overlay": [],
+        "/posts": 0,
+        "/draft/text": "复盘草稿，核对 ETH 原支撑位。",
+        "/draft/discussion": null,
+        "/has_reply": false
+      }
+    }
+  ],
+  "background": 4210752255
+}
