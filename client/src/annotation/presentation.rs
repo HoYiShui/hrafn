@@ -95,6 +95,30 @@ impl DrawingPresentation {
 }
 
 impl Drawings {
+    /// Project the remote identity without recording a user edit or attaching it to a draft.
+    pub fn apply_workspace_drawing(
+        &mut self,
+        id: Uuid,
+        mark: Annotation,
+        source: Option<AgentSource>,
+    ) -> bool {
+        if let Some(index) = self.drawing_index(id) {
+            if self.marks[index] == mark && self.agent_source(index) == source {
+                return false;
+            }
+            self.marks[index] = mark;
+        } else {
+            self.presentation.ids.push(id);
+            self.marks.push(mark);
+        }
+        if let Some(source) = source {
+            self.presentation.sources.insert(id, source);
+        } else {
+            self.presentation.sources.remove(&id);
+        }
+        true
+    }
+
     pub fn channel_partner(&self, index: usize) -> Option<usize> {
         let id = self.drawing_id(index)?;
         let other = self.presentation.channels.iter().find_map(|(&a, &b)| {
