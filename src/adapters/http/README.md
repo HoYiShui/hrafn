@@ -178,6 +178,10 @@ mise exec -- node --import tsx --test --test-concurrency=1 --test-name-pattern='
 
 独立 Core 与 Agent 进程先读 L1，追问时按 L521 的 `next_line` 取 L522。结果与历史均回查到 `DGS10.csv L521–L522「2024-12-30,4.55」「2024-12-31,4.58」，上升 3 bp。` 另一会话用相同引用读取失败。轮换隔离 Core 令牌后，旧令牌查历史、查结果、发追问均返回 401。恢复测试另验证已读回执在关闭 HTTP 访问后不能重用。令牌轮换不会删除本地历史。
 
+### 图表工作区同步
+
+[工作区协议与隔离联调](../../../docs/CLIENT_SYNC.md)列出 `/v1/sessions/<session_ref>/workspace` 的快照、增量、按 `op_id` 提交与查回、版本冲突和关联观察。工作区只同步已经完成的标注编辑。发送讨论、确认 Watch 和交易审批各自沿用原入口。
+
 ### 图表讨论附件
 
 `POST /v1/messages?scope=session:<session_ref>` 的 `discussion` 与消息历史返回相同结构。Hyperliquid MAINNET 的 BTC、ETH 和 SOL 永续都支持 `15m`、`1h`、`4h`、`1d`。`annotations` 按附加顺序保存 1 至 8 个图形，共用同一标的、周期和 `as_of_ms`。时间用 UTC 正整数毫秒。价格用正十进制字符串，保留整数兼容性。不能使用科学计数法或多余的前导零。去掉末尾的小数零后，非整数价格最多 5 位有效数字，BTC、ETH、SOL 分别最多 1、2、4 位小数。比如 SOL 允许 `"9.1234"` 和 `"61.354"`，不允许 `"61.3542"`。
