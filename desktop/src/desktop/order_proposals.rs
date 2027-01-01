@@ -18,7 +18,33 @@ struct Selection {
     withdrawal: bool,
 }
 
+struct Confirmation {
+    receipt: Result<Receipt, String>,
+    refreshed: Option<Result<View, String>>,
+}
+
 impl Selection {
+    fn submit(
+        self,
+        client: &Client,
+        session: Uuid,
+        proposal: Uuid,
+        view_ref: Uuid,
+    ) -> Confirmation {
+        let receipt = client.record_order_confirmation(
+            session,
+            proposal,
+            view_ref,
+            self.item,
+            self.decision,
+            self.request,
+        );
+        let refreshed = receipt
+            .is_ok()
+            .then(|| client.get_order_proposal_view(session, view_ref));
+        Confirmation { receipt, refreshed }
+    }
+
     fn title(self) -> String {
         let label = if self.withdrawal {
             "撤回批准"
@@ -63,6 +89,16 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    fn apply_confirmation(&mut self, selection: Selection, confirmation: Confirmation) {
+        if let Some(view) = confirmation.refreshed {
+            self.selection = None;
+            self.view = Some(view);
+            self.receipts_open = true;
+        }
+        self.receipt = Some((selection, confirmation.receipt));
+        self.busy = false;
+    }
+
     fn needs_receipt_retry(&self) -> bool {
         self.receipt
             .as_ref()
@@ -233,31 +269,15 @@ impl Desktop {
         let view_ref = view.view_ref;
         panel.busy = true;
         cx.notify();
-        let task = cx.background_spawn(async move {
-            let result = client.record_order_confirmation(
-                session,
-                proposal,
-                view_ref,
-                selection.item,
-                selection.decision,
-                selection.request,
+        let task =
+            cx.background_spawn(
+                async move { selection.submit(&client, session, proposal, view_ref) },
             );
-            let refreshed = result
-                .is_ok()
-                .then(|| client.get_order_proposal_view(session, view_ref));
-            (result, refreshed)
-        });
         cx.spawn(async move |this, cx| {
-            let (result, refreshed) = task.await;
+            let confirmation = task.await;
             let _ = this.update(cx, |app, cx| {
                 if let Some(panel) = app.order_proposal_panel(id) {
-                    if let Some(view) = refreshed {
-                        panel.selection = None;
-                        panel.view = Some(view);
-                        panel.receipts_open = true;
-                    }
-                    panel.receipt = Some((selection, result));
-                    panel.busy = false;
+                    panel.apply_confirmation(selection, confirmation);
                     cx.notify();
                 }
             });
@@ -585,17 +605,39 @@ fn item_title(intent: &Intent) -> String {
     }
 }
 
-fn item_status(view: &View, item: &crate::api::order_proposals::Item) -> &'static str {
+fn item_status(view: &View, item: &crate::api::order_proposals::Item) -> String {
+    if let Some(execution) = item.execution.as_ref().filter(|e| e.network == "TESTNET") {
+        let parent = execution
+            .orders
+            .iter()
+            .find(|order| order.role == "parent" && matches!(item.intent, Intent::Place { .. }));
+        let status = match (execution.state.as_str(), parent.map(|o| o.status.as_str())) {
+            ("unknown" | "conflict", _) => "结果未知 · 待核对",
+            ("succeeded", Some("partially_filled")) => "部分成交",
+            ("succeeded", Some("filled")) => "全部成交",
+            ("succeeded", Some("open")) => "挂单中",
+            ("succeeded", Some("cancelled")) => "订单已取消",
+            ("succeeded", _) if matches!(item.intent, Intent::Cancel { .. }) => "撤单已确认",
+            ("failed", Some("rejected")) => "订单被拒绝",
+            ("failed", _) => "执行失败",
+            _ => "结果待核对",
+        };
+        return match parent.and_then(|order| order.verified_fill_quantity.as_deref()) {
+            Some(quantity) => format!("{status} · 已核实成交 {quantity}"),
+            None => status.into(),
+        };
+    }
     match item.status.as_str() {
         "proposed" if view.can_select(item, Decision::Approve) => "待选择",
         "approved" => "已批准",
         "rejected" => "已拒绝",
         "deferred" => "已暂缓",
         "executing" => "执行中",
-        "completed" => "已完成",
+        "completed" => "待办已完成 · 订单状态见执行通知",
         "failed" => "执行失败",
         _ => "当前不可确认",
     }
+    .into()
 }
 
 fn selection_receipt(selection: Selection, receipt: &Receipt, p: &'static Palette) -> Div {
@@ -618,3 +660,6 @@ fn receipt_line(receipt: &Receipt, p: &'static Palette) -> Div {
                 .map(|id| div().text_xs().child(id.to_string())),
         )
 }
+
+#[cfg(test)]
+mod tests;
