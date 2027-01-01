@@ -1,6 +1,36 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[derive(Default)]
+pub struct GenerationStop {
+    pending: Option<Uuid>,
+    pub error: Option<(Uuid, String)>,
+}
+
+impl GenerationStop {
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn start_if_current(&mut self, event: Uuid, stoppable: Uuid) -> bool {
+        if self.is_pending() || event != stoppable {
+            return false;
+        }
+        self.pending = Some(event);
+        self.error = None;
+        true
+    }
+
+    pub fn finish_if_current(&mut self, event: Uuid, error: Option<String>) -> bool {
+        if self.pending != Some(event) {
+            return false;
+        }
+        self.pending = None;
+        self.error = error.map(|message| (event, message));
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextRecoveryKind {
