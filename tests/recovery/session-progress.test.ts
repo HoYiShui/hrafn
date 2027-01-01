@@ -11,6 +11,9 @@ import { silence, start_model_for_tests, tool } from "../scenarios/watch-model-f
 
 const snapshot = z.object({ schema_version: z.literal(1), kind: z.literal("result"), event_ref: z.uuid(),
   state: z.string(), text: z.string().optional(), progress: z.strictObject({ stage: z.string(),
+    turn_ref: z.uuid().optional(), reply_ref: z.uuid().optional(),
+    events: z.array(z.strictObject({ seq: z.int().positive(), kind: z.enum(["tool_started", "tool_finished"]), at_ms: z.int(),
+      tool_call_ref: z.uuid(), tool_name: z.string(), status: z.string() })).optional(),
     can_stop: z.literal(true).optional(), tools: z.array(z.strictObject({
     tool_call_ref: z.uuid(), tool_name: z.string(), label: z.string(), status: z.string(),
     started_at_ms: z.int(), finished_at_ms: z.int().nullable(),
@@ -90,6 +93,11 @@ test("HTTP Session progress follows the exact input, before admission through to
   assert.equal(running.progress.can_stop, true);
   assert.equal(running.progress.tools.length, 1);
   assert.partialDeepStrictEqual(running.progress.tools[0], { tool_name: "get_candles", label: "查询 K 线", status: "running", finished_at_ms: null });
+  const turn_ref = db.prepare("SELECT run_id FROM inbox_events WHERE id=?").get(first)?.run_id;
+  assert.equal(running.progress.turn_ref, turn_ref);
+  assert.equal(running.progress.reply_ref, first);
+  assert.deepEqual(running.progress.events, [{ seq: 1, kind: "tool_started", at_ms: running.progress.tools[0]?.started_at_ms,
+    tool_call_ref: running.progress.tools[0]?.tool_call_ref, tool_name: "get_candles", status: "running" }]);
   assert.deepEqual(await read("first"), running);
   const waiting = await read("second");
   assert.equal(waiting.progress.can_stop, undefined);
@@ -104,10 +112,17 @@ test("HTTP Session progress follows the exact input, before admission through to
   }
   assert.deepEqual(db.prepare("SELECT id,run_id FROM inbox_events WHERE id IN (?,?) ORDER BY seq").all(first, second).map(x => x.run_id),
     Array(2).fill(db.prepare("SELECT run_id FROM inbox_events WHERE id=?").get(first)?.run_id));
+  const completed = await read("first");
   core.child.kill("SIGTERM");
   assert.equal((await core.finished).status, 0);
   await app.start(core_env, "tests/scenarios/hl-market-core.ts");
   const reconnect = await read("first");
+  assert.deepEqual(reconnect.progress, completed.progress);
+  assert.deepEqual(reconnect.progress.events?.slice(0, 1), running.progress.events);
+  assert.deepEqual(reconnect.progress.events?.map(e => [e.seq, e.kind, e.tool_name, e.status]), [
+    [1, "tool_started", "get_candles", "running"], [2, "tool_finished", "get_candles", "succeeded"],
+    [3, "tool_started", "build_session_context", "running"], [4, "tool_finished", "build_session_context", "failed"],
+  ]);
   assert.equal(reconnect.state, "reply");
   assert.equal(reconnect.text, "查询完成。");
   assert.equal(reconnect.progress.stage, "completed");
@@ -117,7 +132,7 @@ test("HTTP Session progress follows the exact input, before admission through to
   ]);
   assert.equal(reconnect.progress.tools.find(x => x.tool_name === "get_candles")?.tool_call_ref, running.progress.tools[0]?.tool_call_ref);
   assert.ok(!JSON.stringify(reconnect).includes(private_ref));
-  assert.deepEqual((await read("second")).progress, { stage: "completed", tools: [] });
+  assert.deepEqual((await read("second")).progress, { stage: "completed", tools: [], turn_ref, reply_ref: second, events: [] });
   const legacy = await (await app.api(endpoint("first"))).json();
   const { delivery } = z.object({ delivery: z.object({ status: z.literal("available"), attempts: z.int(), finished_at: z.int().nullable() }) })
     .parse(legacy);
