@@ -2,6 +2,14 @@ use super::*;
 use crate::desktop::layout::{button, row};
 use std::time::{Duration, Instant};
 
+#[cfg(all(test, feature = "replay-gpu"))]
+mod tests;
+
+progress_replay!({
+    #[cfg(all(test, feature = "replay-gpu"))]
+    mod conflict_tests;
+});
+
 const LIFETIME: Duration = Duration::from_secs(4);
 
 #[derive(Default)]

@@ -1,9 +1,6 @@
 use super::*;
 
-pub(crate) enum SessionCreationError {
-    Retry(&'static str),
-    Rejected(&'static str),
-}
+pub(crate) use hrafn_client::conversation::operation::SessionCreationError;
 
 #[derive(Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]

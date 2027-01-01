@@ -4,7 +4,7 @@ use super::{
 };
 use crate::api::{
     MessageState, ResultProtocol, ResultRead,
-    research_skills::{CurrentSkill, SavedSkill, SkillDraft, SkillSaveError},
+    research_skills::{CurrentSkill, SavedSkill, SkillDraft},
 };
 use ely_core::primitives::FocusScope;
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
@@ -65,15 +65,7 @@ pub(super) struct Panel {
     state: State,
 }
 
-enum State {
-    Preview,
-    Saving,
-    Unconfirmed(String),
-    Rejected(String),
-    ReadingCurrent,
-    Conflict(Result<Option<CurrentSkill>, String>),
-    Saved(SavedSkill),
-}
+type State = hrafn_client::conversation::operation::SaveState<SavedSkill, CurrentSkill>;
 
 impl Panel {
     fn is_current(&self, app: &Desktop) -> bool {
@@ -179,18 +171,16 @@ impl Desktop {
         let Some((client, session)) = self.sessions[self.current].remote.clone() else {
             return;
         };
-        let Some(panel) = self
-            .research_skill_panel(id)
-            .filter(|p| matches!(p.state, State::Preview | State::Unconfirmed(_)))
-        else {
+        let Some(panel) = self.research_skill_panel(id) else {
+            return;
+        };
+        let Some(retry) = panel.state.start_save_if_allowed() else {
             return;
         };
         let source_request = panel.source_request.clone();
         let event = panel.event;
         let draft = panel.draft.clone();
         let request_id = draft.request_id(session, event);
-        let retry = matches!(panel.state, State::Unconfirmed(_));
-        panel.state = State::Saving;
         cx.notify();
         let task = cx.background_spawn(async move {
             let source = client.get_session_result(
@@ -223,13 +213,9 @@ impl Desktop {
                     };
                 }
             }
-            match client.apply_research_skill(&draft, &request_id) {
-                Ok(receipt) => State::Saved(receipt),
-                Err(SkillSaveError::Unconfirmed(error)) => State::Unconfirmed(error),
-                Err(SkillSaveError::Rejected(error)) => State::Rejected(error),
-                Err(SkillSaveError::VersionConflict) => {
-                    State::Conflict(client.get_research_skill(&draft.skill))
-                }
+            match State::from_receipt(client.apply_research_skill(&draft, &request_id)) {
+                State::ReadingCurrent => State::Conflict(client.get_research_skill(&draft.skill)),
+                state => state,
             }
         });
         cx.spawn(async move |this, cx| {
@@ -459,6 +445,11 @@ impl Desktop {
         )
     }
 }
+
+progress_replay!({
+    #[cfg(all(test, feature = "replay-gpu"))]
+    mod conflict_tests;
+});
 
 #[cfg(test)]
 mod tests {
