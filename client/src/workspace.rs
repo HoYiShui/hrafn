@@ -27,6 +27,54 @@ pub struct Source {
     pub revision: u64,
 }
 
+/// Supply the authorized drawing from the current session read. A historical
+/// read may establish the old version even when a new discussion cannot use it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceRead {
+    Unverified,
+    Unavailable,
+    Current(Source),
+    Historical(Source),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceStatus {
+    Unbound,
+    Unverified,
+    Inaccessible,
+    Changed,
+    Exact,
+}
+
+impl Value {
+    pub fn source_for_discussion(&self, read: SourceRead) -> SourceStatus {
+        match read {
+            SourceRead::Historical(_) => self.source_for_history(SourceRead::Unverified),
+            other => self.source_for_history(other),
+        }
+    }
+    pub fn source_for_history(&self, read: SourceRead) -> SourceStatus {
+        let Some(target) = self.source else {
+            return SourceStatus::Unbound;
+        };
+        match read {
+            SourceRead::Unverified => SourceStatus::Unverified,
+            SourceRead::Unavailable => SourceStatus::Inaccessible,
+            SourceRead::Current(s) | SourceRead::Historical(s) => {
+                if s.drawing_ref != target.drawing_ref {
+                    SourceStatus::Unverified
+                } else if s.revision != target.revision {
+                    SourceStatus::Changed
+                } else {
+                    SourceStatus::Exact
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Submitted {
     pub event_ref: Uuid,

@@ -1,5 +1,5 @@
 mod store;
-pub use store::ProgressStore;
+pub use store::{ProgressEventInput, ProgressStore};
 
 use serde::Deserialize;
 use std::collections::HashSet;

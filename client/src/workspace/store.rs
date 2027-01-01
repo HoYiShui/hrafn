@@ -148,10 +148,15 @@ impl<S: Store> Runtime<S> {
             store,
         })
     }
+    pub fn scope(&self) -> &Scope {
+        self.core.scope()
+    }
     pub fn view(&self) -> View {
         self.core.view()
     }
     pub fn dispatch(&mut self, event: Event) -> Result<Option<Effect>, Error> {
+        // Never publish an advanced cursor if the transaction installing its page failed.
+        let mut previous = matches!(event, Event::Response(_)).then(|| self.core.state().clone());
         let mut intent = self.core.update(event)?;
         loop {
             match intent {
@@ -159,9 +164,14 @@ impl<S: Store> Runtime<S> {
                 Intent::Http(effect) => return Ok(Some(effect)),
                 Intent::Persist => {
                     if let Err(error) = self.store.persist(self.core.scope(), self.core.state()) {
-                        self.core.save_failed();
+                        if let Some(old) = previous {
+                            self.core.restore_after_read_failure(old);
+                        } else {
+                            self.core.save_failed();
+                        }
                         return Err(error);
                     }
+                    previous = None;
                     intent = self.core.saved();
                 }
             }
