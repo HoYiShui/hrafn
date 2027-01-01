@@ -122,6 +122,25 @@ import XCTest
         XCTAssertEqual(transcript.staticTexts.matching(NSPredicate(format: "label == %@", slow)).count, 1)
     }
 
+    // Relaunch against the same isolated session after testReconnectDuringSlowReply.
+    func testReconnectHistory() throws {
+        openSession()
+        requireText(reply)
+        requireCompletion()
+        let texts = labels(in: try transcript.snapshot())
+        let inputs = texts.indices.filter { texts[$0].hasPrefix("slow reconnect ") }
+        XCTAssertFalse(inputs.isEmpty)
+        XCTAssertEqual(Set(inputs.map { texts[$0] }).count, inputs.count)
+        for (start, end) in zip(inputs, inputs.dropFirst() + [texts.endIndex]) {
+            XCTAssertEqual(texts[start..<end].filter { $0 == reply }.count, 1)
+        }
+        XCTAssertFalse(texts.contains("正在重新连接…"))
+        let record = XCTAttachment(string: inputs.map { texts[$0] }.joined(separator: "\n"))
+        record.name = "冷启 · 断线请求顺序"
+        record.lifetime = .keepAlways
+        add(record)
+    }
+
     // Read one accessibility snapshot so a completed reply cannot count as a preview.
     private func labels(in element: XCUIElementSnapshot) -> [String] {
         if element.elementType == .staticText { return [element.label] }
