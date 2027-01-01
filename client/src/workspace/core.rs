@@ -23,6 +23,7 @@ pub struct Core {
     snapshot: bool,
     reverify: bool,
     failed_save: bool,
+    unsaved_local: Option<Edit>,
     flight: Option<Effect>,
     after_save: Option<Request>,
     dirty: bool,
@@ -59,6 +60,7 @@ impl Core {
             snapshot: false,
             reverify: false,
             failed_save: false,
+            unsaved_local: None,
             flight: None,
             after_save: None,
             dirty: false,
@@ -115,6 +117,7 @@ impl Core {
             }
         }
         view.pending = self.state.pending.clone();
+        view.pending.extend(self.unsaved_local.clone());
         for id in &self.state.hidden {
             view.visible.remove(id);
             view.watches.remove(id);
@@ -174,7 +177,18 @@ impl Core {
         }
     }
     pub fn update(&mut self, event: Event) -> Result<Intent, Error> {
+        // A nil session is the device's standalone chart. It has no HTTP target.
+        let local = self.scope.session_ref.is_nil();
         match event {
+            Event::Connect | Event::Refresh if local => return Ok(Intent::Idle),
+            Event::ReadWatches(_)
+            | Event::Control { .. }
+            | Event::Link { .. }
+            | Event::ImportLocal(_)
+                if local =>
+            {
+                return Err(Error::Unavailable);
+            }
             Event::Revoked => self.revoke(),
             Event::Authorized => {
                 if self.access != Access::Authorized {
@@ -192,8 +206,10 @@ impl Core {
             Event::Resume => {
                 self.suspended = false;
                 self.disconnect(Connection::Offline);
-                self.access = Access::Unverified;
-                self.reverify = true;
+                if !local {
+                    self.access = Access::Unverified;
+                }
+                self.reverify = !local;
                 self.snapshot = true;
                 self.watches.clear();
             }
@@ -247,10 +263,56 @@ impl Core {
                 annotation_ref,
                 value,
             } => {
-                if !value.annotation.is_valid_for(value.instrument) {
+                if !value.annotation.is_valid_for(value.instrument)
+                    || (local && (value.source.is_some() || value.submitted.is_some()))
+                {
                     return Err(Error::InvalidEdit);
                 }
                 self.record_edit(op_id, annotation_ref, Some(value), None)?;
+            }
+            Event::ImportLocal(edits) => {
+                let mut operations = BTreeSet::new();
+                for (op, _, value) in &edits {
+                    self.validate_id(*op)?;
+                    if !operations.insert(*op)
+                        || value.source.is_some()
+                        || value.submitted.is_some()
+                        || !value.annotation.is_valid_for(value.instrument)
+                    {
+                        return Err(Error::InvalidEdit);
+                    }
+                }
+                for (op, id, value) in edits {
+                    // Binding never overwrites a session edit or revives a deleted drawing.
+                    if !self.state.local.contains_key(&id)
+                        && !self.state.remote.contains_key(&id)
+                        && !self.blocked(id)
+                    {
+                        self.record_edit(op, id, Some(value), None)?;
+                    }
+                }
+            }
+            Event::Link {
+                op_id,
+                annotation_ref,
+                submitted,
+            } => {
+                let mut value = self
+                    .view()
+                    .visible
+                    .remove(&annotation_ref)
+                    .ok_or(Error::Unavailable)?;
+                if value.submitted != Some(submitted) {
+                    value.submitted = Some(submitted);
+                    self.record_edit(op_id, annotation_ref, Some(value), None)?;
+                    // A receipt advances the revision without adding a user gesture.
+                    let link = self.state.history.pop().unwrap();
+                    if let Some(previous) = self.state.history.iter_mut().rev().find(|u| {
+                        u.annotation_ref == annotation_ref && u.revision + 1 == link.revision
+                    }) {
+                        previous.revision = link.revision;
+                    }
+                }
             }
             Event::Delete {
                 op_id,
@@ -263,7 +325,14 @@ impl Core {
                     .last()
                     .cloned()
                     .ok_or(Error::InvalidEdit)?;
-                self.record_edit(op_id, undo.annotation_ref, undo.before, Some(undo.revision))?;
+                let mut before = undo.before;
+                // Undo restores geometry, while an accepted discussion keeps its identity.
+                if let Some(value) = &mut before
+                    && let Some(link) = self.state.links.get(&undo.annotation_ref)
+                {
+                    value.submitted = Some(*link);
+                }
+                self.record_edit(op_id, undo.annotation_ref, before, Some(undo.revision))?;
             }
             Event::AcceptRemote { annotation_ref } => self.resolve(annotation_ref, None)?,
             Event::KeepLocal {
@@ -388,13 +457,19 @@ impl Core {
             });
         }
         self.state.local.insert(id, value.clone());
-        self.state.pending.push(Edit {
+        let edit = Edit {
             op_id,
             annotation_ref: id,
             expected_revision,
             value,
             status: Status::Pending,
-        });
+        };
+        if self.scope.session_ref.is_nil() {
+            // Expose a retryable local failure without persisting an outbound operation.
+            self.unsaved_local = Some(edit);
+        } else {
+            self.state.pending.push(edit);
+        }
         self.update_link(id);
         self.state.unsaved = Some(op_id);
         self.dirty = true;
@@ -456,6 +531,7 @@ impl Core {
         self.state.mark_saved();
         self.dirty = false;
         self.state.unsaved = None;
+        self.unsaved_local = None;
         self.next()
     }
     fn issue(&mut self, request: Request) -> Intent {

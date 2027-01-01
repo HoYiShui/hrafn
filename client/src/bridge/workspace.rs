@@ -6,11 +6,46 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
+pub(super) struct AgentDrawing {
+    drawing_ref: Uuid,
+    revision: u64,
+    instrument: crate::annotation::Instrument,
+    interval: String,
+    as_of_ms: i64,
+    annotation: crate::annotation::Annotation,
+    removed: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Host {
     WorkspaceOpen {
         path: String,
         scope: Scope,
+    },
+    WorkspaceOpenLocal {
+        path: String,
+        device: String,
+        subject: String,
+    },
+    WorkspaceImportLocal {
+        instrument: crate::annotation::Instrument,
+    },
+    WorkspaceCopyAgent {
+        op_id: Uuid,
+        annotation_ref: Uuid,
+        drawing: AgentDrawing,
+    },
+    WorkspaceSourceStatus {
+        annotation_ref: Uuid,
+        read: ws::SourceRead,
+    },
+    WorkspaceLink {
+        op_id: Uuid,
+        annotation_ref: Uuid,
+        event_ref: Uuid,
+        annotation_index: u32,
+        annotation: Option<crate::annotation::Annotation>,
     },
     Workspace {
         event: Event,
@@ -27,11 +62,102 @@ impl Client {
     pub(super) fn dispatch_host(&mut self, host: Host) -> Result<Value, &'static str> {
         let event = match host {
             Host::WorkspaceOpen { path, scope } => {
-                self.invalidate();
-                self.workspace = None;
-                self.workspace =
-                    Some(Runtime::open(path, scope).map_err(|_| "storage_open_failed")?);
+                self.open_workspace(path, scope, false)?;
                 return self.projection(None, None);
+            }
+            Host::WorkspaceOpenLocal {
+                path,
+                device,
+                subject,
+            } => {
+                self.open_workspace(
+                    path,
+                    Scope {
+                        device,
+                        subject,
+                        session_ref: Uuid::nil(),
+                    },
+                    true,
+                )?;
+                Event::Authorized
+            }
+            Host::WorkspaceImportLocal { instrument } => self
+                .workspace
+                .as_mut()
+                .ok_or("missing_workspace")?
+                .load_local_drawings(instrument)
+                .map_err(|e| match e {
+                    ws::Error::Unavailable => "unavailable",
+                    _ => "storage_read_failed",
+                })?,
+            Host::WorkspaceCopyAgent {
+                op_id,
+                annotation_ref,
+                drawing,
+            } => {
+                let view = self.workspace.as_ref().ok_or("missing_workspace")?.view();
+                if drawing.removed
+                    || drawing.revision == 0
+                    || drawing.drawing_ref.is_nil()
+                    || drawing.drawing_ref == annotation_ref
+                    || annotation_ref.is_nil()
+                    || !matches!(drawing.interval.as_str(), "15m" | "1h" | "4h" | "1d")
+                    || view.remote.contains_key(&annotation_ref)
+                    || view.visible.contains_key(&annotation_ref)
+                    || view
+                        .pending
+                        .iter()
+                        .any(|e| e.annotation_ref == annotation_ref)
+                {
+                    return Err("invalid_source");
+                }
+                Event::Put {
+                    op_id,
+                    annotation_ref,
+                    value: ws::Value {
+                        instrument: drawing.instrument,
+                        interval: drawing.interval,
+                        as_of_ms: drawing.as_of_ms,
+                        annotation: drawing.annotation,
+                        source: Some(ws::Source {
+                            drawing_ref: drawing.drawing_ref,
+                            revision: drawing.revision,
+                        }),
+                        submitted: None,
+                    },
+                }
+            }
+            Host::WorkspaceSourceStatus {
+                annotation_ref,
+                read,
+            } => {
+                let view = self.workspace.as_ref().ok_or("missing_workspace")?.view();
+                let value = view.visible.get(&annotation_ref).ok_or("unavailable")?;
+                return Ok(json!({"source_status":value.source_for_discussion(read)}));
+            }
+            Host::WorkspaceLink {
+                op_id,
+                annotation_ref,
+                event_ref,
+                annotation_index,
+                annotation,
+            } => {
+                let submitted = ws::Submitted {
+                    event_ref,
+                    annotation_index,
+                };
+                let view = self.workspace.as_ref().ok_or("missing_workspace")?.view();
+                let current = view.visible.get(&annotation_ref).ok_or("unavailable")?;
+                if current.submitted != Some(submitted)
+                    && annotation.is_some_and(|a| a != current.annotation)
+                {
+                    return Err("stale_annotation");
+                }
+                Event::Link {
+                    op_id,
+                    annotation_ref,
+                    submitted,
+                }
             }
             Host::Workspace { event } => {
                 if matches!(event, Event::Response(_)) {
@@ -65,6 +191,23 @@ impl Client {
             }
         };
         self.dispatch_workspace(event)
+    }
+    fn open_workspace(
+        &mut self,
+        path: String,
+        scope: Scope,
+        local: bool,
+    ) -> Result<(), &'static str> {
+        self.invalidate();
+        self.workspace = None;
+        if scope.session_ref.is_nil() != local
+            || scope.device.is_empty()
+            || scope.subject.is_empty()
+        {
+            return Err("invalid_scope");
+        }
+        self.workspace = Some(Runtime::open(path, scope).map_err(|_| "storage_open_failed")?);
+        Ok(())
     }
     fn invalidate(&mut self) {
         self.flight = None;
