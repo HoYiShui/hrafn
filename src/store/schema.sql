@@ -1215,6 +1215,19 @@ CREATE TRIGGER models_bind_input_checkpoint BEFORE INSERT ON model_calls BEGIN
         WHERE e.id=json_extract(c.state_json,'$.active_input_ref') AND e.run_id=c.run_id AND e.semantic_status='pending'
           AND (e.kind NOT IN ('user_message','user_callback') OR NOT EXISTS (
             SELECT 1 FROM inbox_events prior WHERE prior.run_id=e.run_id AND prior.seq<e.seq
+              -- Begin Session steering
+              AND NOT EXISTS (
+                SELECT 1 FROM inbox_events target JOIN conversation_scopes scope ON scope.id=e.scope_id
+                JOIN checkpoints steering ON steering.id=e.incorporated_checkpoint_id AND steering.run_id=e.run_id
+                JOIN model_calls m ON m.step_id=steering.step_id AND m.id=target.processing_json->>'$.model_call_ref'
+                JOIN checkpoints original ON original.id=m.input_checkpoint_id AND original.run_id=e.run_id
+                WHERE scope.kind='session' AND e.kind='user_message' AND target.run_id=e.run_id
+                  AND target.id=e.payload_json->>'$.steer_event_ref' AND target.semantic_status='processed'
+                  AND target.processing_json->>'$.kind'='steered' AND target.processing_json->>'$.next_reply_ref'=e.id
+                  AND original.state_json->>'$.active_input_ref'=target.id
+                  AND steering.state_json->>'$.kind'='steered' AND steering.state_json->>'$.model_call_ref'=m.id
+                  AND steering.state_json->>'$.event_ref'=target.id AND steering.state_json->>'$.next_reply_ref'=e.id)
+              -- End Session steering
               AND prior.kind IN ('user_message','user_callback') AND prior.semantic_status='pending'))))
     THEN RAISE(ABORT,'active input must be pending and respect user input order') END;
     SELECT CASE WHEN EXISTS (SELECT 1 FROM agent_steps s JOIN agent_steps prior ON prior.run_id=s.run_id

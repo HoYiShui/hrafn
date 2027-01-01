@@ -1,5 +1,9 @@
+export function build_pre_steering_schema_for_tests(schema: string): string {
+  return schema.replace(/\n +-- Begin Session steering[\s\S]*?-- End Session steering/, "");
+}
+
 export function build_pre_provider_test_schema_for_tests(schema: string): string {
-  return schema.replace(/CREATE TABLE provider_test_requests[\s\S]+?(?=PRAGMA user_version = 1;)/, "");
+  return build_pre_steering_schema_for_tests(schema).replace(/CREATE TABLE provider_test_requests[\s\S]+?(?=PRAGMA user_version = 1;)/, "");
 }
 
 export function build_pre_exchange_schema_for_tests(schema: string): string {
@@ -11,7 +15,7 @@ export function build_pre_telegram_config_schema_for_tests(schema: string): stri
 }
 
 export function build_pre_provider_schema_for_tests(schema: string): string {
-  return schema.replace(/-- Model provider resources\.[\s\S]+?(?=PRAGMA user_version = 1;)/, "");
+  return build_pre_steering_schema_for_tests(schema).replace(/-- Model provider resources\.[\s\S]+?(?=PRAGMA user_version = 1;)/, "");
 }
 
 export function build_pre_session_config_schema_for_tests(schema: string): string {
