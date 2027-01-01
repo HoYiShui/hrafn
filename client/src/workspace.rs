@@ -136,6 +136,14 @@ pub enum Event {
         annotation_ref: Uuid,
         value: Value,
     },
+    /// Loaded by the executor from the same device and subject, never a wire command.
+    #[serde(skip)]
+    ImportLocal(Vec<(Uuid, Uuid, Value)>),
+    Link {
+        op_id: Uuid,
+        annotation_ref: Uuid,
+        submitted: Submitted,
+    },
     Delete {
         op_id: Uuid,
         annotation_ref: Uuid,

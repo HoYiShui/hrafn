@@ -154,6 +154,24 @@ impl<S: Store> Runtime<S> {
     pub fn view(&self) -> View {
         self.core.view()
     }
+    /// Read only the local board paired with this device, database and subject.
+    pub fn load_local_drawings(&mut self, instrument: Instrument) -> Result<Event, Error> {
+        if self.scope().session_ref.is_nil() || self.view().access != Access::Authorized {
+            return Err(Error::Unavailable);
+        }
+        let mut scope = self.scope().clone();
+        scope.session_ref = Uuid::nil();
+        let local = self.store.load(&scope)?;
+        let edits = local
+            .local
+            .into_iter()
+            .filter_map(|(id, value)| {
+                let value = value?;
+                (value.instrument == instrument).then(|| (Uuid::new_v4(), id, value))
+            })
+            .collect();
+        Ok(Event::ImportLocal(edits))
+    }
     pub fn dispatch(&mut self, event: Event) -> Result<Option<Effect>, Error> {
         // Never publish an advanced cursor if the transaction installing its page failed.
         let mut previous = matches!(event, Event::Response(_)).then(|| self.core.state().clone());
