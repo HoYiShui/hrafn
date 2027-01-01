@@ -24,6 +24,7 @@ import { get_pending_text_notice } from "../../runtime/session-text.js";
 import { api_principal, is_discussion_input, post_user_message, request_id, scope_selector, steering_message } from "./protocol.js";
 import { personal_main_change } from "../../store/personal-conversations.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
+import { route_workspace_request } from "./workspace.js";
 
 export function get_request_id(request: ApiRequest): string {
   const parsed = request_id.safeParse(request.get_header("idempotency-key"));
@@ -83,6 +84,8 @@ export async function route_api_request(
   workspace_epoch?: string,
 ): Promise<ApiResponse> {
   const { method, pathname, has_query, search_params, signal } = request;
+  const workspace = await route_workspace_request(db, request);
+  if (workspace) return workspace;
   const personal = resolve_personal_binding(binding, telegram);
   const side_chat = /^\/v1\/(sessions|personal)\/([^/]+)\/side-chat$/.exec(pathname);
   if (side_chat) {
