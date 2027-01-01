@@ -82,6 +82,10 @@ fn watches(r: &mut Runtime, e: Effect) {
 }
 fn snapshot(r: &mut Runtime, current: Item) -> Effect {
     let get = r.dispatch(Event::Connect).unwrap().unwrap();
+    snapshot_reply(r, get, current)
+}
+fn snapshot_reply(r: &mut Runtime, get: Effect, current: Item) -> Effect {
+    assert_eq!(get.method, "GET");
     assert!(get.path.ends_with("/workspace"));
     assert!(r.view().visible.is_empty());
     let mut other = item(6, 6, "3470.5");
@@ -210,7 +214,9 @@ fn workspace_c1_commit_before_callback_restart_lost_receipt_and_duplicate_delta(
         assert_eq!(core.view().pending[0].status, Status::Unsaved);
         assert_eq!(file.count(), 0);
         store.persist(&s, core.state()).unwrap();
-        // Kill before Core::saved().
+        // COMMIT is visible on another connection while Core still awaits saved().
+        assert_eq!(file.count(), 1);
+        assert_c1_edit(&core.view(), Status::Unsaved);
     }
     assert_eq!(file.count(), 1);
     let mut phone = file.open();
@@ -260,13 +266,166 @@ fn workspace_c1_commit_before_callback_restart_lost_receipt_and_duplicate_delta(
     assert_eq!(json!(v.watches[&id(2)][0]), watch());
 }
 
+impl File {
+    fn phone_state(&self) -> (i64, Json) {
+        let (generation, body): (i64, String) = self
+            .db()
+            .query_row(
+                "SELECT generation,state FROM workspace_state WHERE scope=?1",
+                [serde_json::to_string(&scope("phone")).unwrap()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        (generation, serde_json::from_str(&body).unwrap())
+    }
+
+    fn fail_queue_insert(&self) {
+        self.db().execute_batch("CREATE TRIGGER fail_queue BEFORE INSERT ON workspace_pending BEGIN SELECT RAISE(ABORT,'queue failed'); END;").unwrap();
+    }
+}
+
+fn assert_c1_edit(view: &View, status: Status) {
+    assert_eq!(view.remote[&id(2)], item(7, 7, "3470.5"));
+    assert_eq!(view.visible[&id(2)], value("3450.5"));
+    assert_eq!(view.undo_count, 1);
+    assert_eq!(
+        view.pending,
+        [Edit {
+            op_id: id(8),
+            annotation_ref: id(2),
+            expected_revision: 7,
+            value: Some(value("3450.5")),
+            status,
+        }]
+    );
+}
+
+fn assert_c1_rollback(file: &File, before: (i64, Json)) {
+    assert_eq!(file.phone_state(), before);
+    assert_eq!(before.1["history"], json!([]));
+    assert_eq!(file.count(), 0);
+    let mut r = file.open();
+    assert_eq!(r.dispatch(Event::Authorized).unwrap(), None);
+    let assert_v7 = |view: View| {
+        assert_eq!(view.cursor, Some(7));
+        assert_eq!(view.remote[&id(2)], item(7, 7, "3470.5"));
+        assert_eq!(view.visible[&id(2)], value("3470.5"));
+        assert!(view.pending.is_empty());
+        assert_eq!(view.undo_count, 0);
+        assert!(!view.can_undo);
+    };
+    assert_v7(r.view());
+    let get = r.dispatch(Event::Connect).unwrap().unwrap();
+    let mut methods = vec![get.method.clone()];
+    let delta = snapshot_reply(&mut r, get, item(7, 7, "3470.5"));
+    methods.push(delta.method.clone());
+    assert!(delta.path.ends_with("after=7"));
+    let read = page(&mut r, delta, 7, &[]).unwrap();
+    methods.push(read.method.clone());
+    assert_eq!(methods.iter().filter(|m| *m == "POST").count(), 0);
+    assert_eq!(methods, ["GET", "GET", "GET"]);
+    watches(&mut r, read);
+    assert!(r.view().caught_up);
+    assert_v7(r.view());
+    assert_eq!(file.count(), 0);
+}
+
+struct FailPending<'a> {
+    file: &'a File,
+    expected: Stored,
+    attempts: &'a std::cell::Cell<usize>,
+}
+
+impl Store for FailPending<'_> {
+    fn load(&mut self, scope: &Scope) -> Result<Stored, Error> {
+        Sqlite::open(&self.file.0)?.load(scope)
+    }
+
+    fn persist(&mut self, scope: &Scope, state: &Stored) -> Result<(), Error> {
+        self.attempts.set(self.attempts.get() + 1);
+        let mut db = self.file.db();
+        let tx = db.transaction()?;
+        assert_eq!(
+            tx.execute(
+                "UPDATE workspace_state SET generation=generation+1,state=?1 WHERE scope=?2",
+                [serde_json::to_string(state)?, serde_json::to_string(scope)?],
+            )?,
+            1
+        );
+        // Stored equality includes the pending queue omitted from the state JSON.
+        assert_eq!(state, &self.expected);
+        // Inject an unavailable queue at the second write and drop the open transaction.
+        Err(Error::Unavailable)
+    }
+}
+
+#[test]
+fn workspace_c1_injected_pending_failure_replays_one_save_and_no_submit() {
+    let file = File::new();
+    let mut phone = file.open();
+    seed(&mut phone);
+    assert_eq!(phone.dispatch(Event::Disconnect).unwrap(), None);
+    let before = file.phone_state();
+    let edit = drag(&phone);
+    drop(phone);
+    let s = scope("phone");
+    let state = Sqlite::open(&file.0).unwrap().load(&s).unwrap();
+    let mut core = Core::new(s.clone(), id(99), state);
+    assert_eq!(core.update(Event::Authorized).unwrap(), Intent::Idle);
+    let save = core.update(edit.clone()).unwrap();
+    assert_eq!(save, Intent::Persist);
+    assert_c1_edit(&core.view(), Status::Unsaved);
+    let attempts = std::cell::Cell::new(0);
+    let store = FailPending {
+        file: &file,
+        expected: core.state().clone(),
+        attempts: &attempts,
+    };
+    let mut r = Runtime::new(store, s).unwrap();
+    assert_eq!(r.dispatch(Event::Authorized).unwrap(), None);
+    assert!(matches!(r.dispatch(edit), Err(Error::Unavailable)));
+    core.save_failed();
+    assert_eq!(r.view(), core.view());
+    assert_c1_edit(&r.view(), Status::Unsaved);
+    let connect = core.update(Event::Connect).unwrap();
+    assert_eq!(r.dispatch(Event::Connect).unwrap(), None);
+    assert_eq!(r.view(), core.view());
+    let intents = [save, connect];
+    assert_eq!(intents, [Intent::Persist, Intent::Idle]);
+    assert_eq!(attempts.get(), 1);
+    let http = intents.iter().filter(|i| matches!(i, Intent::Http(_)));
+    assert_eq!(http.count(), 0);
+    drop(r);
+    assert_c1_rollback(&file, before);
+}
+
+#[test]
+fn workspace_c1_sqlite_pending_failure_restarts_at_v7_without_submit() {
+    let file = File::new();
+    let mut r = file.open();
+    seed(&mut r);
+    assert_eq!(r.dispatch(Event::Disconnect).unwrap(), None);
+    let before = file.phone_state();
+    file.fail_queue_insert();
+    let edit = drag(&r);
+    assert!(matches!(
+        r.dispatch(edit),
+        Err(Error::Database(rusqlite::Error::SqliteFailure(_, Some(message))))
+            if message == "queue failed"
+    ));
+    assert_c1_edit(&r.view(), Status::Unsaved);
+    assert_eq!(r.dispatch(Event::Connect).unwrap(), None);
+    drop(r);
+    assert_c1_rollback(&file, before);
+}
+
 #[test]
 fn workspace_c1_second_write_aborts_both_and_retry_is_explicit() {
     let file = File::new();
     let mut r = file.open();
     seed(&mut r);
     r.dispatch(Event::Disconnect).unwrap();
-    file.db().execute_batch("CREATE TRIGGER fail_queue BEFORE INSERT ON workspace_pending BEGIN SELECT RAISE(ABORT,'queue failed'); END;").unwrap();
+    file.fail_queue_insert();
     let edit = drag(&r);
     assert!(matches!(r.dispatch(edit), Err(Error::Database(_))));
     assert_eq!(r.view().pending[0].status, Status::Unsaved);
@@ -312,6 +471,100 @@ fn workspace_c1_other_revision_eight_is_not_our_receipt() {
     .unwrap();
     let e = r.view().pending.remove(0);
     assert_eq!((e.op_id, e.expected_revision), (id(20), 8));
+}
+
+#[test]
+fn workspace_offline_edit_survives_remote_delete_and_undo_restores_delete_after_keep_local() {
+    let file = File::new();
+    let mut r = file.open();
+    seed(&mut r);
+    r.dispatch(Event::Disconnect).unwrap();
+    assert_eq!(r.dispatch(put(8, "3450.5")).unwrap(), None);
+    let deleted = Item {
+        op_id: id(18),
+        annotation_ref: id(2),
+        revision: 8,
+        cursor: 8,
+        deleted: true,
+        value: None,
+    };
+    let delta = snapshot(&mut r, item(7, 7, "3470.5"));
+    let read = page(&mut r, delta, 8, &[deleted.clone(), deleted.clone()]).unwrap();
+    watches(&mut r, read);
+    let assert_conflict = |v: View| {
+        assert_eq!(v.cursor, Some(8));
+        assert_eq!(v.remote[&id(2)], deleted);
+        assert_eq!(v.visible[&id(2)], value("3450.5"));
+        assert_eq!(
+            v.pending,
+            [Edit {
+                op_id: id(8),
+                annotation_ref: id(2),
+                expected_revision: 7,
+                value: Some(value("3450.5")),
+                status: Status::Conflict,
+            }]
+        );
+        assert_eq!(file.count(), 1);
+    };
+    assert!(r.view().caught_up);
+    assert_conflict(r.view());
+    drop(r);
+
+    let mut r = file.open();
+    r.dispatch(Event::Authorized).unwrap();
+    assert_conflict(r.view());
+    let keep = |op_id| Event::KeepLocal {
+        annotation_ref: id(2),
+        op_id,
+    };
+    assert!(matches!(r.dispatch(keep(id(8))), Err(Error::InvalidEdit)));
+    assert_conflict(r.view());
+    assert_eq!(r.dispatch(keep(id(20))).unwrap(), None);
+    assert_eq!(file.count(), 1);
+    drop(r);
+
+    let mut r = file.open();
+    r.dispatch(Event::Authorized).unwrap();
+    let delta = snapshot(&mut r, deleted.clone());
+    let post = page(&mut r, delta, 8, &[]).unwrap();
+    assert_eq!(post.method, "POST");
+    assert_eq!(
+        serde_json::from_str::<Json>(post.body.as_ref().unwrap()).unwrap(),
+        json!({"kind":"put","op_id":id(20),"annotation_ref":id(2),"expected_revision":8,"value":value("3450.5")})
+    );
+    let kept = item(20, 9, "3450.5");
+    let delta = reply(&mut r, post, json!({"item":kept})).unwrap();
+    let read = page(&mut r, delta, 9, &[kept.clone(), kept.clone()]).unwrap();
+    watches(&mut r, read);
+    assert_eq!(file.count(), 0);
+    assert_eq!(r.view().remote[&id(2)], kept);
+    assert_eq!(r.view().undo_count, 1);
+
+    let undo = r.dispatch(Event::Undo { op_id: id(21) }).unwrap().unwrap();
+    assert_eq!(undo.method, "POST");
+    assert_eq!(
+        serde_json::from_str::<Json>(undo.body.as_ref().unwrap()).unwrap(),
+        json!({"kind":"delete","op_id":id(21),"annotation_ref":id(2),"expected_revision":9})
+    );
+    assert_eq!(file.count(), 1);
+    let restored = Item {
+        op_id: id(21),
+        revision: 10,
+        cursor: 10,
+        ..deleted
+    };
+    let delta = reply(&mut r, undo, json!({"item":restored})).unwrap();
+    assert_eq!(page(&mut r, delta, 10, &[restored.clone(), kept]), None);
+    let v = r.view();
+    assert_eq!(v.cursor, Some(10));
+    assert_eq!(v.remote[&id(2)], restored);
+    assert!(!v.visible.contains_key(&id(2)));
+    assert!(v.visible.contains_key(&id(3)));
+    assert_eq!(json!(v.watches[&id(2)][0]), watch());
+    assert!(!v.watches.contains_key(&id(3)));
+    assert_eq!(v.undo_count, 0);
+    assert_eq!(file.count(), 0);
 }
 
 #[test]
@@ -633,7 +886,8 @@ fn workspace_commit_probe_only_aborts_new_matching_edit() {
         let mut r = Runtime::open(path, scope("phone")).unwrap();
         r.dispatch(Event::Authorized).unwrap();
         if r.view().pending.is_empty() {
-            r.dispatch(put(8, "3450.5")).unwrap();
+            let edit = drag(&r);
+            r.dispatch(edit).unwrap();
             panic!("matching commit did not abort");
         }
         // A different operation and an ordinary snapshot both rewrite the original pending row.
@@ -655,12 +909,26 @@ fn workspace_commit_probe_only_aborts_new_matching_edit() {
             .status()
             .unwrap()
     };
+    let (generation, before) = file.phone_state();
+    assert_eq!(before["history"], json!([]));
+    assert_eq!(file.count(), 0);
     assert_eq!(run().signal(), Some(6));
+    let (committed, state) = file.phone_state();
+    assert_eq!(committed, generation + 1);
+    assert_eq!(state["local"][id(2).to_string()], json!(value("3450.5")));
+    assert_eq!(
+        state["history"],
+        json!([{"annotation_ref":id(2),"revision":8,"before":value("3470.5")}])
+    );
+    assert_eq!(file.count(), 1);
+    let op_id: String = file
+        .db()
+        .query_row("SELECT op_id FROM workspace_pending", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(op_id, id(8).to_string());
     let mut r = file.open();
-    r.dispatch(Event::Authorized).unwrap();
-    assert_eq!(r.view().pending[0].status, Status::Pending);
-    assert_eq!(r.view().pending[0].op_id, id(8));
-    assert_eq!(r.view().visible[&id(2)], value("3450.5"));
+    assert_eq!(r.dispatch(Event::Authorized).unwrap(), None);
+    assert_c1_edit(&r.view(), Status::Pending);
     assert!(run().success());
     assert_eq!(file.count(), 2);
 }

@@ -20,9 +20,28 @@ client/target/debug/examples/test_shell client/examples/fixtures/revoke.json "$a
 | --- | --- |
 | [revoke.json](fixtures/revoke.json) | v8 线价 3450.5、原 Watch 3470.5。刷新 401 后拒绝关联、提交和旧 Watch 重复回包。重新授权不自动恢复两附件和回复目标，草稿文字保留 |
 | [revoke-inflight.json](fixtures/revoke-inflight.json) | 第 9 步发刷新，第 10 步独立撤权，第 13 步首次返回该请求的 200。核对 stale_response、空图层及后续未授权连接 |
+| [revoke-late-change.json](fixtures/revoke-late-change.json) | 第 9 步刷新，第 10 步撤权，第 13 步首次回送含 v9 标注的 200。第 14 步重连仍无权读取。预期退出 0 |
 | [drag.json](fixtures/drag.json) | v7 离线，iOS 记录的 BeginDrag、30 个 Drag、EndDrag。第 6–36 帧逐帧比价，松手生成一笔待同步编辑。查 `v7.png`、`frame-6.png` 至 `frame-36.png` 和 `released.png` |
 | [duplicate.json](fixtures/duplicate.json) | 同一实例，第 14 步给 after=7 返回 E7，第 17 步对新请求 after=8 回放同一页。两次 cursor 8、undo_count 1、pending 空、POST 意图 1。第 20 步离线撤销后检查原价和基版 |
 | [wrong-effect.json](fixtures/wrong-effect.json) | 预期失败。第 4 步将增量回包交给已完成的请求 0，此时请求 1 在途 |
+
+## 撤权后首次收到非空增量（M02、M18、附录 C.2）
+
+完成上面的构建后，从仓库根独立复跑。步号从 0 起。
+
+```sh
+pair=$(mktemp -d .local/evidence/late.XXXXXX)
+fixture=client/examples/fixtures/revoke-late-change.json
+client/target/debug/examples/test_shell "$fixture" "$pair/a" &&
+client/target/debug/examples/test_shell "$fixture" "$pair/b" &&
+diff -qr "$pair/a" "$pair/b" &&
+cmp "$pair/a/revoked.png" "$pair/a/late.png" &&
+cmp "$pair/a/late.png" "$pair/a/reconnect.png"
+```
+
+第 8 步选中 v8 线 3450.5。第 9 步的 `GET changes?after=8` 与第 3 步路径相同，须用 `reply_to: 3` 绑定刷新产生的 Effect（`sequence=4`，trace 别名 `request-3`）。第 10 步撤权，第 11、12 步关联读取和写入均被拒绝。第 13 步检查 `event.body` 全文，其中 `changes[0]` 是同一条 ETH 线的新操作，`revision` 和 `cursor` 均为 9，`deleted=false`，价格为 `3488.5`，带原 `submitted` 引用。
+
+桥接层在解析正文前返回 `stale_response`，该步没有 `view`。当步检查空图层、无选中项、草稿文字保留且附件和回复目标已清除。第 14 步重连检查 `denied`、空的 `visible`、`remote` 和 `watches`、无可见游标，累计仍为 4 个 HTTP 意图、0 个 POST。此处只验证撤权后的可见性和停止同步，不推断本地存储已删除。
 
 ## 失败定位
 
