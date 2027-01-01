@@ -298,9 +298,12 @@ Telegram 提案按钮已记录决定时，结果可带 `reply_to`，其中 `even
 ```
 
 - `progress.stage` 为 `received`、`processing`、`failed`、`completed`、`withdrawn` 或 `stopped`。`state` 为 `pending`、`failed`、`no_reply`、`reply` 或 `stopped`。最终回复使用 `text` 和 `delivery`，失败可带 `notice`。`stopped` 也会出现在普通结果和会话消息历史中。
+- 归入 Run 后，`progress.turn_ref` 对应该 Run，`reply_ref` 对应本次输入的 `event_ref`。`events` 返回累计快照，按 `(reply_ref, seq)` 去重，按回复内的 `seq` 排序。`at_ms` 用于显示时间。快工具即使已完成，仍保留 `tool_started` 和 `tool_finished`。自动接续和重试沿用回复身份。
+- 普通发送排队。显式插话在原 Session 的消息 POST 中加 `steer_event_ref`，指向当前 `can_stop: true` 的输入，另用新的幂等键。旧回复的 `steered` 事件带 `next_reply_ref`，新回复沿用 Turn。已启动工具保留结果，未启动的每项各有一条 `tool_skipped`。旧回复可先返回 `no_reply`，若 `events_pending: true`，继续读取旧回复直到收到不再带此标志的快照，合并最后一批事件。目标失效返回 `409 STEERING_INACTIVE`，回读原结果。
 - `tools` 是完整快照，按开始时间和调用身份排序。同一次调用按 `tool_call_ref` 更新。列表来自 [Session 业务工具白名单](../../runtime/session-progress.ts)，包含行情、会话记录、提案、观察等工具。`label` 是可直接展示的固定名称，`status` 为 `running`、`succeeded`、`failed` 或 `response_lost`。运行中的 `finished_at_ms` 是 `null`。内部收尾 `record_input_processing` 不在列表中。
-- 在支持 Messages SSE 的隔离 Core 开发实例设置 `HRAFN_SESSION_MESSAGES_STREAM=true`。默认关闭。普通 `POST /v1/messages?scope=session:<session_ref>` 文本即可触发，无需附件。Core 使用 Session 选定的供应方，并在同一次上游调用中接受完整 JSON 或 Messages SSE。只有上游 `text_delta` 产生增量预览。若模型用 `record_input_processing` 提交回复，该正文随正式结果返回。
-- `preview` 是可选字段。`attempt` 是本次生成的不透明身份，`revision` 从 1 开始并随正文更新递增。`text` 是本次可展示正文的完整临时快照。新尝试替换旧尝试，字段缺失时清除旧预览。失败、撤回、授权变化、工具批次或 Core 重启均可能清除预览。只有结果 `state: "reply"` 的顶层 `text` 是权威正文。Core 中断后，已提交的结果仍可查询。若流式派发已登记但完整回复未提交，恢复时会报告失败并保留原输入和调用身份。
+- `status` 表示工具执行状态。公开研究工具执行完成且回执明确报告数据源不可用时，授权范围内的 `tools` 条目和相应 `tool_finished` 事件保留 `status: "succeeded"`，同时给出 `result_code: "source_unavailable"`，界面显示「数据源不可用」。正常空结果不附此码。执行失败使用 `status: "failed"`。进度不返回原始回执或错误详情。
+- Core 默认对有权预览的 HTTP General 和 Session 输入请求 Messages SSE。只接受非流式请求的供应方可显式设置 `HRAFN_SESSION_MESSAGES_STREAM=false`。Telegram、Watch、探测和成交复盘沿用原路径。普通 `POST /v1/messages?scope=session:<session_ref>` 文本即可触发，无需附件。Core 使用 Session 选定的供应方，并在同一次上游调用中接受完整 JSON 或 Messages SSE。只有上游 `text_delta` 产生增量预览。若模型用 `record_input_processing` 提交回复，该正文随正式结果返回。
+- `preview` 是可选字段。`attempt` 是本次生成的不透明身份，`revision` 从 1 开始并随正文更新递增。`text` 是本次可展示正文的完整临时快照。新尝试替换旧尝试，字段缺失时清除旧预览。纯文本正常收尾时，Core 在最后增量和正式回复提交之间保留同一次尝试的快照。因 `max_tokens` 接续时，只有同一 Run 和同一输入、执行权和上下文仍有效，且新请求中的前缀与已认可的正文相同时，才在新尝试首个增量前展示该前缀。失败、撤回、授权变化、工具批次或 Core 重启均可能清除预览。只有结果 `state: "reply"` 的顶层 `text` 是权威正文。Core 中断后，已提交的结果仍可查询。若流式派发已登记但完整回复未提交，恢复时会报告失败并保留原输入和调用身份。
 - 在途可每 80–100 毫秒查一次，同一输入保持至多一个待完成查询。取消跟随后忽略先前查询的回包；同一 `attempt` 忽略较小的 `revision`。重连只查询原 ID 和 scope，无需重新发送。到达终态后用同一授权结果核对最终正文。
 
 ### 停止生成
@@ -317,7 +320,7 @@ Telegram 提案按钮已记录决定时，结果可带 `reply_to`，其中 `even
 
 ## 内部工具通道
 
-Session 用 `POST /v1/session/access` 核验当前工作，经 `POST /v1/tools` 提交 `kind: session_tool`。两个接口都使用独立的回环工具端口和工具令牌。
+Session 用 `POST /v1/session/access` 核验当前工作，经 `POST /v1/tools` 提交 `kind: session_tool`。两个接口都使用独立的回环工具端口和工具令牌。通过身份验证且解析为有效 Session 请求后，Core 在原 3 秒基础上为本地来源复验另留 6 秒。Agent 对普通输入的基础等待时间为 4 秒。已有 `watch_request` 的 Run 接管时，首次授权租期包含这 6 秒，授权通过后才续租。Agent 按获准的输入和作用域查询类型，仅为 Watch 在模型派发、工具调用和续租时保留这 6 秒。公开数据源和账户读取仍沿用各自的外部读取时限。代次、授权和来源均须重新核验。
 
 `POST /v1/general/access` 和 `POST /v1/tools` 仅在独立的回环端口上接受 `TOOL_RUNTIME_TOKEN`。外部 API 令牌不能调用[内部工具](../../tool_runtime/README.md)。前者只接受 `scope`、`run_ref` 和 `claim_generation`。core 查出当前输入，按实时渠道权限返回 `input_ref`、`allowed` 和本次启动的随机 `core_instance`。该 UUID 只标识授权来源。回包不含渠道白名单或凭据。缺失或无法核实实例时，agent 暂停派发并重新申请授权。授权后，`receipts` 包含尚未收尾批次中已成功的原工具回执。无权时该数组为空。后者按模型已保存的调用映射登记和提交工具。
 

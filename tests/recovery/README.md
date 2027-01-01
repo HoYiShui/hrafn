@@ -40,7 +40,7 @@ mise exec -- pnpm check
 
 1. 在启动、周期扫描和收到唤醒时调用 `db.execute("scan_ready_scopes", undefined)`。扫描覆盖未分配的 pending 输入、到期 Job、queued 或过期 Run，以及仍指向终态 Run 的活跃 Job。扫描只返回候选，领取时重新检查并清理失效的 Job。
 2. 对每个候选调用 `db.execute("claim_scope_work", { scope_ref, lease_owner, lease_ms })`。返回 `null` 时跳过。`RunClaim` 包含 `run_ref`、`scope`、`lease_owner`、`claim_generation`、`lease_expires_at_ms`。过期接管保留原 Run，代次加一。`session_driver` 合并唤醒，代次始终为零。需续期时在步骤之间调用 `db.execute("renew_run_claim", { claim, lease_ms })`，用返回值替换原 claim。迟到写入失败后停止使用旧身份。
-3. 调用 [`advance_run(db, claim, stepper)`](../../src/agent/loop.ts)。`continue` 表示同一领取者继续原 Run，`unfinished` 表示需恢复原调用或处理错误，`succeeded` 表示 Run 和 Job 已一起结束。`finalize_run_if_idle` 在持锁后检查整批工具、结果 checkpoint 和 Inbox。先提交的输入留给本 Run，后提交的输入由新 Job 唤醒。已失败或取消 Run 的旧输入保留原归属，需要显式处理。
+3. 调用 [`advance_run(db, claim, stepper)`](../../src/agent/loop.ts)。`continue` 表示同一领取者继续原 Run，`unfinished` 表示需恢复原调用或处理错误，`succeeded` 表示 Run 和 Job 已一起结束。`finalize_run_if_idle` 在持锁后检查整批工具、结果 checkpoint 和 Inbox。正式模型路径继续处理已绑定的输入。当只剩尚未绑定的独立消息时，结束旧 Run，由新 Run 处理后续消息。已失败或取消 Run 的旧输入保留原归属，需要显式处理。
 
 ### 06 General 回放
 
