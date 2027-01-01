@@ -75,6 +75,14 @@ impl Core {
     pub fn state(&self) -> &Stored {
         &self.state
     }
+    pub(super) fn matches_drawing_undo(&self, id: Uuid, restored: Option<Annotation>) -> bool {
+        self.access == Access::Authorized
+            && !self.reverify
+            && !self.blocked(id)
+            && self.state.history.last().is_some_and(|entry| {
+                entry.annotation_ref == id && entry.before.as_ref().map(|v| v.annotation) == restored
+            })
+    }
     pub fn view(&self) -> View {
         let allowed = self.access == Access::Authorized;
         let mut view = View {

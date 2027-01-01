@@ -192,6 +192,87 @@ fn projects_equal_lines_without_echo_and_only_edits_the_linked_id() {
 }
 
 #[::core::prelude::v1::test]
+fn two_chart_undos_keep_four_operations_but_consume_both_workspace_edits() {
+    let (mut runtime, linked, other) = seed();
+    let key = ChartKey::new(Instrument::Eth, Interval::H1);
+    let mut chart = Chart::new(Vec::new(), START);
+    chart.instrument = key.instrument;
+    let view = runtime.view();
+    let known = view.remote.keys().copied().collect();
+    project_drawings(
+        &mut chart.drawings,
+        key,
+        &view,
+        &known,
+        &Conversation::default(),
+    );
+    let mut previous = ChartBaseline::from_chart(&chart);
+    let mut ids = std::collections::BTreeSet::new();
+    for (id, price, depth) in [
+        (linked, Some("3450.5"), 1),
+        (other, Some("3480"), 2),
+        (other, None, 1),
+        (linked, None, 0),
+    ] {
+        if let Some(price) = price {
+            let index = chart.drawings.drawing_index(id).unwrap();
+            assert!(chart.drawings.replace(index, line(price), key.instrument));
+        } else {
+            chart.undo();
+        }
+        let current = ChartBaseline::from_chart(&chart);
+        let mut edits = completed_edits(
+            &previous.marks,
+            &current.marks,
+            &chart.drawings,
+            key,
+            START,
+            &runtime.view(),
+        );
+        assert_eq!(edits.len(), 1);
+        let edit = edits.pop().unwrap();
+        if price.is_none() {
+            // Identical coordinates reached by a fresh drag still constitute a new edit.
+            let drag = ChartBaseline {
+                marks: current.marks.clone(),
+                undo_generation: previous.undo_generation,
+            };
+            assert!(matches!(
+                previous.get_workspace_edit(&drag, &runtime, edit.clone()).1,
+                Event::Put { .. }
+            ));
+            assert!(!runtime.matches_drawing_undo(
+                if id == linked { other } else { linked },
+                Some(line("3470.5"))
+            ));
+        }
+        let (target, event) = previous.get_workspace_edit(&current, &runtime, edit);
+        assert_eq!(target, id);
+        assert_eq!(matches!(event, Event::Undo { .. }), price.is_none());
+        runtime.dispatch(event).unwrap();
+        let view = runtime.view();
+        assert_eq!(view.undo_count, depth);
+        assert_eq!(view.can_undo, depth != 0);
+        assert_eq!(chart.can_undo(), depth != 0);
+        let op = view.pending.last().unwrap();
+        assert!(ids.insert(op.op_id));
+        assert_eq!(op.annotation_ref, id);
+        assert_eq!(op.value.as_ref().unwrap().submitted.is_some(), id == linked);
+        assert_eq!(view.visible[&id].annotation, current.marks[&id]);
+        previous = current;
+    }
+    assert_eq!(ids.len(), 4);
+    assert_eq!(runtime.view().pending.len(), 4);
+    assert!(matches!(
+        runtime.dispatch(Event::Undo {
+            op_id: Uuid::new_v4()
+        }),
+        Err(hrafn_client::workspace::Error::InvalidEdit)
+    ));
+    assert_eq!(runtime.view().pending.len(), 4);
+}
+
+#[::core::prelude::v1::test]
 fn revoked_projection_drops_only_workspace_ids_and_ignores_late_delta() {
     let (mut runtime, linked, _) = seed();
     let key = ChartKey::new(Instrument::Eth, Interval::H1);

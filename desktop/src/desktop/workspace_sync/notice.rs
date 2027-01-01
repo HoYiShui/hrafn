@@ -68,7 +68,7 @@ impl Desktop {
                 Event::Control { watch_ref, .. } => format!("workspace-{label}-{watch_ref}"),
                 _ => format!("workspace-{label}"),
             };
-            div()
+            window_button_probe!(div(), id)
                 .id(id)
                 .cursor_pointer()
                 .text_color(rgb(p.accent))

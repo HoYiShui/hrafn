@@ -14,6 +14,41 @@ mod tests;
 
 type Marks = BTreeMap<Uuid, Annotation>;
 
+struct ChartBaseline {
+    marks: Marks,
+    undo_generation: u64,
+}
+
+impl ChartBaseline {
+    fn from_chart(chart: &Chart) -> Self {
+        Self {
+            marks: marks(&chart.drawings),
+            undo_generation: chart.drawing_undo_generation,
+        }
+    }
+
+    fn get_workspace_edit(&self, current: &Self, runtime: &Runtime, edit: Event) -> (Uuid, Event) {
+        let (op_id, id) = match &edit {
+            Event::Put {
+                op_id,
+                annotation_ref,
+                ..
+            }
+            | Event::Delete {
+                op_id,
+                annotation_ref,
+            } => (*op_id, *annotation_ref),
+            _ => unreachable!("completed chart edits only produce put or delete"),
+        };
+        if self.undo_generation != current.undo_generation
+            && runtime.matches_drawing_undo(id, current.marks.get(&id).copied())
+        {
+            return (id, Event::Undo { op_id });
+        }
+        (id, edit)
+    }
+}
+
 impl state::WorkspaceReceipt {
     fn matches_drawing(&self, current: &Value) -> bool {
         self.annotation == Some(current.annotation)
@@ -24,7 +59,7 @@ impl state::WorkspaceReceipt {
 pub(super) struct WorkspaceSync {
     runtime: Option<Runtime>,
     view: Option<View>,
-    charts: HashMap<EntityId, Marks>,
+    charts: HashMap<EntityId, ChartBaseline>,
     pub(super) known: std::collections::BTreeSet<Uuid>,
     submitted: HashMap<Uuid, Submitted>,
     error: Option<&'static str>,
@@ -193,21 +228,24 @@ impl Desktop {
                 self.project_workspace_chart(index, entity, cx);
                 continue;
             };
-            let current = marks(&chart.drawings);
-            if previous == &current {
+            let current = ChartBaseline::from_chart(chart);
+            if previous.marks == current.marks
+                && previous.undo_generation == current.undo_generation
+            {
                 continue;
             }
             let Some(view) = &sync.view else { return };
             let edits = completed_edits(
-                previous,
-                &current,
+                &previous.marks,
+                &current.marks,
                 &chart.drawings,
                 key,
                 chart.as_of_ms,
                 view,
             );
+            // Advance even on style-only undo so its intent cannot leak to the next drag.
             let sync = &mut self.sessions[index].workspace_sync;
-            sync.charts.insert(entity.entity_id(), current);
+            let previous = sync.charts.insert(entity.entity_id(), current).unwrap();
             for mut edit in edits {
                 if let Event::Put {
                     annotation_ref,
@@ -221,13 +259,11 @@ impl Desktop {
                         .get(annotation_ref)
                         .copied();
                 }
-                let id = match &edit {
-                    Event::Put { annotation_ref, .. } | Event::Delete { annotation_ref, .. } => {
-                        *annotation_ref
-                    }
-                    _ => unreachable!(),
-                };
-                self.sessions[index].workspace_sync.focus = Some(id);
+                let sync = &mut self.sessions[index].workspace_sync;
+                let Some(runtime) = &sync.runtime else { return };
+                let (id, edit) =
+                    previous.get_workspace_edit(&sync.charts[&entity.entity_id()], runtime, edit);
+                sync.focus = Some(id);
                 self.dispatch_workspace(index, edit, cx);
             }
         }
@@ -263,7 +299,7 @@ impl Desktop {
                 chart.cancel();
                 cx.notify();
             }
-            marks(&chart.drawings)
+            ChartBaseline::from_chart(chart)
         });
         session
             .workspace_sync

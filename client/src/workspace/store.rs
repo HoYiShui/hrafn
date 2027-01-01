@@ -154,6 +154,11 @@ impl<S: Store> Runtime<S> {
     pub fn view(&self) -> View {
         self.core.view()
     }
+    /// The host's chart history also includes styling, attachments and edits in
+    /// other views. Only the matching workspace entry can supply a compensation.
+    pub fn matches_drawing_undo(&self, id: Uuid, restored: Option<Annotation>) -> bool {
+        self.core.matches_drawing_undo(id, restored)
+    }
     /// Read only the local board paired with this device, database and subject.
     pub fn load_local_drawings(&mut self, instrument: Instrument) -> Result<Event, Error> {
         if self.scope().session_ref.is_nil() || self.view().access != Access::Authorized {

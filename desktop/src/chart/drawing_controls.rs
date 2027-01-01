@@ -182,7 +182,7 @@ impl Chart {
         self.controls.panel = open.then_some(Panel::Layers);
     }
 
-    pub(super) fn focus_drawing_controls(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_drawing_controls(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(focus) = &self.controls.focus {
             window.focus(focus, cx);
         }

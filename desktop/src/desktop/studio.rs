@@ -61,10 +61,12 @@ fn action(
     if !enabled {
         return b.tab_stop(false).cursor_default().opacity(0.35);
     }
-    b.on_click(move |_, _, cx| {
+    b.on_click(move |_, window, cx| {
         target.update(cx, |c, cx| {
             cx.emit(crate::chart::ChartActivated);
             change(c);
+            // Keep the next keyboard command on the chart the toolbar just edited.
+            c.focus_drawing_controls(window, cx);
             cx.notify();
         })
     })
