@@ -7,4 +7,5 @@ case "$target" in
   *) printf '%s\n' 'expected aarch64-apple-ios[-sim]' >&2; exit 2 ;;
 esac
 export CARGO_TARGET_DIR="$PWD/target"
-cargo +1.100.0 build --locked -j "${CARGO_BUILD_JOBS:-2}" --release --target "$target"
+if [ "$#" -gt 0 ]; then shift; fi
+cargo +1.100.0 build --locked -j "${CARGO_BUILD_JOBS:-2}" --release --target "$target" "$@"

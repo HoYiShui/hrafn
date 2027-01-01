@@ -1,3 +1,5 @@
+mod navigation;
+pub mod series;
 use crate::annotation::{Annotation, Grip, Instrument, Price};
 use crate::geometry::{grip_anchor, grips, segment_distance, shift_mark};
 use serde::{Deserialize, Serialize};
@@ -51,7 +53,7 @@ impl Command {
     }
 }
 
-#[derive(Debug, Deserialize, Clone, Copy)]
+#[derive(Debug, Deserialize, Clone, Copy, Serialize)]
 pub struct Layout {
     pub width: f32,
     pub height: f32,
@@ -209,6 +211,44 @@ pub struct Edit {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Input {
     Layout(Layout),
+    Candles {
+        page: series::Page,
+        width: f32,
+        height: f32,
+        #[serde(default)]
+        scale: Option<f32>,
+        #[serde(default)]
+        generation: u64,
+    },
+    Pan {
+        dx: f32,
+        dy: f32,
+    },
+    Pinch {
+        x: f32,
+        y: f32,
+        scale: f32,
+        #[serde(default)]
+        axis: Option<String>,
+    },
+    Select {
+        frame: u64,
+        x: f32,
+        y: f32,
+        tolerance: f32,
+    },
+    Draw {
+        frame: u64,
+        tool: String,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        id: String,
+        op_id: String,
+        #[serde(default)]
+        snap: bool,
+    },
     Line {
         id: String,
         revision: u64,
@@ -244,6 +284,7 @@ struct Drag {
 }
 #[derive(Default)]
 pub struct Chart {
+    pub series: series::Series,
     pub version: u64,
     pub commands: Vec<Command>,
     pub layout: Option<Layout>,
@@ -253,6 +294,12 @@ pub struct Chart {
     selected: Option<usize>,
 }
 impl Chart {
+    pub(crate) fn clear_marks(&mut self) {
+        self.drag = None;
+        self.items.clear();
+        self.selected = None;
+        self.render();
+    }
     pub fn selection(&self) -> Option<Annotation> {
         self.drag
             .as_ref()
@@ -301,6 +348,7 @@ impl Chart {
     fn render(&mut self) {
         self.version += 1;
         self.commands.clear();
+        self.commands.extend_from_slice(&self.series.layer);
         let Some(l) = self.layout else { return };
         for (i, item) in self.items.iter().enumerate() {
             if self.selected != Some(i) {
@@ -331,8 +379,97 @@ impl Chart {
                 if !l.is_valid() {
                     return Err("invalid_layout");
                 }
+                self.series.project(l);
                 self.layout = Some(l);
                 self.drag = None;
+            }
+            Input::Candles {
+                page,
+                width,
+                height,
+                scale,
+                generation,
+            } => {
+                let market = page.instrument;
+                let layout =
+                    self.series
+                        .load(page, width, height, scale.unwrap_or(1.), generation)?;
+                if self.instrument != market {
+                    self.items.clear();
+                    self.selected = None;
+                }
+                self.instrument = market;
+                return self.update(Input::Layout(layout));
+            }
+            Input::Pan { dx, dy } => {
+                let l = self.transform(dx, dy, 1., 1.)?;
+                return self.update(Input::Layout(l));
+            }
+            Input::Pinch { x, y, scale, axis } => {
+                if !scale.is_finite() || scale <= 0. {
+                    return Err("invalid_scale");
+                }
+                let sx = if axis.as_deref() == Some("price") {
+                    1.
+                } else {
+                    scale
+                };
+                let sy = if axis.as_deref() == Some("time") {
+                    1.
+                } else {
+                    scale
+                };
+                let l = self.transform(x * (1. - sx), y * (1. - sy), sx, sy)?;
+                return self.update(Input::Layout(l));
+            }
+            Input::Select {
+                frame,
+                x,
+                y,
+                tolerance,
+            } => {
+                if self.version != frame {
+                    return Err("stale_frame");
+                }
+                self.drag = None;
+                self.selected = self
+                    .hit(self.layout.ok_or("missing_layout")?, x, y, tolerance)
+                    .map(|(i, _)| i);
+            }
+            Input::Draw {
+                frame,
+                tool,
+                x1,
+                y1,
+                x2,
+                y2,
+                id,
+                op_id,
+                snap,
+            } => {
+                if self.version != frame {
+                    return Err("stale_frame");
+                }
+                if self.drag.is_some()
+                    || id.is_empty()
+                    || op_id.is_empty()
+                    || self.items.iter().any(|m| m.id == id)
+                {
+                    return Err("invalid_operation");
+                }
+                let annotation = self.create_annotation(&tool, (x1, y1), (x2, y2), snap)?;
+                let mark = Mark {
+                    id,
+                    revision: 0,
+                    annotation,
+                };
+                self.selected = Some(self.items.len());
+                self.items.push(mark.clone());
+                edit = Some(Edit {
+                    op_id,
+                    before: mark,
+                    annotation,
+                });
             }
             Input::Line {
                 id,
