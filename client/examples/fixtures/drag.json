@@ -1,0 +1,635 @@
+{
+  "scale": 3,
+  "background": 4210752255,
+  "steps": [
+    {
+      "event": {
+        "type": "workspace_open",
+        "scope": {
+          "session_ref": "a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3",
+          "device": "ios-17",
+          "subject": "operator"
+        }
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "authorized"
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "connect"
+      }
+    },
+    {
+      "reply_to": 0,
+      "status": 200,
+      "body": {
+        "cursor": 7,
+        "items": [
+          {
+            "op_id": "355158f7-f6f6-47d7-b100-0b157c07bde9",
+            "annotation_ref": "80358a3a-8cf0-4c24-92d4-ac2d8c2ad696",
+            "revision": 7,
+            "cursor": 7,
+            "deleted": false,
+            "value": {
+              "instrument": "ETH",
+              "interval": "1h",
+              "as_of_ms": 1798794000000,
+              "annotation": {
+                "kind": "horizontal_line",
+                "start_ms": 1798765200000,
+                "price": "3470.5"
+              },
+              "submitted": {
+                "event_ref": "475bf27c-046a-4514-af61-55fdf282863c",
+                "annotation_index": 0
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "/result/effect/path": "/v1/sessions/a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3/workspace/changes?after=7"
+      }
+    },
+    {
+      "reply_to": 1,
+      "status": 200,
+      "body": {
+        "changes": [],
+        "cursor": 7,
+        "has_more": false
+      },
+      "expect": {
+        "/result/effect/path": "/v1/sessions/a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3/workspace/watches?event_ref=475bf27c-046a-4514-af61-55fdf282863c&annotation_index=0"
+      }
+    },
+    {
+      "reply_to": 2,
+      "status": 200,
+      "body": {
+        "watches": [
+          {
+            "watch_ref": "7709ed9d-0184-452d-9b5b-d2c5d24bebbb",
+            "revision": 2,
+            "name": "ETH 跌破提醒",
+            "status": "active",
+            "price": "3470.5",
+            "direction": "down"
+          }
+        ]
+      }
+    },
+    {
+      "event": {
+        "type": "candles",
+        "width": 360,
+        "height": 400,
+        "scale": 3,
+        "generation": 1
+      },
+      "page_file": "eth-1h.json",
+      "expect": {
+        "/result/view/watches/80358a3a-8cf0-4c24-92d4-ac2d8c2ad696/0/price": "3470.5",
+        "/result/view/cursor": 7
+      },
+      "draft": {
+        "text": "复盘草稿，核对 ETH 原支撑位。",
+        "discussion": {
+          "venue": "hyperliquid",
+          "network": "MAINNET",
+          "instrument": "ETH",
+          "instrument_type": "perpetual",
+          "interval": "1h",
+          "as_of_ms": 1798794000000,
+          "annotations": [
+            {
+              "kind": "horizontal_line",
+              "start_ms": 1798765200000,
+              "price": "3470.5"
+            },
+            {
+              "kind": "horizontal_line",
+              "start_ms": 1798772400000,
+              "price": "3470.5"
+            }
+          ]
+        },
+        "reply_to": {
+          "event_ref": "475bf27c-046a-4514-af61-55fdf282863c",
+          "part": "question"
+        },
+        "revision": 1
+      }
+    },
+    {
+      "event": {
+        "type": "layout",
+        "width": 360,
+        "height": 400,
+        "low": "3400",
+        "high": "3500"
+      },
+      "png": "v7",
+      "expect": {
+        "/overlay/0/y1": 118.0,
+        "/draft/discussion/annotations/1/price": "3470.5",
+        "/has_reply": true
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "disconnect"
+      }
+    },
+    {
+      "event": {
+        "type": "begin_drag",
+        "x": 180,
+        "y": 118,
+        "frame": 5,
+        "tolerance": 12
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3470.5",
+        "/frame": 6
+      },
+      "png": "frame-6"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 129.33333333333337
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3467.7",
+        "/frame": 7
+      },
+      "png": "frame-7"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 130
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3467.5",
+        "/frame": 8
+      },
+      "png": "frame-8"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 131
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3467.3",
+        "/frame": 9
+      },
+      "png": "frame-9"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 131.66666666666669
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3467.1",
+        "/frame": 10
+      },
+      "png": "frame-10"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 132.66666666666669
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3466.8",
+        "/frame": 11
+      },
+      "png": "frame-11"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 133.33333333333337
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3466.7",
+        "/frame": 12
+      },
+      "png": "frame-12"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 136
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3466",
+        "/frame": 13
+      },
+      "png": "frame-13"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 138.66666666666669
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3465.3",
+        "/frame": 14
+      },
+      "png": "frame-14"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 141.33333333333337
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3464.7",
+        "/frame": 15
+      },
+      "png": "frame-15"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 143
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3464.3",
+        "/frame": 16
+      },
+      "png": "frame-16"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 145.66666666666669
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3463.6",
+        "/frame": 17
+      },
+      "png": "frame-17"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 148.33333333333337
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3462.9",
+        "/frame": 18
+      },
+      "png": "frame-18"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 151
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3462.3",
+        "/frame": 19
+      },
+      "png": "frame-19"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 153
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3461.8",
+        "/frame": 20
+      },
+      "png": "frame-20"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 155.66666666666669
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3461.1",
+        "/frame": 21
+      },
+      "png": "frame-21"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 158.33333333333337
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3460.4",
+        "/frame": 22
+      },
+      "png": "frame-22"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 161.33333333333337
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3459.7",
+        "/frame": 23
+      },
+      "png": "frame-23"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 163
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3459.3",
+        "/frame": 24
+      },
+      "png": "frame-24"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 165.66666666666669
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3458.6",
+        "/frame": 25
+      },
+      "png": "frame-25"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 168.33333333333337
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3457.9",
+        "/frame": 26
+      },
+      "png": "frame-26"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 171
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3457.3",
+        "/frame": 27
+      },
+      "png": "frame-27"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 173
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3456.8",
+        "/frame": 28
+      },
+      "png": "frame-28"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 175.66666666666669
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3456.1",
+        "/frame": 29
+      },
+      "png": "frame-29"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 178
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3455.5",
+        "/frame": 30
+      },
+      "png": "frame-30"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 180.66666666666669
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3454.8",
+        "/frame": 31
+      },
+      "png": "frame-31"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 183
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3454.3",
+        "/frame": 32
+      },
+      "png": "frame-32"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 185.66666666666669
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3453.6",
+        "/frame": 33
+      },
+      "png": "frame-33"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 188.66666666666669
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3452.8",
+        "/frame": 34
+      },
+      "png": "frame-34"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 190.66666666666669
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3452.3",
+        "/frame": 35
+      },
+      "png": "frame-35"
+    },
+    {
+      "event": {
+        "type": "drag",
+        "x": 180,
+        "y": 198
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": false,
+        "/result/price": "3450.5",
+        "/frame": 36
+      },
+      "png": "frame-36"
+    },
+    {
+      "event": {
+        "type": "end_drag",
+        "op_id": "5fa74159-c01e-4fde-860d-f8a7e6ced0e7"
+      },
+      "expect": {
+        "/posts": 0,
+        "/effects": 3,
+        "/result/edited": true,
+        "/result/price": "3450.5",
+        "/result/view/pending/0/op_id": "5fa74159-c01e-4fde-860d-f8a7e6ced0e7",
+        "/result/view/pending/0/expected_revision": 7,
+        "/overlay/0/y1": 198.0
+      },
+      "png": "released"
+    }
+  ]
+}

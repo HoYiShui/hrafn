@@ -24,6 +24,17 @@ impl<D, R> Default for Draft<D, R> {
 }
 
 impl<D: PartialEq, R: PartialEq> Draft<D, R> {
+    /// Keep the user's text, but never restore withdrawn material on reauthorization.
+    pub fn clear_references_on_revocation(&mut self) -> bool {
+        if self.discussion.is_none() && self.reply_to.is_none() {
+            return false;
+        }
+        self.discussion = None;
+        self.reply_to = None;
+        self.revision += 1;
+        true
+    }
+
     pub fn set_reply_to(&mut self, target: Option<R>) {
         if self.reply_to != target {
             self.reply_to = target;
