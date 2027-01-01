@@ -1,3 +1,4 @@
+import { get_model_feedback } from "./turn.js";
 import type { PersonalMemory } from "../contracts/personal-memory.js";
 import { can_replay_personal_turn } from "../context/personal.js";
 import { is_entry_timing_review_query } from "../context/entry-review.js";
@@ -66,10 +67,14 @@ export function build_general_request(db: DatabaseSync, claim: RunClaim, model: 
       ...(telegram && { history_refs: history.map(row => row.id) }) }),
     personal_history, personal_memory, watch_summary, study_summary, input_ref: active, active: true, ...payload }) });
   if (prior?.input.active_input_ref === active) {
-    const replies = db.prepare(`SELECT m.response_json,s.tool_call_refs_json FROM model_calls m JOIN agent_steps s ON s.id=m.step_id
+    const replies = db.prepare(`SELECT m.step_id,m.response_json,s.tool_call_refs_json FROM model_calls m JOIN agent_steps s ON s.id=m.step_id
       JOIN checkpoints c ON c.id=m.input_checkpoint_id WHERE s.run_id=? AND s.status='succeeded' AND m.status='succeeded'
       AND json_extract(c.state_json,'$.active_input_ref')=? ORDER BY c.sequence`).all(claim.run_ref, active);
     for (const row of replies) {
+      if (row.tool_call_refs_json === "[]") {
+        const feedback = get_model_feedback(db, String(row.step_id));
+        if (feedback) { messages.push(...feedback); continue; }
+      }
       const { content, tools } = parse_general_reply(String(row.response_json));
       const mappings = z.array(z.object({ tool_call_ref: z.string(), tool_use_id: z.string() }))
         .parse(JSON.parse(String(row.tool_call_refs_json)));

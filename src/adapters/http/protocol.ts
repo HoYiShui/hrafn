@@ -62,8 +62,11 @@ const discussion_input = z.strictObject({ text: z.string().refine(text => is_dis
   && Buffer.byteLength(text) <= max_body_bytes) });
 const chart_metadata = { chart_context: chart_context.optional(), watch_layer: watch_layer.optional() };
 const stored_discussion_input = discussion_input.extend({ ...chart_metadata, dialogue_parent: dialogue_parent.optional(), attachment_body: attachment_body.optional() });
+export const steering_message = user_message.extend({ steer_event_ref: z.uuid() })
+  .refine(({ text }) => !is_discussion_input(text));
 export const session_user_message = z.union([
-  stored_user_message.extend({ ...chart_metadata, workspace_epoch: workspace_epoch.optional() }), stored_discussion_input,
+  stored_user_message.extend({ ...chart_metadata, workspace_epoch: workspace_epoch.optional(), steer_event_ref: z.uuid().optional() }),
+  stored_discussion_input,
 ]);
 export const post_user_message = z.union([
   user_message.extend({ reply_to: dialogue_parent.optional(), attachment: z.strictObject({ name: attachment_info.shape.name, body: attachment_body }) })

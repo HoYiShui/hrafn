@@ -91,7 +91,9 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
         AND dedupe_key LIKE '%:reply:%'`).get()?.n === n, 8000);
       const raw = requests[n - 1]!;
       const stored = db.prepare("SELECT request_json FROM model_calls ORDER BY rowid DESC LIMIT 1").get();
-      assert.deepEqual(JSON.parse(raw), JSON.parse(String(stored?.request_json)));
+      const saved = JSON.parse(String(stored?.request_json));
+      assert.equal(saved.stream, false);
+      assert.deepEqual(JSON.parse(raw), { ...saved, stream: n === 3 || n === 4 });
       const messages = JSON.parse(raw).messages;
       return JSON.parse((general ? messages.at(-1) : messages[0]).content);
     }

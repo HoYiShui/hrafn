@@ -12,7 +12,10 @@ const result = z.object({ state: z.string(), event_ref: z.uuid(), notice: z.stri
 const model_name = "synthetic-continuity";
 const answer = "模型已恢复，已收到新的问题。";
 
-test("the loopback model pauses once, health stays fresh across client reconnect, and recovery replies once", { timeout: 20_000 }, async t => {
+// Six exhausted request batches have five mandatory Turn delays before the pause.
+const backoff_ms = (1 + 2 + 4 + 8 + 16) * 1000;
+const outage_requests = 6 * 3;
+test("the loopback model pauses once, health stays fresh across client reconnect, and recovery replies once", { timeout: backoff_ms + 20_000 }, async t => {
   const requests: string[] = [];
   let offline = true;
   const model_port = await start_http_fixture_for_tests(t, (body, req, res) => {
@@ -61,9 +64,12 @@ test("the loopback model pauses once, health stays fresh across client reconnect
   using db = new DatabaseSync(f.db, { readOnly: true, timeout: 1000 });
   const input = db.prepare(`SELECT e.id, e.semantic_status, r.id run_ref, r.status FROM inbox_events e
     JOIN agent_runs r ON r.id=e.run_id WHERE e.source_event_id=? AND e.source LIKE 'telegram:%'`);
-  await wait_for_for_tests(() => input.get("1")?.status === "failed");
+  await wait_for_for_tests(() => input.get("1")?.status === "failed", backoff_ms + 5000);
+  assert.ok(Date.now() - disconnected_at >= backoff_ms);
   assert.equal(input.get("1")?.semantic_status, "pending");
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, outage_requests);
+  assert.equal(new Set(requests).size, 1);
+  assert.equal(JSON.parse(requests[0]!).stream, false);
   const failures = db.prepare(`SELECT r.error_json->>'$.kind' run_error, m.status, m.error_json->>'$.kind' call_error
     FROM agent_runs r JOIN agent_steps s ON s.run_id=r.id JOIN model_calls m ON m.step_id=s.id
     WHERE r.id=?`).all(z.uuid().parse(input.get("1")?.run_ref)).map(row => ({ ...row }));
@@ -89,8 +95,8 @@ test("the loopback model pauses once, health stays fresh across client reconnect
   tg.updates.push(telegram_message_for_tests(2, "重新检查合成观察"));
   await wait_for_for_tests(() => input.get("2")?.status === "succeeded" && sent.get()?.n === 2, 8000);
   assert.notEqual(input.get("2")?.run_ref, input.get("1")?.run_ref);
-  assert.equal(requests.length, 2);
-  assert.match(requests[1] ?? "", /重新检查合成观察/u);
+  assert.equal(requests.length, outage_requests + 1);
+  assert.match(requests[outage_requests] ?? "", /重新检查合成观察/u);
   assert.deepEqual(await read_result_for_tests(1), paused);
   const recovered = await read_result_for_tests(2);
   assert.equal(recovered.state, "reply");

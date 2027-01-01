@@ -92,7 +92,7 @@ const schemas = {
     TELEGRAM_PINNED_STATUS: z.stringbool({ truthy: ["true"], falsy: ["false"] }).default(true),
     HRAFN_MARKET: z.enum(["hyperliquid", "hyperliquid-testnet", "backpack"]).optional(),
     HRAFN_STUDY_PYTHON: z.enum(["omarchy", "local-linux"]).optional(),
-    HRAFN_SESSION_MESSAGES_STREAM: z.stringbool({ truthy: ["true"], falsy: ["false"] }).default(false),
+    HRAFN_SESSION_MESSAGES_STREAM: z.stringbool({ truthy: ["true"], falsy: ["false"] }).default(true),
     HRAFN_HL_READ_REF: z.uuid().optional(),
     ...hyperliquid_query_fields,
   }).superRefine((config, ctx) => {

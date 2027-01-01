@@ -11,18 +11,19 @@ import { get_delivered_web_fetch_page, get_workspace_target } from "../context/d
 import { build_entry_frequency_answer } from "../context/entry-answer.js";
 import { api_principal, is_discussion_input, is_discussion_only_input, restore_user_message, session_user_message } from "../adapters/http/protocol.js";
 import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
-import { get_latest_model, get_pending_tool_batch, is_tool_finished, type ToolBatch } from "../agent/loop.js";
+import { get_latest_model, get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
 import { can_reference_current_record, get_session_basis, is_input_memory_current, is_model_session_context_current,
   is_session_context_result_current } from "../context/conversation.js";
 import { is_chart_tool } from "../contracts/chart.js";
 import { get_fill_replay_input } from "../context/fill-replay.js";
-import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, is_telegram_session_tool, parse_session_reply, requires_http_input, session_access, session_access_request, session_receipt,
+import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, is_telegram_session_tool, parse_session_reply, requires_http_input, requires_session_tool_offer, session_access, session_access_request, session_receipt,
   session_account_facts_result, session_request, session_work, type SessionTool } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result, public_market_result } from "../contracts/market.js";
 import { search_research_tools } from "../contracts/tool-search.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
 import { can_access_analysis_input, get_study_analysis_input } from "../research/tasks.js";
 import { verify_run_claim } from "../runtime/run_lifecycle.js";
+import { bind_steering_input_if_running, is_tool_skipped } from "../runtime/session-steering.js";
 import { get_session_active, is_session_batch_revoked, list_session_candidates } from "../runtime/session-queue.js";
 import { define_operation } from "../store/db-operation.js";
 import { get_effective_model_config } from "../store/model-config.js";
@@ -176,7 +177,7 @@ function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_i
   personal?: SessionChannels["personal"]) {
   const receipts: Receipt[] = [];
   for (const call of batch.tools) {
-    if (!is_tool_finished(call)) continue;
+    if (call.status !== "succeeded" && call.status !== "failed") continue;
     const request = session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
       host: { ...work, core_instance, input_ref: batch.input.active_input_ref, tool_call_ref: call.tool_call_ref,
         model_call_ref: batch.model_call_ref } });
@@ -204,7 +205,11 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
   const prior = get_latest_model(db, work.run_ref, "session");
   const snapshot = prior && z.object({ active_input_ref: z.uuid().nullable(), visible_input_refs: session_access.shape.visible_input_refs })
     .parse(JSON.parse(prior.state_json));
-  const active_origin = snapshot?.active_input_ref && db.prepare("SELECT kind,source FROM inbox_events WHERE id=?").get(snapshot.active_input_ref);
+  const active_origin = snapshot?.active_input_ref && db.prepare(`SELECT kind,source,processing_json->>'$.kind' disposition
+    FROM inbox_events WHERE id=?`).get(snapshot.active_input_ref);
+  if (active_origin && active_origin.disposition === "steered" && snapshot?.active_input_ref) {
+    bind_steering_input_if_running(db, claim.run_ref, snapshot.active_input_ref, now);
+  }
   if (active_origin && active_origin.kind === "watch" && snapshot?.active_input_ref) {
     dismiss_fixed_watch_input_if_stale(db, work, snapshot.active_input_ref, now);
   }
@@ -308,6 +313,10 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
   const { request } = args;
   const { tool_name } = request;
   const { step, now, origin } = verify_invocation(db, args);
+  // An Agent may still hold the batch it received before the steering transaction.
+  if (is_tool_skipped(db, step, request.host.tool_call_ref)) {
+    return receipt(request, { kind: "rejected", reason: "input_not_eligible" });
+  }
   function prepare_chart_read() {
     if (request.tool_name !== "get_chart_context") return null;
     const query = get_chart_market_query(db, origin.input, request.args);
@@ -341,7 +350,9 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
   let retained_tail: string | undefined;
   if (!result) {
     const row = db.prepare(`SELECT m.request_json,m.response_json,json_extract(m.request_json,'$.messages[0].content') snapshot,e.semantic_status,
-      json_extract(e.payload_json,'$.text') text FROM model_calls m JOIN inbox_events e ON e.id=? WHERE m.id=?`)
+      e.payload_json->>'$.text' text,e.payload_json->>'$.steer_event_ref' steer_event_ref,
+      (e.processing_json->>'$.kind'='steered' AND e.processing_json->>'$.model_call_ref'=m.id) steered
+      FROM model_calls m JOIN inbox_events e ON e.id=? WHERE m.id=?`)
       .get(host.input_ref, host.model_call_ref);
     const snapshot = JSON.parse(z.string().parse(row?.snapshot));
     const include_watch_cancellations = tool_name === "cancel_watch";
@@ -361,13 +372,21 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
       || (origin.input.channel === "telegram" && requires_http_input(tool_name))
       || (is_telegram_session_tool(tool_name) && (origin.input.channel !== "telegram" || origin.kind !== "user"))
       || (tool_name === "present_session_proposal" && !finish_order_input)
-      || (tool_name === "record_order_confirmation" && is_fact_attribution_input(row?.text))
+      || (request.tool_name === "record_order_confirmation" && (is_fact_attribution_input(row?.text)
+        || (row?.steer_event_ref && ("choices" in request.args ? request.args.choices : [request.args])
+          .some(choice => choice.decision === "approve"))))
       || (is_order_write_tool(tool_name) && is_discussion_input(http_text))
+      || (requires_session_tool_offer(tool_name)
+        && !db.prepare("SELECT 1 FROM json_each(?,'$.tools') WHERE value->>'$.name'=?")
+          .get(z.string().parse(row?.request_json), tool_name))
       || (is_discussion_only_input(http_text) && (!is_discussion_only_tool(tool_name)
         || (request.tool_name === "record_input_processing" && request.args.kind === "blocking_clarification")));
     const account_stale = tool_name === "get_account_facts" && args.account_result !== undefined && "source" in args.account_result.account
       && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, { session_data: { account: args.account_result.account } });
-    const applicable = !completion_blocked && !stale && !account_stale && !effect_blocked && row?.semantic_status === "pending";
+    // get_tool_state already verified this registration against the original input and model.
+    const finishing_read = row?.steered === 1 && is_session_read_tool(tool_name);
+    const applicable = !completion_blocked && !stale && !account_stale && !effect_blocked
+      && (row?.semantic_status === "pending" || finishing_read);
     const workspace_allowed = applicable && request.tool_name === "record_input_processing" && request.args.kind === "done"
       && request.args.outcome.kind === "reply" && request.args.outcome.workflow !== undefined
       && origin.workspace_epoch === host.core_instance && get_effective_model_config(db).kind !== "disabled"

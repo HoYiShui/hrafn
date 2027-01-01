@@ -113,7 +113,9 @@ test("Personal resumes only the bound sender's delivered General turn and never 
   assert.match(requests[3]!, /mine-49217/);
   assert.match(requests[3]!, /response-3/);
   assert.doesNotMatch(requests[3]!, /foreign-sender|foreign-forum/);
-  assert.deepEqual(JSON.parse(requests[3]!), JSON.parse(String(db.prepare("SELECT request_json FROM model_calls ORDER BY rowid DESC LIMIT 1").get()?.request_json)));
+  const saved_general = JSON.parse(String(db.prepare("SELECT request_json FROM model_calls ORDER BY rowid DESC LIMIT 1").get()?.request_json));
+  assert.equal(saved_general.stream, false);
+  assert.deepEqual(JSON.parse(requests[3]!), { ...saved_general, stream: true });
   assert.equal(tg.calls.filter(c => c.method === "sendMessage").length, 3);
   tg.updates.push(telegram_message_for_tests(304, "back-in-forum"));
   await delivered_for_tests(5);

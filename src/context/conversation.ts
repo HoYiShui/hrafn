@@ -33,7 +33,9 @@ import { discussion_memory_copy, get_history_recall, get_recent_history, get_ses
   is_session_history_snapshot_current, list_input_watch_registrations, type HistoryReader, type WatchCancellationBatch } from "./session-search.js";
 import { get_reported_watch_layer } from "./watch-layer.js";
 import { are_topic_reminder_quotes_readable, get_delivered_topic_reminder, get_previous_watch_chart } from "./watch-charts.js";
-import { create_delivered_watch_close_reader, get_verified_watch_read, get_watch_request_contexts, type LegacyWatchBatch, type WatchReadReceipt } from "./watch-closes.js";
+import { reminders } from "../agent/turn.js";
+import { create_delivered_watch_close_reader, get_verified_watch_read, get_watch_request_contexts, type LegacyWatchBatch,
+  type MatchFeedback, type WatchReadReceipt, type WatchReplay } from "./watch-closes.js";
 import { build_watch_feedback_context, is_watch_feedback_context_current, type WatchFeedbackReader } from "./watch-feedback.js";
 import { list_watch_streak_closes } from "../watch/streak-receipts.js";
 import { is_study_analysis_read_current } from "../research/analysis-recall.js";
@@ -541,11 +543,14 @@ function get_model_contexts(request_json: string): unknown[] {
     const registration_ids = new Set<string>();
     if (message.role === "user" && previous?.role === "assistant" && Array.isArray(previous.content)) {
       for (const block of previous.content) {
+        if (!block || typeof block !== "object" || !("type" in block) || block.type !== "tool_use"
+          || !("name" in block) || block.name !== "register_watch") continue;
         const use = register_watch_use.safeParse(block);
         if (use.success) registration_ids.add(use.data.id);
       }
     }
     for (const block of message.content) {
+      if (!block || typeof block !== "object" || !("type" in block) || block.type !== "tool_result") continue;
       const result = tool_result.safeParse(block);
       if (!result.success) continue;
       const { content, tool_use_id, is_error } = result.data;
@@ -592,8 +597,19 @@ function is_reply_memory_current(db: DatabaseSync, input_ref: string, row: z.out
   return true;
 }
 
-function get_watch_model_snapshot(request_json: string) {
-  const { messages: [first, ...messages] } = model_messages.parse(JSON.parse(request_json));
+// Keep the original JSON objects for exact pair comparison without copying
+// the block arrays of previously validated pairs on each replay.
+function is_watch_message(value: unknown): value is { role?: string; content: string | unknown[] } {
+  return !!value && typeof value === "object" && (!("role" in value) || typeof value.role === "string")
+    && "content" in value && (typeof value.content === "string" || Array.isArray(value.content));
+}
+
+function get_watch_model_snapshot(request_json: string, allow_reminder = false) {
+  const request: unknown = JSON.parse(request_json);
+  if (!request || typeof request !== "object" || !("messages" in request) || !Array.isArray(request.messages)
+    || !request.messages.every(is_watch_message)) return;
+  const [first, ...messages] = request.messages;
+  if (allow_reminder && isDeepStrictEqual(messages.at(-1), { role: "user", content: reminders.tool_calls })) messages.pop();
   if (first?.role !== "user" || typeof first.content !== "string" || messages.length % 2 !== 0) return;
   const { context } = model_snapshot.parse(JSON.parse(first.content));
   if (session_context_snapshot.safeParse(context).success) return { context, messages };
@@ -627,16 +643,36 @@ function get_watch_batch_content(response_json: string, reads: readonly WatchRea
   }
 }
 
-function get_watch_model_contexts(request_json: string, reads: readonly WatchReadReceipt[]) {
-  const request = get_watch_model_snapshot(request_json);
+function get_watch_model_contexts(pairs: Map<WatchReadReceipt, unknown[]>, request_json: string, reads: readonly WatchReadReceipt[],
+  feedback?: MatchFeedback) {
+  const request = get_watch_model_snapshot(request_json, !!feedback);
   if (!request) return;
   const { context, messages } = request;
   const contexts = [context];
   let read_index = 0;
+  let sequence = 0;
   for (let index = 0; index < messages.length; index += 2) {
     const assistant = messages[index];
     const user = messages[index + 1];
     if (assistant?.role !== "assistant" || user?.role !== "user") return;
+    const pair = [assistant, user];
+    const next = reads[read_index];
+    if (typeof user.content === "string") {
+      if (!Array.isArray(assistant.content) || assistant.content.some(block =>
+        typeof block !== "object" || !block || !("type" in block) || block.type === "tool_use")) return;
+      const matched = feedback?.(pair, sequence, next?.boundary_sequence ?? Infinity);
+      if (!matched) return;
+      sequence = matched;
+      continue;
+    }
+    if (!next || next.boundary_sequence <= sequence) return;
+    sequence = next.completed_sequence;
+    const saved = pairs.get(next);
+    if (saved) {
+      if (!isDeepStrictEqual(saved, pair)) return;
+      read_index += user.content.length;
+      continue;
+    }
     const content = session_assistant_content.parse(assistant.content);
     const results = z.array(tool_result).parse(user.content);
     const batch = reads.slice(read_index, read_index + results.length);
@@ -654,6 +690,7 @@ function get_watch_model_contexts(request_json: string, reads: readonly WatchRea
     }
     read_index += batch.length;
     if (reads[read_index]?.model_call_ref === model_call_ref) return;
+    pairs.set(first_read, pair);
   }
   if (read_index === reads.length) return contexts;
 }
@@ -1039,13 +1076,27 @@ export function is_session_context_result_current(db: DatabaseSync, session: str
   return are_session_contexts_current(db, session, reader, active, get_tool_context(result), undefined, undefined, model_call_ref);
 }
 
+// Only share successful checks within one synchronous request build for this input, before any writes.
+export function create_watch_request_validator(db: DatabaseSync, session: string, active: string, personal?: PersonalBinding) {
+  const replay: WatchReplay = { receipts: new Map(), authorized: new Set() };
+  const reader = create_session_context_reader(db, session, { memory_statuses: new Map(), personal });
+  return (ref: string) => is_watch_request_current(db, session, reader, active, ref, undefined, replay);
+}
+
 function is_watch_request_current(db: DatabaseSync, session: string, reader: SessionContextReader, active: string, model_call_ref: string,
-  watch_reader?: WatchFeedbackReader) {
+  watch_reader?: WatchFeedbackReader, replay: WatchReplay = { receipts: new Map(), authorized: new Set() }) {
   try {
-    const contexts = get_watch_request_contexts(db, session, active, model_call_ref, get_watch_model_contexts,
+    // Publish a pair only after its snapshots and all transitive dependencies pass.
+    const pairs = new Map(replay.pairs);
+    const result = get_watch_request_contexts(db, session, active, model_call_ref, replay, get_watch_model_contexts.bind(null, pairs),
       (request, reads, batches, boundary_at, boundary_sequence) =>
         select_legacy_watch_reads(db, session, request, reads, batches, boundary_at, boundary_sequence));
-    return !!contexts && are_session_contexts_current(db, session, reader, active, contexts, undefined, undefined, undefined, { watch_reader });
+    if (!result) return false;
+    const unique = new Map(result.contexts.map(snapshot => [JSON.stringify(snapshot), snapshot]));
+    if (!are_session_contexts_current(db, session, reader, active, [...unique.values()], undefined, undefined, undefined, { watch_reader })) return false;
+    replay.pairs = pairs;
+    for (const ref of result.pending) replay.authorized.add(ref);
+    return true;
   } catch (error) {
     if (error instanceof SyntaxError || error instanceof z.ZodError) return false;
     throw error;

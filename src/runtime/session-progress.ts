@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { api_principal } from "../adapters/http/protocol.js";
 import { get_stoppable_session_input, http_session_input_owner } from "./session-stop.js";
-import { get_pending_model_call } from "../agent/loop.js";
+import { get_preview_model_call } from "../agent/loop.js";
 import { http_personal_input_owner, personal_context_current } from "../context/personal.js";
 import type { GeneralRequest } from "../contracts/general.js";
 import type { SessionTool } from "../contracts/conversation.js";
@@ -98,8 +98,8 @@ function is_session_preview_authorized(db: DatabaseSync, args: z.infer<typeof pr
   const { scope } = claim;
   if ((scope.kind === "general") !== !!args.general || scope.scope_ref !== args.scope_ref) return false;
   try {
-    const call = get_pending_model_call(db, claim, model_call_ref);
-    if (call.input.active_input_ref !== args.event_ref || get_effective_model_config(db).kind === "disabled") return false;
+    const call = get_preview_model_call(db, claim, model_call_ref, args.preview_binding.continuation);
+    if (!call || call.input.active_input_ref !== args.event_ref || get_effective_model_config(db).kind === "disabled") return false;
     const is_pending = db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND run_id=? AND semantic_status='pending'");
     if (!call.input.visible_input_refs.every(ref => is_pending.get(ref, claim.run_ref))) return false;
     if (scope.kind === "general") return call.input.visible_input_refs.length === 1
@@ -107,7 +107,7 @@ function is_session_preview_authorized(db: DatabaseSync, args: z.infer<typeof pr
       && personal_context_current(db, args.event_ref, call.request_json, args.personal);
     return is_session_model_input_authorized(db, { api_enabled: true, telegram: args.telegram ?? null, personal: args.personal },
       { ...claim, scope }, Date.now(), { input_ref: args.event_ref, visible_input_refs: call.input.visible_input_refs,
-        request_json: call.request_json, model_call_ref, include_watch_cancellations: false });
+        request_json: call.request_json, model_call_ref: call.model_call_ref, include_watch_cancellations: false });
   } catch {
     // A stale claim or a context we can no longer validate must remove the live preview.
     return false;

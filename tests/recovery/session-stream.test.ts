@@ -314,10 +314,11 @@ test("Core diagnoses streamed model failures without logging provider data", { t
   ];
   const diagnostics = [];
   const calls = fixture.db.prepare(`SELECT m.id AS model_call_ref, m.status, m.error_json FROM model_calls m
-    JOIN checkpoints c ON c.id=m.input_checkpoint_id WHERE c.state_json->>'$.active_input_ref'=?`);
-  for (const [index, sample] of cases.entries()) {
+    JOIN checkpoints c ON c.id=m.input_checkpoint_id WHERE c.state_json->>'$.active_input_ref'=? ORDER BY c.sequence`);
+  let cursor = 0;
+  for (const sample of cases) {
     const input = await fixture.create("Model diagnostics", `private-input-${sample.name}`);
-    const response = await fixture.next(index);
+    const response = await fixture.next(cursor++);
     begin(response);
     if (sample.hold) {
       response.write(sample.body);
@@ -326,20 +327,28 @@ test("Core diagnoses streamed model failures without logging provider data", { t
     } else {
       response.end(sample.body);
     }
-    const state = sample.reason ? "failed" : "reply";
+    const continuation = sample.reason === "max_tokens";
+    const recoverable = continuation || sample.reason === "stream_interrupted" || sample.reason === "timeout";
+    if (recoverable) {
+      const retry = await fixture.next(cursor++);
+      begin(retry);
+      retry.end(finish("Recovered"));
+    }
+    const state = sample.reason && !recoverable ? "failed" : "reply";
     const result = await wait_for_snapshot(input.read, row => row.state === state);
     const [call, ...extra] = calls.all(input.event_ref);
     assert.ok(call);
-    assert.deepEqual(extra, []);
-    if (sample.reason) {
+    assert.equal(extra.length, Number(continuation));
+    if (continuation) assert.equal(extra[0]?.status, "succeeded");
+    if (sample.reason) diagnostics.push({ kind: "model_invocation_error", model_call_ref: call.model_call_ref, scope: "session",
+      reason: sample.reason, outcome: sample.outcome, upstream_status: 200 });
+    assert.equal(result.progress.preview, undefined);
+    if (state === "failed") {
       assert.equal(result.text, undefined);
-      assert.equal(result.progress.preview, undefined);
       assert.equal(call.status, sample.outcome === "response_lost" ? "response_lost" : "failed");
       assert.equal(call.error_json, JSON.stringify({ kind: sample.outcome }));
-      diagnostics.push({ kind: "model_invocation_error", model_call_ref: call.model_call_ref, scope: "session",
-        reason: sample.reason, outcome: sample.outcome, upstream_status: 200 });
     } else {
-      assert.equal(result.text, valid);
+      assert.equal(result.text, continuation ? private_text + "Recovered" : recoverable ? "Recovered" : valid);
       assert.equal(call.status, "succeeded");
       assert.equal(call.error_json, null);
     }
@@ -747,6 +756,88 @@ test("a superseded attempt cannot change or clear the current preview", () => {
   current.close();
   assert.equal(previews.get(input_ref), undefined);
 });
+
+for (const action of ["commit", "stop"] as const) {
+  test(`length handoff keeps only the authorized prefix until ${action}`, async t => {
+    const { agent, app, create, next, db } = await setup(t, true, direct_role_entry);
+    const id = randomUUID();
+    const input = await create("Continuation handoff", id);
+    const response = await next(0);
+    begin(response);
+    const prefix = action === "commit" ? "已查询 Watch。当前 Session " : "已核对记录。";
+    response.write(start_text() + text_delta(0, prefix));
+    const live = await wait_for_snapshot(input.read, s => s.progress.preview?.text === prefix);
+    assert.ok(agent.child.kill("SIGSTOP"));
+    try {
+      response.end(block_stop(0) + stop("max_tokens"));
+      await delay(200);
+      assert.deepEqual((await input.read()).progress.preview, live.progress.preview);
+    } finally { agent.child.kill("SIGCONT"); }
+    const second = await wait_for_snapshot(input.read, s => {
+      assert.equal(s.state, "pending");
+      assert.equal(s.progress.preview?.text, prefix);
+      return s.progress.preview?.attempt !== live.progress.preview?.attempt;
+    }, 1);
+    const resumed = await next(1);
+    assert.deepEqual((await input.read()).progress.preview, second.progress.preview);
+    assert.equal(db.prepare("SELECT count(*) n FROM checkpoints WHERE state_json->>'$.reason'='length' AND state_json->>'$.kind'='auto_continue'").get()?.n, 1);
+    if (action === "stop") {
+      const result = await app.api(`/v1/sessions/${input.session_ref}/messages/stop`, {
+        method: "POST", body: { request_id: id, event_ref: input.event_ref },
+      });
+      assert.equal(result.status, 200);
+    } else {
+      begin(resumed);
+      resumed.write(start_text() + text_delta(0, "暂无更新。"));
+      const more = await wait_for_snapshot(input.read, s => s.progress.preview?.text === prefix + "暂无更新。");
+      assert.equal(more.progress.preview?.attempt, second.progress.preview?.attempt);
+      resumed.end(block_stop(0) + stop());
+    }
+    const final = await wait_for_snapshot(input.read, s => s.state !== "pending");
+    assert.equal(final.state, action === "commit" ? "reply" : "stopped");
+    assert.equal(final.text, action === "commit" ? prefix + "暂无更新。" : undefined);
+    assert.equal(final.progress.preview, undefined);
+  });
+}
+
+for (const action of ["commit", "stop"] as const) {
+  test(`Session keeps the same preview through a successful text handoff until ${action}`, async t => {
+    const { agent, app, create, next, db } = await setup(t, true, direct_role_entry);
+    const id = randomUUID();
+    const input = await create("Text handoff", id);
+    const response = await next(0);
+    begin(response);
+    response.write(start_text() + text_delta(0, "最后一段。"));
+    const live = await wait_for_snapshot(input.read, s => !!s.progress.preview);
+    // Hold the writer after Core has read the stream but before Agent can persist the reply.
+    assert.ok(agent.child.kill("SIGSTOP"));
+    try {
+      response.end(block_stop(0) + stop());
+      await delay(200);
+      for (let i = 0; i < 2; i++) {
+        const pending = await input.read();
+        assert.equal(pending.state, "pending");
+        assert.deepEqual(pending.progress.preview, live.progress.preview);
+      }
+      if (action === "stop") {
+        const stopped = await app.api(`/v1/sessions/${input.session_ref}/messages/stop`, {
+          method: "POST", body: { request_id: id, event_ref: input.event_ref },
+        });
+        assert.equal(stopped.status, 200);
+        assert.equal((await input.read()).progress.preview, undefined);
+      }
+    } finally { agent.child.kill("SIGCONT"); }
+    const final = await wait_for_snapshot(input.read, s => {
+      if (s.state !== "pending") return true;
+      assert.deepEqual(s.progress.preview, live.progress.preview);
+      return false;
+    }, 1);
+    assert.equal(final.state, action === "commit" ? "reply" : "stopped");
+    assert.equal(final.text, action === "commit" ? live.progress.preview?.text : undefined);
+    assert.equal(final.progress.preview, undefined);
+    assert.equal(db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 1);
+  });
+}
 
 test("ordinary Session text grows before the Messages stop and reconnects to one authorized reply", async t => {
   const { app, create, next, requests, db } = await setup(t);
@@ -1406,9 +1497,13 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   }
   const truncated = { ...start, run_ref: randomUUID(), question: "研究生成失败的归属" };
   assert.equal((await post(truncated)).status, 200);
-  const truncated_model = await next(cursor++);
-  begin(truncated_model);
-  truncated_model.end(start_text() + text_delta(0, "partial code") + block_stop(0) + stop("max_tokens"));
+  for (let attempt = 0; attempt <= 10; attempt++) {
+    const truncated_model = await next(cursor++);
+    assert.equal(status(), "generating");
+    if (attempt) assert.ok(requests[cursor - 1]!.request.includes(`partial code ${attempt - 1}`));
+    begin(truncated_model);
+    truncated_model.end(start_text() + text_delta(0, `partial code ${attempt}`) + block_stop(0) + stop("max_tokens"));
+  }
   await wait_for_for_tests(() => status() === "failed");
   assert.partialDeepStrictEqual(await (await history(truncated.run_ref)).json(), { analysis: { status: "failed", code: null, result: null,
     error: "原会话未能生成分析代码。请重试此研究分析。" } });
@@ -1516,6 +1611,19 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   answer(stale_answer, "过期的研究结果");
   answer(superseded, "```python\n" + code + "```");
   const lookup_url = `/v1/results/${lookup_id}?scope=${session.scope}&progress=1`;
+  // The invalidated answer was refused. Core can still regenerate for this input
+  // from a fresh view. End that request explicitly instead of timing out every retry.
+  const regenerated = await next(cursor++);
+  const fresh = requests[cursor - 1]!.request;
+  const active_inputs = JSON.parse(JSON.parse(fresh).messages[0].content).inputs;
+  assert.deepEqual(active_inputs.filter((i: { active: boolean }) => i.active)
+    .map((i: { input_ref: string }) => i.input_ref), [lookup_ref]);
+  assert.ok(is_model_session_context_current(db, session_ref, lookup_ref, fresh));
+  assert.doesNotMatch(fresh, /过期的研究结果/);
+  assert.equal(fresh.includes(JSON.stringify(lookup_result.content)), false);
+  assert.equal(db.prepare(`SELECT error_json->>'$.reason' reason FROM tool_calls
+    WHERE input_id=? AND tool_name='record_input_processing' AND status='failed'`).get(lookup_ref)?.reason, "item_not_applicable");
+  regenerated.writeHead(401).end();
   const withheld = await wait_for_snapshot(async () => reply.parse(await (await app.api(lookup_url)).json()), s => s.state !== "pending");
   assert.equal(withheld.state, "failed");
   assert.notEqual(withheld.text, "过期的研究结果");
@@ -2258,17 +2366,58 @@ test("a cross-fragment credential echo is held back and the complete reply is re
   assert.equal(db.prepare("SELECT count(*) n FROM model_calls WHERE response_json IS NOT NULL").get()?.n, 0);
 });
 
-test("a stream missing message_stop cannot finish the input or retain a preview", async t => {
-  const { create, next, db } = await setup(t);
+test("Core holds the same request during Turn backoff and Stop prevents a later provider dispatch", async t => {
+  const { app, create, next, db, requests } = await setup(t, true, direct_role_entry);
+  const request_id = "retry-stop";
+  const input = await create("Retry Stop", request_id);
+  for (let i = 0; i < 3; i++) (await next(i)).writeHead(503).end();
+  const turn = db.prepare(`SELECT state_json->>'$.retry_at_ms' deadline FROM checkpoints
+    WHERE state_json->>'$.kind'='model_retry' AND state_json->>'$.layer'='turn'`);
+  await wait_for_for_tests(() => !!turn.get());
+  const deadline = Number(turn.get()?.deadline);
+  assert.equal(requests.length, 3);
+  assert.equal(new Set(requests.map(row => row.request)).size, 1);
+  const stopped = await app.api(`/v1/sessions/${input.session_ref}/messages/stop`, {
+    method: "POST", body: { request_id, event_ref: input.event_ref },
+  });
+  assert.equal(stopped.status, 200);
+  assert.equal((await input.read()).state, "stopped");
+  await delay(Math.max(0, deadline - Date.now()) + 500);
+  assert.equal(requests.length, 3);
+  assert.equal(db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 1);
+});
+
+test("a stream missing message_stop cannot finish the input or retain a preview across retries and feedback", async t => {
+  const { create, next, db, requests } = await setup(t, true, direct_role_entry);
   const input = await create("Streaming truncated reply", "stream-truncated");
   const response = await next(0);
   begin(response);
   response.write(start_text() + text_delta(0, "回复仍在生成。"));
-  await wait_for_snapshot(input.read, s => !!s.progress.preview);
+  const first = await wait_for_snapshot(input.read, s => !!s.progress.preview);
   response.end(block_stop(0) + event("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 12 } }));
-  const failed = await wait_for_snapshot(input.read, s => s.state === "failed");
-  assert.deepEqual(failed.progress, { stage: "failed", tools: [] });
+  const retry = await next(1);
+  assert.equal(requests[1]?.request, requests[0]?.request);
+  assert.equal((await input.read()).progress.preview, undefined);
   assert.equal(db.prepare("SELECT count(*) n FROM tool_calls WHERE input_id=?").get(input.event_ref)?.n, 0);
+  begin(retry);
+  retry.write(start_text() + text_delta(0, "第一段。"));
+  const second = await wait_for_snapshot(input.read, s => s.progress.preview?.text === "第一段。");
+  assert.notEqual(second.progress.preview?.attempt, first.progress.preview?.attempt);
+  retry.end(block_stop(0) + stop("max_tokens"));
+  const continuation = await next(2);
+  begin(continuation);
+  continuation.write(start_text() + text_delta(0, "第二段。"));
+  const third = await wait_for_snapshot(input.read, s => s.progress.preview?.text === "第一段。第二段。");
+  continuation.end();
+  const resumed = await next(3);
+  assert.equal(requests[3]?.request, requests[2]?.request);
+  begin(resumed);
+  resumed.write(start_text() + text_delta(0, "第一段。第二段。"));
+  const last = await wait_for_snapshot(input.read, s => s.progress.preview?.text === "第一段。第二段。");
+  assert.notEqual(last.progress.preview?.attempt, third.progress.preview?.attempt);
+  resumed.end(block_stop(0) + stop());
+  assert.equal((await wait_for_snapshot(input.read, s => s.state === "reply")).text, "第一段。第二段。");
+  assert.equal(db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 2);
 });
 
 test("a running preview becomes unreadable when Session authorization is removed", async t => {

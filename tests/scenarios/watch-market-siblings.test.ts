@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempDisposableSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -916,6 +916,52 @@ test("Watch recall requires replayed tool calls and results in their persisted b
   }
 });
 
+test("Watch replay binds non-tool feedback to the original Run, input and exact message pair", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.cancel_for_tests(f.eth_ref);
+  f.sample_for_tests(f.slot, "101");
+  const { claim, step } = f.start_model_for_tests();
+  const resume = () => f.start_model_for_tests(f.scope_ref, [user_id], claim);
+  const content = [{ type: "text", text: "Partial observation" }];
+  const messages = [{ role: "assistant", content }, { role: "user", content: "Continue" }];
+  const response_json = JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model,
+    stop_reason: "max_tokens", usage: { input_tokens: 10, output_tokens: 10 }, content });
+  assert.equal(f.run(ops.record_model_feedback, { claim, model_call_ref: step.model_call_ref,
+    output: { kind: "text", request_json: JSON.stringify({ messages }), response_json } }), true);
+  resume().commit_for_tests({ name: "build_session_context", input: {} });
+  const last = resume();
+  const request = JSON.parse(last.step.model.request_json);
+  assert.equal(request.messages.length, 5);
+  assert.deepEqual(request.messages[1].content, content);
+  last.complete_for_tests("Completed observation");
+  const outbox = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+  const is_current = () => f.run(ops.is_outbox_claim_current, outbox);
+  assert.equal(is_current(), true);
+  f.db.exec("DROP TRIGGER checkpoints_no_update; DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+  const [initial, assistant, user, use, result] = request.messages;
+  for (const altered of [
+    [initial, { ...assistant, content: [{ type: "text", text: "Changed" }] }, user, use, result],
+    [initial, assistant, { ...user, content: user.content + " " }, use, result],
+    [initial, assistant, user, assistant, user, use, result],
+    [initial, use, result, assistant, user],
+    [...request.messages, { role: "user", content: "Unbound reminder" }],
+  ]) {
+    const json = JSON.stringify({ ...request, messages: altered });
+    f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?").run(json, last.step.model_call_ref);
+    f.db.prepare(`UPDATE checkpoints SET state_json=json_set(state_json,'$.request_digest',?)
+      WHERE step_id=? AND state_json->>'$.kind'='watch_request'`).run(createHash("sha256").update(json).digest("hex"), last.step.step_ref);
+    assert.equal(is_current(), false);
+  }
+  f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?").run(last.step.model.request_json, last.step.model_call_ref);
+  f.db.prepare(`UPDATE checkpoints SET state_json=json_set(state_json,'$.request_digest',?)
+    WHERE step_id=? AND state_json->>'$.kind'='watch_request'`).run(createHash("sha256").update(last.step.model.request_json).digest("hex"), last.step.step_ref);
+  assert.equal(is_current(), true);
+  f.db.prepare(`UPDATE checkpoints SET state_json=json_set(state_json,'$.input_ref',?)
+    WHERE step_id=? AND state_json->>'$.kind'='model_feedback'`).run(randomUUID(), step.step_ref);
+  assert.equal(is_current(), false);
+});
+
 for (const version of [1, 2]) {
   test(`Watch v${version} replay requires the original ordered checkpoints and receipts`, t => {
     const f = start_siblings_for_tests(t);
@@ -956,7 +1002,7 @@ for (const version of [1, 2]) {
     }
     const queries = count_recall_queries_for_tests(t, f.db);
     assert.equal(is_current(), true);
-    assert.equal(queries.tools, version === 1 ? 1 : 3);
+    assert.equal(queries.tools, 1, "read shared receipts once across the full replay");
 
     const read_checkpoint = (kind: string) => z.object({ id: z.uuid(), sequence: z.int(), state_json: z.string() }).parse(
       f.db.prepare("SELECT id,sequence,state_json FROM checkpoints WHERE step_id=? AND state_json->>'$.kind'=?")
@@ -998,14 +1044,24 @@ for (const version of [1, 2]) {
     move.run(done.sequence, done.id);
     move.run(reply.sequence, reply.id);
 
-    const duplicate = randomUUID();
-    f.db.prepare(`INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at)
-      SELECT ?,run_id,step_id,?,schema_version,state_json,created_at FROM checkpoints WHERE id=?`).run(duplicate, next_sequence, reply.id);
-    assert.equal(is_current(), false, "duplicate model result");
-    f.db.prepare("DELETE FROM checkpoints WHERE id=?").run(duplicate);
+    for (const kind of ["model_result", "tool_result", ...(version === 2 ? ["watch_request"] : [])]) {
+      const duplicate = randomUUID();
+      f.db.prepare(`INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at)
+        SELECT ?,run_id,step_id,?,schema_version,state_json,created_at FROM checkpoints WHERE id=?`)
+        .run(duplicate, next_sequence, read_checkpoint(kind).id);
+      assert.equal(is_current(), false, `duplicate ${kind}`);
+      f.db.prepare("DELETE FROM checkpoints WHERE id=?").run(duplicate);
+    }
 
     const failed = z.object({ id: z.uuid(), error_json: z.string() }).parse(f.db.prepare(`SELECT id,error_json FROM tool_calls
       WHERE model_call_id=? AND status='failed'`).get(first.step.model_call_ref));
+    f.db.exec("SAVEPOINT extra_receipt; DROP TRIGGER tools_validate_host_input");
+    assert.equal(f.db.prepare(`INSERT INTO tool_calls (id,step_id,model_call_id,input_id,host_call_id,tool_name,args_digest,args_json,
+      status,error_json,claim_generation,schema_version,created_at,finished_at)
+      SELECT ?1,step_id,model_call_id,input_id,?1,tool_name,args_digest,args_json,status,error_json,claim_generation,schema_version,
+        created_at,finished_at FROM tool_calls WHERE id=?2`).run(randomUUID(), failed.id).changes, 1);
+    assert.equal(ops.is_outbox_claim_current.run(f.db, outbox), false, "extra finished receipt outside the saved batch");
+    f.db.exec("ROLLBACK TO extra_receipt; RELEASE extra_receipt");
     const replace_error = f.db.prepare("UPDATE tool_calls SET error_json=? WHERE id=?");
     replace_error.run(null, failed.id);
     assert.equal(is_current(), false, "missing failed receipt");
@@ -1350,7 +1406,7 @@ function count_recall_queries_for_tests(t: TestContext, db: DatabaseSync) {
       });
     };
     if (sql.includes("WITH latest AS (")) count("get", "delivery");
-    if (sql.includes("FROM tool_calls dep")) count("all", "tools");
+    if (sql.includes("CROSS JOIN tool_calls dep")) count("all", "tools");
     if (sql.includes("r.scope_json->>'watch_ref'")) count("get", "receipt");
     return statement;
   });
@@ -1383,11 +1439,11 @@ test("six Session dialogues with three model Memories share recall reads and rec
   const request = current.step.model.request_json;
   for (const round of [2, 4, 6]) assert.match(request, new RegExp(`Synthetic model Memory ${round}`));
   assert.deepEqual(get_recall_for_tests(request), expected_recall_for_tests(f.slot));
-  assert.deepEqual(queries, { delivery: 7, tools: 1, receipt: 1 });
+  assert.deepEqual(queries, { delivery: 7, tools: 0, receipt: 1 });
 
   grant.revoke();
   assert.equal(current.access_for_tests().allowed, false);
-  assert.deepEqual(queries, { delivery: 8, tools: 2, receipt: 1 });
+  assert.deepEqual(queries, { delivery: 8, tools: 0, receipt: 1 });
 });
 
 test("a Watch close backed by Memory respects the depth limit in either cache order", async t => {
@@ -1525,7 +1581,7 @@ test("a Watch close backed by Memory respects the depth limit in either cache or
       } else {
         assert.equal(current([shallow_snapshot, deep_snapshot]), false);
       }
-      assert.deepEqual(queries, { delivery: 2, tools: 1, receipt: 1 });
+      assert.deepEqual(queries, { delivery: 2, tools: 0, receipt: 1 });
     });
   }
 
@@ -1591,7 +1647,7 @@ test("the 32nd Session dialogue reuses delivered close reads only within its own
   assert.equal(f.ask_for_tests("普通对话 32")?.kind, "accepted");
   const current = f.start_model_for_tests();
   assert.deepEqual(get_recall_for_tests(current.step.model.request_json), expected_recall_for_tests(f.slot));
-  assert.deepEqual(queries, { delivery: 32, tools: 1, receipt: 1 });
+  assert.deepEqual(queries, { delivery: 32, tools: 0, receipt: 1 });
 
   const receipt = z.uuid().parse(f.db.prepare("SELECT id FROM context_records WHERE source=?").get(market_watch_source)?.id);
   f.db.prepare(`INSERT INTO context_records (id,kind,session_id,supersedes_id,scope_json,source,revision,content_json,schema_version,created_at)

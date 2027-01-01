@@ -1,3 +1,4 @@
+import { get_model_feedback } from "./turn.js";
 import { is_research_tool } from "../contracts/research.js";
 import { get_visible_web_fetch_result } from "../tool_runtime/public-research.js";
 import type { DatabaseSync } from "node:sqlite";
@@ -10,7 +11,7 @@ import { get_required_discussion_quote, has_paired_session_quote } from "../cont
 import { create_dialogue_web_source_reader } from "../context/dialogue-web-sources.js";
 import { get_discussion_fibonacci_levels, get_discussion_position_metrics, get_verified_adjustments } from "../context/chart-drawings.js";
 import { build_session_context, can_reference_current_record, create_session_reply_reader, get_input_memory_failure, get_session_basis, get_session_input,
-  is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
+  create_watch_request_validator, is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { list_workspace_plans } from "../context/session-plans.js";
 import { build_fill_replay_context, fill_replay_instructions, get_fill_replay_input, is_fill_replay_text } from "../context/fill-replay.js";
 import { list_input_watch_cancellations } from "../context/session-results.js";
@@ -145,19 +146,32 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const rejected_proportion = db.prepare(`SELECT 1 FROM tool_calls t WHERE t.input_id=? AND t.status='failed'
     AND t.tool_name IN ('create_proposal','replace_proposal_items') AND t.error_json->>'$.reason'='item_not_applicable'
     AND EXISTS (SELECT 1 FROM json_tree(t.args_json) WHERE key='kind' AND value='proportion') LIMIT 1`).get(active);
-  const previous = db.prepare(`SELECT m.id,m.request_json,m.response_json,s.tool_call_refs_json,
-    (m.request_json->>'$.messages[0].content')->>'$.basis.version_ref' version_ref FROM model_calls m
+  // Sort references, not the growing request bodies. A basis revision is only
+  // relevant to a memory write. Watch validates its own original requests.
+  const previous = db.prepare(`SELECT m.id,m.step_id,m.response_json,s.tool_call_refs_json FROM model_calls m
     JOIN agent_steps s ON s.id=m.step_id JOIN checkpoints c ON c.id=m.input_checkpoint_id
     WHERE s.run_id=? AND s.status='succeeded' AND m.status='succeeded'
       AND json_extract(c.state_json,'$.active_input_ref')=? ORDER BY c.sequence`).all(claim.run_ref, active);
+  const saved_request = db.prepare(`SELECT request_json FROM model_calls WHERE id=?`);
+  const memory_basis = db.prepare(`SELECT (request_json->>'$.messages[0].content')->>'$.basis.version_ref' version_ref
+    FROM model_calls WHERE id=?`);
+  const is_watch_current = market_observation ? create_watch_request_validator(db, session_ref, active, personal) : undefined;
   for (const row of previous) {
     const model_call_ref = z.uuid().parse(row.id);
     if (is_session_batch_revoked(db, claim.run_ref, model_call_ref)) continue;
-    const request_json = z.string().parse(row.request_json);
+    const request_json = z.string().parse(saved_request.get(model_call_ref)?.request_json);
     const prior = get_saved_paired_history(request_json);
     if (prior !== undefined && !isDeepStrictEqual(prior, paired_history)) continue;
-    const current = is_model_session_context_current(db, session_ref, active, request_json, { model_call_ref, personal });
+    const current = is_watch_current ? is_watch_current(model_call_ref)
+      : is_model_session_context_current(db, session_ref, active, request_json, { model_call_ref, personal });
     if (market_observation && !current) continue;
+    if (row.tool_call_refs_json === "[]") {
+      const feedback = get_model_feedback(db, String(row.step_id));
+      if (feedback) {
+        if (current) messages.push(...feedback);
+        continue;
+      }
+    }
     const { content, tools: calls } = parse_session_reply(String(row.response_json));
     // The host completes text-only replies internally. If the input is still active,
     // regenerate from the current snapshot without replaying the rejected draft or receipt.
@@ -193,7 +207,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       return { type: "tool_result" as const, tool_use_id: tool.tool_use_id, content,
         ...(saved?.status === "failed" && { is_error: true }) };
     });
-    if (current && (!has_memory || row.version_ref === context.system.version_ref) && results.every((result, index) => {
+    if (current && (!has_memory || memory_basis.get(model_call_ref)?.version_ref === context.system.version_ref) && results.every((result, index) => {
       const saved: unknown = JSON.parse(result.content);
       const tool = calls[index];
       // An equivalent refresh can preserve an in-flight answer. A new step needs a

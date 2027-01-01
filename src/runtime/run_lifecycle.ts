@@ -143,7 +143,8 @@ export function has_unfinished_steps(db: DatabaseSync, run: RunRef): boolean {
     AND NOT (s.status='failed' AND EXISTS (SELECT 1 FROM checkpoints c JOIN inbox_events e
       ON e.id=c.state_json->>'$.active_input_ref' AND e.run_id=s.run_id
       WHERE c.id=m.input_checkpoint_id AND e.semantic_status='processed'
-        AND e.processing_json->>'$.kind'='generation_stopped' AND e.processing_json->>'$.model_call_ref'=m.id))
+        AND e.processing_json->>'$.model_call_ref'=m.id AND (e.processing_json->>'$.kind'='generation_stopped'
+          OR (e.processing_json->>'$.kind'='steered' AND m.status='failed' AND json_array_length(s.tool_call_refs_json)=0))))
     AND (s.status<>'succeeded' OR m.status<>'succeeded'
     OR (s.kind='model' AND (m.id IS NULL OR NOT EXISTS (
       SELECT 1 FROM checkpoints c WHERE c.run_id=s.run_id AND c.step_id=s.id AND c.schema_version=1
@@ -152,13 +153,25 @@ export function has_unfinished_steps(db: DatabaseSync, run: RunRef): boolean {
     OR EXISTS (SELECT 1 FROM (${tool_call_statuses_sql}) t WHERE t.step_id=s.id AND t.status NOT IN ('succeeded','failed'))
     OR EXISTS (SELECT 1 FROM json_each(s.tool_call_refs_json) ref WHERE ref.type<>'object' OR NOT EXISTS (
       SELECT 1 FROM tool_calls t WHERE t.step_id=s.id AND t.model_call_id=m.id
-        AND t.id=json_extract(ref.value,'$.tool_call_ref')))) LIMIT 1`).get(run);
+        AND t.id=json_extract(ref.value,'$.tool_call_ref')) AND NOT EXISTS (
+      SELECT 1 FROM checkpoints skip JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id
+      JOIN inbox_events e ON e.id=c.state_json->>'$.active_input_ref' AND e.run_id=s.run_id
+      WHERE skip.run_id=s.run_id AND skip.step_id=s.id AND skip.schema_version=1
+        AND e.semantic_status='processed' AND e.processing_json->>'$.kind'='steered'
+        AND e.processing_json->>'$.model_call_ref'=m.id AND skip.state_json->>'$.event_ref'=e.id
+        AND skip.state_json->>'$.kind'='tool_skipped' AND skip.state_json->>'$.status'='skipped'
+        AND skip.state_json->>'$.model_call_ref'=m.id AND skip.state_json->>'$.tool_call_ref'=ref.value->>'$.tool_call_ref'
+        AND skip.state_json->>'$.tool_use_id'=ref.value->>'$.tool_use_id' AND skip.state_json->>'$.tool_name'=ref.value->>'$.tool_name'
+    ))) LIMIT 1`).get(run);
 }
 
 function finalize_run_if_idle(db: DatabaseSync, claim: RunClaim): FinalizeOutcome {
   const now = verify_run_claim(db, claim);
   if (has_unfinished_steps(db, claim.run_ref)) return "unfinished";
-  if (has_pending_input(db, claim.scope.scope_ref, claim.run_ref, claim.bound_inputs_only)) return "continue";
+  // Once a model has run, an independent, as yet unbound task belongs to a fresh Run.
+  const bound_only = claim.bound_inputs_only || !!db.prepare(`SELECT 1 FROM agent_steps s JOIN model_calls m ON m.step_id=s.id
+    WHERE s.run_id=? AND m.provider='anthropic' LIMIT 1`).get(claim.run_ref);
+  if (has_pending_input(db, claim.scope.scope_ref, claim.run_ref, bound_only)) return "continue";
   append_run_event(db, claim, { kind: "run_finished" });
   const run = db.prepare(`UPDATE agent_runs SET status='succeeded', finished_at=max(?,created_at,started_at),
     lease_owner=NULL, lease_expires_at=NULL WHERE id=? AND status='running'`).run(now, claim.run_ref);
@@ -184,7 +197,8 @@ export const run_operations = {
       .map(row => scope_ref.parse(row.scope_id));
   }),
   claim_scope_work: define_operation("write", lease.extend({ scope_ref: identifier }), claim_scope_work),
-  claim_model_scope_work: define_operation("write", lease.extend({ scope_ref: identifier, research: z.boolean().optional() }),
+  claim_model_scope_work: define_operation("write", lease.extend({ scope_ref: identifier, research: z.boolean().optional(),
+    replay_lease_ms: lease.shape.lease_ms.optional() }),
     (db, request) => {
       const config = get_effective_model_config(db);
       const scope = db.prepare("SELECT session_id FROM conversation_scopes WHERE id=?").get(request.scope_ref);
@@ -195,6 +209,12 @@ export const run_operations = {
       const existing = db.prepare(`SELECT r.id,r.started_at,b.binding_json FROM agent_runs r
         LEFT JOIN run_model_bindings b ON b.run_id=r.id WHERE r.scope_id=? AND r.research=? AND r.status IN ('queued','running')`)
         .get(request.scope_ref, Number(!!request.research));
+      // A resumed Watch may need to verify every prior source before its first renewal.
+      // New Runs and ordinary takeovers retain the short authorization lease.
+      if (typeof existing?.id === "string" && request.replay_lease_ms && preference_scope.kind === "session" && db.prepare(`SELECT 1 FROM checkpoints
+        WHERE run_id=? AND state_json->>'$.kind'='watch_request' LIMIT 1`).get(existing.id)) {
+        request = { ...request, lease_ms: Math.max(request.lease_ms, request.replay_lease_ms) };
+      }
       if (!session?.selection && config.kind === "startup") {
         if (typeof existing?.binding_json !== "string") return null;
         const binding = run_model_binding.safeParse(JSON.parse(existing.binding_json));
@@ -220,6 +240,8 @@ export const run_operations = {
     return db.prepare(`UPDATE agent_runs SET status='queued', lease_owner=NULL, lease_expires_at=NULL
       WHERE status='running' AND lease_owner=? AND lease_expires_at>?`).run(lease_owner, Date.now()).changes;
   }),
+  is_watch_input: define_operation("read", z.strictObject({ scope_ref, input_ref: identifier }), (db, input) =>
+    !!db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND scope_id=? AND kind='watch'").get(input.input_ref, input.scope_ref)),
   renew_run_claim: define_operation("write", z.strictObject({ claim: run_claim, lease_ms: z.int().positive() }),
     (db, { claim, lease_ms }): RunClaim => {
       const now = verify_run_claim(db, claim);

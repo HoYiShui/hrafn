@@ -1073,17 +1073,19 @@ test("Session defers restored earlier text until the active sender finishes acro
   const resumed = app.prepare(claim, app.access(claim, only_b));
   assert.deepEqual(resumed, next);
   app.complete_single_tool(claim, next, only_b);
-  assert.equal(app.finalize(claim), "continue");
+  assert.equal(app.finalize(claim), "succeeded");
   assert.equal(app.post(app.approve).reason, "pending_text");
 
   const only_a = app.channels([first]);
-  const earlier = app.reply(claim, [disposition], only_a);
+  const restored = app.claim();
+  assert.notEqual(restored.run_ref, claim.run_ref);
+  const earlier = app.reply(restored, [disposition], only_a);
   assert.equal(earlier.input.active_input_ref, a);
   assert.deepEqual(earlier.input.visible_input_refs, [a]);
-  assert.equal(has_approval_barrier(app.db, claim, earlier.model_call_ref), false);
-  app.complete_single_tool(claim, earlier, only_a);
-  assert.equal(app.prepare(claim).kind, "idle");
-  assert.equal(app.finalize(claim), "succeeded");
+  assert.equal(has_approval_barrier(app.db, restored, earlier.model_call_ref), false);
+  app.complete_single_tool(restored, earlier, only_a);
+  assert.equal(app.prepare(restored).kind, "idle");
+  assert.equal(app.finalize(restored), "succeeded");
   assert.deepEqual(app.db.prepare("SELECT input_id FROM tool_calls ORDER BY rowid").all().map(row => row.input_id), [b, b, a]);
   assert.equal(app.result(a)?.state, "reply");
   assert.equal(app.result(b)?.state, "reply");

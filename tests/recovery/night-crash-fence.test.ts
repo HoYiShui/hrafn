@@ -40,7 +40,9 @@ test("Core SIGKILL separates first read, Run takeover and idempotent writes", { 
   });
   const tool_port = await reserve_port_for_tests();
   const tool_token = randomUUID();
-  const tool_env = { TOOL_RUNTIME_PORT: String(tool_port), TOOL_RUNTIME_TOKEN: tool_token };
+  // This drill exercises redispatch of a saved non-streaming request. A dispatched
+  // stream cannot be replayed after Core dies (covered in session-stream).
+  const tool_env = { TOOL_RUNTIME_PORT: String(tool_port), TOOL_RUNTIME_TOKEN: tool_token, HRAFN_SESSION_MESSAGES_STREAM: "false" };
   const original = await app.start(tool_env, role_entry);
   const agent = run_entry_for_tests(role_entry, ["--roles=agent"], { ...tool_env, HRAFN_DB_PATH: app.db,
     HOME: dirname(app.db), TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model,
@@ -137,6 +139,7 @@ test("Core SIGKILL separates first read, Run takeover and idempotent writes", { 
   assert.equal(Date.now() >= old_claim.lease_expires_at_ms, measure_base);
   await wait_for_for_tests(() => requests.length === 3, 10_000);
   const model_redispatch_ms = elapsed();
+  assert.equal(JSON.parse(requests[1]!.body).stream, false);
   assert.equal(requests[2]!.body, requests[1]!.body);
   assert.equal(calls.all(old_claim.run_ref)[1]?.id, model_call_ref);
   const new_instance = await access(new_claim);

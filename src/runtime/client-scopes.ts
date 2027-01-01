@@ -15,9 +15,12 @@ import type { ChartDrawing } from "../contracts/chart.js";
 import { get_legacy_memory_order_reply } from "../context/session-results.js";
 import { get_legacy_memory_clarification_reply, get_readable_topic_reminder, is_session_reply_current } from "../context/conversation.js";
 import { get_failed_text_notice, get_pending_text_notice, get_stopped_text_recovery, model_pause_notice } from "./session-text.js";
-import { failed_session_input, unresolved_stopped_text } from "./session-queue.js";
+import { failed_session_input, is_session_batch_revoked, unresolved_stopped_text } from "./session-queue.js";
 import { define_operation } from "../store/db-operation.js";
-import { api_principal, scope_selector } from "../adapters/http/protocol.js";
+import { api_principal, request_id, scope_selector, steering_message } from "../adapters/http/protocol.js";
+import { get_stoppable_session_input, http_session_input_owner } from "./session-stop.js";
+import { steer_session_input } from "./session-steering.js";
+import { run_claim } from "./run_lifecycle.js";
 import { get_delivered_topic_proposal, get_telegram_decision_origin } from "../trading/proposal-views.js";
 import { inbound_record_request, ingress_operations } from "./ingress.js";
 import { can_read_personal_reply } from "../context/personal.js";
@@ -167,6 +170,31 @@ function get_dialogue_parent(db: DatabaseSync, { authorization, target, reply, m
 }
 
 export const client_scope_operations = {
+  steer_session_text: define_operation("write", z.strictObject({ scope_ref: z.uuid(), request_id, message: steering_message,
+    workspace_epoch: workspace_epoch_schema.optional() }), (db, { scope_ref, request_id, message, workspace_epoch }) => {
+    const event_ref = message.steer_event_ref;
+    const target = db.prepare(`SELECT e.run_id,e.semantic_status,s.id session_ref ${http_session_input_owner}
+      AND e.scope_id=? AND e.id=?`).get(JSON.stringify(api_principal), scope_ref, event_ref);
+    if (!target || !can_access_analysis_input(db, event_ref, z.uuid().parse(target.session_ref))) return { kind: "not_found" } as const;
+    const now = Date.now();
+    const request = { authorization: { scope_ref, source: "http", principal: api_principal }, received_at: now, workspace_epoch,
+      event: { source_event_id: request_id, kind: "user_message", payload_json: JSON.stringify(message) } };
+    // Replays still require ownership, but the original input has already retired.
+    if (db.prepare("SELECT 1 FROM inbox_events WHERE source='http' AND source_event_id=?").get(request_id)) {
+      return ingress_operations.record_inbound_event.run(db, request);
+    }
+    if (target.semantic_status !== "pending") return { kind: "inactive" } as const;
+    const run_id = target.run_id ?? db.prepare(`SELECT id FROM agent_runs WHERE scope_id=? AND research=0
+      AND status IN ('running','queued')`).get(scope_ref)?.id;
+    if (!run_id) return { kind: "inactive" } as const;
+    const run = run_claim.shape.run_ref.parse(run_id);
+    const active = get_stoppable_session_input(db, run);
+    if (!active) return { kind: "inactive" } as const;
+    if (active.event_ref !== event_ref || is_session_batch_revoked(db, run, active.model_call_ref)) return { kind: "not_found" } as const;
+    const receipt = ingress_operations.record_inbound_event.run(db, request);
+    if (receipt.kind === "accepted") steer_session_input(db, run, event_ref, receipt.event_ref, now);
+    return receipt;
+  }),
   record_general_text: define_operation("write", topic_text.omit({ authorization: true }).extend({
     source: z.string(), user_id: telegram_user_id, paired: z.boolean(),
   }), (db, args) => {

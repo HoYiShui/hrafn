@@ -94,7 +94,8 @@ test("confirmed choices take effect immediately for new Runs and recovery retain
     return worker;
   }
 
-  await core.start({ ...shared, ...management, HRAFN_CONFIG_DIR });
+  // This case requires redispatch of an interrupted request after rotation.
+  await core.start({ ...shared, ...management, HRAFN_CONFIG_DIR, HRAFN_SESSION_MESSAGES_STREAM: "false" });
   assert.equal((await cli(["config", "status", "model"])).failure_reason, "NO_MODEL_SELECTED");
   assert.deepEqual((await cli(["model", "list"])).models.map(({ provider, model }: { provider: string; model: string }) => [provider, model]),
     [["alpha", full_model_id], ["beta", full_model_id]]);

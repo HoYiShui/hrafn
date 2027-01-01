@@ -16,7 +16,8 @@ const binance_depth = "https://data-api.binance.vision/api/v3/depth";
 const results = z.array(z.object({ tool_use_id: z.string(), content: z.string().transform(text => JSON.parse(text)) }));
 const discovered_methods = z.object({ matches: z.array(z.object({ name: z.string(), input_schema: z.looseObject({}), when_to_use: z.string().min(1) })) });
 
-async function start_market_session_for_tests(t: TestContext, core_env: NodeJS.ProcessEnv = {}, agent_env: NodeJS.ProcessEnv = {}) {
+async function start_market_session_for_tests(t: TestContext, core_env: NodeJS.ProcessEnv = {}, agent_env: NodeJS.ProcessEnv = {},
+  initial: { text: string; id?: ReturnType<typeof randomUUID> }[] = []) {
   const app = await create_core_fixture_for_tests(t);
   const llm = await start_model_for_tests(t);
   const runtime = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
@@ -25,12 +26,14 @@ async function start_market_session_for_tests(t: TestContext, core_env: NodeJS.P
   const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "Public market" } });
   const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
   const launch_agent = () => app.launch({ ...runtime, ...llm.env, ...agent_env }, "src/bootstrap/role-process.ts", "agent");
-  const agent = launch_agent();
-  return { app, core, start_core, agent, launch_agent, llm, session_ref, async post(text: string, id = randomUUID()) {
+  async function post(text: string, id = randomUUID()) {
     const response = await app.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id, body: { text } });
     assert.equal(response.status, 201);
     return z.object({ event_ref: z.uuid() }).parse(await response.json()).event_ref;
-  } };
+  }
+  const inputs: string[] = [];
+  for (const message of initial) inputs.push(await post(message.text, message.id));
+  return { app, core, start_core, agent: launch_agent(), launch_agent, llm, session_ref, post, inputs };
 }
 
 for (const live of [false, true]) {
@@ -138,11 +141,12 @@ for (const live of [false, true]) {
   test(`Session overlaps public research and replays ordered receipts (${live ? "live" : "controlled failure"})`, {
     skip: live && process.env.HRAFN_TEST_PARALLEL_RESEARCH_LIVE !== "1", timeout: 30_000,
   }, async t => {
-    const { app, core, llm, post } = await start_market_session_for_tests(t, {
+    const { app, core, llm, post, session_ref } = await start_market_session_for_tests(t, {
       NODE_OPTIONS: public_transport, HRAFN_TEST_RESEARCH_SOURCE: live ? "parallel_live" : "parallel",
       HRAFN_TEST_RESEARCH_DELAY_MS: "2000", HRAFN_TEST_RESEARCH_CANDLE_FAILURE: "1",
     });
-    const input_ref = await post("同轮读取 Binance BTCUSDT 历史现货成交 K 线和独立的 Fed 公告。只做公开研究。");
+    const id = randomUUID();
+    const input_ref = await post("同轮读取 Binance BTCUSDT 历史现货成交 K 线和独立的 Fed 公告。只做公开研究。", id);
     (await llm.next(0)).send([historical_trade, news]);
     await wait_for_for_tests(() => llm.requests.length > 1, 15_000);
     const turn = await llm.next(1);
@@ -174,12 +178,136 @@ for (const live of [false, true]) {
     assert.partialDeepStrictEqual(receipts[1]?.content, { research_tool: "web_search", source: "fed", feed_url: fed_feed });
     assert.ok(receipts[1]?.content.items.length > 0);
     assert.equal(saved.length, 2);
+    if (!live) {
+      const path = `/v1/results/${id}?scope=session:${session_ref}&progress=1`;
+      const { progress } = z.object({ progress: z.object({ tools: z.array(z.looseObject({ tool_name: z.string() })),
+        events: z.array(z.looseObject({ kind: z.string(), tool_name: z.string() })) }) }).parse(await (await app.api(path)).json());
+      assert.equal(candles.status, "succeeded");
+      for (const items of [progress.tools, progress.events.filter(event => event.kind === "tool_finished")]) {
+        assert.partialDeepStrictEqual(items.find(tool => tool.tool_name === candle_tool),
+          { status: "succeeded", result_code: "source_unavailable" });
+        assert.equal(items.find(tool => tool.tool_name === "web_search")?.result_code, undefined);
+      }
+      assert.ok(progress.events.filter(event => event.kind === "tool_started").every(event => event.result_code === undefined));
+      assert.doesNotMatch(JSON.stringify(progress), /https?:|result_json|error_json|attempted_at_ms|BTCUSDT/);
+      assert.equal((await app.api(path, { authorized: false })).status, 401);
+    }
     turn.send([{ type: "text", text: "已记录两项独立公开研究回执。" }], "end_turn");
     await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(input_ref)?.semantic_status === "processed");
   });
 }
 
+test("Session reports an empty public search without a source failure or private receipt", async t => {
+  const { app, llm, post, session_ref } = await start_market_session_for_tests(t, {
+    NODE_OPTIONS: public_transport, HRAFN_TEST_RESEARCH_SOURCE: "parallel",
+  });
+  const id = randomUUID();
+  const input = await post("检查公告是否有匹配项。", id);
+  const query = "syntheticUnmatchedTerm";
+  (await llm.next(0)).send([tool("empty", "web_search", { source: "fed", query })]);
+  const turn = await llm.next(1);
+  const [receipt] = results.parse(turn.body.messages.at(-1)?.content);
+  assert.partialDeepStrictEqual(receipt, { tool_use_id: "empty", content: { research_tool: "web_search", items: [] } });
+  assert.equal(receipt?.content.error, undefined);
+  const path = `/v1/results/${id}?scope=session:${session_ref}&progress=1`;
+  const { progress } = z.object({ progress: z.object({ tools: z.array(z.looseObject({ tool_name: z.string() })),
+    events: z.array(z.looseObject({ kind: z.string() })) }) }).parse(await (await app.api(path)).json());
+  for (const items of [progress.tools, progress.events.filter(event => event.kind === "tool_finished")]) {
+    assert.equal(items.length, 1);
+    assert.partialDeepStrictEqual(items[0], { tool_name: "web_search", status: "succeeded" });
+    assert.equal(items[0]?.result_code, undefined);
+  }
+  assert.doesNotMatch(JSON.stringify(progress), /syntheticUnmatchedTerm|https?:|result_json|error_json|feed_url|attempted_at_ms/);
+  assert.equal((await app.api(path, { authorized: false })).status, 401);
+  turn.send([{ type: "text", text: "未找到匹配的公告。" }], "end_turn");
+  using db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+  await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(input)?.semantic_status === "processed");
+});
+
 const delayed_research = { NODE_OPTIONS: public_transport, HRAFN_TEST_RESEARCH_SOURCE: "parallel", HRAFN_TEST_RESEARCH_DELAY_MS: "2500" };
+
+for (const phase of ["inference", "tools"] as const) {
+  test(`Session steering during ${phase} preserves registered results and skips each unstarted call`, { timeout: 40_000 }, async t => {
+    const id = randomUUID();
+    const quote = "我会复核现货成交与独立的公开公告。";
+    const text = "普通消息稍后处理。";
+    const { app, core, llm, post, session_ref, inputs } = await start_market_session_for_tests(t, delayed_research, {},
+      [{ text: `${quote} 保存这句话。`, id }, ...phase === "inference" ? [{ text }] : []]);
+    using db = new DatabaseSync(app.db, { timeout: 1000 });
+    const old = inputs[0]!;
+    const model = await llm.next(0);
+    const queued = inputs[1] ?? await post(text);
+    const binding = () => db.prepare("SELECT seq,run_id,incorporated_checkpoint_id FROM inbox_events WHERE id=?").get(queued);
+    const original = binding();
+    assert.equal(!!original?.incorporated_checkpoint_id, phase === "inference");
+    const tools = [historical_trade, news, tool("memory", "record_memory", { target: { kind: "create" },
+      sources: [{ kind: "current_input" }], quote, content: quote }), tool("last", "web_search", { source: "fed", query: "FOMC" })];
+    const calls = () => db.prepare(`SELECT id,tool_name,status,result_json FROM tool_calls WHERE input_id=? ORDER BY tool_name`).all(old);
+    const starts = () => get_research_trace_for_tests(core.stdout).filter(entry => entry.kind === "research_fixture_start");
+    if (phase === "tools") {
+      model.send(tools);
+      await wait_for_for_tests(() => calls()[0]?.status === "running" && calls()[1]?.status === "succeeded" && starts().length >= 2);
+    }
+    const fast = calls()[1];
+    const key = randomUUID();
+    const scope = `session:${session_ref}`;
+    const body = { text: "现在只讨论风险。", steer_event_ref: old };
+    const send = (payload: object, request_id = key, selector = scope) => app.api(`/v1/messages?scope=${selector}`,
+      { method: "POST", id: request_id, body: payload });
+    assert.equal((await send({ ...body, steer_event_ref: "invalid" })).status, 400);
+    assert.equal((await send({ ...body, discussion_only: true })).status, 400);
+    assert.equal((await send(body, key, "general")).status, 400);
+    assert.equal((await send({ ...body, steer_event_ref: randomUUID() })).status, 404);
+    assert.equal((await send({ ...body, steer_event_ref: queued })).status, 404);
+    assert.equal((await send(body, id)).status, 409);
+    const response = await send(body);
+    assert.equal(response.status, 201);
+    const receipt = z.object({ event_ref: z.uuid(), seq: z.int() });
+    const accepted = receipt.parse(await response.json());
+    const next = accepted.event_ref;
+    assert.deepEqual(receipt.parse(await (await send(body)).json()), accepted);
+    assert.equal((await send({ ...body, text: "改写" })).status, 409);
+    assert.equal((await send(body, randomUUID())).status, 409);
+    if (phase === "inference") model.send(tools);
+    for (const [index, ref] of [next, queued].entries()) {
+      const turn = await llm.next(index + 1);
+      const snapshot = JSON.parse(z.string().parse(turn.body.messages[0]?.content));
+      assert.deepEqual(z.array(z.object({ active: z.boolean(), input_ref: z.uuid() })).parse(snapshot.inputs)
+        .filter(input => input.active).map(input => input.input_ref), [ref]);
+      turn.send([{ type: "text", text: `完成 ${index}` }], "end_turn");
+    }
+    const run = z.uuid().parse(db.prepare("SELECT run_id FROM inbox_events WHERE id=?").get(old)?.run_id);
+    await wait_for_for_tests(() => db.prepare("SELECT status FROM agent_runs WHERE id=?").get(run)?.status === "succeeded");
+    assert.equal(db.prepare("SELECT run_id FROM inbox_events WHERE id=?").get(next)?.run_id, run);
+    if (phase === "inference") {
+      assert.equal(original?.run_id, run);
+      assert.deepEqual(binding(), original);
+    }
+    assert.equal(llm.requests.length, 3);
+    assert.deepEqual(starts().map(entry => entry.endpoint).sort(), phase === "tools"
+      ? ["/api/v3/klines", "/api/v3/ticker/price", new URL(fed_feed).pathname] : []);
+    if (phase === "tools") {
+      assert.deepEqual(calls()[1], fast);
+      assert.equal(calls()[0]?.status, "succeeded");
+      assert.ok(calls()[0]?.result_json);
+    }
+    assert.equal(calls().length, phase === "tools" ? 2 : 0);
+    const skipped = db.prepare(`SELECT state_json FROM checkpoints WHERE run_id=? AND state_json->>'$.kind'='tool_skipped'
+      ORDER BY sequence`).all(run).map(row => JSON.parse(String(row.state_json)));
+    const mapped = JSON.parse(String(db.prepare(`SELECT tool_call_refs_json FROM agent_steps WHERE run_id=? AND kind='model'
+      ORDER BY step_index LIMIT 1`).get(run)?.tool_call_refs_json));
+    assert.deepEqual(skipped.map(row => [row.reply_ref, row.tool_use_id, row.tool_call_ref, row.tool_name, row.status]),
+      tools.slice(calls().length).map((tool, i) => [old, tool.id, mapped[i + calls().length].tool_call_ref, tool.name, "skipped"]));
+    const progress = async (request_id: string) => z.object({ progress: z.object({ events: z.array(z.looseObject({ kind: z.string() })) }) })
+      .parse(await (await app.api(`/v1/results/${request_id}?scope=${scope}&progress=1`)).json()).progress;
+    assert.deepEqual((await progress(id)).events.filter(event => event.kind === "steered").map(row => row.next_reply_ref), [next]);
+    assert.equal((await progress(key)).events.some(event => event.kind === "steered"), false);
+    assert.deepEqual(receipt.parse(await (await send(body)).json()), accepted);
+    db.prepare("UPDATE trading_sessions SET status='archived',archived_at=? WHERE id=?").run(Date.now(), session_ref);
+    assert.equal((await send(body)).status, 404);
+    assert.equal((await send(body, randomUUID())).status, 404);
+  });
+}
 
 for (const role of ["Agent", "Core", "stopped input"] as const) {
   test(`Session preserves a completed research sibling across ${role}`, { timeout: 40_000 }, async t => {

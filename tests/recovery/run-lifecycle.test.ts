@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { advance_run, type RunStep, type ToolBatch } from "../../src/agent/loop.js";
+import { advance_run, type RunStep, type RunStepper, type ToolBatch } from "../../src/agent/loop.js";
+import { general_access } from "../../src/contracts/general.js";
 import type { ToolStatus } from "../../src/contracts/protocols.js";
 import { record_inbound_event } from "../../src/runtime/ingress.js";
 import { has_approval_barrier } from "../../src/runtime/run_lifecycle.js";
@@ -83,6 +84,185 @@ test("an unfinished model and its entire tool batch pin the original input until
     ORDER BY sequence`).all().map(row => row.kind), ["run_input", "model_result", "tool_result", "run_input"]);
   assert.deepEqual(sql.prepare("SELECT DISTINCT input_id FROM tool_calls").all().map(row => row.input_id), [active]);
   await assert.rejects(db.execute("record_model_reply", { ...binding, reply }));
+});
+
+test("async preparation releases the writer and discards instructions when visible inputs change", async t => {
+  const { db, peer, sql } = await open_run_for_tests(t);
+  const claim = await db.execute("claim_scope_work", worker);
+  assert.ok(claim);
+  const stepper = create_stepper_for_tests(sql);
+  assert.equal(await advance_run(db, claim, { ...stepper,
+    async prepare_step(_, input) {
+      assert.deepEqual(input.visible_input_refs, [input.active_input_ref]);
+      const next = await record_inbound_event(peer, general, { ...event, source_event_id: "during-preparation" });
+      assert.equal(next.kind, "accepted");
+      return "stale";
+    },
+    async request_model() { assert.fail("Dispatched stale input"); },
+  }), "continue");
+  assert.equal(sql.prepare("SELECT count(*) n FROM inbox_events WHERE run_id IS NULL").get()?.n, 2);
+  assert.equal(sql.prepare("SELECT count(*) n FROM checkpoints").get()?.n, 0);
+  assert.equal(sql.prepare("SELECT count(*) n FROM model_calls").get()?.n, 0);
+  const refs = sql.prepare("SELECT id FROM inbox_events ORDER BY seq").all().map(row => row.id);
+  assert.equal(await advance_run(peer, claim, { ...stepper,
+    prepare_step(_, input) {
+      assert.deepEqual(input.visible_input_refs, refs);
+      return "fresh";
+    },
+    async request_model() { return null; },
+  }), "unfinished");
+  assert.equal(sql.prepare("SELECT request_json->>'$.system' instruction FROM model_calls").get()?.instruction, "fresh");
+});
+
+test("losing the claim during preparation reports the commit error and leaves the input available", async t => {
+  const { db, peer, sql } = await open_run_for_tests(t);
+  const claim = await db.execute("claim_scope_work", worker);
+  assert.ok(claim);
+  const errors: unknown[] = [];
+  const stepper = create_stepper_for_tests(sql);
+  await assert.rejects(advance_run(db, claim, { ...stepper,
+    async prepare_step() {
+      assert.equal(await peer.execute("release_agent_run_claims", { lease_owner: worker.lease_owner }), 1);
+      return "expired";
+    },
+    on_error(owner, error) {
+      assert.deepEqual(owner, claim);
+      errors.push(error);
+    },
+  }), error => {
+    assert.match(String(error), /claim/);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0], error);
+    return true;
+  });
+  assert.equal(sql.prepare("SELECT run_id FROM inbox_events").get()?.run_id, null);
+  assert.equal(sql.prepare("SELECT count(*) n FROM model_calls").get()?.n, 0);
+  const next = await peer.execute("claim_scope_work", { ...worker, lease_owner: "next" });
+  assert.ok(next);
+  assert.equal(await advance_run(peer, next, stepper), "succeeded");
+});
+
+test("fresh General access can revoke dispatch after preparation", async t => {
+  const { db, sql } = await open_run_for_tests(t);
+  const claim = await db.execute("claim_scope_work", worker);
+  assert.ok(claim);
+  const access = general_access.parse({ schema_version: 1, kind: "general_access", scope: claim.scope,
+    run_ref: claim.run_ref, claim_generation: claim.claim_generation, allowed: true, receipts: [],
+    input_ref: sql.prepare("SELECT id FROM inbox_events").get()?.id });
+  const plan = { provider: "anthropic" as const, model: "fixture", access };
+  const stepper = create_stepper_for_tests(sql);
+  let allowed = true;
+  const terminal: string[] = [];
+  assert.equal(await advance_run(db, claim, { ...stepper, model: plan,
+    on_finish(owner, status) {
+      assert.equal(sql.prepare("SELECT status FROM agent_runs WHERE id=?").get(owner.run_ref)?.status, status);
+      terminal.push(status);
+    },
+    async prepare_step(_, input) {
+      assert.equal(input.active_input_ref, access.input_ref);
+      allowed = false;
+      return "prepared";
+    },
+    async reauthorize() { return { ...stepper, model: { ...plan, access: { ...access, allowed } } }; },
+  }), "unfinished");
+  assert.equal(sql.prepare("SELECT count(*) n FROM model_calls").get()?.n, 0);
+  assert.equal(sql.prepare("SELECT error_json->>'$.kind' reason FROM agent_runs WHERE status='failed'").get()?.reason, "access_denied");
+  assert.deepEqual(terminal, ["failed"]);
+});
+
+test("retry resumes the saved model request without repeating preparation", async t => {
+  const { db, peer, sql } = await open_run_for_tests(t);
+  const claim = await db.execute("claim_scope_work", worker);
+  assert.ok(claim);
+  const stepper = create_stepper_for_tests(sql);
+  const retry_at_ms = Date.now() + 1000;
+  const events: string[] = [];
+  const hooks: RunStepper = { ...stepper,
+    prepare_step() {
+      events.push("prepare");
+      return "preserve this instruction";
+    },
+    async request_model() { return { kind: "retry", retry_at_ms }; },
+    on_retry(owner, step, at) {
+      assert.deepEqual(owner, claim);
+      assert.equal(at, retry_at_ms);
+      assert.equal(sql.prepare("SELECT status FROM model_calls WHERE id=?").get(step.model_call_ref)?.status, "running");
+      events.push("retry");
+    },
+    async wait_for_retry(at) {
+      assert.equal(at, retry_at_ms);
+      events.push("wait");
+    },
+    on_step_finish() { events.push("step"); },
+    on_finish() { events.push("finish"); },
+  };
+  assert.equal(await advance_run(db, claim, hooks), "continue");
+  assert.deepEqual(events, ["prepare", "retry", "wait"]);
+  const saved = sql.prepare("SELECT id,request_json FROM model_calls").get();
+  assert.ok(saved);
+  assert.equal(JSON.parse(String(saved.request_json)).system, "preserve this instruction");
+  assert.equal(await advance_run(peer, claim, { ...hooks, model: { ...model, request_json: "{}" },
+    async resume_model(owner, step) {
+      assert.equal(step.model_call_ref, saved.id);
+      assert.equal(step.model.request_json, saved.request_json);
+      return stepper.request_model(owner, step);
+    },
+  }), "succeeded");
+  assert.deepEqual(events, ["prepare", "retry", "wait", "step", "finish"]);
+  assert.equal(sql.prepare("SELECT count(*) n FROM model_calls").get()?.n, 1);
+});
+
+test("deferred tools resume the saved result and StopWhen leaves a completed step for finalization", async t => {
+  const { db, peer, sql } = await open_run_for_tests(t);
+  const claim = await db.execute("claim_scope_work", worker);
+  assert.ok(claim);
+  const stepper = create_stepper_for_tests(sql);
+  const events: string[] = [];
+  const hooks: RunStepper = { ...stepper,
+    prepare_step() { assert.fail("Unexpected preparation during recovery"); },
+    async request_model() { assert.fail("Unexpected model dispatch during recovery"); },
+    on_step_finish(_, step) {
+      assert.equal(sql.prepare("SELECT status FROM agent_steps WHERE id=?").get(step.step_ref)?.status, "succeeded");
+      assert.equal(sql.prepare("SELECT state_json->>'$.kind' kind FROM checkpoints ORDER BY sequence DESC LIMIT 1").get()?.kind,
+        "tool_result");
+      events.push("step");
+    },
+    async stop_when() {
+      events.push("stop");
+      return true;
+    },
+    on_finish(owner, outcome) {
+      assert.equal(outcome, "succeeded");
+      assert.equal(sql.prepare("SELECT status FROM agent_runs WHERE id=?").get(owner.run_ref)?.status, outcome);
+      events.push("finish");
+    },
+  };
+  let deferred: ToolBatch | undefined;
+  assert.equal(await advance_run(db, claim, { ...hooks, ...stepper,
+    prepare_step() { return "initial"; },
+    async defer_tool_calls(_, batch) {
+      deferred = batch;
+      return true;
+    },
+  }), "continue");
+  assert.ok(deferred);
+  assert.deepEqual(events, []);
+  assert.equal(sql.prepare("SELECT status FROM model_calls WHERE id=?").get(deferred.model_call_ref)?.status, "succeeded");
+  assert.equal(sql.prepare("SELECT count(*) n FROM tool_calls").get()?.n, 0);
+  assert.equal(sql.prepare("SELECT semantic_status FROM inbox_events").get()?.semantic_status, "pending");
+  assert.equal(await advance_run(peer, claim, { ...hooks,
+    defer_tool_calls(_, batch) {
+      assert.deepEqual(batch, deferred);
+      return false;
+    },
+  }), "unfinished");
+  assert.deepEqual(events, ["step", "stop"]);
+  assert.equal(sql.prepare("SELECT id FROM tool_calls WHERE status='succeeded'").get()?.id, deferred.tools[0]!.tool_call_ref);
+  assert.equal(sql.prepare("SELECT semantic_status FROM inbox_events").get()?.semantic_status, "processed");
+  assert.equal(sql.prepare("SELECT status FROM agent_runs").get()?.status, "running");
+  assert.equal(await advance_run(db, claim, hooks), "succeeded");
+  assert.deepEqual(events, ["step", "stop", "finish"]);
+  assert.equal(sql.prepare("SELECT count(*) n FROM tool_calls").get()?.n, 1);
 });
 
 test("an offline model step blocks after failure and resumes a lost response", async t => {

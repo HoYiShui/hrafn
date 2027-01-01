@@ -50,6 +50,42 @@ function answer(res: ServerResponse, content: object[], stop_reason = content.so
   res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(), usage, content, stop_reason }));
 }
 
+function get_dispatched_requests_for_tests(db: DatabaseSync) {
+  return db.prepare(`SELECT m.request_json,m.response_json, (SELECT count(*) FROM checkpoints c
+    WHERE c.run_id=s.run_id AND c.step_id=m.step_id AND c.state_json->>'$.model_call_ref'=m.id
+      AND c.state_json->>'$.kind'='model_stream_dispatch' AND c.sequence>coalesce((SELECT max(r.sequence)
+        FROM checkpoints r WHERE r.run_id=s.run_id AND r.step_id=m.step_id AND r.state_json->>'$.model_call_ref'=m.id
+          AND r.state_json->>'$.kind'='model_retry_dispatch'),0)) AS streamed
+    FROM model_calls m JOIN agent_steps s ON s.id=m.step_id ORDER BY m.rowid`).all().map(row => {
+    const saved = JSON.parse(z.string().parse(row.request_json));
+    assert.equal(saved.stream, false);
+    assert.ok(row.streamed === 0 || row.streamed === 1);
+    return { request_json: row.request_json, response_json: row.response_json, dispatched: { ...saved, stream: row.streamed === 1 } };
+  });
+}
+
+function assert_truncation_for_tests(db: DatabaseSync, input_ref: string, reason: "length" | "missing_results") {
+  const feedback = db.prepare(`SELECT state_json->>'$.reason' reason FROM checkpoints
+    WHERE state_json->>'$.kind'='model_feedback' AND state_json->>'$.input_ref'=? ORDER BY sequence`).all(input_ref);
+  assert.deepEqual(feedback.map(row => row.reason), Array(10).fill(reason));
+  const last = db.prepare(`SELECT m.status,m.error_json FROM model_calls m JOIN checkpoints c ON c.id=m.input_checkpoint_id
+    WHERE c.state_json->>'$.active_input_ref'=? ORDER BY c.sequence DESC LIMIT 1`).get(input_ref);
+  assert.deepEqual({ ...last }, { status: "failed", error_json: '{"kind":"max_tokens"}' });
+}
+
+function assert_empty_continuation_for_tests({ db, requests }: { db: DatabaseSync; requests: string[] }) {
+  assert.deepEqual(requests.slice(1), Array(3).fill(requests[1]));
+  assert.deepEqual(db.prepare(`SELECT state_json->>'$.attempt' attempt, state_json->>'$.retry_at_ms' IS NULL stopped
+    FROM checkpoints WHERE state_json->>'$.kind'='model_retry' AND state_json->>'$.layer'='empty_stream'
+    ORDER BY sequence`).all().map(row => [row.attempt, row.stopped]), [[1, 0], [2, 0], [3, 1]]);
+  assert.deepEqual(get_dispatched_requests_for_tests(db).map(row => row.dispatched), requests.slice(0, 2).map(body => JSON.parse(body)));
+}
+
+function reject_request_for_tests(res: ServerResponse) {
+  res.writeHead(400, { "content-type": "application/json" });
+  res.end('{"type":"error","error":{"type":"invalid_request_error","message":"synthetic rejection"}}');
+}
+
 test("Session evidence parses legacy input and exact record assessments without dependent selection", () => {
   const parse = (fields: object) => parse_session_reply(JSON.stringify({ model, role: "assistant", type: "message",
     id: "message", usage, stop_reason: "tool_use", content: [tool("record_evidence", { ...evidence,
@@ -70,7 +106,7 @@ test("Session evidence parses legacy input and exact record assessments without 
 });
 
 async function setup_for_tests(t: TestContext, respond: (body: string, res: ServerResponse) => void,
-  telegram?: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>>, fixture?: { core_entry: string; env: NodeJS.ProcessEnv }) {
+  telegram?: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>>, fixture?: { core_entry?: string; env: NodeJS.ProcessEnv }) {
   const app = await create_core_fixture_for_tests(t);
   const requests: string[] = [];
   const port = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
@@ -430,14 +466,14 @@ for (const ending of ["text", "done", "no_reply", "retry", "mixed", "withdraw_te
       if (ending === "mixed" && app.requests.length === 2) return answer(res, [tool("register_watch", { kind: "create",
         draft: { kind: "observation", purpose: "复查", condition: "前低",
           trigger: { kind: "review", due_at_ms: Date.now() + 60_000 } } }, "watch")]);
-      if (terminal_failure && app.requests.length === 2) return answer(res, [], "end_turn");
+      if (terminal_failure && app.state("ema") === "pending") return answer(res, [], "end_turn");
       if (ending === "retry" && app.requests.length === 2) {
         const { messages } = memory_request.parse(JSON.parse(z.string().parse(app.requests[1])));
         const results = z.array(z.object({ tool_use_id: z.string(), content: z.string() })).parse(messages[2]?.content);
         const source = z.object({ record_ref: z.uuid(), revision: z.int() }).parse(JSON.parse(results[1]!.content));
         return answer(res, [tool("record_memory", { ...memory_args(), sources: [source] }, "retry-ema")]);
       }
-      if (app.requests.length > (terminal_failure ? 2 : ending === "retry" || ending === "mixed" ? 3 : 2)) return answer(res, [text("新输入已读。")]);
+      if (terminal_failure || app.requests.length > (ending === "retry" || ending === "mixed" ? 3 : 2)) return answer(res, [text("新输入已读。")]);
       if (ending === "text" || ending === "retry") return answer(res, [text(claim)]);
       const outcome = ending === "no_reply" ? { kind: "no_reply", reason: "already_addressed", explanation: "已处理" }
         : { kind: "reply", reply: { content: ending === "mixed" ? independent_reply : claim } };
@@ -470,6 +506,7 @@ for (const ending of ["text", "done", "no_reply", "retry", "mixed", "withdraw_te
     t.diagnostic(JSON.stringify({ memory: rejected, memory_count, state: result.state,
       text: typeof result.text === "string" ? result.text.slice(0, 140) : undefined, notice: result.notice }));
     if (terminal_failure) {
+      assert_empty_continuation_for_tests(app);
       assert.equal(result.state, "failed");
       assert.match(String(result.notice), new RegExp(ending));
       assert.match(String(result.notice), memory_notice);
@@ -1063,7 +1100,7 @@ test("Session and General progress independently and preserve the first confirma
   assert.equal((await app.result(b, "fast-other")).event_ref, other.event_ref);
   assert.equal((await app.result(b, "fast-other")).text, "B");
   assert.equal((await app.result("", "general-only")).text, "General");
-  await app.send(a, "second-one");
+  const second = await app.send(a, "second-one");
   assert.ok(held);
   answer(held, [text("A1")]);
   await wait_for_for_tests(() => app.state("second-one") === "processed");
@@ -1074,7 +1111,15 @@ test("Session and General progress independently and preserve the first confirma
   assert.equal((await app.api(`/v1/results/slow-one?scope=session:${b}`)).status, 404);
   assert.deepEqual(await app.post(a, approval, "early"), refusal);
   assert.equal(app.db.prepare("SELECT count(*) n FROM account_bindings").get()?.n, 0);
-  assert.equal(app.db.prepare("SELECT count(*) n FROM agent_runs WHERE scope_id=?").get(first.scope_ref)?.n, 1);
+  // The second message arrived after the first model request had bound its inputs.
+  const runs = app.db.prepare(`SELECT r.id,e.id input_ref FROM agent_runs r LEFT JOIN inbox_events e ON e.run_id=r.id
+    WHERE r.scope_id=? ORDER BY r.rowid`).all(first.scope_ref);
+  assert.deepEqual(runs.map(row => row.input_ref), [first.event_ref, second.event_ref]);
+  assert.notEqual(runs[0]?.id, runs[1]?.id);
+  const history = JSON.parse(JSON.parse(z.string().parse(app.requests[3])).messages[0].content).context.history;
+  // A1 was delivered after the second input's history cutoff.
+  assert.deepEqual(history, [{ input_ref: first.event_ref, text: "slow-one", reply: null,
+    ...app.db.prepare("SELECT seq,received_at received_at_ms FROM inbox_events WHERE id=?").get(first.event_ref) }]);
   assert.equal(app.requests.length, 4);
   for (const body of app.requests) assert.equal(["slow-one", "fast-other", "general-only"].filter(s => body.includes(s)).length, 1);
   assert.equal((await app.post(a, approval, "fresh")).state, "active");
@@ -1332,10 +1377,12 @@ for (const [stop_reason, max_tokens] of [["tool_use"], ["max_tokens"], ["tool_us
     const tg = await create_telegram_fixture_for_tests(t, 781);
     const finish = tool("record_input_processing", { kind: "done", basis: "review complete",
       outcome: { kind: "no_reply", reason: "already_addressed", explanation: "fixed reminder already sent" } }, "finish-watch");
-    const app = await setup_for_tests(t, (_body, res) => {
-      if (app.requests.length === 1) answer(res, [tool("list_watches", {}, "watch-read")]);
-      else if (app.requests.length === 2) answer(res, [finish], stop_reason);
-      else answer(res, [text("ordinary reply")]);
+    const read = tool("list_watches", {}, "watch-read");
+    const app = await setup_for_tests(t, (body, res) => {
+      const { messages, tools } = JSON.parse(body);
+      if (tools.length === 1 && tools[0].name === "record_input_processing") return answer(res, [finish], stop_reason);
+      if (body.includes("ordinary-session") && messages.length === 1) return answer(res, [read]);
+      answer(res, [text("ordinary reply")]);
     }, tg);
     record_topic_intent_for_tests(app.database, 1, "开始讨论", { kind: "create", args: { name: "fixed review" } });
     await wait_for_for_tests(() => tg.messages.size === 1);
@@ -1357,24 +1404,24 @@ for (const [stop_reason, max_tokens] of [["tool_use"], ["max_tokens"], ["tool_us
     const run = app.db.prepare("SELECT r.status FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id WHERE e.id=?");
     const truncated = stop_reason === "max_tokens";
     await wait_for_for_tests(() => run.get(sent.input_ref)?.status === (truncated ? "failed" : "succeeded"));
-    assert.equal(app.requests.length, 2);
-    const watch_requests = app.requests.map(body => JSON.parse(body));
-    for (const request of watch_requests) {
+    const watch_count = truncated ? 11 : 1;
+    assert.equal(app.requests.length, watch_count);
+    for (const body of app.requests) {
+      const request = JSON.parse(body);
       const active = JSON.parse(request.messages[0].content).inputs.find((input: { active: boolean }) => input.active);
       assert.equal(active.kind, "watch");
       assert.equal(active.input_ref, sent.input_ref);
+      assert.deepEqual(request.tools.map((entry: { name: string }) => entry.name), ["record_input_processing"]);
     }
-    assert.equal(watch_requests[1].messages[2].content[0].tool_use_id, "watch-read");
     const calls = app.db.prepare(`SELECT tool_name,status FROM tool_calls WHERE input_id=? ORDER BY rowid`).all(sent.input_ref);
-    assert.deepEqual(calls.map(row => ({ ...row })), truncated ? [{ tool_name: "list_watches", status: "succeeded" }] : [
-      { tool_name: "list_watches", status: "succeeded" }, { tool_name: "record_input_processing", status: "succeeded" },
-    ]);
+    assert.deepEqual(calls.map(row => ({ ...row })), truncated ? [] : [{ tool_name: "record_input_processing", status: "succeeded" }]);
     const models = () => app.db.prepare(`SELECT m.status,m.error_json FROM model_calls m
       JOIN checkpoints c ON c.id=m.input_checkpoint_id WHERE c.state_json->>'$.active_input_ref'=? ORDER BY c.sequence`)
       .all(sent.input_ref).map(row => ({ ...row }));
-    assert.deepEqual(models(), [{ status: "succeeded", error_json: null }, truncated
-      ? { status: "failed", error_json: '{"kind":"max_tokens"}' } : { status: "succeeded", error_json: null }]);
-    if (!truncated) {
+    const success = { status: "succeeded", error_json: null };
+    assert.deepEqual(models(), truncated ? [...Array(10).fill(success), { status: "failed", error_json: '{"kind":"max_tokens"}' }] : [success]);
+    if (truncated) assert_truncation_for_tests(app.db, sent.input_ref, "missing_results");
+    else {
       const input = app.db.prepare("SELECT processing_json FROM inbox_events WHERE id=?").get(sent.input_ref);
       assert.equal(JSON.parse(String(input?.processing_json)).outcome.kind, "no_reply");
     }
@@ -1382,21 +1429,28 @@ for (const [stop_reason, max_tokens] of [["tool_use"], ["max_tokens"], ["tool_us
     assert.equal(tg.messages.size, 2);
     assert.equal(app.db.prepare(`SELECT count(*) n FROM outbox_messages WHERE dedupe_key LIKE ?`).get(`%:${sent.input_ref}`)?.n, 1);
 
-    await app.send(session, "ordinary-session");
+    // Only the ordinary Session offers list_watches. Check the read and its paired receipt there.
+    const ordinary = await app.send(session, "ordinary-session");
     await wait_for_for_tests(() => app.state("ordinary-session") === "processed");
     await app.send("", "ordinary-general");
     await wait_for_for_tests(() => app.state("ordinary-general") === "processed");
-    assert.equal(models().length, 2);
+    assert.equal(models().length, watch_count);
     const sent_requests = app.requests.map(body => JSON.parse(body));
-    assert.equal(sent_requests.length, 4);
+    assert.equal(sent_requests.length, watch_count + 3);
+    const receipt = app.db.prepare(`SELECT result_json FROM tool_calls WHERE input_id=? AND tool_name='list_watches'
+      AND status='succeeded'`).get(ordinary.event_ref);
+    assert.deepEqual(sent_requests[watch_count + 1].messages.slice(1), [
+      { role: "assistant", content: [read] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: read.id, content: z.string().parse(receipt?.result_json) }] },
+    ]);
     assert.deepEqual(sent_requests.map(request => request.tools.some((entry: { name: string }) => entry.name === "get_account_facts")),
-      [false, false, true, false]);
+      [...Array(watch_count).fill(false), true, true, false]);
+    assert.deepEqual(sent_requests.map(request => request.stream), [...Array(watch_count).fill(false), true, true, true]);
     for (const request of sent_requests) {
       assert.equal(Object.hasOwn(request, "max_tokens"), max_tokens !== undefined);
       assert.equal(request.max_tokens, max_tokens);
     }
-    const saved_requests = app.db.prepare("SELECT request_json FROM model_calls ORDER BY rowid").all();
-    assert.deepEqual(saved_requests.map(row => JSON.parse(String(row.request_json))), sent_requests);
+    assert.deepEqual(get_dispatched_requests_for_tests(app.db).map(row => row.dispatched), sent_requests);
   });
 }
 
@@ -1580,7 +1634,12 @@ test("Telegram Session reports model and delivery failures and rechecks a retry 
   assert.equal(result.get("12")?.status, "response_lost");
   assert.equal(result.get("12")?.attempts, 1);
   assert.equal(tg.calls.slice(calls_before_restart).filter(call => call.method === "sendMessage").length, 0);
-  assert.equal(app.requests.length, cases.length);
+  assert.equal(app.requests.length, cases.length + 10);
+  for (const item of cases) {
+    const attempts = app.requests.filter(body => body.includes(`request-${item.name}`));
+    assert.equal(attempts.length, item.name === "truncated" ? 11 : 1);
+  }
+  assert_truncation_for_tests(app.db, z.uuid().parse(result.get("10")?.id), "length");
 });
 
 test("Telegram Topic reports only the failed input of a paused Session Run across restart", async t => {
@@ -1593,9 +1652,12 @@ test("Telegram Topic reports only the failed input of a paused Session Run acros
     const { inputs } = input_batch.parse(JSON.parse(content));
     batches.push(inputs.map(input => input.text));
     if (inputs.find(input => input.active)?.text === "first Topic text") {
-      res.writeHead(503, { "content-type": "application/json" });
-      res.end('{"type":"error","error":{"type":"overloaded_error","message":"synthetic failure"}}');
-      return;
+      if (batches.length === 1) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end('{"type":"error","error":{"type":"overloaded_error","message":"synthetic failure"}}');
+        return;
+      }
+      return reject_request_for_tests(res);
     }
     answer(res, [text("follow-up reply")]);
   }, tg);
@@ -1619,7 +1681,10 @@ test("Telegram Topic reports only the failed input of a paused Session Run acros
   assert.equal(failure.state, "failed");
   assert.match(String(failure.notice), /放弃.*重发/u);
   assert.equal((await read_result(3)).state, "pending");
-  assert.deepEqual(batches, [["first Topic text", "second Topic text"]]);
+  assert.deepEqual(batches, Array(2).fill(["first Topic text", "second Topic text"]));
+  assert.equal(app.requests[1], app.requests[0]);
+  assert.deepEqual(app.db.prepare(`SELECT state_json->>'$.layer' layer FROM checkpoints
+    WHERE state_json->>'$.kind'='model_retry'`).all().map(row => row.layer), ["request"]);
   const notices = () => tg.calls.filter(call => call.method === "sendMessage"
     && /没处理完|回复中断|处理失败|回复失败/u.test(String(call.args.text)));
   const failed = app.db.prepare(`SELECT dedupe_key,result_remote_message_id remote FROM outbox_messages
@@ -1650,7 +1715,7 @@ test("Telegram Topic reports only the failed input of a paused Session Run acros
   assert.equal((await read_result(3)).state, "reply");
   assert.deepEqual(replies().map(call => call.args.message_thread_id), [topic_id]);
   assert.equal(notices().length, 1);
-  assert.deepEqual(batches.slice(1), [["second Topic text"]]);
+  assert.deepEqual(batches.slice(2), [["second Topic text"]]);
 });
 
 test("Telegram keeps saved evidence and only the sender can finish from the delivered failure card", async t => {
@@ -1707,10 +1772,11 @@ test("Telegram keeps saved evidence and only the sender can finish from the deli
   assert.equal(decisions[5].reason, "not_finishable");
   assert.equal(app.state("3"), "processed");
   assert.deepEqual(saved.all(), records);
-  assert.equal(app.requests.length, 3);
+  assert.equal(app.requests.length, 13);
+  assert_truncation_for_tests(app.db, ref, "length");
 });
 
-test("Session regenerates a rejected text reply with current evidence and paired tool results", async t => {
+async function verify_regeneration_for_tests(t: TestContext, stream: boolean) {
   const request = z.object({ messages: z.array(z.object({ role: z.string(), content: z.union([
     z.string(), z.array(z.looseObject({ type: z.string(), id: z.string().optional(), tool_use_id: z.string().optional() })),
   ]) })) });
@@ -1728,6 +1794,7 @@ test("Session regenerates a rejected text reply with current evidence and paired
   const current_reply = "补充材料称买盘回升，目前尚未核实。";
   const protocol_errors: string[][] = [];
   let pending_stale: ServerResponse | undefined;
+  let pending_regeneration: ServerResponse | undefined;
   const app = await setup_for_tests(t, (body, res) => {
     const { messages } = request.parse(JSON.parse(body));
     const unpaired = messages.flatMap(({ role, content }, index) => {
@@ -1747,16 +1814,15 @@ test("Session regenerates a rejected text reply with current evidence and paired
     }
     if (app.requests.length === 1) return answer(res, explicit);
     if (app.requests.length === 2) { pending_stale = res; return; }
-    if (app.requests.length === 3) return; // Leave a request in flight across the agent restart.
+    if (app.requests.length === 3) { pending_regeneration = res; return; }
     answer(res, [text(current_reply)]);
-  });
+  }, undefined, stream ? undefined : { env: { HRAFN_SESSION_MESSAGES_STREAM: "false" } });
   const session = await app.create("Current evidence");
   const input = "review-current-evidence";
   const { event_ref, scope_ref } = await app.send(session, input);
   const agent = await app.start_agent();
   await wait_for_for_tests(() => !!pending_stale);
-  const saved_requests = () => app.db.prepare(`SELECT m.request_json,m.response_json FROM model_calls m
-    JOIN agent_steps s ON s.id=m.step_id ORDER BY s.step_index`).all();
+  const saved_requests = () => get_dispatched_requests_for_tests(app.db);
   const read_snapshot = (body: string) => snapshot.parse(JSON.parse(z.string().parse(request.parse(JSON.parse(body)).messages[0]?.content)));
   const previous = read_snapshot(z.string().parse(app.requests[1]));
   const prior_evidence = z.uuid().parse(previous.basis.evidence_ref);
@@ -1767,8 +1833,8 @@ test("Session regenerates a rejected text reply with current evidence and paired
 
   await wait_for_for_tests(() => app.requests.length >= 3);
   const stored = saved_requests();
-  assert.deepEqual(stored.map(row => JSON.parse(z.string().parse(row.request_json))),
-    app.requests.slice(0, 3).map(body => JSON.parse(body)));
+  assert.deepEqual(stored.map(row => row.dispatched), app.requests.map(body => JSON.parse(body)));
+  assert.deepEqual(stored.map(row => row.dispatched.stream), [stream, stream, stream]);
   assert.ok(String(stored[1]?.response_json).includes(stale_signature));
   const receipts = () => app.db.prepare(`SELECT t.id,t.tool_name,t.status,t.result_json,t.error_json
     FROM tool_calls t JOIN agent_steps s ON s.id=t.step_id WHERE t.input_id=? ORDER BY s.step_index,t.rowid`).all(event_ref);
@@ -1801,16 +1867,31 @@ test("Session regenerates a rejected text reply with current evidence and paired
     ] },
   ]);
 
+  assert.ok(pending_regeneration);
+  if (stream) {
+    // A streamed dispatch needs explicit retry authorization before another agent can send it.
+    pending_regeneration.writeHead(503, { "retry-after": "2" }).end("{}");
+    await wait_for_for_tests(() => !!app.db.prepare(`SELECT 1 FROM checkpoints WHERE state_json->>'$.kind'='model_retry'
+      AND state_json->>'$.layer'='request' AND state_json->>'$.model_call_ref'=(SELECT id FROM model_calls ORDER BY rowid DESC LIMIT 1)`).get());
+  }
   agent.child.kill("SIGTERM");
   assert.equal((await agent.finished).status, 0);
+  assert.equal(app.requests.length, 3);
   await app.start_agent();
   await wait_for_for_tests(() => app.state(input) === "processed", 12000);
   assert.deepEqual(app.requests.slice(2), [regenerated, regenerated]);
-  assert.deepEqual(saved_requests().map(row => row.request_json), stored.map(row => row.request_json));
+  const resumed = saved_requests();
+  assert.deepEqual(resumed.map(row => row.request_json), stored.map(row => row.request_json));
+  assert.deepEqual(resumed.map(row => row.dispatched), stored.map(row => row.dispatched));
   assert.deepEqual(receipts().slice(0, original.length), original);
   assert.equal((await app.result(session, input)).text, current_reply);
   assert.deepEqual(replies(), [current_reply]);
-});
+}
+
+for (const stream of [true, false]) {
+  test(`Session regenerates a rejected text reply with current evidence and paired tool results (stream=${stream})`,
+    t => verify_regeneration_for_tests(t, stream));
+}
 
 for (const truncated of [true, false]) {
   test(`Session ${truncated ? "truncation runs no tools" : "keeps evidence after a failed continuation"} and accepts later text`, async t => {
@@ -1830,7 +1911,9 @@ for (const truncated of [true, false]) {
     assert.equal((await app.post(session, finish, "premature")).reason, "not_finishable");
     await app.start_agent();
     await wait_for_for_tests(() => !!app.db.prepare("SELECT 1 FROM agent_runs WHERE status='failed'").get(), 7000);
-    assert.equal(app.requests.length, truncated ? 1 : 2);
+    assert.equal(app.requests.length, truncated ? 11 : 4);
+    if (truncated) assert_truncation_for_tests(app.db, input_ref, "missing_results");
+    else assert_empty_continuation_for_tests(app);
     assert.equal(app.db.prepare("SELECT count(*) n FROM tool_calls").get()?.n, truncated ? 0 : 2);
     assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='evidence'").get()?.n, truncated ? 0 : 1);
     const failure = await app.result(session, "reported");
