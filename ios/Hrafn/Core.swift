@@ -25,8 +25,17 @@ private struct Connection: Decodable {
 
     static func load() throws -> Self {
         #if targetEnvironment(simulator) && DEBUG
-        let file = URL.applicationSupportDirectory.appending(path: "preview.json")
-        if let data = try? Data(contentsOf: file), let c = try? JSONDecoder().decode(Self.self, from: data),
+        let file = URL.applicationSupportDirectory.appending(path: "preview.pipe")
+        let fd = open(file.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+        guard fd >= 0 else { throw CoreError.noPairing }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFIFO else { throw CoreError.noPairing }
+        var pollfd = Darwin.pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        guard poll(&pollfd, 1, 500) > 0 else { throw CoreError.noPairing }
+        var bytes = [UInt8](repeating:0,count:4096)
+        let count = read(fd, &bytes, bytes.count)
+        if count > 0, let c = try? JSONDecoder().decode(Self.self, from: Data(bytes.prefix(count))),
            c.port > 0, !c.token.isEmpty, !c.token.contains(where: { $0.isWhitespace }) { return c }
         #endif
         throw CoreError.noPairing
@@ -54,23 +63,35 @@ struct Core {
     init() throws { connection = try Connection.load() }
 
     func request(_ path: String, body: Object? = nil, key: String? = nil) async throws -> Object {
-        guard path.hasPrefix("/"), let url = URL(string: "http://127.0.0.1:\(connection.port)/v1\(path)") else {
+        let payload = try body.map { try JSONSerialization.data(withJSONObject: $0) }
+        let (status, data) = try await transfer("/v1" + path, payload: payload, key: key)
+        guard (200..<300).contains(status) else { throw CoreError.http(status) }
+        guard let result = try JSONSerialization.jsonObject(with: data) as? Object else { throw CoreError.invalidResponse }
+        return result
+    }
+
+    func transfer(_ path: String, payload: Data?, key: String?) async throws -> (Int, Data) {
+        guard path.hasPrefix("/v1/"), let url = URL(string: "http://127.0.0.1:\(connection.port)\(path)") else {
             throw CoreError.invalidResponse
         }
         var request = URLRequest(url: url)
+        #if HRAFN_JOINT && DEBUG && targetEnvironment(simulator)
+        if path.hasSuffix("/messages?limit=50") { request.timeoutInterval = 300 }
+        #endif
         request.setValue("Bearer \(connection.token)", forHTTPHeaderField: "Authorization")
         if let key { request.setValue(key, forHTTPHeaderField: "Idempotency-Key") }
-        if let body {
+        #if targetEnvironment(simulator) && DEBUG
+        request.setValue("ios-17", forHTTPHeaderField: "X-Client-Id")
+        #endif
+        if let payload {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = payload
         }
         let (data, response) = try await Self.transport.data(for: request)
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else { throw CoreError.invalidResponse }
-        guard (200..<300).contains(http.statusCode) else { throw CoreError.http(http.statusCode) }
-        guard let result = try JSONSerialization.jsonObject(with: data) as? Object else { throw CoreError.invalidResponse }
-        return result
+        return (http.statusCode, data)
     }
 }
 

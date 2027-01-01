@@ -14,7 +14,8 @@ final class Runtime {
         defer { hrafn_free_string(result) }
         let response = Data(String(cString: result).utf8)
         guard let output = try JSONSerialization.jsonObject(with: response) as? Object else { throw CoreError.invalidResponse }
-        if let code = output["error"] as? String { throw RuntimeError(code: code) }
+        // A failed persistence attempt still carries the unsaved edit for the host.
+        if let code = output["error"] as? String, !(output["view"] is Object) { throw RuntimeError(code: code) }
         return output
     }
 
