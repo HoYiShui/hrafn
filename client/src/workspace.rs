@@ -209,6 +209,7 @@ pub struct View {
     pub pending: Vec<Edit>,
     pub watches: BTreeMap<Uuid, Vec<Watch>>,
     pub can_undo: bool,
+    pub undo_count: usize,
     pub control: Option<Control>,
     pub can_retry_control: bool,
 }

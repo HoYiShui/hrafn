@@ -21,6 +21,7 @@ client/target/debug/examples/test_shell client/examples/fixtures/revoke.json "$a
 | [revoke.json](fixtures/revoke.json) | v8 线价 3450.5、原 Watch 3470.5。刷新 401 后拒绝关联、提交和旧 Watch 重复回包。重新授权不自动恢复两附件和回复目标，草稿文字保留 |
 | [revoke-inflight.json](fixtures/revoke-inflight.json) | 第 9 步发刷新，第 10 步独立撤权，第 13 步首次返回该请求的 200。核对 stale_response、空图层及后续未授权连接 |
 | [drag.json](fixtures/drag.json) | v7 离线，iOS 记录的 BeginDrag、30 个 Drag、EndDrag。第 6–36 帧逐帧比价，松手生成一笔待同步编辑。查 `v7.png`、`frame-6.png` 至 `frame-36.png` 和 `released.png` |
+| [duplicate.json](fixtures/duplicate.json) | 同一实例，第 14 步给 after=7 返回 E7，第 17 步对新请求 after=8 回放同一页。两次 cursor 8、undo_count 1、pending 空、POST 意图 1。第 20 步离线撤销后检查原价和基版 |
 | [wrong-effect.json](fixtures/wrong-effect.json) | 预期失败。第 4 步将增量回包交给已完成的请求 0，此时请求 1 在途 |
 
 ## 失败定位
