@@ -23,13 +23,17 @@ import XCTest
 
     private func requireVisible(_ element: XCUIElement, _ description: String,
                                 file: StaticString = #filePath, line: UInt = #line) {
-        let visible = element.waitForExistence(timeout: 20) && element.wait(for: \.isHittable, toEqual: true, timeout: 5)
+        let exists = element.exists || element.waitForExistence(timeout: 20)
+        let visible = exists && (element.elementType == .staticText
+            ? !element.frame.isEmpty && app.frame.intersects(element.frame)
+            : element.isHittable || element.wait(for: \.isHittable, toEqual: true, timeout: 5))
         if !visible { capture("未找到可操作的\(description)") }
         XCTAssertTrue(visible, description, file: file, line: line)
     }
 
     private func revealRow(_ row: XCUIElement, _ description: String) {
-        let list = app.scrollViews.firstMatch
+        if row.exists && row.isHittable { return }
+        let list = app.scrollViews.allElementsBoundByIndex.last(where: { $0.isHittable }) ?? app.scrollViews.firstMatch
         requireVisible(list, description)
         if app.activityIndicators.firstMatch.exists {
             XCTAssertTrue(app.activityIndicators.firstMatch.waitForNonExistence(timeout: 30), description)
@@ -59,7 +63,7 @@ import XCTest
         XCTAssertTrue(app.buttons["会话列表"].isHittable)
     }
 
-    private func openSessionChart() {
+    private func openSessionChart(checkEmptyDraft: Bool = false) {
         startPersonal()
         tap("会话列表")
         requireVisible(app.buttons["最近"], "最近会话")
@@ -71,6 +75,7 @@ import XCTest
         capture("03 \(session)")
         XCTAssertTrue(app.staticTexts[session].exists)
         XCTAssertTrue(editor.isHittable)
+        if checkEmptyDraft { requireEmptyDraft() }
         tap("本会话全图")
         verifyFullChart("04 BTC 会话全图")
     }
@@ -147,7 +152,7 @@ import XCTest
         editor.typeText(text)
         capture("键盘输入 · 未发送草稿")
         XCTAssertEqual(editor.value as? String, text)
-        XCTAssertTrue(app.buttons["发送"].isEnabled)
+        XCTAssertTrue(app.buttons["sendMessage"].isEnabled)
         verifyLocked(reference)
         tap("收起键盘")
         XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
@@ -156,6 +161,21 @@ import XCTest
         XCTAssertEqual(chart.frame.height, height, accuracy: 1)
         XCTAssertEqual(editor.value as? String, text)
         verifyLocked(reference)
+    }
+
+    func testEmptyMarketRecovery() {
+        startPersonal()
+        tap("自由看盘")
+        let retry = "暂无行情，点按重试"
+        requireVisible(app.buttons[retry], retry)
+        XCTAssertFalse(app.buttons["画笔"].isEnabled)
+        XCTAssertFalse(chart.isHittable)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", ".*[0-9].* · Hyperliquid")).firstMatch.exists)
+        capture("空行情 · 无报价与可操作图形")
+        tap(retry)
+        verifyFullChart("重试恢复 BTC 行情")
+        XCTAssertTrue(app.buttons["画笔"].isEnabled)
+        XCTAssertFalse(app.buttons[retry].exists)
     }
 
     func testFreeChart() {
@@ -186,14 +206,68 @@ import XCTest
         XCTAssertLessThan(chart.frame.height, fullHeight)
     }
 
-    func testDraft() {
+    func testClosePrices() throws {
         openSessionChart()
+        let label = app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH 'chart.15m.'")).firstMatch
+        let fields = label.identifier.components(separatedBy: "|")
+        let low = try XCTUnwrap(Decimal(string: fields[4]))
+        let high = try XCTUnwrap(Decimal(string: fields[5]))
+        let close = try XCTUnwrap(Decimal(string: label.label.components(separatedBy: " · ")[0]))
+        let y = CGFloat(NSDecimalNumber(decimal: (high-close)/(high-low)).doubleValue)
+        chooseDrawing("水平线", prompt: "点选价位")
+        chart.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: y + (y < 0.5 ? 0.04 : -0.04))).tap()
+        tap("对图讨论")
+        verifySplit(session)
+        divider.doubleTap()
+        for step in ["双击复位", "全图返回"] {
+            if step == "全图返回" { tap("全屏看图"); tap("返回来源"); verifySplit(session) }
+            let line = app.staticTexts["annotationPrice"], last = app.staticTexts["lastPrice"]
+            XCTAssertTrue(line.waitForExistence(timeout: 10) && last.exists)
+            let selected = try XCTUnwrap(Decimal(string: line.label))
+            let expected = CGFloat(NSDecimalNumber(decimal: (high-selected)/(high-low)).doubleValue)
+            XCTAssertLessThan(abs(expected - y) * chart.frame.height, 15, "原始价位确实相近")
+            XCTAssertEqual(line.frame.midY, chart.frame.minY + expected * chart.frame.height, accuracy: 1)
+            XCTAssertFalse(line.frame.intersects(last.frame))
+            for tag in [line, last] {
+                XCTAssertGreaterThanOrEqual(tag.frame.minX, chart.frame.maxX)
+                XCTAssertLessThanOrEqual(tag.frame.maxX, app.frame.maxX)
+                XCTAssertGreaterThanOrEqual(tag.frame.minY, chart.frame.minY)
+                XCTAssertLessThanOrEqual(tag.frame.maxY, chart.frame.maxY)
+            }
+            capture("相近价签 · \(step)")
+        }
+    }
+
+    func testDraft() {
+        openSessionChart(checkEmptyDraft: true)
         chooseDrawing("水平线", prompt: "点选价位")
         chart.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
         XCTAssertTrue(app.buttons["点选价位"].waitForNonExistence(timeout: 5))
         capture("全图 · 水平线落点")
         tap("对图讨论")
         verifySplit(session)
+        verifyDraftRoundTrip()
+    }
+
+    private func requireEmptyDraft() {
+        XCTAssertTrue((editor.value as? String ?? "").isEmpty, "使用独立空会话，保留已有草稿")
+        XCTAssertFalse(app.buttons["撤销引用"].exists)
+        capture("输入前 · 空稿无引用")
+    }
+
+    func testColdDraft() {
+        startPersonal()
+        tap("会话列表")
+        revealRow(app.buttons[session], session)
+        tap(session)
+        requireVisible(editor, "重启后恢复草稿")
+        XCTAssertEqual(editor.value as? String, "BTC retest 917")
+        requireVisible(app.buttons["撤销引用"], "重启后恢复引用")
+        requireVisible(button(containing: "BTC · 15m"), "原引用周期")
+        capture("冷启 · 仅一份原稿和锁定引用")
+    }
+
+    private func verifyDraftRoundTrip() {
         let reference = lockReference(range: false)
         let initial = chart.frame.height
         let third = (1.0 / 3).formatted(.percent.precision(.fractionLength(0)))
@@ -231,6 +305,7 @@ import XCTest
     func testWatch() {
         startPersonal()
         tap("盯盘")
+        XCTAssertTrue(app.buttons["盯盘"].wait(for: \.isSelected, toEqual: true, timeout: 5))
         let title = NSPredicate(format: "label CONTAINS 'ETH' AND label CONTAINS '跌破'")
         let reminder = app.buttons.matching(title).firstMatch
         revealRow(reminder, "ETH 跌破提醒")
@@ -276,6 +351,19 @@ import XCTest
         requireVisible(heading, "原提醒标题")
         XCTAssertTrue(rowLabel.contains(heading.label))
         capture("09 最新行情返回盯盘详情")
+        let source = button(containing: "原讨论")
+        revealRow(source, "原讨论入口")
+        XCTAssertTrue(source.label.contains("Client sync · ETH"))
+        source.tap()
+        requireVisible(app.staticTexts["Client sync · ETH"], "来源会话标题")
+        requireVisible(app.buttons["本会话全图"], "来源会话图表入口")
+        requireVisible(editor, "原讨论消息输入框")
+        XCTAssertFalse(chart.exists)
+        capture("10 原讨论 · 实际进入来源会话")
+        tap("返回")
+        requireVisible(app.staticTexts["盯盘详情"], "原讨论返回提醒详情")
+        requireVisible(heading, "恢复原提醒")
+        capture("11 原讨论返回原提醒")
         tap("返回")
         revealRow(app.buttons[rowLabel], "返回盯盘列表")
         XCTAssertTrue(app.buttons["盯盘"].isSelected)

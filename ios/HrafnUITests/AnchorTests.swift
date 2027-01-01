@@ -27,7 +27,12 @@ import XCTest
         let prefix = "chart.\(interval).\(source).\(cutoff)|"
         let quote = app.staticTexts.matching(NSPredicate(format:"identifier BEGINSWITH %@", prefix)).firstMatch
         XCTAssertTrue(quote.waitForExistence(timeout:30), prefix)
-        let fields = quote.identifier.components(separatedBy:"|")
+        let identifier = quote.identifier
+        let evidence = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        evidence.name = identifier
+        evidence.lifetime = .keepAlways
+        add(evidence)
+        let fields = identifier.components(separatedBy:"|")
         XCTAssertEqual(fields.count, 14)
         let result = Snapshot(market:fields[1], viewport:Array(fields[2...5]), lastClose:try XCTUnwrap(Int(fields[6])),
                               reference:Array(fields[7...11]), asOf:try XCTUnwrap(Int(fields[12])), count:try XCTUnwrap(Int(fields[13])))
@@ -67,6 +72,12 @@ import XCTest
         let selection = try snapshot("15m", "selection")
         XCTAssertEqual(selection.reference, original)
         XCTAssertEqual(selection.count, 10)
+        let summary = app.staticTexts["rangeSummary"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 8))
+        for field in ["H ", "L ", "C "] { XCTAssertTrue(summary.label.contains(field)) }
+        tap("继续看图")
+        XCTAssertEqual(try snapshot("15m", "selection").reference, original)
+        tap("返回来源")
         tap("引用 \(free.market) · 15m")
         XCTAssertEqual(try snapshot("15m", "draft").reference, original)
         app.buttons["15m"].firstMatch.tap()
@@ -83,7 +94,9 @@ import XCTest
         XCTAssertTrue(editor.waitForExistence(timeout:10))
         editor.tap()
         editor.typeText("Describe the selected ten candles only. No tools or orders.")
-        tap("发送")
+        let submit = app.buttons["sendMessage"]
+        XCTAssertTrue(submit.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        submit.tap()
         XCTAssertTrue(app.buttons["撤销引用"].waitForNonExistence(timeout:30))
         let draft = "Keep this draft"
         editor.tap()

@@ -9,9 +9,13 @@ import XCTest
         if name.contains("Reconnect") { return "BTC · 断线复验" }
         return "BTC · 停止复验"
     }
-    private var slow: String { name.contains("Steer") ? "steer" : "slow" }
+    private let reconnectInput = "slow reconnect \(UUID().uuidString.lowercased().prefix(8))"
+    private var slow: String {
+        if name.contains("Reconnect") { return reconnectInput }
+        return name.contains("Steer") ? "steer" : "slow"
+    }
     private let followup = "List watches only"
-    private let prompt = "real Write four paragraphs in Chinese about a town after rain, about 100 characters each. Cover the stone bridge, streets, bookstore and sunset. Output prose only. No tools."
+    private let prompt = "real Explain in 12 detailed numbered paragraphs how a trader can read candlesticks and volume, using hypothetical examples only. Write the whole tutorial directly, without looking anything up or calling tools."
     private let reply = "已查询 Watch。当前 Session 没有观察安排。本次仅查询，未提交订单。"
     private var editor: XCUIElement { app.textViews["消息输入框"] }
     private var transcript: XCUIElement { app.scrollViews.firstMatch }
@@ -42,16 +46,18 @@ import XCTest
     }
 
     private func requireText(_ text: String, timeout: TimeInterval = 20) {
-        XCTAssertTrue(transcript.staticTexts[text].firstMatch.waitForExistence(timeout: timeout), text)
+        let label = transcript.staticTexts.matching(NSPredicate(format: "label == %@", text)).firstMatch
+        XCTAssertTrue(label.exists || label.waitForExistence(timeout: timeout), text)
     }
 
     private func send(_ text: String, using button: String = "发送") {
         editor.tap()
         editor.typeText(text)
         XCTAssertEqual(editor.value as? String, text)
-        tap(button)
+        tap(button == "发送" ? "sendMessage" : button)
         let cleared = NSPredicate(format: "value == nil OR value == ''")
-        XCTAssertTrue(app.textViews.matching(cleared)["消息输入框"].waitForExistence(timeout: 10))
+        let empty = app.textViews.matching(cleared)["消息输入框"]
+        XCTAssertTrue(empty.exists || empty.waitForExistence(timeout: 10))
         requireText(text)
     }
 
@@ -98,14 +104,21 @@ import XCTest
     }
 
     // The runner interrupts and restores connectivity to the same Core during slow.
-    func testReconnectDuringSlowReply() {
-        startSlowReply()
-        requireSlowPreview()
+    func testReconnectDuringSlowReply() throws {
+        openSession()
+        send(slow)
         let reconnecting = app.staticTexts["正在重新连接…"]
-        XCTAssertTrue(reconnecting.waitForExistence(timeout: 20))
+        XCTAssertTrue(reconnecting.exists || reconnecting.waitForExistence(timeout: 20))
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "断线期间保留已到达的预览"
+        shot.lifetime = .keepAlways
+        add(shot)
+        requireSlowPreview()
         XCTAssertTrue(reconnecting.waitForNonExistence(timeout: 60))
-        requireText(reply, timeout: 60)
         requireCompletion()
+        let texts = labels(in: try transcript.snapshot())
+        let input = try XCTUnwrap(texts.lastIndex(of: slow))
+        XCTAssertTrue(texts.dropFirst(input + 1).contains(reply))
         XCTAssertEqual(transcript.staticTexts.matching(NSPredicate(format: "label == %@", slow)).count, 1)
     }
 
@@ -142,6 +155,19 @@ import XCTest
     }
 
     // Run separately after the runner cold-starts Personal against the same store.
+    func testRealReplyHistory() {
+        openSession()
+        requireText(prompt)
+        let result = transcript.staticTexts["agentReply"].firstMatch
+        XCTAssertTrue(result.waitForExistence(timeout: 20))
+        XCTAssertFalse(result.label.isEmpty)
+        XCTAssertFalse(generating.exists)
+        let saved = XCTAttachment(string: result.label)
+        saved.name = "real · 冷启终答"
+        saved.lifetime = .keepAlways
+        add(saved)
+    }
+
     func testStoppedHistory() {
         openSession()
         requireText(slow)
