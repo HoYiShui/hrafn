@@ -86,6 +86,7 @@ impl Core {
             pending: Vec::new(),
             watches: BTreeMap::new(),
             can_undo: false,
+            undo_count: 0,
             control: None,
             can_retry_control: false,
         };
@@ -126,6 +127,12 @@ impl Core {
                 edit.status = Status::Unsaved;
             }
         }
+        view.undo_count = self
+            .state
+            .history
+            .iter()
+            .filter(|u| !self.state.hidden.contains(&u.annotation_ref))
+            .count();
         view.can_undo = !self.dirty
             && self
                 .state
