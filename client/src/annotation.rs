@@ -270,6 +270,18 @@ pub struct DrawingHistory {
     redo: Vec<DrawingState>,
 }
 
+impl DrawingHistory {
+    pub fn clear_attachments(&mut self) -> bool {
+        let mut changed = false;
+        for state in self.undo.iter_mut().chain(&mut self.redo) {
+            changed |= !state.attached.is_empty() || state.draft_as_of_ms.is_some();
+            state.attached.clear();
+            state.draft_as_of_ms = None;
+        }
+        changed
+    }
+}
+
 #[derive(Default)]
 pub struct Drawings {
     pub presentation: DrawingPresentation,
@@ -511,10 +523,7 @@ impl Drawings {
 
     pub fn clear_attachments(&mut self) {
         self.attached.clear();
-        for state in self.history.undo.iter_mut().chain(&mut self.history.redo) {
-            state.attached.clear();
-            state.draft_as_of_ms = None;
-        }
+        self.history.clear_attachments();
         self.draft_as_of_ms = None;
     }
 
