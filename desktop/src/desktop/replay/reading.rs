@@ -478,7 +478,11 @@ async fn replay_reading(
         .update(cx, |app, window, cx| {
             let field = app.sessions[0].field.read(cx);
             assert!(field.focus().is_focused(window));
-            assert!(field.committed().starts_with("原草稿保留\n\n> 引用"));
+            assert_eq!(field.committed(), "原草稿保留");
+            assert_eq!(app.sessions[0].http_quotes()[0].event_ref, SOURCE);
+            let mut outbound = field.committed().to_owned();
+            app.sessions[0].append_http_quotes(&mut outbound).unwrap();
+            assert!(outbound.starts_with("原草稿保留\n\n> 引用"));
             field.committed().to_owned()
         })
         .unwrap();

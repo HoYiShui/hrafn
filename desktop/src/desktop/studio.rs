@@ -345,10 +345,24 @@ impl Desktop {
                         )
                     })
                     .when(!s.market_loading, |r| {
+                        let current = s.selected_instrument();
                         r.child(
-                            button(p, "retry-market", true)
-                                .child("重试")
-                                .on_click(cx.listener(|d, _, _, cx| d.load_market(d.current, cx))),
+                            row()
+                                .gap(px(8.))
+                                .child(button(p, "retry-market", true).child("重试").on_click(
+                                    cx.listener(|d, _, _, cx| d.load_market(d.current, cx)),
+                                ))
+                                .children(
+                                    Instrument::ALL.into_iter().filter(|i| *i != current).map(
+                                        |instrument| {
+                                            button(p, instrument.label(), false)
+                                                .child(format!("切换到 {}", instrument.label()))
+                                                .on_click(cx.listener(move |d, _, _, cx| {
+                                                    d.switch_instrument(instrument, cx)
+                                                }))
+                                        },
+                                    ),
+                                ),
                         )
                     });
             }
@@ -522,6 +536,16 @@ impl Desktop {
         if history {
             foot = foot
                 .child("历史快照")
+                .when(s.can_start_trade_replay(), |r| {
+                    r.child(
+                        self.trade_replay_button(cx).size(px(32.)).px_0().child(
+                            row()
+                                .size(px(24.))
+                                .justify_center()
+                                .child(glyph(STEP, 18., p.muted)),
+                        ),
+                    )
+                })
                 .child(div().flex_1().min_w_0().child(cutoff_label(c.as_of_ms)))
                 .child(chart_footer::time_zone_menu(
                     entity,

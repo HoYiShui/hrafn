@@ -29,6 +29,7 @@ struct PlotFrame {
     painted_at: Instant,
     bounds: Bounds<Pixels>,
     mark: Option<Annotation>,
+    line: Option<Price>,
 }
 
 thread_local! {
@@ -194,6 +195,7 @@ pub(super) fn plot_probe(
     measured: Bounds<Pixels>,
     mark: Option<Annotation>,
     located: bool,
+    line: Option<Price>,
 ) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -203,6 +205,7 @@ pub(super) fn plot_probe(
                     painted_at: Instant::now(),
                     bounds,
                     mark,
+                    line,
                 }));
                 wake_frame_waiter();
             }
@@ -333,6 +336,62 @@ fn click(handle: AnyWindowHandle, cx: &mut AsyncApp, x: f32, y: f32) -> Instant 
             input(&format!("click,{x},{y}"), window, cx).unwrap()
         })
         .unwrap()
+}
+
+/// Visible GPUI window only. Every sample must paint the next preview before
+/// the driver dispatches another move. No forced draw or PNG in the timed path.
+pub(super) async fn measure_line_drag_for_tests(
+    window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    output: &Path,
+    x: f32,
+    y: f32,
+) {
+    let start = PLOT.get().expect("chart must be painted");
+    let initial = start.line.expect("select a horizontal drawing first");
+    let mut rows = Vec::with_capacity(36);
+    let mut previous = None;
+    for i in 0..=35 {
+        let command = format!(
+            "{},{x},{}",
+            if i == 0 { "down" } else { "drag" },
+            y + 3. * i as f32
+        );
+        let sent = window
+            .update(cx, |_, w, cx| {
+                let sent = Instant::now();
+                input(&command, w, cx);
+                sent
+            })
+            .unwrap();
+        let frame = wait_for(cx, "horizontal drag paint", || {
+            PLOT.get()
+                .filter(|p| p.painted_at >= sent && p.bounds == start.bounds && p.line.is_some())
+        })
+        .await;
+        if let Some(last) = previous {
+            rows.push((
+                i,
+                frame.line.unwrap(),
+                (frame.painted_at - sent).as_nanos(),
+                frame.painted_at.duration_since(last).as_nanos(),
+            ));
+        }
+        previous = Some(frame.painted_at);
+    }
+    let end = rows.last().unwrap().1;
+    assert_ne!(initial, end, "gesture did not move the selected line");
+    window
+        .update(cx, |_, w, cx| {
+            input(&format!("up,{x},{}", y + 105.), w, cx);
+        })
+        .unwrap();
+    let mut csv = String::from("move,price,dispatch_to_paint_ns,paint_interval_ns\n");
+    for (i, price, elapsed, interval) in rows {
+        csv.push_str(&format!("{i},{price},{elapsed},{interval}\n"));
+    }
+    std::fs::write(output.join("drag.csv"), csv).unwrap();
+    println!("DRAG {initial} {end}");
 }
 
 pub(super) async fn benchmark(

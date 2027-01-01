@@ -11,60 +11,10 @@ use std::time::Duration;
 
 const STEP_INTERVAL: Duration = Duration::from_millis(850);
 
-struct ReplayClock {
-    bars: Vec<Candle>,
-    interval_ms: i64,
-    cursor_ms: i64,
-}
+type ReplayClock = hrafn_client::market::ReplayClock<Candle>;
 
-impl ReplayClock {
-    fn new(
-        bars: &[Candle],
-        interval_ms: i64,
-        visible_start_ms: i64,
-        fill_ms: Option<i64>,
-    ) -> Option<Self> {
-        let first = match fill_ms {
-            Some(fill_ms) => Self::get_fill_bar(bars, interval_ms, fill_ms),
-            None => bars
-                .iter()
-                .find(|bar| bar.time.as_millisecond() >= visible_start_ms)
-                .or_else(|| bars.last()),
-        }?;
-        Some(Self {
-            bars: bars.to_vec(),
-            interval_ms,
-            cursor_ms: first.time.as_millisecond() + interval_ms,
-        })
-    }
-
-    fn get_fill_bar(bars: &[Candle], interval_ms: i64, fill_ms: i64) -> Option<&Candle> {
-        let open = fill_ms.div_euclid(interval_ms) * interval_ms;
-        let index = bars
-            .binary_search_by_key(&open, |bar| bar.time.as_millisecond())
-            .ok()?;
-        bars.get(index)
-    }
-
-    fn visible_bars(&self) -> &[Candle] {
-        &self.bars[..self
-            .bars
-            .partition_point(|bar| bar.time.as_millisecond() + self.interval_ms <= self.cursor_ms)]
-    }
-
-    fn next_close(&self) -> Option<i64> {
-        self.bars
-            .get(self.visible_bars().len())
-            .map(|bar| bar.time.as_millisecond() + self.interval_ms)
-    }
-
-    fn step(&mut self) -> bool {
-        let Some(next) = self.next_close() else {
-            return false;
-        };
-        self.cursor_ms = next;
-        true
-    }
+fn open_ms(bar: &Candle) -> i64 {
+    bar.time.as_millisecond()
 }
 
 struct ReplayCompanion {
@@ -83,8 +33,9 @@ impl ReplayCompanion {
         cx: &mut Context<Desktop>,
     ) {
         let Some(source) = &self.source else { return };
-        let closed = source
-            .partition_point(|bar| bar.time.as_millisecond() + self.key.interval.ms() <= cutoff);
+        let closed = source.partition_point(|bar| {
+            hrafn_client::market::is_closed(open_ms(bar), self.key.interval.ms(), cutoff)
+        });
         if let Some(entity) = &self.entity {
             entity.update(cx, |chart, cx| {
                 chart
@@ -130,7 +81,7 @@ impl TradeReplay {
 impl Desktop {
     pub(super) fn can_replay_episode_fill(&self, fill_ref: Uuid, timestamp: i64, cx: &App) -> bool {
         let session = &self.sessions[self.current];
-        if !session.can_start_trade_replay() {
+        if session.history_chart.is_some() || !session.can_start_trade_replay() {
             return false;
         }
         session.chart.as_ref().is_some_and(|chart| {
@@ -141,7 +92,8 @@ impl Desktop {
                 .fills
                 .iter()
                 .any(|fill| fill.fill_ref == fill_ref && fill.executed_at_ms == timestamp)
-                && ReplayClock::get_fill_bar(&chart.bars, chart.interval_ms, timestamp).is_some()
+                && ReplayClock::get_fill_bar(&chart.bars, chart.interval_ms, timestamp, open_ms)
+                    .is_some()
         })
     }
 
@@ -152,44 +104,62 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let session = &mut self.sessions[self.current];
-        if !session.can_start_trade_replay() {
+        if !session.can_start_trade_replay()
+            || (fill_ms.is_some() && session.history_chart.is_some())
+        {
             return;
         }
-        let live = session.chart.as_ref().unwrap().read(cx);
-        let Some(key) = live.market_key() else { return };
+        let source = session.visible_chart().unwrap().read(cx);
+        let cutoff = session
+            .history_chart
+            .as_ref()
+            .map_or(source.as_of_ms, |snapshot| {
+                snapshot.as_of_ms.min(source.as_of_ms)
+            });
+        let closed = source.bars.partition_point(|bar| {
+            hrafn_client::market::is_closed(open_ms(bar), source.interval_ms, cutoff)
+        });
+        let Some(key) = source.market_key() else {
+            return;
+        };
         let Some(clock) = ReplayClock::new(
-            &live.bars,
-            live.interval_ms,
-            live.visible_range_ms().0,
+            &source.bars[..closed],
+            source.interval_ms,
+            source.visible_range_ms().0,
             fill_ms,
+            open_ms,
         ) else {
             return;
         };
         let mut chart =
             Chart::new_market_chart(key, clock.visible_bars().to_vec(), clock.cursor_ms);
-        chart.restore_preferences(live.preferences());
+        chart.restore_preferences(source.preferences());
         chart.reset();
         chart.can_edit_drawings = false;
         chart.replaying = true;
-        let companion = session.pair_key(cx).map(|key| {
-            let mut companion = ReplayCompanion {
-                key,
-                source: None,
-                preferences: None,
-                entity: None,
-                second: session
-                    .market
-                    .pair
-                    .is_some_and(|pair| pair.is_second(key.interval)),
-            };
-            if let Some(live) = session.companion_chart(cx) {
-                let live = live.read(cx);
-                companion.source = Some(live.bars.clone());
-                companion.preferences = Some(live.preferences());
-            }
-            companion.update_at_cutoff(clock.cursor_ms, None, cx);
-            companion
-        });
+        // Snapshot replay must never borrow the current market's companion.
+        let companion = session
+            .pair_key(cx)
+            .filter(|_| session.history_chart.is_none())
+            .map(|key| {
+                let mut companion = ReplayCompanion {
+                    key,
+                    source: None,
+                    preferences: None,
+                    entity: None,
+                    second: session
+                        .market
+                        .pair
+                        .is_some_and(|pair| pair.is_second(key.interval)),
+                };
+                if let Some(live) = session.companion_chart(cx) {
+                    let live = live.read(cx);
+                    companion.source = Some(live.bars.clone());
+                    companion.preferences = Some(live.preferences());
+                }
+                companion.update_at_cutoff(clock.cursor_ms, None, cx);
+                companion
+            });
         self.clear_pair_pointer(cx);
         self.trade_replay = Some(TradeReplay {
             clock,
@@ -308,11 +278,12 @@ impl Desktop {
         let can_step = replay.clock.next_close().is_some();
         let playing = replay.playback.is_some();
         let (left, right) = chart.visible_range_ms();
-        let gap = chart.bars.windows(2).any(|bars| {
-            let first = bars[0].time.as_millisecond();
-            let second = bars[1].time.as_millisecond();
-            first <= right && second >= left && second - first != chart.interval_ms
-        });
+        let gap = replay.clock.is_at_gap()
+            || chart.bars.windows(2).any(|bars| {
+                let first = bars[0].time.as_millisecond();
+                let second = bars[1].time.as_millisecond();
+                first <= right && second >= left && second - first != chart.interval_ms
+            });
         let play =
             button(p, "replay-play", playing).child(if playing { "暂停" } else { "播放" });
         let step = button(p, "replay-step", false).child("下一根");
@@ -405,7 +376,7 @@ impl Desktop {
                                         .child(format!("{} UTC", clock.strftime("%Y-%m-%d %H:%M"))),
                                 )
                                 .children(self.pair_location_control(cx))
-                                .when(!can_step, |r| {
+                                .when(!can_step && !replay.clock.is_at_gap(), |r| {
                                     r.child(
                                         div()
                                             .text_sm()
@@ -608,7 +579,8 @@ impl Desktop {
                 && self.sessions[self.current].can_start_trade_replay()
             {
                 let available =
-                    ReplayClock::get_fill_bar(&chart.bars, chart.interval_ms, start).is_some();
+                    ReplayClock::get_fill_bar(&chart.bars, chart.interval_ms, start, open_ms)
+                        .is_some();
                 let button = button(p, "replay-from-fill", false).child("从此处回放");
                 panel = if available {
                     panel.child(button.on_click(cx.listener(move |app, _, window, cx| {
@@ -629,18 +601,19 @@ impl Session {
     pub(super) fn can_start_trade_replay(&self) -> bool {
         self.remote.is_some()
             && self.ready
-            && self.chart.is_some()
-            && self.history_chart.is_none()
-            && !self.market_loading
+            && match &self.history_chart {
+                Some(snapshot) => snapshot.chart.is_some(),
+                None => self.chart.is_some() && !self.market_loading,
+            }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Candle, Interval, ReplayClock, Timestamp};
+    use super::{Candle, Interval, ReplayClock, Timestamp, open_ms};
 
     #[test]
-    fn replay_uses_closes_as_the_cutoff_and_steps_over_missing_bars() {
+    fn replay_uses_closes_as_the_cutoff_and_pauses_before_missing_bars() {
         let interval_ms = Interval::H1.ms();
         let bars = [0, 1, 3]
             .map(|n| {
@@ -651,13 +624,20 @@ mod tests {
                 )
             })
             .to_vec();
-        let mut clock =
-            ReplayClock::new(&bars, interval_ms, interval_ms, Some(interval_ms + 1)).unwrap();
+        let mut clock = ReplayClock::new(
+            &bars,
+            interval_ms,
+            interval_ms,
+            Some(interval_ms + 1),
+            open_ms,
+        )
+        .unwrap();
         assert_eq!(clock.cursor_ms, 2 * interval_ms);
         assert_eq!(clock.visible_bars().len(), 2);
-        assert!(clock.step());
-        assert_eq!(clock.cursor_ms, 4 * interval_ms);
-        assert_eq!(clock.visible_bars().len(), 3);
+        assert!(clock.is_at_gap());
+        assert!(!clock.step());
+        assert_eq!(clock.cursor_ms, 2 * interval_ms);
+        assert_eq!(clock.visible_bars().len(), 2);
         assert!(!clock.step());
     }
 
@@ -672,11 +652,11 @@ mod tests {
             )
         });
         for time in [-1, 2 * hour, 2 * hour + hour / 4, 3 * hour - 1, 4 * hour] {
-            assert!(ReplayClock::new(&bars, hour, 0, Some(time)).is_none());
+            assert!(ReplayClock::new(&bars, hour, 0, Some(time), open_ms).is_none());
         }
-        let clock = ReplayClock::new(&bars, hour, 0, Some(3 * hour)).unwrap();
+        let clock = ReplayClock::new(&bars, hour, 0, Some(3 * hour), open_ms).unwrap();
         assert_eq!(clock.cursor_ms, 4 * hour);
-        let viewport_replay = ReplayClock::new(&bars, hour, 2 * hour, None).unwrap();
+        let viewport_replay = ReplayClock::new(&bars, hour, 2 * hour, None, open_ms).unwrap();
         assert_eq!(viewport_replay.cursor_ms, 4 * hour);
     }
 }
