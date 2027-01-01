@@ -87,6 +87,7 @@ final class Home {
             dialogues[key] = Dialogue(core: core, id: key, personal: key == personal)
         }
         if boards[key] == nil && key != personal { boards[key] = Board(core: core, id: key) }
+        dialogues[key]?.workspace = boards[key]?.workspace
     }
     func go(_ to: Screen) {
         panel = nil
@@ -109,18 +110,27 @@ final class Home {
         go(.split(key))
     }
     func openMessage(_ row: Object) {
-        let d = row.object("discussion")
-        guard !d.isEmpty else { return }
-        openChart(id, d.text("instrument"), d.text("interval"), d.int("as_of_ms"), discussion: d)
+        guard row["session_ref"] == nil || row.text("session_ref") == id,
+              let snapshot = AgentDrawing.history(row) else { return }
+        openChart(id, snapshot.text("instrument"), snapshot.text("interval"), snapshot.int("as_of_ms"), discussion: snapshot)
     }
     func bind(_ key: String) {
-        guard let free = boards[""] else { return }
+        guard !key.isEmpty, key != personal, sessions.contains(where: { $0.text("session_ref") == key }),
+              let free = boards[""], free.prepareLocalBinding() else {
+            notice = "未能带入标注，请检查本地保存状态和目标会话后重试"
+            return
+        }
+        notice = nil
         prepare(key)
         boards[key]?.adopt(free)
         go(.split(key))
     }
     func create(_ instrument: String, withChart: Bool) async {
         guard let core, !creating else { return }
+        if withChart && (boards[""]?.instrument != instrument || boards[""]?.prepareLocalBinding() != true) {
+            notice = "标注尚未保存，请重试"
+            return
+        }
         creating = true
         defer { creating = false }
         let epoch = generation
@@ -138,7 +148,10 @@ final class Home {
             if !sessions.contains(where: { $0.text("session_ref") == key }) { sessions.insert(["session_ref":key, "name":name], at: 0) }
             prepare(key)
             boards[key]?.instrument = instrument
-            if withChart { bind(key) } else { go(.session(key)) }
+            if withChart {
+                guard screen == .full(""), boards[""]?.instrument == instrument else { return }
+                bind(key)
+            } else { go(.session(key)) }
         } catch CoreError.http(401), CoreError.http(403) { if generation == epoch { revoke() } }
         catch { if generation == epoch { notice = "新建会话未确认，重试可核对原请求" } }
     }

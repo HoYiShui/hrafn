@@ -34,14 +34,14 @@ final class Board {
     private var savedLayout: Object = [:]
     private var liveMarket: (String,String)?
     private var local: [String:Object] = [:]
-    private var imported: [String:Object] = [:]
+    private var binding: (instrument: String, source: Workspace, marks: [String:Object], selected: String?, selection: Object?)?
     private var historyMarket: (String,String)?
     private var firstFrame: UInt64?
-    var showVolume = false
-    var monochrome = false
+    var showVolume = true
+    var monochrome = true
     var candles: [Object] { page.rows("candles") }
     private var chosen: String?
-    private var standalone: Bool { id.isEmpty || !workspace.opened }
+    private var legacy: Bool { !id.isEmpty && !workspace.opened }
     var selected: String? { chosen }
     var query: String { "\(id)/\(instrument)/\(interval)/\(epoch)" }
     init(core: Core, id: String) {
@@ -85,6 +85,13 @@ final class Board {
     func exitHistory() {
         if let liveMarket { locate(liveMarket.0,liveMarket.1,nil) }
     }
+    func discardAgentOriginal() {
+        guard referenced["agent_drawing"] != nil else { return }
+        exitHistory()
+        referenced = [:]
+        historyMarket = nil
+        lastCutoff = nil
+    }
     func toggleHistory() {
         guard let historyMarket, let lastCutoff else { return }
         if history == nil {
@@ -104,14 +111,48 @@ final class Board {
         }
         await load(replayTo: backward ? open : lastClose + duration)
     }
+    private var hasUnsavedEdits: Bool { workspace.pending.contains { $0.text("status") == "unsaved" } }
+    func prepareLocalBinding() -> Bool {
+        guard id.isEmpty, history == nil, loaded, workspace.opened else { return false }
+        if hasUnsavedEdits { workspace.send("retry_save") }
+        return workspace.failure == nil && !hasUnsavedEdits
+    }
+    private func localMarks(from source: Workspace) -> [String:Object] {
+        source.view.object("visible").compactMapValues { $0 as? Object }.filter { $0.value.text("instrument") == instrument }
+    }
     func adopt(_ other: Board) {
+        guard !id.isEmpty, other.id.isEmpty, other.history == nil, other.workspace.opened,
+              core.instance == other.core.instance else { return }
         locate(other.instrument,other.interval,nil)
-        instrument = other.instrument
-        interval = other.interval
         savedLayout = other.loaded ? other.layout : [:]
-        selection = other.selection
-        chosen = other.chosen
-        imported = other.local.filter { $0.value.text("instrument") == instrument }
+        binding = (instrument, other.workspace, localMarks(from:other.workspace), other.selected, other.selection)
+    }
+    private func importLocalIfBound() throws {
+        guard let binding, !Task.isCancelled else { return }
+        // A delayed retry must not import edits made after leaving this binding.
+        guard binding.instrument == instrument,
+              NSDictionary(dictionary:binding.marks).isEqual(to:localMarks(from:binding.source)) else {
+            self.binding = nil
+            notice = "本地标注已变化，请从自由看盘重新带入"
+            return
+        }
+        let visible: Object
+        if legacy {
+            local.merge(binding.marks) { existing, _ in existing }
+            visible = local
+        } else {
+            guard workspace.view.text("access") == "authorized" else { throw CoreError.invalidResponse }
+            let result = try live.apply(["type":"workspace_import_local", "instrument":binding.instrument])
+            workspace.receive(result)
+            if let error = result["error"] as? String { throw RuntimeError(code:error) }
+            visible = workspace.view.object("visible")
+        }
+        if let ref = binding.selected, let mark = binding.marks[ref],
+           NSDictionary(dictionary:mark.object("annotation")).isEqual(to:visible.object(ref).object("annotation")) {
+            chosen = ref
+            selection = binding.selection
+        }
+        self.binding = nil
     }
     func changeMarket(_ symbol: String, _ period: String) {
         guard symbol != instrument || period != interval else { return }
@@ -170,7 +211,11 @@ final class Board {
             }
         }
         do {
-            if !id.isEmpty && history == nil {
+            if id.isEmpty && history == nil {
+                try workspace.open()
+                if workspace.view["suspended"] as? Bool == true { workspace.send("resume") }
+                if hasUnsavedEdits { workspace.send("retry_save") }
+            } else if history == nil {
                 do {
                     let snapshot = try await core.request("/sessions/\(id)/workspace")
                     guard key == query, request == generation else { return }
@@ -184,26 +229,14 @@ final class Board {
                     for row in snapshot.rows("items") {
                         if let link = row.object("value")["submitted"] as? Object { workspace.send(["read_watches":link]) }
                     }
-                    if !imported.isEmpty {
-                        guard workspace.online else { throw CoreError.invalidResponse }
-                        for (ref, mark) in imported {
-                            if workspace.view.object("visible")[ref] == nil {
-                                let put: Object = ["op_id":UUID().uuidString.lowercased(),"annotation_ref":ref,"value":mark]
-                                workspace.send(["put":put])
-                            }
-                            guard workspace.view.object("visible")[ref] != nil else { throw CoreError.invalidResponse }
-                        }
-                        imported = [:]
-                    }
                 } catch CoreError.http(404) {
                     guard key == query, request == generation else { return }
                     if workspace.opened { workspace.revoke(); throw CoreError.http(404) }
                     let messages = try await core.request("/sessions/\(id)/messages?limit=1")
                     guard key == query, request == generation else { return }
                     guard messages.text("session_ref") == id, messages["messages"] is [Object] else { throw CoreError.invalidResponse }
-                    local.merge(imported) { existing, _ in existing }
-                    imported = [:]
                 }
+                try importLocalIfBound()
             }
             var path = "/market/candles?instrument=\(instrument)&interval=\(interval)&limit=100"
             if let requestedCutoff { path += "&as_of_ms=\(requestedCutoff)" }
@@ -215,7 +248,8 @@ final class Board {
             }
             guard data.text("instrument") == instrument, data.text("interval") == interval,
                   requestedCutoff == nil || requestedCutoff == data.int("as_of_ms"), !data.rows("candles").isEmpty else {
-                notice = "行情不可用 · \(data.text("reason"))"
+                let reason = data.text("reason")
+                notice = reason.isEmpty ? "暂无行情，点按重试" : "行情不可用 · \(reason)"
                 return
             }
             if let target, data.rows("candles").last?.int("close_time_ms") != target {
@@ -237,13 +271,26 @@ final class Board {
                 try resizeLayout()
             }
             quote = data.rows("candles").last?.text("close") ?? ""
-            let localOnly = history == nil && !id.isEmpty && standalone
+            let localOnly = history == nil && !id.isEmpty && legacy
             quality = [output["stale"] as? Bool == true ? "过期" : "",
                        output["missing"] as? Bool == true ? "有缺口" : "",
                        localOnly ? "标注仅保留在本地" : ""].filter { !$0.isEmpty }.joined(separator:" · ")
             if history != nil {
-                try loadMarks(referenced.rows("annotations").enumerated().map { ["id":"history-\($0.offset)","revision":1,"annotation":$0.element] })
-            } else if standalone { try reloadLocal() }
+                let context = referenced.object("chart_context")
+                if requestedCutoff == context.int("as_of_ms"), interval == context.text("interval"),
+                   context.int("visible_from_ms") < context.int("visible_to_ms") {
+                    layout["start_ms"] = context.int("visible_from_ms")
+                    layout["end_ms"] = context.int("visible_to_ms")
+                    try resizeLayout()
+                    initialLayout = layout
+                }
+                if let drawing = referenced["agent_drawing"] as? Object {
+                    try loadMarks([["id":drawing.text("drawing_ref"), "revision":drawing.int("revision"),
+                                    "annotation":drawing.object("annotation")]])
+                } else {
+                    try loadMarks(referenced.rows("annotations").enumerated().map { ["id":"history-\($0.offset)","revision":1,"annotation":$0.element] })
+                }
+            } else if legacy { try reloadLocal() }
             else { workspace.receive(output) }
             loaded = true
             frame += 1
@@ -261,7 +308,7 @@ final class Board {
     func undo() {
         guard history == nil else { return }
         clearSelection()
-        if standalone {
+        if legacy {
             guard let saved = previous.popLast() else { return }
             local = saved
             do { try reloadLocal(); frame += 1 } catch { notice = error.localizedDescription }
@@ -269,7 +316,7 @@ final class Board {
     }
     func removeSelected() {
         guard let chosen, history == nil else { return }
-        if standalone {
+        if legacy {
             previous.append(local)
             local.removeValue(forKey:chosen)
             do { try reloadLocal(); frame += 1 } catch { notice = error.localizedDescription }
@@ -288,10 +335,15 @@ final class Board {
             notice = RuntimeError(code:error).localizedDescription
             if !workspace.pending.contains(where: { $0.text("op_id") == output.object("edit").text("op_id") }) { return }
         }
+        // A read-only original must never become a source-less user attachment.
+        if history != nil && referenced["agent_drawing"] != nil { clearSelection(); return }
         // Reprojecting workspace marks may change selected_id after a successful put.
         let edit = output.object("edit")
         guard let key = (edit.object("before")["id"] ?? output["selected_id"]) as? String,
               let annotation = (edit["annotation"] ?? output["selection"]) as? Object else { clearSelection(); return }
+        selectAnnotation(key, annotation: annotation, edited: !edit.isEmpty)
+    }
+    func selectAnnotation(_ key: String, annotation: Object, edited: Bool = false) {
         chosen = key
         var value: Object
         if history != nil {
@@ -300,10 +352,10 @@ final class Board {
                let source = referenced.rows("adjustments").first(where: { $0.int("annotation_index") == index }) {
                 value["source"] = source
             }
-        } else { value = standalone ? (local[key] ?? [:]) : workspace.view.object("visible").object(key) }
+        } else { value = legacy ? (local[key] ?? [:]) : workspace.view.object("visible").object(key) }
         if value.isEmpty { value = ["instrument":instrument,"interval":interval,"as_of_ms":page.int("as_of_ms")] }
         value["annotation"] = annotation
-        if standalone && history == nil && !edit.isEmpty {
+        if legacy && history == nil && edited {
             previous.append(local)
             local[key] = value
         }

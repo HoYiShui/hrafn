@@ -10,7 +10,18 @@ final class Dialogue {
     private var session: String { "/sessions/\(id)" }
     private let file: URL
     var text = "" { didSet { if text != oldValue { saveEdit() } } }
-    var attachment: Object? { didSet { saveEdit() } }
+    weak var workspace: Workspace?
+    private var discussion: Object?
+    private(set) var annotationRefs: [String] = []
+    var attachment: Object? {
+        get { discussion }
+        set { attach(newValue, annotationRefs: []) }
+    }
+    func attach(_ discussion: Object?, annotationRefs: [String]) {
+        self.discussion = discussion
+        self.annotationRefs = annotationRefs
+        saveEdit()
+    }
     var error: String?
     private(set) var busy = false
     private(set) var messages: [Object] = []
@@ -20,7 +31,7 @@ final class Dialogue {
     private var pages = 1
     private var bindingEpoch: String?
     private var online = false
-    private var revision = UUID().uuidString
+    private(set) var revision = UUID().uuidString
     private var recoveryKeys: [String: String] = [:]
     private var restoring = false
     private var revoked = false
@@ -49,8 +60,9 @@ final class Dialogue {
             guard let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? Object else { throw CoreError.invalidResponse }
             restoring = true
             text = saved.text("text")
-            attachment = saved["discussion"] as? Object
+            attach(saved["discussion"] as? Object, annotationRefs: saved["annotation_refs"] as? [String] ?? [])
             pending = saved.rows("pending")
+            submitted = saved.rows("submitted")
             recoveryKeys = saved["recovery"] as? [String: String] ?? [:]
             revision = saved.text("revision")
             restoring = false
@@ -67,6 +79,8 @@ final class Dialogue {
     @discardableResult private func save() -> Bool {
         var saved: Object = ["text": text, "pending": pending, "revision": revision, "recovery": recoveryKeys]
         saved["discussion"] = attachment
+        saved["annotation_refs"] = annotationRefs
+        saved["submitted"] = submitted
         do {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONSerialization.data(withJSONObject: saved).write(to: file, options: [.atomic, .completeFileProtection])
@@ -74,10 +88,26 @@ final class Dialogue {
         } catch { self.error = "草稿未保存，请检查本机存储"; return false }
     }
 
-    private func accept(_ item: Object) {
+    // Keep the frozen input until the session workspace can take it, even on a chat-only launch.
+    private var submitted: [Object] = []
+
+    private func linkSubmitted() {
+        guard !submitted.isEmpty, !revoked, let workspace, workspace.id == id, workspace.online else { return }
+        for submission in submitted {
+            if let issue = workspace.link(submission) { error = "消息已受理，\(issue)" }
+        }
+        submitted.removeAll()
+    }
+
+    private func accept(_ item: Object, event: String) {
         guard pending.contains(where: { $0.text("key") == item.text("key") }) else { return }
         pending.removeAll { $0.text("key") == item.text("key") }
         if error == "发送待核对" { error = nil }
+        if !personal, let refs = item["annotation_refs"] as? [String], refs.contains(where: { UUID(uuidString: $0) != nil }) {
+            let annotations = item.object("body").object("discussion").rows("annotations")
+            submitted.append(["event_ref": event, "annotation_refs": refs, "annotations": annotations])
+            linkSubmitted()
+        }
         if revision == item.text("revision") {
             restoring = true
             text = ""
@@ -96,7 +126,8 @@ final class Dialogue {
         messages = []
         activity = [:]
         runtime = Runtime()
-        if attachment != nil { attachment = nil }
+        submitted.removeAll()
+        if attachment != nil { attachment = nil } else { save() }
         error = "授权已失效"
     }
 
@@ -126,7 +157,8 @@ final class Dialogue {
             body["steer_event_ref"] = target.text("event_ref")
         }
         body["discussion"] = attachment
-        let item: Object = ["key": UUID().uuidString.lowercased(), "revision": revision, "body": body]
+        let item: Object = ["key": UUID().uuidString.lowercased(), "revision": revision, "body": body,
+                            "annotation_refs": annotationRefs]
         pending.append(item)
         guard save() else { pending.removeLast(); return }
         await submit(item, retrying: false)
@@ -137,12 +169,29 @@ final class Dialogue {
         await submit(item, retrying: true)
     }
 
-    private func hasReceipt(_ item: Object) async throws -> Bool {
+    private func acceptedEvent(_ receipt: Object) throws -> String {
+        guard receipt.text("kind") == "accepted", !receipt.text("event_ref").isEmpty else { throw CoreError.invalidResponse }
+        return receipt.text("event_ref")
+    }
+
+    private func readReceipt(_ item: Object) async throws -> String? {
         do {
             let receipt = try await request("/receipts/\(item.text("key"))?scope=\(scope)")
-            guard receipt.text("kind") == "accepted", !receipt.text("event_ref").isEmpty else { throw CoreError.invalidResponse }
-            return true
-        } catch CoreError.http(404) { return false }
+            return try acceptedEvent(receipt)
+        } catch CoreError.http(404) { return nil }
+    }
+
+    private func verifySources(_ item: Object) async throws -> Bool {
+        let adjustments = item.object("body").object("discussion").rows("adjustments")
+        guard !adjustments.isEmpty else { return true }
+        guard let workspace, workspace.id == id, let refs = item["annotation_refs"] as? [String] else { return false }
+        try await readHistory(generation)
+        guard !revoked, workspace.online else { return false }
+        return adjustments.allSatisfy { source in
+            let index = source.int("annotation_index")
+            return refs.indices.contains(index) && AgentDrawing.sourceStatus(refs[index], source: source,
+                workspace: workspace, messages: messages) == "exact"
+        }
     }
 
     private func submit(_ item: Object, retrying: Bool) async {
@@ -150,11 +199,18 @@ final class Dialogue {
         error = nil
         defer { busy = false; refresh = true }
         do {
-            if retrying, try await hasReceipt(item) { accept(item); return }
+            if retrying, let event = try await readReceipt(item) { accept(item, event: event); return }
+            guard try await verifySources(item) else {
+                pending.removeAll { $0.text("key") == item.text("key") }
+                error = "原稿已变更或暂时无法核实，请重新查看原稿。草稿已保留"
+                save()
+                return
+            }
+            guard pending.contains(where: { $0.text("key") == item.text("key") }) else { return }
             let receipt = try await request("/messages?scope=\(scope)", body: item.object("body"), key: item.text("key"))
-            guard receipt.text("kind") == "accepted", !receipt.text("event_ref").isEmpty else { throw CoreError.invalidResponse }
-            accept(item)
+            accept(item, event: try acceptedEvent(receipt))
         } catch CoreError.http(let status) where [400, 404, 409, 413].contains(status) {
+            guard pending.contains(where: { $0.text("key") == item.text("key") }) else { return }
             if revision == item.text("revision") {
                 pending.removeAll { $0.text("key") == item.text("key") }
             } else if let index = pending.firstIndex(where: { $0.text("key") == item.text("key") }) {
@@ -162,7 +218,9 @@ final class Dialogue {
             }
             error = CoreError.http(status).localizedDescription + "，发送未受理"
             save()
-        } catch { if !revoked { self.error = "发送待核对" } }
+        } catch {
+            if !revoked, pending.contains(where: { $0.text("key") == item.text("key") }) { self.error = "发送待核对" }
+        }
     }
 
     func restoreDraft(_ item: Object) {
@@ -170,7 +228,7 @@ final class Dialogue {
         pending.removeAll { $0.text("key") == item.text("key") }
         restoring = true
         text = item.object("body").text("text")
-        attachment = item.object("body")["discussion"] as? Object
+        attach(item.object("body")["discussion"] as? Object, annotationRefs: item["annotation_refs"] as? [String] ?? [])
         restoring = false
         saveEdit()
     }
@@ -224,8 +282,11 @@ final class Dialogue {
             }
         }
         hasEarlier = before != nil
-        let keys = Set(messages.filter { $0.text("origin") != "telegram" }.map { $0.text("request_id") })
-        for item in pending where keys.contains(item.text("key")) { accept(item) }
+        for item in pending {
+            if let row = messages.first(where: { $0.text("origin") != "telegram" && $0.text("request_id") == item.text("key") }) {
+                accept(item, event: row.text("event_ref"))
+            }
+        }
         activity = activity.filter { seen.contains($0.key) }
     }
 
@@ -282,11 +343,24 @@ final class Dialogue {
             do {
                 if refresh || Date() >= nextRead {
                     refresh = false
-                    try await readHistory(current)
                     for item in pending where !busy && item["rejected"] == nil {
-                        if try await hasReceipt(item), current == generation { accept(item); refresh = true }
+                        if let event = try await readReceipt(item), current == generation { accept(item, event: event); refresh = true }
+                    }
+                    try await readHistory(current)
+                    if !submitted.isEmpty, current == generation, !Task.isCancelled,
+                       let workspace, workspace.id == id, !workspace.online, workspace.view.text("access") != "denied" {
+                        do {
+                            try workspace.open()
+                            if workspace.view["suspended"] as? Bool == true { workspace.send("resume") }
+                            workspace.send("authorized")
+                            workspace.send("connect")
+                        } catch { self.error = "消息已受理，工作区暂时无法打开" }
                     }
                     nextRead = Date().addingTimeInterval(4)
+                }
+                if !submitted.isEmpty, workspace?.online == true, current == generation {
+                    linkSubmitted()
+                    save()
                 }
                 var following = false
                 var historical: Object?

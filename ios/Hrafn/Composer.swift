@@ -7,6 +7,14 @@ struct ConversationBody: View {
     let dialogue: Dialogue
     let split: Bool
 
+    private func selectedPeriod(_ discussion: Object) -> String {
+        guard let range = discussion.rows("annotations").first, range.int("end_ms") > range.int("start_ms") else { return "" }
+        let start = Date(timeIntervalSince1970: Double(range.int("start_ms"))/1000)
+        let end = Date(timeIntervalSince1970: Double(range.int("end_ms"))/1000)
+        let style: Date.FormatStyle.DateStyle = Calendar.current.isDate(start, inSameDayAs: end) ? .omitted : .numeric
+        return "\n所选时段为 \(start.formatted(date: style, time: .shortened))–\(end.formatted(date: style, time: .shortened))。"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if split {
@@ -24,8 +32,24 @@ struct ConversationBody: View {
                 }.font(.footnote).foregroundStyle(.secondary).buttonStyle(.plain)
                     .frame(height: 26).padding(.horizontal, 16)
             }
-            Transcript(dialogue: dialogue, onOpen: home.openMessage)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if split, dialogue.messages.isEmpty, dialogue.pending.isEmpty, let board = home.board,
+               let context = dialogue.attachment ?? board.selection, board.history == nil {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("新会话").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                        Text("已经带入 \(context.text("instrument")) 的 \(context.text("interval")) 图表。\(selectedPeriod(context))")
+                            .lineSpacing(5).frame(maxWidth: .infinity, alignment: .leading)
+                        Divider()
+                        Button { home.go(.full(board.id)) } label: {
+                            HStack { Text("继续看图"); Spacer(); Image(systemName: "chevron.right").foregroundStyle(.secondary) }
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain).font(.subheadline)
+                    }.padding(16)
+                }.frame(maxHeight: .infinity)
+            } else {
+                Transcript(dialogue: dialogue, onOpen: home.openMessage)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
             if let error = dialogue.error {
                 Text(error).font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
             }
@@ -66,7 +90,7 @@ private struct Composer: View {
                         }
                     }
                 if focused && dialogue.canSteer { steerButton }
-                tool(focused ? "chevron.down" : "keyboard", focused ? "收起键盘" : "打开键盘") {
+                tool(focused ? "chevron.down" : "mic", focused ? "收起键盘" : "打开键盘") {
                     if focused { editor.view?.resignFirstResponder() }
                     else { editor.view?.becomeFirstResponder() }
                 }.foregroundStyle(.secondary)
@@ -89,7 +113,7 @@ private struct Composer: View {
         .buttonStyle(.plain)
         .padding(.leading, dialogue.personal ? 9 : 14).padding(.trailing, 9).padding(.vertical, 7)
         .overlay(RoundedRectangle(cornerRadius: 24).stroke(Color(.separator).opacity(0.45), lineWidth: 1))
-        .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, focused ? 7 : 2)
+        .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, focused ? 12 : 2)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -109,18 +133,20 @@ private struct Composer: View {
             Image(systemName: "arrow.up").font(.system(size: 18, weight: .medium))
                 .foregroundStyle(Color(.systemBackground)).frame(width: 35, height: 35)
                 .background(canSend ? Color.primary : Color(.systemGray5), in: Circle())
-        }.disabled(!canSend).accessibilityLabel("发送")
+        }.disabled(!canSend).accessibilityLabel("发送").accessibilityIdentifier("sendMessage")
     }
 
     private func send(steer: Bool) {
         guard canSend, editor.view?.markedTextRange == nil else { return }
-        let text = dialogue.text
         let board = home.board
         let attachment = dialogue.attachment
+        let refs = dialogue.annotationRefs
+        let revision = dialogue.revision
         Task { @MainActor in
-            guard canSend, editor.view?.markedTextRange == nil, dialogue.text == text else { return }
+            guard canSend, editor.view?.markedTextRange == nil, dialogue.revision == revision else { return }
             await dialogue.send(steer: steer)
             if let attachment, dialogue.attachment == nil, let selection = board?.selection,
+               board?.selected == refs.first,
                NSDictionary(dictionary: attachment).isEqual(to: selection) {
                 board?.clearSelection()
             }
@@ -140,11 +166,15 @@ private struct Composer: View {
     }
 
     private func reference(_ discussion: Object, locked: Bool) -> some View {
+        let selected = home.board?.selected
         let title = (locked ? "" : "引用 ") + discussion.text("instrument") + " · " + discussion.text("interval")
         return HStack(spacing: 5) {
             Button {
                 if locked { home.openMessage(["discussion": discussion]) }
-                else { dialogue.attachment = discussion }
+                else if let board = home.board, board.id == dialogue.id, board.selected == selected,
+                        let selection = board.selection, NSDictionary(dictionary: discussion).isEqual(to: selection) {
+                    dialogue.attach(discussion, annotationRefs: selected.map { [$0] } ?? [])
+                }
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "pin")

@@ -70,8 +70,23 @@ struct Transcript: View {
                 ActivityLog(progress: progress, messages: dialogue.messages)
             }
             reply(row, result: result, progress: progress)
-            if !result.rows("chart_drawings").isEmpty || !row.object("chart_context").isEmpty {
+            if discussion.isEmpty && !row.object("chart_context").isEmpty {
                 Button { onOpen(row) } label: { Label("查看历史图表", systemImage: "chart.xyaxis.line") }
+            }
+            if !dialogue.personal && result.text("state") == "reply" {
+                ForEach(result.rows("chart_drawings"), id: \.drawingVersion) { drawing in
+                    if drawing["removed"] as? Bool == false {
+                        Button {
+                            var target = row
+                            target["agent_drawing"] = drawing
+                            onOpen(target)
+                        } label: {
+                            Label("渡鸦原稿 · \(drawing.text("instrument")) \(drawing.text("interval")) · \(drawing.text("label")) · v\(drawing.int("revision"))", systemImage: "chart.xyaxis.line")
+                        }.accessibilityIdentifier("agentOriginal.\(drawing.drawingVersion)")
+                    } else {
+                        Text("原稿已移除").foregroundStyle(.secondary)
+                    }
+                }
             }
         }.font(.callout).lineSpacing(4).frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -79,7 +94,7 @@ struct Transcript: View {
     @ViewBuilder private func reply(_ row: Object, result: Object, progress: Object) -> some View {
         let state = result.text("state")
         if state == "reply" {
-            Text(result.text("text")).textSelection(.enabled)
+            Text(result.text("text")).textSelection(.enabled).accessibilityIdentifier("agentReply")
         } else if state == "pending" || state == "received" {
             let preview = progress.object("preview").text("text")
             if !preview.isEmpty { Text(preview).textSelection(.enabled) }

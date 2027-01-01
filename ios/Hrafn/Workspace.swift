@@ -46,7 +46,8 @@ final class Workspace {
         self.runtime = runtime
     }
     func open() throws {
-        guard !opened, UUID(uuidString: id) != nil else { return }
+        guard !opened else { return }
+        guard id.isEmpty || UUID(uuidString: id) != nil else { throw CoreError.invalidResponse }
         let root = URL.applicationSupportDirectory.appending(path: core.instance, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let file = root.appending(path: "workspace.sqlite")
@@ -55,10 +56,40 @@ final class Workspace {
         #else
         let device = "ios"
         #endif
-        let scope = ["device":device, "subject":"operator", "session_ref":id.lowercased()]
-        let result = try runtime.apply(["type":"workspace_open", "path":file.path, "scope":scope])
-        opened = true
+        let subject = "operator"
+        let result: Object
+        if id.isEmpty {
+            result = try runtime.apply(["type":"workspace_open_local", "path":file.path, "device":device, "subject":subject])
+        } else {
+            let scope = ["device":device, "subject":subject, "session_ref":id.lowercased()]
+            result = try runtime.apply(["type":"workspace_open", "path":file.path, "scope":scope])
+        }
         receive(result)
+        if let error = result["error"] as? String { throw RuntimeError(code:error) }
+        opened = true
+    }
+    func link(_ submission: Object) -> String? {
+        let event = submission.text("event_ref")
+        let annotations = submission.rows("annotations")
+        guard let refs = submission["annotation_refs"] as? [String], UUID(uuidString: event) != nil else {
+            return CoreError.invalidResponse.localizedDescription
+        }
+        var issue: String?
+        for (index, ref) in refs.enumerated() {
+            guard UUID(uuidString: ref) != nil, annotations.indices.contains(index) else { continue }
+            let source: Object = ["event_ref":event, "annotation_index":index]
+            do {
+                let output = try runtime.apply(["type":"workspace_link", "op_id":UUID().uuidString.lowercased(),
+                                                "annotation_ref":ref, "event_ref":event, "annotation_index":index,
+                                                "annotation":annotations[index]])
+                receive(output)
+                if !(output["error"] is String) { send(["read_watches":source]) }
+            } catch let error as RuntimeError where error.code == "stale_annotation" {
+                failure = "标注已变化，未关联原消息"
+            } catch { failure = error.localizedDescription }
+            issue = issue ?? failure
+        }
+        return issue
     }
     func send(_ event: Any) {
         guard opened else { return }
