@@ -249,6 +249,13 @@ fn revoked_sources_and_closed_panels_ignore_old_results() {
     assert!(!read.is_current(Some((SESSION, 2)), Some(REQUEST)));
     assert!(!read.is_current(Some((SESSION, 1)), None));
     assert!(!read.is_current(Some((NEXT, 1)), Some(EVENT)));
+    // A → B → A restores the scope, but only the reopened panel owns this request.
+    let reopened = ResourceRead {
+        scope: read.scope,
+        request: Uuid::from_u128(5),
+    };
+    assert!(!read.is_current(Some(reopened.scope), Some(reopened.request)));
+    assert!(reopened.is_current(Some(reopened.scope), Some(reopened.request)));
     assert_eq!(
         get_reference_in_history([EVENT].iter(), |_| false, |_| true, |_| true),
         ReferenceRead::MissingSource
