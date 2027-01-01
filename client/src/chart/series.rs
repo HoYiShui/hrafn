@@ -144,8 +144,9 @@ impl Series {
             "1d" => 86_400_000,
             _ => return Err("unsupported_interval"),
         };
+        let end = page.as_of_ms - page.as_of_ms % interval;
         if !matches!(page.status.as_str(), "current" | "stale")
-            || !page.forming_excluded
+            || page.forming_excluded != (page.as_of_ms != end)
             || page.kind != "candles"
             || page.venue != "hyperliquid"
             || page.network != "MAINNET"
@@ -165,7 +166,7 @@ impl Series {
         let bars = page
             .candles
             .into_iter()
-            .map(|b| b.candle(interval, page.as_of_ms))
+            .map(|b| b.candle(interval, end))
             .collect::<Option<Vec<_>>>()
             .ok_or("invalid_ohlc")?;
         if bars.is_empty() || !bars.windows(2).all(|w| w[0].time_ms < w[1].time_ms) {
@@ -203,7 +204,7 @@ impl Series {
         }
         let gaps = missing_windows(
             merged[0].time_ms,
-            page.as_of_ms / interval * interval,
+            end,
             interval,
             merged.iter().map(|b| b.time_ms),
         );
