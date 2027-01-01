@@ -1665,5 +1665,25 @@ BEGIN SELECT RAISE(ABORT,'immutable side chat source'); END;
 CREATE TRIGGER side_chats_no_delete BEFORE DELETE ON side_chats
 BEGIN SELECT RAISE(ABORT,'preserve side chat source'); END;
 
+-- Client workspace migration
+CREATE TABLE workspace_operations (
+    session_id TEXT NOT NULL REFERENCES trading_sessions(id),
+    principal_id TEXT NOT NULL CHECK (length(principal_id) > 0),
+    cursor INTEGER NOT NULL CHECK (cursor BETWEEN 1 AND 9007199254740991),
+    op_id TEXT NOT NULL CHECK (length(op_id) = 36),
+    annotation_ref TEXT NOT NULL CHECK (length(annotation_ref) = 36),
+    revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991),
+    deleted INTEGER NOT NULL CHECK (deleted IN (0,1)),
+    value_json TEXT NOT NULL CHECK (json_type(value_json) = 'object'),
+    request_digest TEXT NOT NULL CHECK (length(request_digest) = 64),
+    PRIMARY KEY (session_id, principal_id, cursor),
+    UNIQUE (session_id, principal_id, op_id),
+    UNIQUE (session_id, principal_id, annotation_ref, revision)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER workspace_operations_no_update BEFORE UPDATE ON workspace_operations
+BEGIN SELECT RAISE(ABORT,'immutable workspace operation'); END;
+CREATE TRIGGER workspace_operations_no_delete BEFORE DELETE ON workspace_operations
+BEGIN SELECT RAISE(ABORT,'preserve workspace operation'); END;
+
 PRAGMA user_version = 1;
 COMMIT;

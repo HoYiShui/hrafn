@@ -1,5 +1,9 @@
+export function build_pre_workspace_schema_for_tests(schema: string): string {
+  return schema.replace(/-- Client workspace migration[\s\S]+?(?=PRAGMA user_version = 1;)/, "");
+}
+
 export function build_pre_steering_schema_for_tests(schema: string): string {
-  return schema.replace(/\n +-- Begin Session steering[\s\S]*?-- End Session steering/, "");
+  return build_pre_workspace_schema_for_tests(schema).replace(/\n +-- Begin Session steering[\s\S]*?-- End Session steering/, "");
 }
 
 export function build_pre_provider_test_schema_for_tests(schema: string): string {
