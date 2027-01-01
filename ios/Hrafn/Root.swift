@@ -69,7 +69,10 @@ struct Root: View {
 
     private func circle(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 17)).frame(width: 43, height: 43)
+            Group {
+                if symbol == "chart.bar.xaxis" { CandleIcon() }
+                else { Image(systemName: symbol).font(.system(size: 17)) }
+            }.frame(width: 43, height: 43)
                 .overlay(Circle().stroke(Color(.separator).opacity(0.45), lineWidth: 1))
                 .contentShape(Circle())
         }.buttonStyle(.plain).accessibilityLabel(label)

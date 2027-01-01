@@ -9,6 +9,8 @@ struct ChartView: UIViewRepresentable {
 
     let board: Board?
     let onAsk: () -> Void
+    var onPreview: (String?) -> Void = { _ in }
+    var showTimeBand = false
 
     init(chart: Runtime, revision: Int, onResize: @escaping (CGSize) -> Void,
          onEdit: @escaping (Object) -> Void, onError: @escaping (Error) -> Void) {
@@ -21,7 +23,9 @@ struct ChartView: UIViewRepresentable {
         onAsk = {}
     }
 
-    init(board: Board, onAsk: @escaping () -> Void) {
+    init(board: Board, split: Bool, onPreview: @escaping (String?) -> Void, onAsk: @escaping () -> Void) {
+        self.onPreview = onPreview
+        showTimeBand = split && board.history == nil && board.selection?.rows("annotations").first?.text("kind") == "rectangle"
         self.board = board
         self.onAsk = onAsk
         chart = board.runtime
@@ -34,7 +38,7 @@ struct ChartView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> Plot { Plot(self) }
     func updateUIView(_ view: Plot, context: Context) {
-        let changed = view.config.revision != revision || view.config.chart !== chart
+        let changed = view.config.revision != revision || view.config.chart !== chart || view.config.showTimeBand != showTimeBand
         view.config = self
         if changed { view.setNeedsDisplay() }
     }
@@ -96,16 +100,11 @@ final class Plot: UIView {
     }
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
-        presented = config.chart.draw(in: context)
+        presented = config.chart.draw(in: context, monochrome: config.board?.monochrome == true,
+                                      showTimeBand: config.showTimeBand && !dragging)
         guard let board = config.board else { return }
         if board.showVolume { drawVolume(board, in:context) }
-        if board.monochrome {
-            context.saveGState()
-            context.setBlendMode(.saturation)
-            context.setFillColor(UIColor.gray.cgColor)
-            context.fill(bounds)
-            context.restoreGState()
-        }
+
     }
 
     private func drawVolume(_ board: Board, in context: CGContext) {
@@ -134,6 +133,7 @@ final class Plot: UIView {
         drawing = nil
         outline.path = nil
         guard dragging else { return }
+        config.onPreview(nil)
         dragging = false
         _ = try? config.chart.apply(["type":"cancel"])
         setNeedsDisplay()
@@ -181,7 +181,8 @@ final class Plot: UIView {
         do {
             if gesture.state == .began {
                 cancelPreview()
-                first = CGPoint(x:point.x - delta.x, y:point.y - delta.y)
+                // UIKit may start reporting pan translation after the finger has moved.
+                if first == nil { first = CGPoint(x:point.x - delta.x, y:point.y - delta.y) }
                 originFrame = presented
                 config.board?.notice = nil
                 if config.board?.history != nil { moving = true }
@@ -201,6 +202,7 @@ final class Plot: UIView {
             } else if dragging {
                 let update = try config.chart.apply(["type":"drag", "x":p.x, "y":p.y])
                 accessibilityValue = update.text("price")
+                config.onPreview(gesture.state == .ended ? nil : update["price"] as? String)
                 if gesture.state == .ended {
                     let result = try config.chart.apply(["type":"end_drag", "op_id":UUID().uuidString.lowercased()])
                     dragging = false

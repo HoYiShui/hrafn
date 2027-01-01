@@ -20,11 +20,14 @@ final class Runtime {
     }
 
     // Consume borrowed memory synchronously. No command or pointer escapes the call.
-    func draw(in context: CGContext) -> UInt64 {
+    func draw(in context: CGContext, monochrome: Bool = false, showTimeBand: Bool = false) -> UInt64 {
         let frame = hrafn_frame(handle)
         context.saveGState()
         defer { context.restoreGState() }
         for c in UnsafeBufferPointer(start: frame.commands, count: frame.count) {
+            // Split discussion renders the selected range as a time band. Keep all other marks
+            // and the live drag preview. Full chart retains the original price grips.
+            if showTimeBand && c.layer >= 2 && c.rgba >> 8 == 0x397bea { continue }
             let color = UIColor(red: CGFloat(c.rgba >> 24) / 255,
                                 green: CGFloat(c.rgba >> 16 & 255) / 255,
                                 blue: CGFloat(c.rgba >> 8 & 255) / 255,
@@ -33,14 +36,25 @@ final class Runtime {
             let to = CGPoint(x: CGFloat(c.x2), y: CGFloat(c.y2))
             switch c.kind {
             case 1:
-                context.setStrokeColor(color)
-                context.setLineWidth(CGFloat(c.width))
+                context.setStrokeColor(monochrome && c.layer == 1 ? UIColor(white: 0.48, alpha: 1).cgColor : color)
+                context.setLineWidth(monochrome && c.layer == 1 ? 0.9 : CGFloat(c.width))
                 context.move(to: from)
                 context.addLine(to: to)
                 context.strokePath()
             case 2:
-                context.setFillColor(color)
-                context.fill(CGRect(x: from.x, y: from.y, width: to.x - from.x, height: to.y - from.y))
+                let rect = CGRect(x: from.x, y: from.y, width: to.x - from.x, height: to.y - from.y)
+                if monochrome && c.layer == 0 && (c.rgba == 0x159a80ff || c.rgba == 0xd85353ff) {
+                    let ink = UIColor(white: 0.35, alpha: 1).cgColor
+                    context.setFillColor(ink)
+                    context.fill(rect)
+                    if c.rgba == 0x159a80ff && rect.width > 1.8 && rect.height > 1.8 {
+                        context.setFillColor(UIColor(white: 0.98, alpha: 1).cgColor)
+                        context.fill(rect.insetBy(dx: 0.8, dy: 0.8))
+                    }
+                } else {
+                    context.setFillColor(color)
+                    context.fill(rect)
+                }
             default: assertionFailure("Unknown DisplayList primitive")
             }
         }

@@ -37,10 +37,13 @@ struct ClientWindow: View {
         if let width = Int(ProcessInfo.processInfo.environment["HRAFN_TEST_WIDTH"] ?? ""), [375,430].contains(width) {
             let w = CGFloat(width), h: CGFloat = width == 375 ? 812 : 932
             GeometryReader { proxy in
-                let scale = min(1, proxy.size.width / w, proxy.size.height / h)
-                Root(home: home).frame(width: w, height: h - 82)
-                    .padding(.top, 50).padding(.bottom, 32)
-                    .scaleEffect(scale).position(x: proxy.size.width / 2, y: proxy.size.height / 2)
+                let screen = UIScreen.main.bounds.height
+                let scale = min(1, proxy.size.width / w, screen / h)
+                let top = (screen - h * scale) / 2 + 50 * scale
+                let available = max(1, (proxy.size.height - top) / scale)
+                let height = min(h - 82, available)
+                Root(home: home).frame(width: w, height: height)
+                    .scaleEffect(scale).position(x: proxy.size.width / 2, y: top + height * scale / 2)
             }.ignoresSafeArea(.container)
         } else { Root(home: home) }
         #else

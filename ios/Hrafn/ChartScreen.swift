@@ -5,6 +5,7 @@ struct ChartScreen: View {
     let board: Board
     @State private var keyboard = false
     @State private var dragOrigin: CGFloat?
+    @State private var dragPrice: String?
     @State private var plotSize = CGSize.zero
     private var full: Bool { home.screen.isFull }
     private var dark: Color { Color(white: 0.112) }
@@ -32,6 +33,7 @@ struct ChartScreen: View {
                 if full { pills }
                 else if let dialogue = home.dialogue {
                     separator(geo.size.height).zIndex(2)
+                    AgentDrawingControls(board: board, home: home)
                     ConversationBody(home:home, dialogue:dialogue,split:true)
                 }
             }
@@ -67,7 +69,7 @@ struct ChartScreen: View {
             .accessibilityLabel("返回来源")
             VStack(alignment:.leading,spacing:2) {
                 HStack(spacing:6) {
-                    Text(board.instrument + " 永续").font(.system(size:15,weight:.semibold))
+                    Text(board.instrument).font(.system(size:15,weight:.semibold)).accessibilityLabel(board.instrument + " 永续")
                     Button { home.panel = .interval } label: { HStack(spacing:3) { Text(board.interval); Image(systemName:"chevron.down").font(.system(size:10)) } }.font(.system(size:14))
                         .accessibilityLabel(board.interval)
                 }
@@ -75,13 +77,28 @@ struct ChartScreen: View {
                     .accessibilityIdentifier(chartIdentifier)
             }.lineLimit(1).minimumScaleFactor(0.8)
             Spacer(minLength:0)
+            if !status.isEmpty {
+                Button {
+                    if board.notice != nil { Task { await board.load() } }
+                    else if board.tool != nil { board.cancelDrawing() }
+                    else if board.workspace.syncLabel == "版本冲突" { home.panel = .conflict }
+                    else if !board.workspace.pending.isEmpty { board.workspace.send("retry_save"); board.workspace.send("connect") }
+                    else { home.panel = .tools }
+                } label: {
+                    Image(systemName: statusIcon).frame(width:32,height:40)
+                        .foregroundStyle(board.tool == nil ? Color.secondary : Color.blue)
+                }.accessibilityLabel(status).accessibilityHint(board.tool != nil ? "轻点取消绘制" : "")
+            }
             if board.lastCutoff != nil {
                 Button {
                     board.toggleHistory()
                 } label: {
-                    Text(isHistorical ? clock(board.cutoff!) + " 当时" : "最新 ﹀").font(.system(size:12)).padding(.horizontal,9).frame(height:29)
+                    HStack(spacing: 4) {
+                        Image(systemName: isHistorical ? "clock.arrow.circlepath" : "waveform.path.ecg")
+                        if let cutoff = board.cutoff { Text(clock(cutoff)).monospacedDigit() }
+                    }.font(.system(size: 12)).padding(.horizontal, 9).frame(height: 29)
                         .background((isHistorical ? Color.blue : Color.gray).opacity(0.12),in:Capsule())
-                }
+                }.accessibilityLabel(board.cutoff.map { clock($0) + " 当时" } ?? "最新")
             }
             if !full {
                 Button { home.go(.session(board.id)) } label: { Image(systemName:"bubble.left").frame(width:35,height:40) }.accessibilityLabel("只看会话")
@@ -117,44 +134,46 @@ struct ChartScreen: View {
     private var plot: some View {
         VStack(spacing:0) {
             HStack(spacing:0) {
-                ChartView(board:board) {
+                ChartView(board:board, split: !full, onPreview: { dragPrice = $0 }) {
                     if board.id.isEmpty { home.panel = .bind } else { home.go(.split(board.id)) }
                 }
                 .id(ObjectIdentifier(board.runtime))
                 .onGeometryChange(for:CGSize.self) { $0.size } action: { size in plotSize = size; board.resize(size) }
                 .allowsHitTesting(board.loaded)
                 .opacity(board.loaded ? 1 : 0)
-                VStack(spacing:0) {
-                    Text(board.layout.text("high"))
-                    Spacer()
-                    if let value = board.selection?.rows("annotations").first {
-                        Text(value.text("price")).foregroundStyle(.blue)
-                    }
-                    Spacer()
-                    Text(board.layout.text("low"))
-                }.frame(width:61).font(.system(size:10)).foregroundStyle(.secondary).monospacedDigit().opacity(board.loaded ? 1 : 0)
+                Color.clear.frame(width:62)
+            }.overlay {
+                if board.loaded { ChartDecoration(board: board, preview: dragPrice, full: full) }
             }
             HStack {
                 Text(clock(board.layout.int("start_ms"))); Spacer()
                 if isHistorical { replayControls; Spacer() }
                 Text(clock(board.layout.int("end_ms")))
-            }.font(.system(size:10)).foregroundStyle(.secondary).padding(.horizontal,12).frame(height:20).opacity(board.loaded ? 1 : 0)
+            }.font(.system(size:10)).foregroundStyle(.secondary).padding(.horizontal,12).frame(height:isHistorical ? 36 : 20).opacity(board.loaded ? 1 : 0)
             if full {
                 Divider()
-                HStack { Text("EMA 20"); Spacer(); Text(board.workspace.syncLabel); Text(TimeZone.current.abbreviation() ?? "") }
+                HStack {
+                    Text("EMA 20")
+                    Spacer()
+                    if !isHistorical && board.workspace.opened {
+                        let sync = board.workspace.syncLabel
+                        let icon = board.id.isEmpty && board.workspace.failure == nil ? "internaldrive" :
+                            sync == "已同步" ? "checkmark.icloud" : board.workspace.failure != nil || sync == "版本冲突" ? "exclamationmark.icloud" : "arrow.triangle.2.circlepath.icloud"
+                        Image(systemName: icon).accessibilityLabel(icon == "internaldrive" ? "保存在本机" : sync)
+                    }
+                    Text(TimeZone.current.abbreviation() ?? "")
+                }
                     .font(.system(size:11)).foregroundStyle(.secondary).padding(.horizontal,10).frame(height:26)
             }
         }.overlay { if board.loading { ProgressView() } }
-        .overlay(alignment:.bottomLeading) {
-            if !status.isEmpty {
-                Button {
-                    if board.workspace.syncLabel == "版本冲突" { home.panel = .conflict }
-                    else if board.notice != nil { Task { await board.load() } }
-                    else if !board.workspace.pending.isEmpty { board.workspace.send("retry_save"); board.workspace.send("connect") }
-                } label: { Text(status).font(.footnote).padding(.horizontal,11).padding(.vertical,6).background(.black.opacity(0.8),in:Capsule()).foregroundStyle(.white) }
-                .padding(.bottom,full ? 54 : 21).padding(.leading,10)
-            }
+    }
+    private var statusIcon: String {
+        if board.notice != nil { return "arrow.clockwise.circle" }
+        if let tool = board.tool {
+            if tool == "horizontal_line" { return "minus.circle" }
+            return board.firstPoint == nil ? "1.circle" : "2.circle"
         }
+        return board.workspace.pending.isEmpty ? "info.circle" : "exclamationmark.icloud"
     }
     private func resizeChart(_ height: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 2, coordinateSpace: .global).onChanged { value in
@@ -169,7 +188,7 @@ struct ChartScreen: View {
         return Color.clear.frame(height: 16).overlay(alignment: .top) { Divider() }
             .overlay {
                 Capsule().fill(dragOrigin == nil ? Color(white: 0.78) : Color.blue).frame(width: 39, height: 4)
-                    .frame(width: 154, height: 34).contentShape(Rectangle())
+                    .frame(width: 154, height: isHistorical ? 16 : 34).contentShape(Rectangle())
                     .overlay(alignment: .top) {
                         if dragOrigin != nil {
                             Text(percentage).font(.caption).padding(6).foregroundStyle(.white)
@@ -188,12 +207,12 @@ struct ChartScreen: View {
     private var pills: some View {
         HStack(spacing:10) {
             HStack(spacing:0) {
-                Button(board.instrument + " 永续") { home.panel = .pair }.frame(maxWidth:.infinity)
+                Button(board.instrument) { home.panel = .pair }.accessibilityLabel(board.instrument + " 永续").frame(maxWidth:.infinity)
                 Divider().background(Color.gray).frame(height:27)
                 Button(board.interval) { home.panel = .interval }.frame(width:55)
             }.font(.system(size:16,weight:.semibold)).padding(.horizontal,5).frame(maxWidth:.infinity).frame(height:48).background(.black,in:Capsule())
             HStack(spacing:0) {
-                Button { home.panel = .draw } label: { Image(systemName:"pencil").frame(maxWidth:.infinity,minHeight:44) }.accessibilityLabel("画笔").disabled(isHistorical)
+                Button { home.panel = .draw } label: { Image(systemName:"pencil").frame(maxWidth:.infinity,minHeight:44) }.accessibilityLabel("画笔").disabled(isHistorical || !board.loaded)
                 Button { if board.id.isEmpty { home.panel = .bind } else { home.go(.split(board.id)) } } label: {
                     Image("Personal").resizable().frame(width:32,height:32).frame(maxWidth:.infinity,minHeight:44)
                 }.accessibilityLabel("对图讨论")
