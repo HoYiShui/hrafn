@@ -4,8 +4,6 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
-import { parse_topic_command } from "../../src/adapters/telegram/session.js";
-import { telegram_target } from "../../src/adapters/telegram/protocol.js";
 import { is_model_session_context_current } from "../../src/context/conversation.js";
 import { parse_session_reply, watch_registration_receipt } from "../../src/contracts/conversation.js";
 import { market_watch_sample } from "../../src/contracts/market-watch.js";
@@ -39,7 +37,7 @@ function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
     return run_transaction(db, operation.mode, 1, undefined, () => operation.run(db, args));
   }
   function command(operation: object, now = Date.now(), via_topic = false) {
-    const origin = via_topic ? { channel: "telegram", source, user_id, target, raw: "/session Watch sampling" } : { channel: "http" };
+    const origin = via_topic ? { channel: "telegram", source, user_id, target, raw: "讨论观察安排" } : { channel: "http" };
     const receipt = execute(operations.record_session_command, { operation, origin, request_id: randomUUID(), now });
     assert.equal(receipt.kind, "receipt");
     return z.looseObject({ state: z.string(), text: z.string() }).parse(JSON.parse(receipt.json).result);
@@ -84,6 +82,19 @@ function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
     assert.equal(result.kind, "accepted");
     return result.event_ref;
   }
+  // Direct Watch writes are HTTP tools. Telegram remains a separate, revocable user in the same Session.
+  function send_http_for_tests(text: string) {
+    const result = execute(operations.record_inbound_event, { received_at: Date.now(),
+      authorization: { scope_ref, source: "http", principal: { kind: "user", id: "api-operator" } },
+      event: { kind: "user_message", source_event_id: randomUUID(), payload_json: JSON.stringify({ text }) } });
+    assert.equal(result.kind, "accepted");
+    return result.event_ref;
+  }
+  function assert_http_delivery_for_tests(ref: string) {
+    const row = db.prepare("SELECT status,delivery_result_json FROM outbox_messages WHERE dedupe_key=?").get(`http:reply:${ref}`);
+    assert.equal(row?.status, "sent");
+    assert.equal(JSON.parse(String(row.delivery_result_json)).kind, "api_available");
+  }
   function claim() {
     const value = execute(operations.claim_scope_work, { scope_ref, lease_owner: randomUUID(), lease_ms: 90_000 });
     assert.ok(value);
@@ -124,7 +135,7 @@ function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
     return claim();
   }
   const result = (event_ref: string) => execute(operations.get_client_result, { event_ref, scope_ref });
-  function can_send_for_tests(event_ref: string, users = [user_id]) {
+  function can_send_for_tests(event_ref: string, users = [user_id], deliver = false) {
     let message;
     const owner = randomUUID();
     const now = Date.now();
@@ -135,15 +146,16 @@ function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
       message = execute(operations.claim_outbox_message, { owner, now });
       assert.ok(message);
     } while (message.id !== id);
-    return execute(operations.is_outbox_claim_current, { id, owner, claim_generation: message.claim_generation, source, users });
+    const allowed = execute(operations.is_outbox_claim_current, { id, owner, claim_generation: message.claim_generation, source, users });
+    if (deliver && allowed) execute(operations.record_outbox_outcome, { id, owner, now, claim_generation: message.claim_generation,
+      outcome: { kind: "sent", remote_id: "500" } });
+    return allowed;
   }
   function watch_text() {
-    const route = telegram_target.parse(target);
-    const operation = parse_topic_command({ kind: "user_message", target: route, user_id, text: "/watches" }, session_ref, {}, source);
-    assert.ok(operation);
-    return command(operation, Date.now(), true).text;
+    return post({ kind: "list_watches" }, Date.now(), true).text;
   }
-  return { db, session_ref, watch_ref, draft, prepare_sample, sample, checks, emissions, send, claim, access, reply, result,
+  return { db, session_ref, watch_ref, draft, prepare_sample, sample, checks, emissions, send, send_http_for_tests, assert_http_delivery_for_tests, claim, access, reply, result,
+    deliver: (ref: string) => assert.ok(can_send_for_tests(ref, [user_id], true)),
     can_send_for_tests, post, watch_text, prepare, batch: batch_for_tests, register: register_for_tests, reclaim: reclaim_for_tests };
 }
 
@@ -164,7 +176,8 @@ const no_reply = { type: "tool_use", id: "done", name: "record_input_processing"
 const prior_reads = ["reply", "memory", "derived record", "search_context"] as const;
 const context_source = z.object({ record_ref: z.uuid(), revision: z.int() });
 
-function prepare_watch_cancellations_for_tests(t: TestContext, prior?: (typeof prior_reads)[number]) {
+function prepare_watch_cancellations_for_tests(t: TestContext, prior?: (typeof prior_reads)[number],
+  mode: "write" | "telegram_reply" | "revoke" = "write") {
   const app = setup_sampling_for_tests(t);
   const second_ref = app.register("Review another observation", start - 2_000);
   function record_evidence_for_tests(claim: string, source?: z.infer<typeof context_source>) {
@@ -174,12 +187,14 @@ function prepare_watch_cancellations_for_tests(t: TestContext, prior?: (typeof p
       event_time: unknown, published_time: unknown, acquired_time: unknown,
       market: { kind: "not_applicable", reason: "no quote" },
       verification: { kind: "unverified", limitations: "single report" }, assessments: [], dependents: [],
-    } } }, Date.now(), true);
+    } } }, Date.now(), mode === "telegram_reply");
     assert.equal(result.state, "recorded");
     return context_source.parse(result);
   }
   const evidence = prior && prior !== "reply" ? record_evidence_for_tests("User asked to track both observations") : undefined;
-  const list_input_ref = app.send(prior ? "List my active observations" : "List and cancel both observations");
+  const send = mode === "telegram_reply" ? app.send : app.send_http_for_tests;
+  const list_input_ref = send(prior ? "List my active observations" : "List and cancel both observations");
+  if (!prior && mode === "revoke") app.send("Check the observations afterwards");
   const claim = app.claim();
   const read = app.reply(claim, { ...list, input: { status: "active", limit: 2 } });
   const receipt = read.commit();
@@ -203,15 +218,19 @@ function prepare_watch_cancellations_for_tests(t: TestContext, prior?: (typeof p
     assert.match(reply.request_json, /"tool_use_id":"watch-list"/u);
     assert.equal(reply.commit().outcome.kind, "accepted");
     assert.equal(reply.complete(), "completed");
-    if (prior === "reply") assert.equal(app.result(list_input_ref)?.text, prior_watch_reply);
+    if (prior === "reply") {
+      assert.equal(app.result(list_input_ref)?.text, prior_watch_reply);
+      app.assert_http_delivery_for_tests(list_input_ref);
+    }
   }
   if (prior === "derived record" || prior === "search_context") {
     for (let index = 0; index < 5; index++) {
-      assert.equal(app.post({ kind: "discuss", text: `Unrelated discussion ${index}` }, Date.now(), true).state, "discussed");
+      assert.equal(app.post({ kind: "discuss", text: `Unrelated discussion ${index}` }).state, "discussed");
     }
   }
   const derived = prior === "derived record" ? record_evidence_for_tests("The observation list is useful", memory) : undefined;
-  if (prior) input_ref = app.send("Cancel both previously listed observations");
+  if (prior) input_ref = send("Cancel both previously listed observations");
+  if (prior && mode === "revoke") app.send("Check the observations afterwards");
   if (prior === "search_context") {
     assert.ok(memory);
     const search = app.reply(claim, { type: "tool_use", id: "find-watch-memory", name: "search_context",
@@ -280,7 +299,7 @@ const replacement_watch_purpose = "Replacement observation C";
 
 function prepare_registered_watch_cancellations_for_tests(t: TestContext) {
   const app = setup_sampling_for_tests(t);
-  const prior = app.send("Register observations A and B");
+  const prior = app.send_http_for_tests("Register observations A and B");
   const owner = app.claim();
   const { scope: _scope, system_version_ref: _version, ...draft } = app.draft;
   const register = (id: string, purpose: string) => ({ type: "tool_use", id, name: "register_watch",
@@ -298,6 +317,7 @@ function prepare_registered_watch_cancellations_for_tests(t: TestContext) {
   assert.equal(confirmation.commit().outcome.kind, "accepted");
   assert.equal(confirmation.complete(), "completed");
   assert.equal(app.result(prior)?.text, registered_watch_reply);
+  app.assert_http_delivery_for_tests(prior);
   const cancellations = receipts.map(({ watch_ref, revision }, index) => ({ type: "tool_use", id: `cancel-${index + 1}`,
     name: "cancel_watch", input: { kind: "observation", watch_ref, expected_revision: revision, reason: "User request" } }));
   const states = () => receipts.map(({ watch_ref }) => app.db.prepare("SELECT status FROM watches WHERE id=?").get(watch_ref)?.status);
@@ -308,7 +328,7 @@ function prepare_registered_watch_cancellations_for_tests(t: TestContext) {
 for (const reclaim of [false, true]) {
   test(`Session reports a rejected Watch registration after two cancellations ${reclaim ? "after reclaim" : "on continuation"}`, t => {
     const app = prepare_registered_watch_cancellations_for_tests(t);
-    const input = app.send("Cancel observations A and B, then register observation C");
+    const input = app.send_http_for_tests("Cancel observations A and B, then register observation C");
     const registration = app.register("register-c", replacement_watch_purpose);
     const stale_draft = "All three operations succeeded.";
     const batch = app.batch(app.owner, [...app.cancellations, registration, text(stale_draft)]);
@@ -362,7 +382,8 @@ for (const reclaim of [false, true]) {
 
 test("Session refuses a mixed Watch batch after Telegram access is revoked", t => {
   const app = prepare_registered_watch_cancellations_for_tests(t);
-  app.send("Cancel observations A and B, then register observation C");
+  app.send_http_for_tests("Cancel observations A and B, then register observation C");
+  app.send("Check observations after the change");
   const batch = app.batch(app.owner, [...app.cancellations, app.register("register-c", replacement_watch_purpose)]);
   for (const index of [0, 1]) {
     batch.register(index);
@@ -385,7 +406,7 @@ test("Session refuses a mixed Watch batch after Telegram access is revoked", t =
 
 test("Session split Watch cancellations carry only the second cancellation receipt into the final request", t => {
   const app = prepare_registered_watch_cancellations_for_tests(t);
-  app.send("Cancel observations A and B");
+  app.send_http_for_tests("Cancel observations A and B");
   for (const cancellation of app.cancellations) {
     const batch = app.reply(app.owner, cancellation);
     assert.equal(batch.commit().outcome.kind, "accepted");
@@ -483,7 +504,7 @@ for (const prior of [undefined, ...prior_reads]) {
   });
 
   test(`Session Watch batch${origin} refuses remaining cancellation and receipts after Telegram access is revoked`, t => {
-    const app = prepare_watch_cancellations_for_tests(t, prior);
+    const app = prepare_watch_cancellations_for_tests(t, prior, "revoke");
     const batch = app.batch(app.owner, [app.cancel(0, "first-cancel"), app.cancel(1, "second-cancel")]);
     if (app.memory) assert.ok(batch.request_json.includes(app.memory.record_ref));
     if (app.derived) assert.ok(batch.request_json.includes(app.derived.record_ref));
@@ -508,7 +529,7 @@ for (const prior of [undefined, ...prior_reads]) {
 for (const mode of ["overflow", "legacy"] as const) {
   test(`Session refuses a historical Watch receipt carried only by tool results (${mode}) after external cancellation`, t => {
     const app = setup_sampling_for_tests(t);
-    const input_ref = app.send("Register observations for review");
+    const input_ref = app.send_http_for_tests("Register observations for review");
     const owner = app.claim();
     const { scope: _scope, system_version_ref: _version, ...draft } = app.draft;
     const registrations = Array.from({ length: mode === "overflow" ? 33 : 13 }, (_, index) => ({ type: "tool_use",
@@ -544,7 +565,8 @@ for (const mode of ["overflow", "legacy"] as const) {
     assert.equal(confirmation.commit().outcome.kind, "accepted");
     assert.equal(confirmation.complete(), "completed");
     if (mode === "overflow") {
-      app.send("Cancel the second observation");
+      app.assert_http_delivery_for_tests(input_ref);
+      app.send_http_for_tests("Cancel the second observation");
       const batch = app.batch(owner, [{ type: "tool_use", id: "cancel-second", name: "cancel_watch", input: {
         kind: "observation", watch_ref: second.watch_ref, expected_revision: second.revision, reason: "User request" } }]);
       assert.match(batch.request_json, /The observations were requested/u);
@@ -599,7 +621,7 @@ test("Session evidence basis excludes same-batch evidence and rejects a draft af
 
 for (const change of ["external list change", "Telegram revocation"]) {
   test(`Session Watch reply based on a Memory is withheld after ${change}`, t => {
-    const app = prepare_watch_cancellations_for_tests(t, "memory");
+    const app = prepare_watch_cancellations_for_tests(t, "memory", "telegram_reply");
     const reply = app.reply(app.owner, text(prior_watch_reply));
     assert.ok(reply.request_json.includes(prior_watch_memory));
     assert.equal(reply.commit().outcome.kind, "accepted");
@@ -617,6 +639,50 @@ for (const change of ["external list change", "Telegram revocation"]) {
     }
   });
 }
+
+test("Telegram Watch writes require a delivered card and the original sender's confirmation", t => {
+  const app = setup_sampling_for_tests(t);
+  const input = app.send("取消上穿 100 的观察");
+  const claim = app.claim();
+  const read = app.reply(claim, list);
+  const expected_revision = read_revision_for_tests(read.commit(), app.watch_ref);
+  assert.equal(read.complete(), "completed");
+  const cancellation = { watch_ref: app.watch_ref, expected_revision, reason: "用户要求取消" };
+  const { scope: _scope, system_version_ref: _version, ...draft } = app.draft;
+  const direct = app.batch(claim, [
+    { type: "tool_use", id: "cancel", name: "cancel_watch", input: { kind: "observation", ...cancellation } },
+    { type: "tool_use", id: "register", name: "register_watch", input: { kind: "create", draft } },
+  ]);
+  for (const index of [0, 1]) {
+    direct.register(index);
+    assert.deepEqual(direct.commit(index).outcome, { kind: "rejected", reason: "invalid_reference" });
+  }
+  assert.equal(direct.complete(), "completed");
+  const card = app.reply(claim, { type: "tool_use", id: "confirm-cancel", name: "present_session_proposal",
+    input: { draft: { kind: "cancel_watch", ...cancellation } } });
+  const { outcome } = card.commit();
+  assert.equal(outcome.kind, "accepted");
+  const { view_ref } = z.object({ state: z.literal("presented"), view_ref: z.uuid() }).parse(outcome.value);
+  assert.equal(card.complete(), "completed");
+  const click = (actor: string, message_id: number) => {
+    const receipt = run_transaction(app.db, "write", 1, undefined, () => operations.record_session_command.run(app.db, {
+      request_id: randomUUID(), now: Date.now(), origin: { channel: "telegram", source, user_id: actor, target,
+        raw: `session:approve:${view_ref}` },
+      operation: { kind: "button", session_ref: app.session_ref, decision: "approve", view_ref, message_id },
+    }));
+    assert.equal(receipt.kind, "receipt");
+    return JSON.parse(receipt.json).result;
+  };
+  const states = () => app.db.prepare("SELECT id,status,revision FROM watches").all().map(row => ({ ...row }));
+  assert.equal(click(user_id, 500).reason, "invalid_display");
+  app.deliver(input);
+  assert.equal(click("43", 500).reason, "invalid_display");
+  assert.equal(click(user_id, 501).reason, "invalid_display");
+  assert.deepEqual(states(), [{ id: app.watch_ref, status: "active", revision: expected_revision }]);
+  assert.equal(click(user_id, 500).state, "cancelled");
+  assert.equal(click(user_id, 500).reason, "stale_view");
+  assert.deepEqual(states(), [{ id: app.watch_ref, status: "cancelled", revision: expected_revision + 1 }]);
+});
 
 test("Session Watch batch keeps exact retries idempotent and refuses an old revision for the same Watch", t => {
   const app = prepare_watch_cancellations_for_tests(t);
@@ -657,6 +723,7 @@ test("A fresh same-price poll keeps the previous Watch list, cached tool result 
   assert.equal(original.commit().outcome.kind, "accepted");
   assert.equal(original.complete(), "completed");
   assert.equal(app.result(first)?.text, "BTC Watch is active.");
+  app.deliver(first);
 
   const arithmetic = app.send("What is 2+2?");
   const answer = app.reply(claim, text("2+2=4"));

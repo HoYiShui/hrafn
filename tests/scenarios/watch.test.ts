@@ -164,7 +164,12 @@ test("discussion remembers both branches through a fixed background product with
 });
 
 test("CAS appends corrections, retains counterevidence and notifies only an actual dependent", async t => {
-  const { post, db, draft, watch } = await setup_for_tests(t);
+  const { post, db, draft, watch, api } = await setup_for_tests(t);
+  const today = "/v1/personal/today";
+  const settings = { enabled: true, updates: true, system: false, morning: "08:30", evening: "20:30",
+    weekly_day: 7, quiet_start: "00:00", quiet_end: "00:00", utc_offset: 0 };
+  const check = (revision: number) => post({ action: "configure", settings, revision }, randomUUID(), 200, today);
+  await check(0);
   const record = (args: object, id = randomUUID()) => post({ kind: "record_evidence", args }, id);
   const initial = await record({ kind: "evidence", content: claim });
   const source = { record_ref: z.uuid().parse(initial.record_ref), revision: 1 };
@@ -188,8 +193,17 @@ test("CAS appends corrections, retains counterevidence and notifies only an actu
   const alerts = db.prepare("SELECT payload_json FROM inbox_events WHERE kind='watch'").all();
   assert.equal(alerts.length, 2);
   for (const event of alerts) assert.deepEqual(JSON.parse(String(event.payload_json)).dependents, [related]);
+  const briefing = await check(1);
+  const changes = z.array(z.object({ kind: z.string(), important: z.boolean().optional(), summary: z.string() }))
+    .parse(briefing.notices).filter(n => n.kind === "update");
+  assert.equal(changes.length, 2);
+  assert.ok(changes.every(n => n.important && n.summary.includes("证据变化")));
+  assert.doesNotMatch(JSON.stringify(briefing), /原信息不确定|独立材料与原说法冲突/);
   assert.equal((await post({ kind: "cancel_watch", args: { kind: "observation", watch_ref: related,
     expected_revision: 2, reason: "停止" } })).state, "cancelled");
+  const revoked = await api(today);
+  assert.equal(revoked.status, 200);
+  assert.doesNotMatch(await revoked.text(), /证据变化|source_index/);
   assert.deepEqual((await record({ ...correction, correction: { kind: "replace", record_ref: revised.record_ref,
     expected_revision: 2 } })).affected_sessions, []);
 });
@@ -222,7 +236,7 @@ async function setup_for_tests(t: TestContext) {
 for (const mixed of [true, false]) {
   const scenario = mixed ? "two approved timers, a review and a recurring review" : "only a completed one-shot review";
   test(`running core retires obsolete follow-ups with ${scenario}`, async t => {
-    const { database, db, core, start, post, draft, watch, session_ref } = await setup_for_tests(t);
+    const { database, db, core, start, post, draft, watch, session_ref, api } = await setup_for_tests(t);
     const proposals = mixed ? [await defer_for_tests(post), await defer_for_tests(post)] : [];
     const due_at_ms = Date.now() + 1200;
     const refs = new Set<string>();
@@ -246,6 +260,13 @@ for (const mixed of [true, false]) {
     const initial = events.all();
     assert.deepEqual(new Set(initial.map(row => row.ref)), refs);
     assert.ok(initial.every(row => row.semantic_status === "pending" && row.delivery === "sent"));
+    const read_today = async () => {
+      const response = await api("/v1/personal/today");
+      assert.equal(response.status, 200);
+      return z.object({ items: z.array(z.object({ message_ref: z.uuid().optional() })) }).parse(await response.json())
+        .items.flatMap(item => item.message_ref ?? []);
+    };
+    assert.deepEqual(new Set(await read_today()), new Set(initial.map(row => row.message_ref)));
     assert.equal(drivers.get()?.n, 1);
     assert.equal(watch(once)?.status, "completed");
     if (recurring) assert.equal(watch(recurring)?.status, "active");
@@ -258,6 +279,7 @@ for (const mixed of [true, false]) {
     assert.deepEqual(events.all().map(row => ({ ...row })), expected);
     const old = await post({ kind: "discuss", text: "已失效", follow_up_ref: initial.find(row => row.ref === once)?.id });
     assert.equal(old.reason, "invalid_follow_up");
+    assert.deepEqual(await read_today(), []);
     core.child.kill("SIGKILL");
     await core.finished;
     await start();
@@ -372,8 +394,8 @@ test("core recovers an overdue timer and a review once without opening an order"
   assert.equal(trace.follow_up.length, 2);
   assert.deepEqual(new Set(events.all().map(row => row.id)), new Set([retained, timer.watch_ref]));
   for (const event of events.all()) {
-    assert.match(String(event.text), /\/discuss [\da-f-]+ <回复>/u);
-    assert.match(String(event.text), /固定提醒，未含模型分析/u);
+    assert.match(String(event.text), /直接回复这条消息就能继续讨论/u);
+    assert.match(String(event.text), /这是定时或条件提醒/u);
     if (event.id === timer.watch_ref) {
       assert.ok(String(event.text).includes(utc));
       assert.ok(String(event.text).includes(`${time_zone} 当地时间 ${local}`));
@@ -439,6 +461,45 @@ async function defer_for_tests(post: Awaited<ReturnType<typeof setup_for_tests>>
   assert.equal(deferred.state, "deferred");
   return z.uuid().parse(deferred.proposal_ref);
 }
+
+test("Core Today keeps a real approval cutoff through quiet hours and restart", async t => {
+  const { db, core, post, api, start, session_ref } = await setup_for_tests(t);
+  const today = "/v1/personal/today";
+  const shape = z.object({ revision: z.int(), checked_at_ms: z.int().nullable(), items: z.array(z.object({
+    kind: z.string(), session_ref: z.uuid(), view_ref: z.uuid(), stage: z.string(), deadline_at_ms: z.int(), detail: z.string(),
+  })), notices: z.array(z.looseObject({ id: z.int(), important: z.boolean(), summary: z.string(), source_index: z.int().optional() })) });
+  const get = async () => shape.parse(await (await api(today)).json());
+  const now = new Date();
+  const clock = (offset: number) => new Date(now.getTime() + offset * 60000).toISOString().slice(11, 16);
+  const settings = { enabled: true, updates: true, quiet_important: true, system: false,
+    morning: clock(90), evening: clock(120), weekly_day: 7, quiet_start: clock(-2), quiet_end: clock(5), utc_offset: 0 };
+  const check = (revision: number) => post({ action: "configure", settings, revision }, randomUUID(), 200, today).then(shape.parse);
+  await check(0);
+  const proposal_ref = await defer_for_tests(post);
+  const due_at_ms = Date.now() + 1800;
+  const display = await post({ kind: "discussion_timer", proposal_ref, due_at_ms, time_zone: "Asia/Shanghai", purpose: "复议" });
+  const command = z.object({ kind: z.literal("record_timer_confirmation"), args: z.looseObject({ view_ref: z.uuid() }) }).parse(display.approve);
+  const pending = await check(1);
+  assert.partialDeepStrictEqual(pending.items, [{ kind: "approval", session_ref, view_ref: command.args.view_ref,
+    stage: "due", deadline_at_ms: due_at_ms }]);
+  assert.match(pending.items[0]!.detail, /截止 .*Z/u);
+  assert.partialDeepStrictEqual(pending.notices, [{ id: 1, important: true, source_index: 0 }]);
+  core.child.kill("SIGTERM");
+  assert.equal((await core.finished).status, 0);
+  await wait_for_for_tests(() => Date.now() >= due_at_ms);
+  await start();
+  const expired = await check(2);
+  assert.partialDeepStrictEqual(expired.items, [{ view_ref: command.args.view_ref, stage: "expired", deadline_at_ms: due_at_ms }]);
+  assert.partialDeepStrictEqual(expired.notices, [{ id: 2, important: true, source_index: 0 }, { id: 1, important: true }]);
+  assert.match(expired.notices[0]!.summary, /确认已到期/u);
+  assert.match(expired.notices[1]!.summary, /无法复核/u);
+  assert.equal(expired.notices[1]!.source_index, undefined);
+  assert.equal((await post(command)).state, "refused");
+  assert.deepEqual((await check(3)).notices, (await get()).notices);
+  assert.equal((await get()).notices.length, 2);
+  assert.equal(db.prepare("SELECT count(*) n FROM watches").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
 
 test("timer needs its own displayed approval, never replaces the deferred decision", async t => {
   const { db, post, watch } = await setup_for_tests(t);

@@ -3,21 +3,25 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { build_memory_failure_notice, build_memory_failure_summary, get_input_memory_failure } from "../context/conversation.js";
 import { get_episode_history_grants, is_readable_account_attribution } from "../context/episode-history.js";
+import { chart_drawing_result, is_chart_tool } from "../contracts/chart.js";
 import { session_receipt } from "../contracts/conversation.js";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
 import { get_clarification_effect_refs, same_sender } from "../context/session-clarifications.js";
-import { failed_session_input, failed_session_input_ref } from "./session-queue.js";
+import { failed_session_input, failed_session_input_ref, unresolved_session_text, unresolved_stopped_text } from "./session-queue.js";
 
 export const model_pause_notice = "模型分析已暂停，请稍后重新发送问题。";
 export const legacy_model_pause_notice = "模型分析已暂停，本条输入尚未完成。";
 
 function build_text_recovery_command(channel: "http" | "telegram", input_ref: string, kind: "withdraw_text" | "finish_text") {
   if (channel === "http") return `POST /v1/sessions/<session_ref>\n${JSON.stringify({ kind, input_ref })}`;
-  return `/${kind === "finish_text" ? "finish" : "withdraw"} ${input_ref}`;
+  return kind === "finish_text" ? "核对后可点下方按钮结束本次处理，已保存的记录会保留。" : "如果发错了，可以点下方按钮放弃这条消息。";
 }
 
 export function get_pending_text_notice(channel: "http" | "telegram", input_ref: string, stage: "receipt" | "barrier" = "receipt") {
+  if (channel === "telegram") return stage === "receipt"
+    ? "收到，正在等前面的消息处理完。如果发错了，可以放弃这条消息。"
+    : "上一条消息还没处理完，这次确认没有生效。请等回复后再确认，或放弃发错的消息。";
   const reason = stage === "receipt" ? "消息待处理，确认暂缓。" : "前一条消息待处理，本次确认未生效。";
   return `${reason}若是误发，原发送者可在本会话放弃该条消息，再重新确认。\n${build_text_recovery_command(channel, input_ref, "withdraw_text")}`;
 }
@@ -45,19 +49,22 @@ function get_fact_attribution_effect_ref(db: DatabaseSync, session_ref: string, 
 }
 
 function recovery(db: DatabaseSync, input_ref: string): {
-  kind: "finish_text" | "withdraw_text"; channel: SessionInput["channel"]; effects: string[];
+  kind: "finish_text" | "withdraw_text"; channel: SessionInput["channel"]; effects: string[]; stopped: boolean;
 } | undefined {
-  const input = db.prepare(`SELECT e.source,c.session_id FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id
-    WHERE e.id=? AND c.kind='session' AND e.kind='user_message' AND e.semantic_status='pending'
-      AND e.processing_json IS NULL AND e.needs_clarification=0 AND e.clarification_json IS NULL
+  const input = db.prepare(`SELECT e.source,c.session_id,${unresolved_stopped_text} AS stopped
+    FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id
+    WHERE e.id=? AND c.kind='session' AND e.kind='user_message'
+      AND e.needs_clarification=0 AND e.clarification_json IS NULL
       AND e.clarification_message_id IS NULL AND json_type(e.payload_json,'$.text')='text'
-      AND (e.run_id IS NULL OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.id=e.run_id AND r.scope_id=e.scope_id
-        AND (r.status='failed' OR (r.status='queued' AND ${failed_session_input}))))
+      AND (${unresolved_stopped_text} OR (e.semantic_status='pending' AND e.processing_json IS NULL
+        AND (e.run_id IS NULL OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.id=e.run_id AND r.scope_id=e.scope_id
+          AND (r.status='failed' OR (r.status='queued' AND ${failed_session_input}))))))
       AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.input_id=e.id)
       AND NOT EXISTS (SELECT 1 FROM outbox_messages m WHERE m.scope_id=e.scope_id AND m.dedupe_key IN
         ('http:reply:'||e.id,'telegram:reply:'||e.id))`).get(input_ref);
   if (!input) return;
-  const session = z.uuid().parse(input.session_id);
+  // Recovery also reads pre-UUID sessions. The scope join supplies the stored key.
+  const session = z.string().min(1).parse(input.session_id);
   const effects = new Set<string>();
   const closed_clarifications = new Set<string>();
   const calls = db.prepare(`SELECT t.id,t.host_call_id,t.args_json,t.tool_name,t.status,t.canonical_call_id,
@@ -70,6 +77,8 @@ function recovery(db: DatabaseSync, input_ref: string): {
     if (call.status === "failed" && !call.canonical_call_id) continue;
     if (call.status !== "succeeded") return;
     if (typeof call.tool_name === "string" && is_session_read_tool(call.tool_name)) continue;
+    if (call.tool_name === "present_session_proposal" && typeof call.result === "string"
+      && JSON.parse(call.result)?.session_data?.state === "needs_clarification") continue;
     if (call.tool_name === "record_clarification_resolution") {
       if (call.canonical_call_id) continue;
       const refs = get_clarification_effect_refs(db, input_ref, call);
@@ -85,6 +94,13 @@ function recovery(db: DatabaseSync, input_ref: string): {
       continue;
     }
     const result = JSON.parse(z.string().parse(call.result));
+    // The pending input has neither a processing receipt nor an outbox reply.
+    // Its drawing revisions have never been published to the chart.
+    if (typeof call.tool_name === "string" && is_chart_tool(call.tool_name)) {
+      if (!call.canonical_call_id && call.host_call_id !== call.id) return;
+      if (!chart_drawing_result.safeParse(result).success) return;
+      continue;
+    }
     if (call.tool_name === "record_evidence" || call.tool_name === "record_memory") {
       if (!db.prepare(`SELECT 1 FROM context_records WHERE session_id=? AND id=? AND kind=? AND revision=?
         AND json_extract(content_json,'$.input_ref')=?`).get(session, result.record_ref, call.tool_name === "record_evidence"
@@ -104,8 +120,12 @@ function recovery(db: DatabaseSync, input_ref: string): {
   if (linked?.count !== closed_clarifications.size) return;
   for (const ref of closed_clarifications) effects.add(ref);
   const channel: SessionInput["channel"] = input.source === "http" ? "http" : "telegram";
-  if (!effects.size) return { kind: "withdraw_text", channel, effects: [] };
-  return { kind: "finish_text", channel, effects: [...effects] };
+  return { kind: effects.size ? "finish_text" : "withdraw_text", channel, effects: [...effects], stopped: input.stopped === 1 };
+}
+
+export function get_telegram_recovery(db: DatabaseSync, input_ref: string) {
+  const action = recovery(db, input_ref);
+  return action?.channel === "telegram" ? { kind: action.kind, input_ref } : undefined;
 }
 
 function get_memory_failure_notice(db: DatabaseSync, input_ref: string) {
@@ -116,6 +136,9 @@ function get_memory_failure_notice(db: DatabaseSync, input_ref: string) {
 function build_failed_text_notice(input_ref: string, action: ReturnType<typeof recovery>, failure: ReturnType<typeof get_input_memory_failure>) {
   const memory = failure ? `\n${build_memory_failure_summary(failure)}` : "";
   if (!action) return `处理失败，确认仍暂缓。请先核对相关订单、提案和待澄清事项。${memory}`;
+  if (action.channel === "telegram") return action.kind === "withdraw_text"
+    ? `这条消息没处理完。可以先放弃它，再重发。未批准任何操作。${memory}`
+    : `回复中断，已保存 ${action.effects.length} 条记录。请先核对，再选择是否保留记录并结束本次处理。${memory}`;
   const command = build_text_recovery_command(action.channel, input_ref, action.kind);
   if (action.kind === "withdraw_text") {
     return `处理失败，确认暂缓。原发送者可先放弃这条消息，再重发或重新确认。${memory}\n${command}`;
@@ -129,6 +152,27 @@ function is_analysis_paused(db: DatabaseSync, input_ref: string) {
       OR EXISTS (SELECT 1 FROM checkpoints f WHERE f.run_id=r.id AND ${failed_session_input_ref}=e.id
         AND f.state_json->>'$.reason'='model_unavailable'))`).get(input_ref);
   return !!paused;
+}
+
+// A stopped call batch is fenced. Even if an earlier effect is no longer readable,
+// the sender can end the discussion and explicitly keep all effects as they stand.
+const retain_unverified_effects = { kind: "finish_text", channel: "http", effects: null, stopped: true } as const;
+
+function build_stopped_text_notice(input_ref: string, action?: ReturnType<typeof recovery> | typeof retain_unverified_effects) {
+  const prefix = "已停止生成。前序文本仍需处理，确认暂缓。";
+  if (!action) return `${prefix}请原发送者核对相关订单、提案和已保存记录，并在原会话处理。`;
+  const command = build_text_recovery_command(action.channel, input_ref, action.kind);
+  if (action.kind === "withdraw_text") {
+    return `${prefix}原发送者可放弃这条消息，再重发或重新确认。\n${command}`;
+  }
+  const effects = action.effects ? `已保存 ${action.effects.length} 条记录（${action.effects.slice(0, 4).join("、")}）。`
+    : "当前无法完整核对已保存效果。";
+  return `${prefix}${effects}请原发送者核对后结束本条讨论并保留已保存效果。后续操作须重新确认。\n${command}`;
+}
+
+export function get_stopped_text_recovery(db: DatabaseSync, input_ref: string) {
+  const action = recovery(db, input_ref) ?? retain_unverified_effects;
+  return { notice: build_stopped_text_notice(input_ref, action), text_recovery: { kind: action.kind, input_ref } };
 }
 
 export function get_failed_text_notice(db: DatabaseSync, input_ref: string) {
@@ -165,13 +209,16 @@ export function is_failed_text_notice_current(db: DatabaseSync, input_ref: strin
 }
 
 export function get_text_barrier(db: DatabaseSync, input: SessionInput) {
-  const row = db.prepare(`SELECT e.id,e.source,e.needs_clarification,(${same_sender}) eligible FROM inbox_events e
-    JOIN inbox_events current ON current.id=? AND current.scope_id=e.scope_id AND e.seq<current.seq
-    WHERE e.kind='user_message' AND e.semantic_status IN ('pending','needs_clarification') ORDER BY e.seq LIMIT 1`)
-    .get(input.input_ref);
+  const row = db.prepare(`SELECT e.id,e.needs_clarification,(${same_sender}) eligible,${unresolved_stopped_text} AS stopped
+    FROM inbox_events e JOIN inbox_events current ON current.id=? AND current.scope_id=e.scope_id AND e.seq<current.seq
+    WHERE e.kind='user_message' AND ${unresolved_session_text} ORDER BY e.seq LIMIT 1`).get(input.input_ref);
   if (!row) return;
   const pending_input_ref = z.uuid().parse(row.id);
-  const action = row.eligible === 1 && recovery(db, pending_input_ref);
+  const action = row.eligible === 1 ? recovery(db, pending_input_ref) : undefined;
+  if (row.stopped === 1) {
+    const notice = build_stopped_text_notice(pending_input_ref, row.eligible === 1 ? action ?? retain_unverified_effects : undefined);
+    return { ...refuse_session_command("pending_text", notice), pending_input_ref };
+  }
   if (!action) return refuse_session_command("pending_text", row.needs_clarification
     ? "请原发送者在原会话明确回答先前问题，或说明放弃原请求。澄清完成后须重新确认。"
     : "前序文本须由原发送者处理或完成相关澄清，随后请重新确认。");
@@ -182,25 +229,45 @@ export function get_text_barrier(db: DatabaseSync, input: SessionInput) {
   return { ...refuse_session_command("pending_text", notice), pending_input_ref };
 }
 
+export function close_telegram_text(db: DatabaseSync, input: SessionInput, source: string, target_json: string,
+  button: { message_id: number; action: "withdraw_text" | "finish_text"; input_ref: string }): SessionResult {
+  const card = db.prepare(`SELECT 1 FROM outbox_messages m JOIN inbox_events e ON e.scope_id=m.scope_id AND e.id=?
+    WHERE m.scope_id=? AND e.source=? AND e.payload_json->'$.target'=? AND m.target_snapshot_json=e.payload_json->'$.target'
+      AND m.operation='send' AND m.status='sent' AND m.delivery_result_json->>'$.kind'='sent'
+      AND m.result_remote_message_id=? AND m.content_json->>'$.recovery.input_ref'=e.id
+      AND m.content_json->>'$.recovery.kind'=?`).get(button.input_ref, input.scope_ref, source, target_json,
+        String(button.message_id), button.action);
+  if (!card) return refuse_session_command("invalid_display", "这张卡已失效，请使用原话题里的最新提示。");
+  return close_session_text(db, input, button.input_ref, button.action);
+}
+
 export function close_session_text(db: DatabaseSync, input: SessionInput, target: string, kind: "withdraw_text" | "finish_text"): SessionResult {
-  const sender = db.prepare(`SELECT 1 FROM inbox_events e JOIN inbox_events current ON ${same_sender}
-    WHERE e.id=? AND current.id=?`).get(target, input.input_ref);
-  const action = sender && recovery(db, target);
+  const sender = db.prepare(`SELECT ${unresolved_stopped_text} AS stopped FROM inbox_events e
+    JOIN inbox_events current ON ${same_sender} WHERE e.id=? AND current.id=?`).get(target, input.input_ref);
+  const action = sender && (recovery(db, target) ?? (sender.stopped === 1 ? retain_unverified_effects : undefined));
   const finish = kind === "finish_text";
   if (action?.kind !== kind) return finish
-    ? refuse_session_command("not_finishable", "仅原发送者可结束已保存记录的失败讨论。未决调用或无法核对的澄清仍须处理。")
+    ? refuse_session_command("not_finishable", "仅原发送者可结束已保存记录但失败或停止的讨论。未决调用或无法核对的澄清仍须处理。")
     : refuse_session_command("not_withdrawable", "不能放弃该输入。仅原发送者可放弃本人在本会话尚未处理的普通文本。");
-  const outcome = JSON.stringify({ kind: finish ? "finished_text" : "withdrawn_text",
-    ...(finish ? { finished_by_input_ref: input.input_ref, retained_refs: action.effects } : { withdrawn_by_input_ref: input.input_ref }),
-    outcome: { kind: "no_reply", reason: "no_action_required", explanation: finish
-      ? "Sender ended the failed discussion and kept its results" : "Sender withdrew this request" } });
-  const update = db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=max(received_at,?),processing_json=?
-    WHERE id=? AND semantic_status='pending'`).run(input.now, outcome, target);
+  const disposition = { kind: finish ? "finished_text" : "withdrawn_text",
+    ...(finish ? { finished_by_input_ref: input.input_ref, retained_refs: action.effects ?? [],
+      ...(action.effects === null && { retained_effects_unverified: true }) } : { withdrawn_by_input_ref: input.input_ref }) };
+  const update = action.stopped
+    ? db.prepare(`UPDATE inbox_events AS e SET processing_json=json_set(processing_json,'$.resolution',json(?))
+        WHERE id=? AND ${unresolved_stopped_text}`)
+      .run(JSON.stringify({ ...disposition, resolved_at_ms: input.now }), target)
+    : db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=max(received_at,?),processing_json=?
+        WHERE id=? AND semantic_status='pending'`).run(input.now, JSON.stringify({ ...disposition,
+      outcome: { kind: "no_reply", reason: "no_action_required", explanation: finish
+        ? "Sender ended the failed discussion and kept its results" : "Sender withdrew this request" } }), target);
   if (update.changes !== 1) throw new Error("Input progress changed");
   const memory = get_memory_failure_notice(db, target);
   const notice = memory ? `\n${memory}` : "";
-  if (finish) return { state: "finished", finished_input_ref: target, retained_refs: action.effects,
-    text: `已结束本条讨论，保留 ${action.effects.length} 条记录。未批准任何操作，请重新核对展示并确认。${notice}` };
+  if (finish) {
+    const effects = action.effects ? `保留 ${action.effects.length} 条记录。` : "保留已保存的效果，当前无法完整核对记录。";
+    return { state: "finished", finished_input_ref: target, retained_refs: action.effects ?? [],
+      text: `已结束本条讨论，${effects}未批准任何操作，请重新核对展示并确认。${notice}` };
+  }
   return { state: "withdrawn", withdrawn_input_ref: target,
-    text: `已放弃误发文本 ${target}。已保存的记录仍保留。未批准任何操作，请重新核对展示并确认。${notice}` };
+    text: input.channel === "telegram" ? `已放弃这条消息。没有批准任何操作，可以继续聊。${notice}` : `已放弃误发文本 ${target}。已保存的记录仍保留。未批准任何操作，请重新核对展示并确认。${notice}` };
 }

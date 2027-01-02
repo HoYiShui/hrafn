@@ -2,11 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
+import { Finance } from "../adapters/exchanges/wire.js";
 import { parse_claim_generation } from "../contracts/parsers.js";
 import type { BackgroundResultRequest, ClaimGeneration, ToolCallRef, WorkRef } from "../contracts/protocols.js";
 import { recap_basis, stored_recap_authorization } from "../contracts/recap.js";
+import { insert_outbox_message } from "../delivery/outbox-message.js";
 import { define_operation } from "../store/db-operation.js";
-import { get_current_recap_evidence, type RecapTrade } from "./recap-evidence.js";
+import { read_telegram_recap_notice, telegram_text_limit } from "./active-recap.js";
+import { get_current_recap_evidence, type RecapFill, type RecapTrade } from "./recap-evidence.js";
 
 const instant = z.int().min(0).max(8_640_000_000_000_000);
 const work_ref = z.custom<WorkRef>(value => z.uuid().safeParse(value).success);
@@ -21,7 +24,7 @@ const job = z.object({ work_ref, scope_id: z.uuid(), session_id: z.uuid(), dedup
   claim_generation, owner: z.uuid() });
 type Job = z.output<typeof job>;
 type Basis = Omit<NonNullable<ReturnType<typeof get_current_recap_evidence>>, "trades"> & {
-  authorized: z.output<typeof recap_basis>; activity?: string[];
+  authorized: z.output<typeof recap_basis>; activity?: string[]; review?: { before: string; during: string; costs: string };
 };
 export type RecapClaim = z.output<typeof host> & Basis & { owner: string };
 
@@ -36,13 +39,62 @@ function summarize_trades(trades: RecapTrade[]) {
   return Array.from(actions, ([label, { count, detail }]) => `${label}${count === 1 ? detail : ` ${count} 笔`}。`);
 }
 
+function summarize_order_traces(trades: RecapFill[], started_at_ms: number) {
+  const orders = trades.flatMap(fill => fill.order ? [{ ...fill.order, source: fill.source, effect: fill.position_effect }] : [])
+    .sort((a, b) => a.presented_at_ms - b.presented_at_ms || a.view_ref.localeCompare(b.view_ref));
+  function summarize(phase: typeof orders, reference = phase[0]) {
+    if (!reference) return "暂无与成交关联的已核验展示。";
+    const count = new Set(phase.map(order => order.view_ref)).size;
+    return `${count} 份展示。${new Date(reference.presented_at_ms).toISOString()} 封存展示 ${reference.view_ref}，`
+      + `批准 ${reference.decision_ref}，成交关联依据 ${reference.source.record_ref}（修订 ${reference.source.revision}）。其余依据见轮次档案。`;
+  }
+  const during = orders.filter(order => order.presented_at_ms > started_at_ms);
+  return { before: summarize(orders.filter(order => order.presented_at_ms <= started_at_ms)),
+    during: summarize(during, during.find(order => order.effect === "reduce")) };
+}
+
+function summarize_costs(trades: RecapFill[], fill_count: number, previous_args: unknown) {
+  const markets = new Map<string, { quantity: InstanceType<typeof Finance>; difference: InstanceType<typeof Finance> }>();
+  const incomplete = new Set<string>();
+  const fees = new Map<string, InstanceType<typeof Finance>>();
+  let reported_fees = 0;
+  for (const fill of trades) {
+    if (fill.fee) {
+      const { fee, fee_asset } = fill.fee;
+      fees.set(fee_asset, new Finance(fees.get(fee_asset) ?? 0).plus(fee));
+      reported_fees++;
+    }
+    const long = (fill.side === "buy") === (fill.position_effect === "increase");
+    const key = `${fill.market} ${long ? "多头" : "空头"}`;
+    if (!fill.quantity || !fill.price) {
+      incomplete.add(key);
+      continue;
+    }
+    const group = markets.get(key) ?? { quantity: new Finance(0), difference: new Finance(0) };
+    const quantity = new Finance(fill.quantity).times(fill.side === "buy" ? 1 : -1);
+    group.quantity = group.quantity.plus(quantity);
+    group.difference = group.difference.minus(quantity.times(fill.price));
+    markets.set(key, group);
+  }
+  const differences = trades.length === fill_count ? [...markets].flatMap(([key, group]) =>
+    group.quantity.isZero() && !incomplete.has(key) ? [`${key} ${group.difference.toFixed()}`] : []) : [];
+  const amounts = [...fees].map(([asset, fee]) => `${fee.toFixed()} ${asset}`);
+  const legacy = typeof previous_args === "string" && previous_args.includes("成交费 未报告。资金费及净损益未核实。");
+  const fees_text = !reported_fees && legacy ? "未报告"
+    : `${amounts.join("、") || "未报告"}（${reported_fees}/${fill_count} 笔有记录）${reported_fees ? "" : "。缺失金额未知"}`;
+  return `平衡成交毛价差（卖出额减买入额，按市场及方向计，价格单位 × 基础数量）${differences.join("、") || "未知"}。`
+    + `成交费 ${fees_text}。资金费及净损益未核实。`;
+}
+
 export function build_recap_result(claim: RecapClaim) {
-  const { work_ref, tool_call_ref, claim_generation, authorized, participation, closure } = claim;
+  const { work_ref, tool_call_ref, claim_generation, authorized, participation, closure, review } = claim;
   const content = [
     `交易轮次 ${authorized.episode_refs[0]} 已结束。适用系统版本 ${claim.pinned_version_ref}。`,
+    ...(review ? [`事前依据（截至首笔成交） · ${review.before}`, `事中调整 · ${review.during}`, "执行事实"] : []),
     `${new Date(claim.started_at_ms).toISOString()} 确认参与，依据 ${participation.record_ref}（修订 ${participation.revision}）。`,
     ...(claim.activity ?? []),
     `${new Date(claim.finished_at_ms).toISOString()} 核实本轮持仓全部平仓，依据 ${closure.record_ref}（修订 ${closure.revision}）。`,
+    ...(review ? [`成本口径 · ${review.costs}`, "事后解读 · 仅凭成交价差无法判断当时的理由或执行是否恰当。系统改进须另行提案确认。"] : []),
     "余单和观察安排独立跟进。本次回顾未修改系统或发起交易。",
   ].join("\n");
   return { kind: "background_result", tool_name: "submit_background_result",
@@ -53,16 +105,21 @@ const due = `kind='recap' AND ((status='queued' AND available_at<=:now) OR (stat
 const job_fields = `SELECT j.id work_ref,j.scope_id,c.session_id,j.dedupe_key,j.payload_json,j.claim_generation,j.lease_owner owner
   FROM jobs j JOIN conversation_scopes c ON c.id=j.scope_id AND c.kind='session'`;
 
-function get_basis(db: DatabaseSync, row: Job): Basis | null {
+function get_basis(db: DatabaseSync, row: Job, previous_args: unknown): Basis | null {
   const parsed = stored_recap_authorization.safeParse(JSON.parse(row.payload_json));
   if (!parsed.success) return null;
-  const { authorized } = parsed.data;
+  const { authorized, format } = parsed.data;
   const [ref] = authorized.episode_refs;
   if (row.dedupe_key !== `recap:${ref}`) return null;
-  const evidence = get_current_recap_evidence(db, { session_ref: row.session_id, episode_ref: ref, sources: authorized.sources });
+  // Existing jobs retain their renderer so that an in-flight tool call can still be reclaimed byte for byte.
+  const include_review = format === "episode_review";
+  const evidence = get_current_recap_evidence(db, { session_ref: row.session_id, episode_ref: ref,
+    sources: authorized.sources, include_review });
   if (!evidence) return null;
   const { trades, ...basis } = evidence;
-  return { ...basis, authorized, ...(trades.length ? { activity: summarize_trades(trades) } : {}) };
+  const review = include_review ? { ...summarize_order_traces(trades, basis.started_at_ms),
+    costs: summarize_costs(trades, authorized.sources.length - 1, previous_args) } : undefined;
+  return { ...basis, authorized, ...(trades.length ? { activity: summarize_trades(trades) } : {}), ...(review && { review }) };
 }
 
 const recap_call = `SELECT j.status,t.result_json,s.id step_id,t.id tool_call_ref,t.args_json FROM jobs j
@@ -100,7 +157,7 @@ function claim_recap_work(db: DatabaseSync, owner: string): RecapClaim | null {
   db.prepare(`UPDATE jobs SET status='running',claim_generation=claim_generation+1,attempts=attempts+1,
     lease_owner=?,lease_expires_at=? WHERE id=?`).run(owner, now + 15_000, id);
   const row = job.parse(db.prepare(`${job_fields} WHERE j.id=?`).get(id));
-  const basis = get_basis(db, row);
+  const basis = get_basis(db, row, previous?.args_json);
   if (!basis) {
     close_failed_work(db, id, now, "source_changed");
     return null;
@@ -140,7 +197,7 @@ function submit_background_result(db: DatabaseSync, { owner, request }: z.output
   if (!call) return null;
   if (call.status === "succeeded") return receipt.parse(JSON.parse(z.string().parse(call.result_json)));
   const row = job.parse(db.prepare(`${job_fields} WHERE j.id=?`).get(host.work_ref));
-  const basis = get_basis(db, row);
+  const basis = get_basis(db, row, call.args_json);
   if (!basis || JSON.stringify(build_recap_result({ ...basis, ...host, owner }).payload) !== args) {
     close_failed_work(db, row.work_ref, now, "source_changed");
     return null;
@@ -163,11 +220,6 @@ function submit_background_result(db: DatabaseSync, { owner, request }: z.output
   for (const source of basis.authorized.sources) link.run(randomUUID(), result.record_ref, source.record_ref, now);
   db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_episode_id,created_at)
     VALUES (?,?,'derived_from',?,?)`).run(randomUUID(), result.record_ref, scope.episode_ref, now);
-  const http = target.channel === "http";
-  db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
-    status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)`)
-    .run(result.message_ref, row.scope_id, row.dedupe_key, JSON.stringify(target), JSON.stringify({ text: payload.content }),
-      http ? "sent" : "queued", now, now, http ? now : null, http ? '{"kind":"api_available"}' : null);
   db.prepare("UPDATE tool_calls SET status='succeeded',result_json=?,finished_at=? WHERE id=?")
     .run(JSON.stringify(result), now, host.tool_call_ref);
   db.prepare("UPDATE agent_steps SET status='succeeded',finished_at=? WHERE id=?").run(now, z.uuid().parse(call.step_id));
@@ -175,6 +227,13 @@ function submit_background_result(db: DatabaseSync, { owner, request }: z.output
     WHERE id=? AND status='running' AND lease_owner=? AND claim_generation=? AND lease_expires_at>?`)
     .run(now, host.work_ref, owner, host.claim_generation, Date.now());
   if (finished.changes !== 1) db.exec("ROLLBACK TO recap_result");
+  else {
+    const text = target.channel === "telegram" && payload.content.length > telegram_text_limit
+      ? read_telegram_recap_notice(db, { session_ref: row.session_id, scope_ref: row.scope_id }, scope.episode_ref).text
+      : payload.content;
+    insert_outbox_message(db, { id: result.message_ref, scope_id: row.scope_id, key: row.dedupe_key, target_json: JSON.stringify(target),
+      content_json: JSON.stringify({ text }), delivery: target.channel, now });
+  }
   db.exec("RELEASE recap_result");
   return finished.changes === 1 ? result : null;
 }

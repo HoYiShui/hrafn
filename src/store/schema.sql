@@ -1528,5 +1528,129 @@ WHEN NEW.request_id IS NOT OLD.request_id OR NEW.fingerprint IS NOT OLD.fingerpr
   OR json_remove(NEW.receipt_json,'$.outcome') IS NOT json_remove(OLD.receipt_json,'$.outcome')
 BEGIN SELECT RAISE(ABORT,'immutable provider test receipt'); END;
 
+CREATE TABLE market_studies (
+    task_ref TEXT NOT NULL REFERENCES inbox_events(id),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    session_id TEXT NOT NULL REFERENCES trading_sessions(id),
+    tool_call_id TEXT NOT NULL REFERENCES tool_calls(id),
+    options_json TEXT NOT NULL CHECK (json_valid(options_json)),
+    status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','cancelled')),
+    completed_pages INTEGER NOT NULL DEFAULT 0 CHECK (completed_pages >= 0),
+    total_pages INTEGER NOT NULL DEFAULT 0 CHECK (total_pages >= completed_pages),
+    summary TEXT NOT NULL DEFAULT '',
+    highlights_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(highlights_json) = 'array'),
+    artifact_json TEXT CHECK (artifact_json IS NULL OR json_valid(artifact_json)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL CHECK (updated_at >= created_at),
+    PRIMARY KEY(task_ref,revision),
+    CHECK ((status='completed')=(artifact_json IS NOT NULL))
+) STRICT;
+CREATE INDEX market_studies_history ON market_studies(session_id,created_at DESC,task_ref DESC);
+CREATE INDEX market_studies_page ON market_studies(session_id);
+CREATE INDEX market_studies_pending ON market_studies(created_at) WHERE status IN ('queued','running');
+CREATE UNIQUE INDEX market_studies_live ON market_studies(task_ref) WHERE status IN ('queued','running');
+CREATE TRIGGER market_studies_no_delete BEFORE DELETE ON market_studies
+BEGIN SELECT RAISE(ABORT,'preserve study history'); END;
+CREATE TRIGGER market_studies_guard BEFORE UPDATE ON market_studies
+WHEN OLD.status NOT IN ('queued','running') OR OLD.task_ref IS NOT NEW.task_ref OR OLD.revision IS NOT NEW.revision
+  OR OLD.session_id IS NOT NEW.session_id OR OLD.tool_call_id IS NOT NEW.tool_call_id OR OLD.options_json IS NOT NEW.options_json
+  OR OLD.created_at IS NOT NEW.created_at OR OLD.updated_at > NEW.updated_at
+BEGIN SELECT RAISE(ABORT,'immutable study identity or outcome'); END;
+
+CREATE TABLE study_analyses (
+    run_ref TEXT PRIMARY KEY,
+    task_ref TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    question TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued','generating','running','completed','cancelled','failed')),
+    request_id TEXT NOT NULL UNIQUE,
+    event_ref TEXT UNIQUE REFERENCES inbox_events(id),
+    evidence_sha256 TEXT,
+    reply_sha256 TEXT,
+    started_at INTEGER,
+    code TEXT,
+    result_json TEXT CHECK (result_json IS NULL OR json_type(result_json)='object'),
+    error TEXT,
+    FOREIGN KEY(task_ref,revision) REFERENCES market_studies(task_ref,revision),
+    CHECK ((status='completed')=(result_json IS NOT NULL)),
+    CHECK ((status='failed')=(error IS NOT NULL)),
+    CHECK (status NOT IN ('generating','running','completed') OR
+           (event_ref IS NOT NULL AND evidence_sha256 IS NOT NULL AND started_at IS NOT NULL)),
+    CHECK ((code IS NULL)=(reply_sha256 IS NULL)),
+    CHECK (status NOT IN ('running','completed') OR code IS NOT NULL)
+) STRICT;
+CREATE TRIGGER study_analyses_no_delete BEFORE DELETE ON study_analyses
+BEGIN SELECT RAISE(ABORT,'cannot delete analysis'); END;
+CREATE TRIGGER study_analyses_guard BEFORE UPDATE ON study_analyses
+WHEN OLD.status IN ('completed','failed','cancelled') OR OLD.run_ref IS NOT NEW.run_ref
+  OR OLD.task_ref IS NOT NEW.task_ref OR OLD.revision IS NOT NEW.revision
+  OR OLD.request_id IS NOT NEW.request_id OR OLD.question IS NOT NEW.question
+  OR (OLD.event_ref IS NOT NULL AND (OLD.event_ref IS NOT NEW.event_ref OR OLD.started_at IS NOT NEW.started_at
+    OR OLD.evidence_sha256 IS NOT NEW.evidence_sha256))
+  OR (OLD.code IS NOT NULL AND (OLD.code IS NOT NEW.code OR OLD.reply_sha256 IS NOT NEW.reply_sha256))
+  OR (NEW.status NOT IN ('cancelled','failed') AND NOT ((OLD.status='queued' AND NEW.status='generating')
+    OR (OLD.status='generating' AND NEW.status='running') OR (OLD.status='running' AND NEW.status='completed')))
+BEGIN SELECT RAISE(ABORT,'immutable analysis identity or outcome'); END;
+CREATE INDEX study_analyses_history ON study_analyses(task_ref,revision);
+CREATE UNIQUE INDEX study_analyses_live ON study_analyses(task_ref,revision) WHERE status IN ('queued','generating','running');
+
+CREATE TABLE research_skill_versions (
+    skill TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version > 0),
+    summary TEXT,
+    instructions TEXT,
+    request_id TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (skill, version),
+    CHECK ((summary IS NULL AND instructions IS NULL) OR
+      (summary IS NOT NULL AND instructions IS NOT NULL AND length(summary)>0 AND length(instructions)>0))
+) STRICT;
+CREATE TRIGGER research_skill_versions_no_update BEFORE UPDATE ON research_skill_versions
+BEGIN SELECT RAISE(ABORT,'immutable research skill version'); END;
+CREATE TRIGGER research_skill_versions_no_delete BEFORE DELETE ON research_skill_versions
+BEGIN SELECT RAISE(ABORT,'immutable research skill version'); END;
+
+-- Research runtime migration
+ALTER TABLE agent_runs ADD COLUMN research INTEGER NOT NULL DEFAULT 0 CHECK (research IN (0,1));
+ALTER TABLE jobs ADD COLUMN research INTEGER NOT NULL DEFAULT 0 CHECK (research=0 OR (research=1 AND kind='session_driver'));
+DROP INDEX one_live_run_per_scope;
+DROP INDEX one_live_scope_driver;
+CREATE UNIQUE INDEX one_live_run_per_scope ON agent_runs(scope_id,research) WHERE status IN ('queued','running');
+CREATE UNIQUE INDEX one_live_scope_driver ON jobs(scope_id,research)
+  WHERE kind='session_driver' AND status IN ('queued','running');
+ALTER TABLE market_studies ADD COLUMN pages_json TEXT CHECK (pages_json IS NULL OR json_type(pages_json)='object');
+
+-- Personal conversation migration
+DROP INDEX one_general_scope;
+CREATE TABLE personal_main_conversation (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    scope_id TEXT NOT NULL REFERENCES conversation_scopes(id)
+) STRICT;
+CREATE TRIGGER personal_main_conversation_insert BEFORE INSERT ON personal_main_conversation
+WHEN NOT EXISTS (SELECT 1 FROM conversation_scopes WHERE id=NEW.scope_id AND kind='general')
+BEGIN SELECT RAISE(ABORT,'Personal main conversation must be General'); END;
+CREATE TRIGGER personal_main_conversation_update BEFORE UPDATE OF scope_id ON personal_main_conversation
+WHEN NOT EXISTS (SELECT 1 FROM conversation_scopes WHERE id=NEW.scope_id AND kind='general')
+BEGIN SELECT RAISE(ABORT,'Personal main conversation must be General'); END;
+CREATE TRIGGER personal_main_conversation_no_delete BEFORE DELETE ON personal_main_conversation
+BEGIN SELECT RAISE(ABORT,'preserve Personal main conversation'); END;
+
+-- Side chat migration
+CREATE TABLE side_chats (
+    parent_scope_id TEXT PRIMARY KEY REFERENCES conversation_scopes(id),
+    scope_id TEXT NOT NULL UNIQUE REFERENCES conversation_scopes(id),
+    before_seq INTEGER NOT NULL CHECK (before_seq >= 1),
+    CHECK (parent_scope_id <> scope_id)
+) STRICT;
+CREATE TRIGGER side_chats_scope_guard BEFORE INSERT ON side_chats
+WHEN NOT EXISTS (SELECT 1 FROM conversation_scopes WHERE id=NEW.scope_id AND kind='general')
+  OR EXISTS (SELECT 1 FROM personal_main_conversation WHERE scope_id=NEW.scope_id)
+  OR EXISTS (SELECT 1 FROM side_chats WHERE scope_id=NEW.parent_scope_id OR parent_scope_id=NEW.scope_id)
+BEGIN SELECT RAISE(ABORT,'invalid side chat scope'); END;
+CREATE TRIGGER side_chats_no_update BEFORE UPDATE ON side_chats
+BEGIN SELECT RAISE(ABORT,'immutable side chat source'); END;
+CREATE TRIGGER side_chats_no_delete BEFORE DELETE ON side_chats
+BEGIN SELECT RAISE(ABORT,'preserve side chat source'); END;
+
 PRAGMA user_version = 1;
 COMMIT;

@@ -20,7 +20,7 @@ const content = z.strictObject({ claim: note, sources: z.tuple([source], source)
     z.strictObject({ kind: z.literal("not_applicable"), reason: note })]),
   verification: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("unverified"), limitations: note }),
     z.strictObject({ kind: z.literal("checked"), method: note, checked_claim: note, limitations: note })]),
-  assessments: z.array(z.strictObject({ relation: z.enum(["supports", "contradicts"]), target })).max(16),
+  assessments: z.array(z.strictObject({ relation: z.enum(["supports", "contradicts"]), target, reason: note.optional() })).max(16),
   dependents: z.array(target).max(16),
 });
 export const evidence = z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("evidence"), content }),

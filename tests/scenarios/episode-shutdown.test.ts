@@ -12,12 +12,12 @@ import type { TelegramClient } from "../../src/adapters/telegram/client.js";
 import { start_session_runtime, type SessionRuntime } from "../../src/bootstrap/session-runtime.js";
 import { build_recap_result } from "../../src/context/recap.js";
 import { session_command } from "../../src/contracts/session.js";
-import { enqueue_message } from "../../src/delivery/outbox-store.js";
+import { insert_outbox_message } from "../../src/delivery/outbox-message.js";
 import { run_outbox } from "../../src/delivery/outbox-worker.js";
-import { run_transaction } from "../../src/store/db-connection.js";
 import { DatabaseError, open_database } from "../../src/store/db.js";
 import type { DbReply, DbRequest } from "../../src/store/db-protocol.js";
 import type { SessionRequest } from "../../src/tool_runtime/session.js";
+import { queue_legacy_recap_for_tests } from "../recovery/queued-recap.js";
 
 const access = { source: "telegram:7", chats: new Set(["-9"]), users: new Set(["8"]) };
 const no_telegram: TelegramClient = {
@@ -34,8 +34,8 @@ function create_database_path_for_tests(t: TestContext) {
 function queue_message_for_tests(sql: DatabaseSync) {
   const scope_id = randomUUID();
   sql.prepare("INSERT INTO conversation_scopes (id,kind,created_at) VALUES (?,'general',0)").run(scope_id);
-  enqueue_message(sql, { scope_id, key: "synthetic", text: "Synthetic delivery", now: 0,
-    target: { channel: "telegram", chat_id: "-9", topic: { kind: "general" } } });
+  insert_outbox_message(sql, { scope_id, key: "synthetic", content_json: '{"text":"Synthetic delivery"}', now: 0, delivery: "telegram",
+    target_json: '{"channel":"telegram","chat_id":"-9","topic":{"kind":"general"}}' });
 }
 
 async function queue_recap_for_tests(sessions: SessionRuntime, sql: DatabaseSync) {
@@ -51,25 +51,11 @@ async function queue_recap_for_tests(sessions: SessionRuntime, sql: DatabaseSync
     position_management: "Synthetic" } });
   const pinned_version_ref = z.uuid().parse((await command(draft.approve)).version_ref);
   const scope_ref = z.uuid().parse(sql.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
-  const episode_ref = randomUUID();
-  const participation = { record_ref: randomUUID(), revision: 1 };
-  const closure = { record_ref: randomUUID(), revision: 1 };
-  const key = `recap:${episode_ref}`;
-  const authorized = { episode_refs: [episode_ref], sources: [participation, closure], target: { kind: "create" } };
-  run_transaction(sql, "write", 1, undefined, () => {
-    const add = sql.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,
-      schema_version,created_at) VALUES (?,'attribution',?,?,?,1,?,1,1000)`);
-    const scope = JSON.stringify({ episode_ref });
-    add.run(participation.record_ref, session_ref, scope, "episode:participation", JSON.stringify({ pinned_version_ref, executed_at_ms: 1000 }));
-    add.run(closure.record_ref, session_ref, scope, "episode:closure", JSON.stringify({ pinned_version_ref, finished_at_ms: 2000,
-      participation: [participation] }));
-    sql.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,
-      closure_record_id,started_at,finished_at) VALUES (?,?,?,?,'ended',?,?,1000,2000)`)
-      .run(episode_ref, session_ref, system_ref, pinned_version_ref, participation.record_ref, closure.record_ref);
-    sql.prepare(`INSERT INTO jobs (id,scope_id,kind,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
-      VALUES (?,?,'recap',?,?,1,'queued',2000,3,2000)`)
-      .run(randomUUID(), scope_ref, key, JSON.stringify({ job_kind: "recap", product_kind: "recap", authorized }));
-  });
+  const { key } = queue_legacy_recap_for_tests(sql, { session_ref, system_ref, scope_ref, pinned_version_ref }, {
+    executed_at_ms: 1000, finished_at_ms: 2000, evidence_created_at_ms: 1000, available_at_ms: 2000,
+  }, (episode_ref, participation, closure) => ({
+    episode_refs: [episode_ref], sources: [participation, closure], target: { kind: "create" },
+  }));
   return key;
 }
 

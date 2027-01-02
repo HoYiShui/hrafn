@@ -14,7 +14,8 @@ import { run_transaction } from "../store/db-connection.js";
 import { binding_identity, type BindingIdentity } from "./bindings.js";
 import { reopen_replay_job_if_submission_conflicts } from "./hyperliquid-reconciliation.js";
 import { attempt_id, build_replay_request, get_replay_grant, prepare_replay_action, record_replay_evidence,
-  replay_job, replay_route, require_one, type ReplayRequest, type ReplayRoute } from "./hyperliquid-replay.js";
+  replay_job, replay_route, type ReplayRequest, type ReplayRoute } from "./hyperliquid-replay.js";
+import { hyperliquid_approval_joins, hyperliquid_approval_where, record_hyperliquid_attempt } from "./hl-testnet-records.js";
 import { get_proposal_view } from "./proposal-views.js";
 import { is_fresh_execution_observation } from "./synthetic-execution-facts.js";
 
@@ -36,29 +37,14 @@ const blocked = { kind: "blocked", reason: "required_facts_missing" } as const;
 function get_approval(db: DatabaseSync, item: ItemRef, account: string, now: number) {
   const row = db.prepare(`SELECT b.id binding_ref,b.account_id account_ref,b.session_id session_ref,b.binding_generation generation,
     c.id scope_ref,v.id view_ref,v.sealed_at,i.pinned_version_id version_ref,d.id decision_ref,d.result_json,e.payload_json,j.id job_ref
-    FROM proposal_items i JOIN trading_sessions s ON s.id=i.session_id AND s.status='active'
-    JOIN trading_systems t ON t.id=s.system_id AND t.status='active'
-    JOIN conversation_scopes c ON c.session_id=s.id
-    JOIN account_bindings b ON b.id=json_extract(i.intent_json,'$.binding_ref') AND b.account_id=i.account_id
-      AND b.session_id=s.id AND b.status='active' AND b.closed_at IS NULL
+    ${hyperliquid_approval_joins}
     JOIN proposal_items bi ON bi.id=b.approval_item_id AND bi.kind='account_bind' AND bi.status='completed'
     JOIN proposal_decisions bd ON bd.id=bi.approval_decision_id AND bd.action='approve' AND bd.outcome='accepted'
-    JOIN proposal_views v ON v.id=i.approved_view_id AND v.sealed_at>=b.opened_at
-    JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.view_id=v.id AND d.selection_count=1
-      AND d.first_selected_item_id=i.id AND d.action='approve' AND d.outcome='accepted' AND d.created_at BETWEEN v.sealed_at AND ?
-    JOIN inbox_events e ON e.id=d.input_id AND e.scope_id=c.id AND e.kind='user_callback' AND e.semantic_status='processed'
-      AND e.principal_json=d.principal_json AND e.source='hyperliquid:replay' AND e.received_at BETWEEN v.sealed_at AND d.created_at
-    JOIN inbox_events draft ON draft.id=json_extract(v.calculation_basis_json,'$.input_ref') AND draft.scope_id=e.scope_id
-      AND draft.seq<e.seq AND draft.source=e.source AND draft.principal_json=e.principal_json AND draft.kind='user_message'
-      AND draft.semantic_status='processed'
-    JOIN jobs j ON j.scope_id=c.id AND j.item_id=i.id AND j.kind='submit_order' AND j.dedupe_key='submit_order:'||i.id
-      AND j.status='queued' AND j.payload_json=? AND j.available_at<=? AND j.attempts=0
-    WHERE i.id=? AND i.account_id=? AND i.kind='order' AND i.status='approved' AND i.superseded_by_view_id IS NULL
-      AND i.pinned_version_id=coalesce((SELECT pinned_version_id FROM trading_episodes WHERE session_id=s.id AND status='ongoing'),s.default_version_id)
-      AND NOT EXISTS (SELECT 1 FROM inbox_events p WHERE p.scope_id=c.id AND p.kind='user_message'
-        AND p.semantic_status IN ('pending','needs_clarification'))
-      AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id)`)
-    .get(now, replay_job, now, item, account);
+    ${hyperliquid_approval_where} AND b.status='active' AND b.closed_at IS NULL
+      AND d.selection_count=1 AND d.first_selected_item_id=i.id AND d.created_at BETWEEN v.sealed_at AND ?
+      AND e.source='hyperliquid:replay' AND draft.source=e.source AND draft.principal_json=e.principal_json
+      AND i.pinned_version_id=coalesce((SELECT pinned_version_id FROM trading_episodes WHERE session_id=s.id AND status='ongoing'),s.default_version_id)`)
+    .get(replay_job, now, item, account, now);
   return row && approved.parse(row);
 }
 
@@ -134,16 +120,7 @@ function start_submission(db: DatabaseSync, item: ItemRef, binding: BindingIdent
   const request = build_replay_request(route, prepared, nonce, now, Math.min(now + 15_000, action.expires_at));
   const scope = { ...binding, attempt_ref: attempt_id.parse(randomUUID()), client_order_id: request.client_order_id };
   const calculation_ref = record_replay_evidence(db, scope, "calculation", "core", calculation, now);
-  db.prepare(`INSERT INTO order_attempts (id,item_id,account_id,session_id,binding_id,client_order_id,operation_key,
-    request_json,calculation_record_id,status,schema_version,created_at,sent_at) VALUES (?,?,?,?,?,?,?,?,?,'running',1,?,?)`)
-    .run(scope.attempt_ref, item, binding.account_ref, binding.session_ref, binding.binding_ref, request.client_order_id,
-      request.operation_key, JSON.stringify(request), calculation_ref, now, now);
-  require_one(db.prepare("UPDATE proposal_items SET status='executing' WHERE id=? AND status='approved'").run(item));
-  require_one(db.prepare(`UPDATE jobs SET status='succeeded',finished_at=?,attempts=attempts+1,claim_generation=claim_generation+1
-    WHERE id=? AND status='queued'`).run(now, approval.job_ref));
-  db.prepare(`INSERT INTO jobs (id,kind,scope_id,attempt_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
-    VALUES (?,'reconcile_order',?,?,?,?,1,'queued',?,3,?)`).run(randomUUID(), approval.scope_ref, scope.attempt_ref,
-      `reconcile_order:${scope.attempt_ref}`, replay_job, now, now);
+  record_hyperliquid_attempt(db, scope, item, approval.job_ref, request, calculation_ref, now);
   return { kind: "dispatch", request, prepared, scope } as const;
 }
 

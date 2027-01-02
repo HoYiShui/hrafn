@@ -46,7 +46,7 @@ const cloid = `0x${"34".repeat(16)}`;
 const cap = 2000;
 const stop_loss_cloid = `0x${"78".repeat(16)}`;
 const topic = { channel: "telegram", chat_id: "-100456", topic: { kind: "topic", topic_id: "71" } } as const;
-const telegram_origin = { channel: "telegram", source: "telegram:123", user_id: "456", target: topic, raw: "/start" } as const;
+const telegram_origin = { channel: "telegram", source: "telegram:123", user_id: "456", target: topic, raw: "Synthetic fill history" } as const;
 
 async function create_history_fixture_for_tests(t: TestContext, age_ms = 4000,
   setup?: { path?: string; telegram: boolean; session_created_at?: number; wallet?: string;
@@ -458,7 +458,7 @@ test("A muted market Watch preserves Testnet notifications to the original Topic
   assert.ok(address && typeof address === "object");
   t.after(() => { telegram.closeAllConnections(); telegram.close(); assert.deepEqual(errors, []); });
   const entry = "tests/scenarios/hyperliquid-testnet-process.ts";
-  const reconcile_env = { HRAFN_DB_PATH: app.db, HL_TESTNET_FIXTURE_URL: url, TSX_DISABLE_CACHE: "1",
+  const reconcile_env = { HRAFN_DB_PATH: app.db, HL_TESTNET_FIXTURE_URL: url,
     HRAFN_HL_TESTNET_READ: JSON.stringify(fixture.access) };
   const env = { ...reconcile_env, ...seed_telegram_credential_for_tests(app.db, bot, `http://127.0.0.1:${address.port}`),
     TELEGRAM_ALLOWED_USER_IDS: telegram_origin.user_id, TELEGRAM_ALLOWED_CHAT_IDS: topic.chat_id };
@@ -515,7 +515,7 @@ test("A muted market Watch preserves Testnet notifications to the original Topic
   core_online = true;
   const watch_core = await app.start({ ...env, ...tools }, entry);
   const agent = run_entry_for_tests(entry, ["--roles=agent"], { ...tools, ...llm.env, HRAFN_DB_PATH: app.db,
-    HL_TESTNET_FIXTURE_URL: url, TSX_DISABLE_CACHE: "1" });
+    HL_TESTNET_FIXTURE_URL: url });
   t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
   const step = await llm.next(0);
   const model_input = z.object({ inputs: z.array(z.object({ kind: z.string(), active: z.boolean(),
@@ -799,7 +799,7 @@ test("managed Telegram recovers two Testnet Outboxes and keeps both original Top
   const release_poll = Promise.withResolvers<void>();
   const send_started = Promise.withResolvers<void>();
   const release_send = Promise.withResolvers<void>();
-  const updates = [71, 72].map((thread, i) => telegram_message_for_tests(i + 1, "/hrafn_receipt", {
+  const updates = [71, 72].map((thread, i) => telegram_message_for_tests(i + 1, "查询最近的成交", {
     thread, chat: Number(topic.chat_id), user: Number(telegram_origin.user_id),
   }));
   const deliveries: { bot: "old" | "new"; thread: number; text: string }[] = [];
@@ -821,6 +821,12 @@ test("managed Telegram recovers two Testnet Outboxes and keeps both original Top
       let result: unknown;
       switch (req.url?.split("/")[2]) {
         case "getMe": result = { id: 123, is_bot: true }; break;
+        case "sendChatAction":
+          assert.equal(args.chat_id, topic.chat_id);
+          assert.ok([71, 72].includes(args.message_thread_id));
+          assert.equal(args.action, "typing");
+          result = true;
+          break;
         case "getUpdates": {
           max_polls = Math.max(max_polls, ++active_polls);
           try {
@@ -876,7 +882,10 @@ test("managed Telegram recovers two Testnet Outboxes and keeps both original Top
   }, "tests/scenarios/hyperliquid-testnet-process.ts");
   const critical = () => deliveries.filter(({ text }) => text.startsWith("Hyperliquid Testnet："));
   const disabled = await start("false");
-  await wait_for_for_tests(() => deliveries.filter(({ text }) => text.startsWith("Received.")).length === 2);
+  // With no Agent running, both Topics should still receive their pending input notices.
+  const pending = () => deliveries.filter(({ text }) => text.startsWith("收到，")).map(({ thread }) => thread);
+  await wait_for_for_tests(() => pending().length === 2);
+  assert.deepEqual(pending().sort(), [71, 72]);
   assert.deepEqual(critical(), []);
   for (const f of fixtures) assert.equal(read_notice_status(f, "interrupted")?.attempts, 0);
   disabled.child.kill("SIGTERM");

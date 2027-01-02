@@ -73,7 +73,22 @@ test("HTTP and the CLI process can read the original Session's durable execution
   const legacy_cursor = z.string().parse(legacy.next_cursor);
   const legacy_payload = JSON.parse(Buffer.from(legacy_cursor.split(".")[0] ?? "", "base64url").toString());
   assert.ok(!Object.hasOwn(legacy_payload.through, "execution_notifications"));
+  const today = "/v1/personal/today";
+  const today_shape = z.object({ revision: z.int(), items: z.array(z.looseObject({ kind: z.string(), message_ref: z.uuid().optional() })),
+    notices: z.array(z.object({ id: z.int(), kind: z.literal("update"), important: z.literal(true),
+      summary: z.string(), source_index: z.int().optional(), feedback_available: z.boolean() })) });
+  const settings = { enabled: false, proactive: true, updates: false, system: false, quiet_important: true,
+    morning: "08:30", evening: "20:30", weekly_day: 7, quiet_start: "00:00", quiet_end: "23:59", utc_offset: 0 };
+  const check_today = async () => {
+    const { revision } = today_shape.parse(await read_history(app, today));
+    return today_shape.parse(await post_session(app, today, { action: "configure", revision, settings }));
+  };
+  assert.deepEqual((await check_today()).notices, []);
   const draft = display.parse(await post_session(app, session.path, { kind: "order", items: [order_item(session)] }));
+  const approval = await check_today();
+  assert.equal(approval.notices.length, 1);
+  assert.equal(approval.items[approval.notices[0]!.source_index ?? -1]?.kind, "approval");
+  await post_session(app, today, { action: "feedback", id: approval.notices[0]!.id, feedback: "irrelevant" });
   const id = randomUUID();
   const approved = await post_session(app, session.path, draft.approve, id);
   assert.equal(approved.state, "approved");
@@ -102,6 +117,11 @@ test("HTTP and the CLI process can read the original Session's durable execution
   assert.equal(protection.filled_quantity, "0.005");
   assert.equal(protection.remaining_quantity, "0.005");
   assert.equal(protection.protection, "failed");
+  const execution = await check_today();
+  const execution_notice = execution.notices.find(notice => execution.items[notice.source_index ?? -1]?.message_ref === message_ref);
+  assert.ok(execution_notice?.feedback_available);
+  assert.match(execution_notice.summary, /执行回执 · .*保护不足/);
+  assert.deepEqual((await check_today()).notices, execution.notices);
   const cli = await app.cli(["session", session.session_ref]);
   assert.equal(cli.status, 0, cli.stderr);
   assert.deepEqual(JSON.parse(cli.stdout), history);
@@ -169,6 +189,14 @@ test("HTTP and the CLI process can read the original Session's durable execution
 
   db.prepare(`UPDATE accounts SET read_authorization_json='{"account_facts":false,"revision":1}' WHERE id='demo-empty'`).run();
   assert.equal((await read_history(app, session.path)).execution_notifications, undefined);
+  const revoked_today = today_shape.parse(await read_history(app, today));
+  assert.ok(!revoked_today.items.some(item => item.kind === "execution"));
+  assert.doesNotMatch(JSON.stringify(revoked_today), /保护不足/);
+  assert.equal(revoked_today.notices.find(n => n.id === execution_notice.id)?.feedback_available, false);
+  const rejected = await app.api(today, { method: "POST", body: { action: "feedback", id: execution_notice.id, feedback: "useful" } });
+  assert.equal(rejected.status, 409);
+  await rejected.body?.cancel();
+  t.diagnostic("Today with ordinary updates off: 1 approval, 1 matching protection-failure receipt, repeat deduped, receipt withdrawn, stale feedback 409");
   const expected = z.object({ episodes: z.array(object), context: z.object({ records: z.array(object) }) }).parse(history);
   const remaining = [];
   for (let next: string | null = notification_cursor; next !== null;) {

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { candle_interval_ms } from "../contracts/market.js";
 import { market_watch_query, market_watch_sample, market_watch_slot_ms, parse_watch_candle } from "../contracts/market-watch.js";
 import { instant, market_watch_reply, market_watch_source, market_watch_trigger, positive_price } from "../contracts/watch.js";
+import { get_candle_reclaim_check, reclaim_dispositions } from "../watch/candle-reclaim.js";
 import { market_watch_recheck_key } from "../runtime/market-watch.js";
 import { failed_session_input_match } from "../runtime/session-queue.js";
 import {
@@ -45,8 +46,8 @@ const watch_evidence_events = `${watch_follow_ups} AND CASE WHEN octet_length(e.
   e.payload_json->>'$.kind'='evidence' AND e.source_event_id='evidence:'||(e.payload_json->>'$.record_ref')||':'||w.session_id
   AND json_type(e.payload_json,'$.dependents')='array' AND EXISTS (
     SELECT 1 FROM json_each(e.payload_json,'$.dependents') d WHERE d.type='text' AND d.value=w.id)) END`;
-const market_trigger_kinds = ["candle_close", "price_cross"] as const;
-const market_dispositions = ["baseline", "no_crossing", "cooldown", "triggered", "unknown"] as const;
+const market_trigger_kinds = ["candle_close", "price_cross", "candle_reclaim"] as const;
+const market_dispositions = ["baseline", "no_crossing", "unknown", ...reclaim_dispositions] as const;
 const watch_scopes = `SELECT w.id, w.session_id, w.pinned_version_id, w.trigger_generation, c.id scope_id,
     w.intent_json->>'$.trigger.kind' trigger_kind, w.kind, w.intent_json->'$.trigger' trigger_json,
     w.registration_json->>'$.market_registered_at_ms' registered_at_ms
@@ -283,12 +284,14 @@ function read_market_receipt(value: unknown, observed_at: unknown, registered_at
   if (!parsed.success) return null;
   const receipt = parsed.data;
   const { sample, query, trigger, slot_ms, checked_at_ms, disposition } = receipt;
-  if (query.kind !== trigger.kind || query.instrument !== trigger.instrument || query.as_of_ms > slot_ms) return null;
+  const query_kind = trigger.kind === "candle_reclaim" ? "candle_close" : trigger.kind;
+  if (query.kind !== query_kind || query.instrument !== trigger.instrument || query.as_of_ms > slot_ms) return null;
+  if (trigger.kind === "candle_reclaim" ? !get_candle_reclaim_check(receipt) : disposition === "no_reclaim") return null;
   if (slot_ms > checked_at_ms) {
     // A backward clock step between selecting and committing a slot records a miss without an evaluation.
     if (sample.status !== "unknown" || sample.reason !== "missed_slot" || slot_ms % market_watch_slot_ms !== 0
       || receipt.previous !== undefined || receipt.cooldown_until_ms !== undefined) return null;
-    if (query.kind === "candle_close" && (trigger.kind !== "candle_close" || query.interval !== trigger.interval)) return null;
+    if (query.kind === "candle_close" && (trigger.kind === "price_cross" || query.interval !== trigger.interval)) return null;
     const interval_ms = query.kind === "candle_close" ? candle_interval_ms[query.interval] : market_watch_slot_ms;
     const registration = instant.safeParse(registered_at);
     if (!registration.success || query.as_of_ms !== slot_ms - slot_ms % interval_ms) return null;
@@ -299,6 +302,7 @@ function read_market_receipt(value: unknown, observed_at: unknown, registered_at
   if (disposition === "unknown" || query.as_of_ms !== slot_ms || sample.observed_at_ms !== observed_at
     || sample.observed_at_ms > checked_at_ms || sample.source_time_ms > sample.observed_at_ms) return null;
   if (query.kind === "candle_close") {
+    if (trigger.kind === "candle_reclaim") return receipt;
     return trigger.kind === "candle_close" && query.interval === trigger.interval && disposition === "triggered"
       && parse_watch_candle(query, sample).status === "current" ? receipt : null;
   }
@@ -344,7 +348,7 @@ const market_receipt_matches_watch = `r.session_id=w.session_id AND r.kind='rece
   AND r.account_id IS NULL AND r.source='${market_watch_source}' AND r.revision=1 AND r.schema_version=1
   AND r.scope_json->>'$.watch_ref'=w.id AND r.content_json->>'$.watch_ref'=w.id
   AND r.scope_json->>'$.system_version_ref'=w.pinned_version_id AND r.content_json->>'$.system_version_ref'=w.pinned_version_id
-  AND w.kind='observation' AND w.trigger_kind IN ('candle_close','price_cross')
+  AND w.kind='observation' AND w.trigger_kind IN (${market_trigger_kinds.map(kind => `'${kind}'`).join(",")})
   AND r.content_json->'$.trigger'=w.trigger_json
   AND json_type(r.content_json,'$.slot_ms')='integer' AND json_type(r.content_json,'$.query.as_of_ms')='integer'
   AND r.source_revision=CAST(r.content_json->>'$.query.as_of_ms' AS TEXT)
@@ -428,7 +432,9 @@ function project_market_check(row: DiagnosticRow) {
       observed_at_ms: current?.observed_at_ms ?? null,
     },
     disposition: receipt?.disposition ?? "unknown",
-    direction: receipt?.trigger.kind === "price_cross" ? receipt.trigger.direction : null,
+    direction: receipt?.trigger.kind === "price_cross" || receipt?.trigger.kind === "candle_reclaim" ? receipt.trigger.direction : null,
+    ...(receipt?.trigger.kind === "candle_reclaim" && { trigger: receipt.trigger,
+      ...(current?.kind === "candles" && { candle: current.candles[0] }) }),
     skipped_slots: receipt?.skipped_slots ?? null,
     previous_source_time_ms: receipt?.previous?.source_time_ms ?? null,
     cooldown_until_ms: receipt?.cooldown_until_ms ?? null,

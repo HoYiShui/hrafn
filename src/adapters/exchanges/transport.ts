@@ -3,12 +3,14 @@ import { request as https } from "node:https";
 import { createPrivateKey, sign } from "node:crypto";
 import type { Exchange } from "./market.js";
 
-export type Target = { kind: "exchange"; network: "MAINNET" | "TESTNET" } | { kind: "replay"; port: number };
+type Network = "MAINNET" | "TESTNET";
+export type Target = { kind: "exchange"; network: Network } | { kind: "replay"; port: number; network?: Network };
 type Query = { kind: "market"; exchange: Exchange }
-  | { kind: "clearinghouseState" | "openOrders" | "subAccounts" | "userRole"; exchange: "hyperliquid"; address: string }
+  | { kind: "clearinghouseState" | "openOrders" | "subAccounts" | "userRole" | "userAbstraction" | "spotClearinghouseState";
+    exchange: "hyperliquid"; address: string }
   | { kind: "balanceQuery" | "positionQuery"; exchange: "backpack"; key: string; secret: string };
 
-function get_hyperliquid_host(network: "MAINNET" | "TESTNET") {
+function get_hyperliquid_host(network: Network) {
   return network === "MAINNET" ? "api.hyperliquid.xyz" : "api.hyperliquid-testnet.xyz";
 }
 

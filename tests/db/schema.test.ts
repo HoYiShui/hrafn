@@ -5,16 +5,8 @@ import { create_model_for_tests } from "./model-fixtures.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { test, type TestContext } from "node:test";
-
-const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
-
-function create_database_for_tests(t: TestContext): DatabaseSync {
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
-  db.exec(schema);
-  return db;
-}
+import { test } from "node:test";
+import { open_schema_database_for_tests } from "./schema-fixture.js";
 
 function create_session_for_tests(db: DatabaseSync): void {
   db.exec(`
@@ -40,11 +32,11 @@ function create_background_step_for_tests(db: DatabaseSync, job: string): void {
     VALUES (?, ?, 0, 'context', 'running', '{}', 1, 0)`).run(`step-${job}`, job);
 }
 
-test("bootstrap creates exactly 45 STRICT tables without REAL columns and enables connection guards", (t) => {
-  const db = create_database_for_tests(t);
+test("bootstrap creates exactly 50 STRICT tables without REAL columns and enables connection guards", (t) => {
+  const db = open_schema_database_for_tests(t);
   const tables = db.prepare(`SELECT name, strict FROM pragma_table_list
     WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%'`).all();
-  assert.equal(tables.length, 45);
+  assert.equal(tables.length, 50);
   const persistence = readFileSync(new URL("../../docs/PERSISTENCE.md", import.meta.url), "utf8");
   const documentedTables = [...persistence.matchAll(/^\| ([a-z_]+) \|/gm)].map((match) => match[1]);
   assert.deepEqual(tables.map((table) => table.name).sort(), documentedTables.sort());
@@ -69,7 +61,7 @@ test("bootstrap creates exactly 45 STRICT tables without REAL columns and enable
 });
 
 test("preferences preserve scope, versions and immutable request receipts", (t) => {
-  const db = create_database_for_tests(t);
+  const db = open_schema_database_for_tests(t);
   create_session_for_tests(db);
   const insert = db.prepare("INSERT INTO preferences (scope_key,session_id,version,language,timezone) VALUES (?, ?, ?, ?, ?)");
   insert.run("global", null, 1, "fr-FR", null);
@@ -102,7 +94,7 @@ test("preferences preserve scope, versions and immutable request receipts", (t) 
 });
 
 test("all six proposal item kinds persist, while legacy account_binding is rejected", (t) => {
-  const db = create_database_for_tests(t);
+  const db = open_schema_database_for_tests(t);
   create_session_for_tests(db);
   db.exec(`
     INSERT INTO accounts
@@ -127,7 +119,7 @@ test("all six proposal item kinds persist, while legacy account_binding is rejec
 
 for (const product of ["summary", "memory", "message_summary"]) {
   test(`context_compaction can persist a ${product} background step (storage only)`, (t) => {
-    const db = create_database_for_tests(t);
+    const db = open_schema_database_for_tests(t);
     create_session_for_tests(db);
     create_job_for_tests(db, product, "context_compaction", product);
     create_background_step_for_tests(db, product);
@@ -141,7 +133,7 @@ for (const product of ["summary", "memory", "message_summary"]) {
 }
 
 test("a non-context session_driver job cannot own a background step", (t) => {
-  const db = create_database_for_tests(t);
+  const db = open_schema_database_for_tests(t);
   create_session_for_tests(db);
   create_job_for_tests(db, "driver", "session_driver", "summary");
   assert.throws(() => create_background_step_for_tests(db, "driver"), /only context jobs own background agent steps/);
@@ -149,7 +141,7 @@ test("a non-context session_driver job cannot own a background step", (t) => {
 });
 
 test("record_fact_attribution cannot use a background owner even before host input validation", (t) => {
-  const db = create_database_for_tests(t);
+  const db = open_schema_database_for_tests(t);
   create_session_for_tests(db);
   create_job_for_tests(db, "summary", "context_compaction", "summary");
   create_background_step_for_tests(db, "summary");
@@ -167,7 +159,7 @@ for (const scenario of [
   { name: "rejects a user message not incorporated into its Run", kind: "user_message", incorporated: false, rejection: /host input must be incorporated in the tool step owner Run/ },
 ]) {
   test(`record_fact_attribution ${scenario.name} (storage only)`, (t) => {
-    const db = create_database_for_tests(t);
+    const db = open_schema_database_for_tests(t);
     create_session_for_tests(db);
     db.exec(`
       INSERT INTO agent_runs

@@ -30,6 +30,10 @@ export type ApiRequest = Readonly<{
   read_json_text(): Promise<string>;
 }>;
 
+export type HttpRouteRequest = ApiRequest & Readonly<{
+  extend_response_deadline_by(additional_ms: number): void;
+}>;
+
 export type ApiResponse = Readonly<{ status: number; body: object }>;
 
 export function reject_http(status: number, code: string): never {
@@ -80,7 +84,7 @@ async function read_json_text(req: IncomingMessage, res: ServerResponse, signal:
 
 export async function start_http(
   config: Extract<ApiConfig, { kind: "enabled" }>,
-  route: (request: ApiRequest) => Promise<ApiResponse>,
+  route: (request: HttpRouteRequest) => Promise<ApiResponse>,
   shutdown: AbortSignal,
 ) {
   const api_auth = config.auth_token && hash_header(`Bearer ${config.auth_token}`);
@@ -101,12 +105,16 @@ export async function start_http(
     }
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, shutdown]);
-    const model_call = pathname === "/v1/model/invoke";
-    if (model_call) res.setTimeout(305000);
-    const deadline = setTimeout(() => {
+    const model_call = pathname === "/v1/model/invoke" || (req.method === "POST" &&
+      /^\/v1\/sessions\/[^/]+\/studies\/[^/]+\/forecast$/.test(pathname ?? ""));
+    const started_at = performance.now();
+    let response_timeout_ms = model_call ? 304000 : request_deadline_ms;
+    if (model_call) res.setTimeout(response_timeout_ms + 1000);
+    function expire_request() {
       controller.abort();
       write_response(res, 408, { error: { code: "REQUEST_TIMEOUT" } }, true);
-    }, model_call ? 304000 : request_deadline_ms);
+    }
+    let deadline = setTimeout(expire_request, response_timeout_ms);
     res.once("close", () => controller.abort());
     try {
       if (req.headers.expect && req.headers.expect.toLowerCase() !== "100-continue") {
@@ -128,6 +136,13 @@ export async function start_http(
         has_query: search.length > 1,
         search_params: new URLSearchParams(search),
         signal,
+        extend_response_deadline_by(additional_ms) {
+          response_timeout_ms += additional_ms;
+          const remaining_ms = response_timeout_ms - (performance.now() - started_at);
+          clearTimeout(deadline);
+          deadline = setTimeout(expire_request, remaining_ms);
+          res.setTimeout(remaining_ms + 1000);
+        },
         get_header: (name) => req.headersDistinct[name]?.length === 1 ? req.headersDistinct[name][0] : undefined,
         read_json_text: () => read_json_text(req, res, signal),
         read_json: async () => {

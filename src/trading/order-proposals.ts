@@ -3,18 +3,20 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { nonnegative_decimal } from "../adapters/exchanges/hyperliquid/native.js";
+import { Finance } from "../adapters/exchanges/wire.js";
 import { order_confirmation, order_intent, order_publication, order_receipt, type OrderIntentFields, type OrderReplacement,
   type OrderSelection } from "../contracts/order-proposals.js";
-import { build_testnet_basis, get_testnet_grant, testnet_basis, testnet_job, type TestnetGrant, type TestnetGrants,
+import { build_testnet_basis, get_hl_job, get_hl_mode, get_testnet_grant, testnet_basis, type HlNetwork, type TestnetGrant, type TestnetGrants,
   type TestnetReadAccess } from "../contracts/hl-testnet.js";
 import { refuse_session_command, type SessionInput } from "../contracts/session.js";
 import { decimal } from "../contracts/facts.js";
 import { parse_timestamp_ms } from "../contracts/parsers.js";
+import { unresolved_session_text } from "../runtime/session-queue.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { is_testnet_grant_active, is_testnet_intent_allowed, TestnetDecimal } from "./hl-testnet-grant.js";
 import { get_previous_testnet_cancel, get_protected_cancel_target, get_protected_cancel_warning, get_saved_protected_cancel_blocker,
   protected_parent_cancel_warning, testnet_target_status } from "./hl-testnet-protected-cancel.js";
-import { protected_cancel_basis, require_testnet_update, type ProtectedCancelBasis, type TestnetAttemptScope } from "./hl-testnet-records.js";
+import { hyperliquid_approval_joins, hyperliquid_approval_where, get_hl_account_network, protected_cancel_basis, require_testnet_update, type ProtectedCancelBasis, type TestnetAttemptScope } from "./hl-testnet-records.js";
 import { has_demo_account } from "./bindings.js";
 import { get_actionable_order_item_refs, get_proposal_view, read_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
 import { execution_observation_ref, get_execution_observation } from "./synthetic-execution-facts.js";
@@ -31,7 +33,7 @@ const cancellation_basis = z.object({ exchange_namespace: z.string(), exchange_o
 type CancellationBasis = z.output<typeof cancellation_basis>;
 const cancellable_status = cancellation_basis.shape.status;
 const order_basis = z.object({ item_ref: z.uuid(), generation: z.int().positive(), version_ref: z.uuid(),
-  quantities: z.array(z.string()), cancellation: z.union([cancellation_basis, z.string()]).nullable(),
+  quantities: z.array(z.string()), quantity_target: z.string().optional(), cancellation: z.union([cancellation_basis, z.string()]).nullable(),
   testnet: testnet_basis.optional(), account_observation: execution_observation_ref.nullable().optional() });
 type OrderBasis = z.infer<typeof order_basis>;
 type CurrentBasis = Omit<OrderBasis, "item_ref" | "cancellation" | "account_observation"> & { cancellation: CancellationBasis | null };
@@ -48,7 +50,8 @@ function get_order_binding(db: DatabaseSync, input: OrderContext, intent: OrderI
     WHERE b.session_id=? AND b.status='active' AND b.closed_at IS NULL`).get(input.session_ref);
   if (!binding || binding.account_ref !== intent.account_ref || binding.binding_ref !== intent.binding_ref) return;
   const grant = get_testnet_grant(input.testnet, binding.account_ref);
-  const testnet = !input.simulate && grant && is_testnet_intent_allowed(intent, grant)
+  const testnet = !input.simulate && grant && (grant.network !== "MAINNET" || has_telegram_order_route(db, input.session_ref))
+    && is_testnet_intent_allowed(intent, grant)
     && is_testnet_grant_active(db, grant, input.now) ? build_testnet_basis(grant) : undefined;
   if (!testnet && (!has_demo_account(db, binding.account_ref)
     || (intent.action === "place" && intent.protections.some(order => order.limit_price !== undefined)))) return;
@@ -62,7 +65,7 @@ function get_order_version(db: DatabaseSync, input: OrderContext) {
 }
 
 function get_quantity_basis(db: DatabaseSync, input: OrderContext, intent: Place, quantity: Quantity, generation: number) {
-  if (quantity.kind === "absolute") return `${quantity.quantity} ${quantity.unit}`;
+  if (quantity.kind === "absolute") return { display: `${quantity.quantity} ${quantity.unit}` };
   const row = db.prepare(`SELECT content_json,observed_at FROM context_records r WHERE r.id=? AND r.revision=?
     AND r.kind='observation' AND r.account_id=? AND r.observed_at IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
@@ -83,15 +86,18 @@ function get_quantity_basis(db: DatabaseSync, input: OrderContext, intent: Place
   if (intent.position_effect !== "reduce" || matches.length !== 1 || !entry
     || entry.quantity.startsWith("-") || !/[1-9]/u.test(entry.quantity)) return;
   const { record_ref, revision } = quantity.basis;
-  return `比例 ${quantity.ratio} × ${entry.side === "short" ? "空仓" : "多仓"} ${entry.quantity}（${record_ref} v${revision}，${date.toISOString()}）；${quantity.basis_description}；${quantity.rounding_policy}`;
+  return {
+    display: `比例 ${quantity.ratio} × ${entry.side === "short" ? "空仓" : "多仓"} ${entry.quantity}（${record_ref} v${revision}，${date.toISOString()}）；${quantity.basis_description}；${quantity.rounding_policy}`,
+    target: new Finance(entry.quantity).times(quantity.ratio).toFixed(),
+  };
 }
 
-function get_testnet_order_placement(db: DatabaseSync, intent: Extract<OrderIntentFields, { action: "cancel" }>, session_ref: string) {
+function get_testnet_order_placement(db: DatabaseSync, intent: Extract<OrderIntentFields, { action: "cancel" }>, session_ref: string, network?: HlNetwork) {
   return db.prepare(`SELECT a.request_json->>'market' market,json_array_length(a.request_json,'$.orders') order_count
     FROM orders o JOIN order_attempts a ON a.id=o.attempt_id
     WHERE o.id=? AND o.account_id=? AND o.origin_session_id=? AND a.binding_id=? AND a.operation_key='place'
-      AND a.request_json->>'mode'='hyperliquid_testnet' AND o.attribution_source='submission' AND o.exchange_namespace='perp'`)
-    .get(intent.order_ref, intent.account_ref, session_ref, intent.binding_ref);
+      AND a.request_json->>'mode'=? AND o.attribution_source='submission' AND o.exchange_namespace='perp'`)
+    .get(intent.order_ref, intent.account_ref, session_ref, intent.binding_ref, get_hl_mode(network));
 }
 
 function build_order_basis(db: DatabaseSync, input: OrderContext, intent: OrderIntentFields,
@@ -110,7 +116,7 @@ function build_order_basis(db: DatabaseSync, input: OrderContext, intent: OrderI
     const grant = get_testnet_grant(input.testnet, intent.account_ref);
     let protection;
     if (testnet && grant) {
-      const placement = get_testnet_order_placement(db, intent, input.session_ref);
+      const placement = get_testnet_order_placement(db, intent, input.session_ref, grant.network);
       if (placement?.market !== grant.market || placement.order_count !== 1) {
         if (grant.allow_protection !== true) return null;
         protection = get_protected_cancel_target(db, grant, { ...intent, session_ref: input.session_ref }, grant.market, input.now,
@@ -141,13 +147,16 @@ function build_order_basis(db: DatabaseSync, input: OrderContext, intent: OrderI
     return { generation, version_ref, quantities: [], cancellation, testnet };
   }
   if (intent.system_version_ref !== version_ref) return null;
-  const quantities = [];
-  for (const value of [intent.quantity, ...intent.protections.map(p => p.quantity)]) {
-    const basis = get_quantity_basis(db, input, intent, value, generation);
-    if (basis === undefined) return null;
-    quantities.push(basis);
+  const primary = get_quantity_basis(db, input, intent, intent.quantity, generation);
+  if (!primary) return null;
+  const quantities = [primary.display];
+  for (const protection of intent.protections) {
+    const basis = get_quantity_basis(db, input, intent, protection.quantity, generation);
+    if (!basis) return null;
+    quantities.push(basis.display);
   }
-  return { generation, version_ref, quantities, cancellation: null, testnet };
+  return { generation, version_ref, quantities, cancellation: null, testnet,
+    ...(primary.target !== undefined && { quantity_target: primary.target }) };
 }
 
 function build_order_item(db: DatabaseSync, input: OrderContext, intent: OrderIntentFields): DisplayItem | null {
@@ -187,26 +196,21 @@ function has_telegram_order_route(db: DatabaseSync, session_ref: string) {
 }
 
 function render_testnet_order_approval(telegram: boolean) {
-  const buttons = telegram
-    ? "若原展示有对应项的确认按钮，可逐项点击。原展示只有一项时，「确认全部」只确认该项。" : "";
-  return `${buttons}${testnet_http_confirmation}，填写当前展示的 view_ref、decision=approve 和所选项的 item_refs。`;
+  if (telegram) return "请在最新订单卡片上点击对应项的确认按钮。";
+  return `${testnet_http_confirmation}，填写当前展示的 view_ref、decision=approve 和所选项的 item_refs。`;
 }
 
 function render_order(item: DisplayItem, ordinal: number, telegram: boolean, grant?: TestnetGrant) {
   const { intent, basis, availability } = item;
   const { generation, version_ref, quantities, item_ref, cancellation } = basis;
-  if (availability.kind !== "actionable") {
-    const target = intent.action === "place" ? intent.market : `撤单 ${intent.order_ref}`;
-    if (availability.kind !== "approved") return `${ordinal}. ${target} · ${availability.status}（项 ${item_ref}）`;
-    const reply = `回复本条展示 /choose reject ${ordinal}`;
-    const withdrawal = basis.testnet
-      ? `${telegram ? `在 Telegram ${reply}，或` : ""}${testnet_http_confirmation}（当前 view_ref，decision=reject，item_refs 选本项）`
-      : `回复 /choose reject ${ordinal}`;
-    return `${ordinal}. ${target} · 已批准，尚未发送。撤回可${withdrawal}（项 ${item_ref}）`;
-  }
-  const status = availability.status ? ` · ${availability.status}` : "";
-  const network = basis.testnet && grant ? `Hyperliquid Testnet · 授权 ${grant.grant_ref} · 单项上限 ${grant.max_order_usdc} USDC · 截止 ${new Date(grant.expires_at_ms).toISOString()}\n` : "";
-  const details = `${network}${intent.account_ref} 第 ${generation} 代 · 绑定 ${intent.binding_ref}\n系统版本 ${version_ref} · 项 ${item_ref}`;
+  const withdrawal = telegram ? `发送前可点「撤回第 ${ordinal} 项」` : `发送前可撤回。${testnet_http_confirmation}（当前 view_ref，decision=reject，item_refs 选本项）`;
+  const status = availability.kind === "approved" ? ` · 已批准，尚未发送。${withdrawal}`
+    : availability.status ? ` · ${availability.status}` : "";
+  const network = basis.testnet && grant ? grant.network === "MAINNET"
+    ? `Hyperliquid Mainnet（主网实盘） · 子账户 ${grant.account_address} · 授权 ${grant.grant_ref} · 单项上限 ${grant.max_order_usdc} USDC · 截止 ${new Date(grant.expires_at_ms).toISOString()}\n`
+    : `Hyperliquid Testnet · 授权 ${grant.grant_ref} · 单项上限 ${grant.max_order_usdc} USDC · 截止 ${new Date(grant.expires_at_ms).toISOString()}\n` : "";
+  const details = telegram && !basis.testnet ? `账户 ${intent.account_ref} · 第 ${generation} 代绑定`
+    : `${network}${intent.account_ref} 第 ${generation} 代 · 绑定 ${intent.binding_ref}\n系统版本 ${version_ref} · 项 ${item_ref}`;
   if (intent.action === "cancel") {
     const order = typeof cancellation === "object" && cancellation
       ? `${render_cancellation_basis(cancellation)} · 外部订单 ${cancellation.exchange_order_id}` : cancellation;
@@ -229,35 +233,49 @@ function render_order(item: DisplayItem, ordinal: number, telegram: boolean, gra
   const protection = intent.protections.map((p, i) => `${p.purpose === "take_profit" ? "止盈" : "止损"} ${p.trigger_basis} ${p.trigger_price}`
     + `${p.limit_price ? ` → 限价 ${p.limit_price}` : ""} ${quantities[i + 1]}`);
   const warning = basis.testnet && protection.length > 0 ? `\n${protected_parent_cancel_warning}` : "";
-  return `${ordinal}. ${intent.market} ${intent.side === "buy" ? "买入" : "卖出"}${intent.position_effect === "reduce" ? "减仓" : "增仓"} · ${execution}${status}\n${details}\n数量 ${quantities[0]}\n保护 ${protection.join("；") || "未要求"}${warning}\n预期影响 ${intent.account_impact}。实际成交、资金与保证金影响未知。`;
+  const plan = intent.decision_plan;
+  const line = plan?.protection_line;
+  const advisory = plan ? [`\n计划 ${plan.objective}`, plan.risk && `风险判据 ${plan.risk}`,
+    plan.invalidation && `失效条件 ${plan.invalidation}`, line && `参考线 ${line.market} ${line.trigger_basis} ${line.trigger_price}（${line.purpose === "stop_loss" ? "止损" : "止盈"}讨论依据）`]
+    .filter(Boolean).join("\n") : "";
+  const target = basis.quantity_target === undefined ? ""
+    : `\n理论减仓量 ${basis.quantity_target} ${intent.market}（步长换算前）`;
+  return `${ordinal}. ${intent.market} ${intent.side === "buy" ? "买入" : "卖出"}${intent.position_effect === "reduce" ? "减仓" : "增仓"} · ${execution}${status}\n${details}\n数量 ${quantities[0]}${target}\n保护 ${protection.join("；") || "未要求"}${warning}${advisory}\n预期影响 ${intent.account_impact.trimEnd().replace(/[。]+$/u, "")}。实际成交、资金与保证金影响未知。`;
 }
 
-function render_order_view_choices({ view_ref, ordinals, simulate, testnet, telegram }: {
-  view_ref: string; ordinals: readonly number[]; simulate: boolean; testnet: boolean; telegram: boolean;
+function render_order_view_choices({ view_ref, ordinals, simulate, testnet, mainnet, telegram }: {
+  view_ref: string; ordinals: readonly number[]; simulate: boolean; testnet: boolean; mainnet: boolean; telegram: boolean;
 }) {
-  const view = `展示 ${view_ref}。`;
+  const view = telegram ? "" : `展示 ${view_ref}。`;
   if (!ordinals.length) return `${view}当前没有可批准项。`;
-  const choices = `${view}可操作项 ${ordinals.join(",")}。`;
-  if (testnet) return `${choices}确认后将重新核对测试网账户与市场，再尝试提交。${render_testnet_order_approval(telegram)}`;
-  const example = ordinals.slice(0, 2).join(",");
-  const effect = simulate ? "确认后会核对账户并尝试提交到本机模拟交易所。" : "确认只登记待办。";
-  return `${choices}${effect}按项选择时，回复本消息 /choose approve ${example}（按需填写项号）。`;
+  const choices = `${view}可确认第 ${ordinals.join("、")} 项。`;
+  if (mainnet) return `${choices}请在原 Telegram 展示逐项点击批准。批准后 Core 会重新核对主网子账户与市场，再尝试提交实盘订单。`;
+  const effect = testnet ? "确认后将重新核对测试网账户与市场，再尝试提交。"
+    : simulate ? "确认后会核对账户并尝试提交到本机模拟交易所。"
+    : telegram ? "确认只登记待办，不会发送订单。" : "确认只登记待办。不会发送订单。";
+  const instructions = telegram ? "\n按下方项号确认、拒绝或暂缓。要修改，请回复这张卡说明改动，收到新卡后再确认。"
+    : testnet ? render_testnet_order_approval(false) : "";
+  return `${choices}${effect}${instructions}`;
 }
 
 function publish_order_view(db: DatabaseSync, input: SessionInput, proposal_ref: string, revision: number,
   items: DisplayItem[], replacement_map: readonly object[]) {
   if (items.length !== 1 && items.some(({ basis }) => typeof basis.cancellation === "object" && basis.cancellation?.protection)) {
-    return refuse_session_command("invalid_order_basis", "测试网保护组撤单须单独展示并确认一个目标。");
+    return refuse_session_command("invalid_order_basis", "Hyperliquid 保护组撤单须单独展示并确认一个目标。");
   }
   const view_ref = randomUUID();
   const item_refs = items.map(item => item.basis.item_ref);
   const actionable = items.flatMap((item, index) => item.availability.kind === "actionable" ? [index + 1] : []);
   const actionable_item_refs = items.filter(item => item.availability.kind === "actionable").map(item => item.basis.item_ref);
-  const telegram = items.some(item => !!item.basis.testnet) && has_telegram_order_route(db, input.session_ref);
+  const telegram = has_telegram_order_route(db, input.session_ref);
+  const withdrawal_item_refs = items.filter(item => item.availability.kind === "approved").map(item => item.basis.item_ref);
   const testnet = items.some(item => item.availability.kind === "actionable" && !!item.basis.testnet);
-  const text = [`订单提案 ${proposal_ref} · 第 ${revision} 版`, ...items.map((item, i) =>
+  const mainnet = items.some(item => item.availability.kind === "actionable" && item.basis.testnet?.network === "MAINNET");
+  const title = telegram ? `订单提案 ${proposal_ref.slice(0, 8)} · 第 ${revision} 版${revision > 1 ? "（旧卡已失效）" : ""}`
+    : `订单提案 ${proposal_ref} · 第 ${revision} 版`;
+  const text = [title, ...items.map((item, i) =>
     render_order(item, i + 1, telegram, get_testnet_grant(input.testnet, item.intent.account_ref))),
-    render_order_view_choices({ view_ref, ordinals: actionable, simulate: input.simulate === true, testnet, telegram })].join("\n\n");
+    render_order_view_choices({ view_ref, ordinals: actionable, simulate: input.simulate === true, testnet, mainnet, telegram })].join("\n\n");
   if (text.length > 4096) return refuse_session_command("display_too_large", "展示超过渠道限制，请分成较小的提案。");
   if (revision === 1) db.prepare("INSERT INTO proposals (id,session_id,status,created_at) VALUES (?,?,'presented',?)")
     .run(proposal_ref, input.session_ref, input.now);
@@ -270,7 +288,8 @@ function publish_order_view(db: DatabaseSync, input: SessionInput, proposal_ref:
     insert.run(basis.item_ref, proposal_ref, input.session_ref, input.system_ref, basis.version_ref, intent.account_ref,
       JSON.stringify(intent), input.now);
   }
-  seal_proposal_view(db, input, proposal_ref, view_ref, revision, display, item_refs,
+  const sealed = telegram && withdrawal_item_refs.length ? { ...display, withdrawal_item_refs } : display;
+  seal_proposal_view(db, input, proposal_ref, view_ref, revision, sealed, item_refs,
     { input_ref: input.input_ref, items: items.map(item => item.basis), ...(input.simulate && { simulation: true }) }, replacement_map);
   return display;
 }
@@ -298,31 +317,27 @@ export function has_applicable_order_approval(db: DatabaseSync, item_ref: string
   return !!view?.simulation && !!item && has_current_order_basis(db, input, item);
 }
 
+const mainnet_approval_input = `e.kind='user_callback' AND e.source GLOB 'telegram:[0-9]*'
+  AND e.principal_json->>'kind'='user' AND e.payload_json->'target'=s.route_json
+  AND e.payload_json->>'$.target.channel'='telegram' AND e.payload_json->>'$.target.topic.kind'='topic'
+  AND e.payload_json->>'$.operation.kind'='button' AND e.payload_json->>'$.operation.decision'='approve'
+  AND e.payload_json->>'$.operation.view_ref'=v.id
+  AND EXISTS (SELECT 1 FROM proposal_view_items selected WHERE selected.view_id=v.id AND selected.item_id=i.id
+    AND (selected.ordinal+1=e.payload_json->>'$.operation.ordinal' OR (json_type(e.payload_json,'$.operation.ordinal') IS NULL
+      AND (SELECT count(*) FROM proposal_view_items WHERE view_id=v.id)=1)))`;
+
 export function get_approved_testnet_item(db: DatabaseSync, item_ref: string, grant: TestnetGrant, now: number,
   options: { allow_terminal_cancel_target?: boolean } = {}) {
   const row = db.prepare(`SELECT i.session_id session_ref,i.approved_view_id view_ref,s.default_version_id version_ref,
     i.approval_decision_id decision_ref,j.id job_ref,c.id scope_ref,latest.view_id latest_view_ref
-    FROM proposal_items i JOIN trading_sessions s ON s.id=i.session_id AND s.status='active'
+    ${hyperliquid_approval_joins}
     JOIN proposal_view_items latest ON latest.item_id=i.id AND latest.view_id=(
       SELECT id FROM proposal_views WHERE proposal_id=i.proposal_id AND sealed_at IS NOT NULL ORDER BY revision DESC LIMIT 1)
-    JOIN trading_systems t ON t.id=s.system_id AND t.status='active'
-    JOIN conversation_scopes c ON c.session_id=s.id
-    JOIN account_bindings b ON b.id=i.intent_json->>'binding_ref' AND b.account_id=i.account_id AND b.session_id=s.id
-    JOIN proposal_views v ON v.id=i.approved_view_id AND v.proposal_id=i.proposal_id AND v.sealed_at>=b.opened_at
-    JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.view_id=v.id AND d.action='approve' AND d.outcome='accepted'
     JOIN proposal_decision_items m ON m.decision_id=d.id AND m.item_id=i.id AND m.view_id=v.id AND m.session_id=s.id
-    JOIN inbox_events e ON e.id=d.input_id AND e.scope_id=c.id AND e.kind='user_callback' AND e.semantic_status='processed'
-      AND e.principal_json=d.principal_json AND e.received_at BETWEEN v.sealed_at AND d.created_at
-    JOIN inbox_events draft ON draft.id=v.calculation_basis_json->>'input_ref' AND draft.scope_id=c.id
-      AND draft.kind='user_message' AND draft.semantic_status='processed' AND draft.seq<e.seq
-    JOIN jobs j ON j.scope_id=c.id AND j.item_id=i.id AND j.kind='submit_order' AND j.dedupe_key='submit_order:'||i.id
-      AND j.status='queued' AND j.payload_json=? AND j.available_at<=? AND j.attempts=0
-    WHERE i.id=? AND i.account_id=? AND i.kind='order' AND i.status='approved' AND i.superseded_by_view_id IS NULL
+    ${hyperliquid_approval_where} AND v.proposal_id=i.proposal_id
       AND d.created_at BETWEEN ? AND ? AND v.sealed_at>=?
-      AND NOT EXISTS (SELECT 1 FROM inbox_events p WHERE p.scope_id=c.id AND p.kind='user_message'
-        AND p.semantic_status IN ('pending','needs_clarification'))
-      AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id)`)
-    .get(testnet_job, now, item_ref, grant.account_ref, grant.starts_at_ms, now, grant.starts_at_ms);
+      AND (?=0 OR (${mainnet_approval_input}))`)
+    .get(get_hl_job(grant.network), now, item_ref, grant.account_ref, grant.starts_at_ms, now, grant.starts_at_ms, grant.network === "MAINNET" ? 1 : 0);
   if (!row) return;
   const { session_ref, version_ref, view_ref, scope_ref, job_ref, decision_ref, latest_view_ref } = z.object({
     session_ref: z.uuid(), version_ref: z.uuid().nullable(), view_ref: z.uuid(), scope_ref: z.uuid(), job_ref: z.uuid(),
@@ -345,6 +360,10 @@ export function get_approved_testnet_item(db: DatabaseSync, item_ref: string, gr
 
 function has_testnet_order_warning(view: { display: unknown; items: readonly unknown[] }, item: { basis: OrderBasis; intent: OrderIntentFields }) {
   const { basis, intent } = item;
+  if (basis.testnet?.network === "MAINNET") {
+    const display = z.object({ text: z.string() }).safeParse(view.display);
+    if (!display.success || !display.data.text.includes("Hyperliquid Mainnet（主网实盘）")) return false;
+  }
   if (intent.action === "cancel") return has_protected_cancel_warning(view, basis);
   if (!basis.testnet || intent.protections.length === 0) return true;
   const display = z.object({ text: z.string() }).safeParse(view.display);
@@ -390,15 +409,22 @@ function get_order_items(db: DatabaseSync, input: Pick<SessionInput, "session_re
   }) };
 }
 
-export function list_current_order_choices(db: DatabaseSync, input: OrderContext & { simulate: boolean }, view_ref: string) {
+export function list_current_order_choices(db: DatabaseSync, input: OrderContext & { simulate: boolean }, view_ref: string, channel: "http" | "telegram" = "telegram") {
+  return list_order_approval_choices(db, input, view_ref, channel).map(choice => choice.ordinal);
+}
+
+export function list_order_approval_choices(db: DatabaseSync, input: OrderContext & { simulate: boolean }, view_ref: string, channel: "http" | "telegram" = "telegram") {
   const view = get_order_items(db, input, view_ref);
   if (!view?.current || view.simulation !== input.simulate || db.prepare(`SELECT 1 FROM inbox_events e
     JOIN conversation_scopes c ON c.id=e.scope_id AND c.session_id=?
-    WHERE e.kind='user_message' AND e.semantic_status IN ('pending','needs_clarification') LIMIT 1`).get(input.session_ref)) return [];
+    WHERE e.kind='user_message' AND ${unresolved_session_text} LIMIT 1`).get(input.session_ref)) return [];
   return view.items.flatMap((item, index) => item.approval_decision_id === null
     && (item.status === "proposed" || item.status === "deferred")
+    && (channel === "telegram" || item.basis.testnet?.network !== "MAINNET")
     && view.actionable_item_refs?.includes(item.item_ref) !== false && has_testnet_order_warning(view, item)
-    && has_current_order_basis(db, input, item) && !has_superseded_order_observation(db, input, view, item) ? [index + 1] : []);
+    && has_current_order_basis(db, input, item) && !has_superseded_order_observation(db, input, view, item) ? [{
+      ordinal: index + 1, deadline_at_ms: item.basis.testnet ? get_testnet_grant(input.testnet, item.intent.account_ref)?.expires_at_ms : undefined,
+    }] : []);
 }
 
 export function read_http_proposal_view(db: DatabaseSync, args: {
@@ -411,10 +437,17 @@ export function read_http_proposal_view(db: DatabaseSync, args: {
   if (!approval.success) return view;
   const version_ref = z.uuid().nullable().parse(db.prepare("SELECT default_version_id FROM trading_sessions WHERE id=?")
     .get(session_ref)?.default_version_id);
-  const choices = list_current_order_choices(db, { ...args, version_ref, now: Date.now(), simulate: args.simulate === true }, view_ref);
-  const actionable_item_refs = approval.data.args.item_refs.filter((_, index) => choices.includes(index + 1));
+  const choices = list_current_order_choices(db, { ...args, version_ref, now: Date.now(), simulate: args.simulate === true }, view_ref, "http");
+  const items = z.array(z.object({ item_ref: z.uuid(), status: z.string() })).parse(view.items);
+  const actionable_item_refs = items.flatMap(({ item_ref }, index) => choices.includes(index + 1) ? [item_ref] : []);
+  const revocable_item_refs = view.current ? items.flatMap(({ item_ref, status }) =>
+    status === "approved" && !has_started_submission(db, item_ref) ? [item_ref] : []) : [];
+  const decision_receipts = db.prepare(`SELECT result_json FROM proposal_decisions
+    WHERE session_id=? AND view_id=? AND outcome='accepted' ORDER BY rowid`).all(session_ref, view_ref)
+    .map(row => order_receipt.safeParse(JSON.parse(z.string().parse(row.result_json))))
+    .flatMap(receipt => receipt.success ? [receipt.data] : []);
   const { approve: _, ...display } = view;
-  return { ...display, actionable_item_refs, ...(actionable_item_refs.length > 0 && {
+  return { ...display, actionable_item_refs, revocable_item_refs, decision_receipts, ...(actionable_item_refs.length > 0 && {
     approve: { ...approval.data, args: { ...approval.data.args, item_refs: actionable_item_refs } },
   }) };
 }
@@ -462,7 +495,8 @@ export function cancel_order_job(db: DatabaseSync, item_ref: string, now: number
 export function settle_unsent_testnet_cancel(db: DatabaseSync, item_ref: string, { order_ref }: { order_ref: string },
   target_status: z.output<typeof testnet_target_status> | "unknown", observation_ref: string,
   reason: "target_already_terminal" | "target_already_triggered" | "cancel_basis_changed", now: number) {
-  const execution = { network: "TESTNET", state: "failed", reason, order_ref, target_status, observation_ref,
+  const network = get_hl_account_network(db, z.uuid().parse(db.prepare("SELECT account_id FROM proposal_items WHERE id=?").get(item_ref)?.account_id));
+  const execution = { network, state: "failed", reason, order_ref, target_status, observation_ref,
     ...(reason === "cancel_basis_changed" && { requires_confirmation: true }) };
   require_testnet_update(db.prepare("UPDATE proposal_items SET status='failed',execution_json=? WHERE id=? AND status='approved'")
     .run(JSON.stringify(execution), item_ref));
@@ -516,12 +550,13 @@ export function settle_testnet_cancel_approval_if_saved_blocker(db: DatabaseSync
 }
 
 export function settle_testnet_approval_if_legacy(db: DatabaseSync, item_ref: string, account_ref: string, now: number) {
+  const network = get_hl_account_network(db, account_ref);
   const row = db.prepare(`SELECT i.session_id session_ref,i.approved_view_id view_ref FROM proposal_items i
     JOIN jobs j ON j.item_id=i.id AND j.kind='submit_order' AND j.dedupe_key='submit_order:'||i.id
       AND j.status='queued' AND j.payload_json=? AND j.attempts=0 AND j.available_at<=?
     WHERE i.id=? AND i.account_id=? AND i.kind='order' AND i.status='approved' AND i.superseded_by_view_id IS NULL
       AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id)`)
-    .get(testnet_job, now, item_ref, account_ref);
+    .get(get_hl_job(network), now, item_ref, account_ref);
   if (!row) return false;
   const session_ref = z.uuid().parse(row.session_ref);
   const view = get_order_items(db, { session_ref }, z.uuid().parse(row.view_ref));
@@ -529,11 +564,11 @@ export function settle_testnet_approval_if_legacy(db: DatabaseSync, item_ref: st
   if (!view || view.simulation || !item?.basis.testnet) return false;
   const { intent, basis: { cancellation } } = item;
   const protection = typeof cancellation === "object" ? cancellation?.protection : undefined;
-  const placement = intent.action === "cancel" && !protection ? get_testnet_order_placement(db, intent, session_ref) : undefined;
+  const placement = intent.action === "cancel" && !protection ? get_testnet_order_placement(db, intent, session_ref, network) : undefined;
   const missing_protection = typeof placement?.order_count === "number" && placement.order_count > 1;
   if (!missing_protection && has_testnet_order_warning(view, item)) return false;
 
-  const execution = { network: "TESTNET", state: "failed", reason: "binding_or_basis_changed", requires_confirmation: true };
+  const execution = { network, state: "failed", reason: "binding_or_basis_changed", requires_confirmation: true };
   require_testnet_update(db.prepare("UPDATE proposal_items SET status='failed',execution_json=? WHERE id=? AND status='approved'")
     .run(JSON.stringify(execution), item_ref));
   cancel_order_job(db, item_ref, now);
@@ -598,11 +633,18 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
   const decision_ref = randomUUID();
   const item_refs = items.map(item => item.item_ref);
   const testnet = items.some(item => !!item.basis.testnet);
+  const mainnet = items.some(item => item.basis.testnet?.network === "MAINNET");
   const barrier = options.refusal ?? get_text_barrier(db, input);
   const refusal = barrier ?? (!view.current ? refuse_session_command("stale_view", "原展示已替换，请从当前展示重新选择。") : undefined)
-    ?? (decision === "approve" && testnet && !db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND scope_id=? AND kind='user_callback'")
-      .get(input.input_ref, input.scope_ref) ? refuse_session_command("invalid_selection",
-      `测试网订单须由用户独立确认，文字不能批准。${render_testnet_order_approval(has_telegram_order_route(db, input.session_ref))}`) : undefined)
+    ?? (decision === "approve" && mainnet && (items.length !== 1 || !db.prepare(`SELECT 1 FROM inbox_events e
+      JOIN trading_sessions s ON s.id=? JOIN proposal_views v ON v.id=? JOIN proposal_items i ON i.id=?
+      WHERE e.id=? AND e.scope_id=? AND (${mainnet_approval_input})`).get(input.session_ref, view_ref, item_refs[0]!, input.input_ref, input.scope_ref))
+      ? refuse_session_command("button_required", "主网实盘订单须使用原 Telegram 展示中的批准按钮。") : undefined)
+    ?? (decision === "approve" && (testnet || input.channel === "telegram")
+      && !db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND scope_id=? AND kind='user_callback'").get(input.input_ref, input.scope_ref)
+      ? refuse_session_command("invalid_selection", `${testnet ? "测试网" : ""}订单须由用户独立确认，文字不能批准。${render_testnet_order_approval(has_telegram_order_route(db, input.session_ref))}`) : undefined)
+    ?? (decision === "defer" && items.every(item => item.status === "deferred")
+      ? refuse_session_command("already_decided", "所选项已暂缓，无需重复操作。") : undefined)
     ?? (decision === "approve" && view.simulation !== (input.simulate === true)
       ? refuse_session_command("binding_or_basis_changed", "执行模式已变化，请重新生成展示后确认。") : undefined)
     ?? (decision === "approve" && items.some(item => ["deferred", "superseded"].includes(item.status) && item.approval_decision_id !== null)
@@ -616,11 +658,16 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
       ? refuse_session_command("binding_or_basis_changed", "账户授权、绑定代次、版本或计算依据已变化。") : undefined);
   const state = decision === "approve" ? "approved" : decision === "reject" ? "rejected" : "deferred";
   const approved = view.simulation ? "已批准所选项，等待账户核验和模拟提交。受理及成交以核对结果为准。"
+    : mainnet ? "已批准所选主网实盘订单，等待子账户与市场核验。受理及成交以核对结果为准。"
     : testnet ? "已批准所选项，等待测试网账户与市场核验。受理及成交以核对结果为准。"
     : "已批准所选项并登记待办，尚未发送订单。";
-  const text = state === "approved" ? approved
+  const withdrawn = items.some(item => item.status === "approved");
+  const outcome = state === "approved" ? approved
     : state === "rejected" ? "已拒绝所选项。" : "已暂缓所选项。复议时间须另行确认。";
-  const result = refusal ? { ...refusal, decision_ref } : order_receipt.parse({ state, proposal_ref: view.proposal_ref,
+  const ordinals = view.items.flatMap((item, index) => wanted.has(item.item_ref) ? [index + 1] : []);
+  const heading = input.channel === "telegram" ? `订单提案 ${view.proposal_ref.slice(0, 8)} · 第 ${view.revision} 版 · 第 ${ordinals.join("、")} 项\n` : "";
+  const text = heading + outcome + (withdrawn ? "已撤回尚未发送的批准。" : "");
+  const result = refusal ? { ...refusal, text: heading + refusal.text, decision_ref } : order_receipt.parse({ state, proposal_ref: view.proposal_ref,
     view_ref, item_refs, decision_ref, text });
   record_proposal_decision(db, input, selection, view.proposal_ref, item_refs, result, options.request_id);
   if (result.state === "refused") return result;
@@ -630,7 +677,7 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
         .run(decision_ref, view_ref, item_ref);
       db.prepare(`INSERT INTO jobs (id,kind,scope_id,item_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
         VALUES (?,'submit_order',?,?,?,?,1,'queued',?,1,?)`)
-        .run(randomUUID(), input.scope_ref, item_ref, `submit_order:${item_ref}`, basis.testnet ? testnet_job : input.simulate ? simulation_payload : "{}",
+        .run(randomUUID(), input.scope_ref, item_ref, `submit_order:${item_ref}`, basis.testnet ? get_hl_job(basis.testnet.network) : input.simulate ? simulation_payload : "{}",
           input.now, input.now);
     } else {
       db.prepare("UPDATE proposal_items SET status=? WHERE id=?").run(state, item_ref);

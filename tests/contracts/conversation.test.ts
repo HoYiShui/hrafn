@@ -8,28 +8,57 @@ const read = { type: "tool_use", id: "one", name: "build_session_context", input
 const reply = (blocks: object[], stop_reason = "tool_use") => JSON.stringify({ role: "assistant", type: "message",
   id: "synthetic", usage: { input_tokens: 1, output_tokens: 1 }, content: [signed, ...blocks], stop_reason });
 
-test("Session evidence uses fixed-length arrays with a single item schema on the wire", () => {
+test("TradingSession neither advertises nor accepts a valid Personal Memory edit", () => {
+  const input = { basis: "Explicit correction", outcome: { kind: "personal_memory_edit", quote: "删除这条判断",
+    edit: { action: "delete", record_ref: "c3c02510-5c48-4df8-b9af-92201f365190", expected_revision: 2 },
+    reply: { content: "已删除" } } };
+  const call = { ...read, name: "record_general_input_processing", input };
+  assert.equal(parse_general_reply(reply([call])).tools.length, 1);
+  assert.doesNotMatch(JSON.stringify(session_tools), /personal_memory_edit/);
+  assert.throws(() => parse_session_reply(reply([{ ...call, name: "record_input_processing", input: { kind: "done", ...input } }])));
+});
+
+test("Session evidence exposes bounded sources and record assessments without dependent selection", () => {
   const tools = JSON.parse(JSON.stringify(session_tools));
   const schema = tools.find((tool: { name: string }) => tool.name === "record_evidence").input_schema;
   const { sources, assessments, dependents } = schema.properties.content.properties;
-  for (const [field, count] of [[sources, 1], [assessments, 0], [dependents, 0]]) {
-    assert.equal(field.type, "array");
-    assert.equal(field.minItems, count);
-    assert.equal(field.maxItems, count);
-    assert.equal(Array.isArray(field.items), false);
-    assert.equal(Object.hasOwn(field, "additionalItems"), false);
-  }
-  assert.equal(sources.items.properties.kind.const, "current_input");
-  assert.deepEqual(assessments.items, {});
-  assert.deepEqual(dependents.items, {});
+  assert.equal(sources.minItems, 1);
+  assert.equal(sources.maxItems, 16);
+  assert.deepEqual(sources.items.oneOf.map((option: { properties: { kind: { const: string } } }) => option.properties.kind.const),
+    ["current_input", "record"]);
+  assert.equal(assessments.maxItems, 16);
+  assert.deepEqual(assessments.items.properties.relation.enum, ["supports", "contradicts"]);
+  assert.equal(assessments.items.properties.target.properties.kind.const, "record");
+  assert.ok(assessments.items.required.includes("reason"));
+  assert.deepEqual(dependents, { type: "array", items: {}, maxItems: 0, minItems: 0 });
   assert.doesNotMatch(JSON.stringify(tools), /"items":\[/);
 });
 
+test("Watch advertises exactly two cross-interval conditions using one item schema", () => {
+  const watch = session_tools.find(tool => tool.name === "register_watch");
+  const variants = JSON.parse(JSON.stringify(watch?.input_schema)).properties.draft.anyOf;
+  const triggers = variants.flatMap((branch: { properties: { trigger?: { oneOf: unknown[] } } }) =>
+    branch.properties.trigger?.oneOf ?? []);
+  const cross = triggers.find((entry: { properties: { kind: { const: string } } }) =>
+    entry.properties.kind.const === "cross_interval_close");
+  const conditions = cross.properties.conditions;
+  assert.equal(conditions.minItems, 2);
+  assert.equal(conditions.maxItems, 2);
+  assert.equal(conditions.items.type, "object");
+  assert.deepEqual(conditions.items.required.toSorted(), ["interval", "operator", "price"]);
+});
+
 test("Session tool batches preserve signatures, reject truncated prefixes and expose no order dispatch", () => {
-  assert.deepEqual(session_tools.map(t => t.name).sort(), ["build_session_context", "cancel_watch", "create_proposal",
-    "get_candles", "get_episode", "get_market_snapshot", "get_proposal_view", "list_episodes", "list_watches",
-    "record_clarification_resolution", "record_evidence", "record_fact_attribution", "record_input_processing", "record_memory",
-    "record_order_confirmation", "register_watch", "replace_proposal_items", "search_context"]);
+  assert.deepEqual(session_tools.map(t => t.name).sort(), ["build_session_context", "cancel_watch", "compare_perpetuals", "create_proposal",
+    "draw_chart", "get_account_facts", "get_bitcoin_blocks", "get_bitcoin_fees", "get_bitcoin_mempool", "get_candles", "get_chart_context", "get_episode", "get_mark_candles", "get_market_snapshot",
+    "get_order_book", "get_proposal_view", "get_session_options", "get_spot_candles", "get_spot_order_book", "list_episodes", "list_watches", "load_skill",
+    "pause_watch", "present_session_proposal", "read_attachment", "read_market_studies", "read_recap", "read_study_analysis", "read_web_fetch",
+    "record_clarification_resolution", "record_evidence", "record_fact_attribution",
+    "record_input_processing", "record_memory", "record_order_confirmation", "register_watch", "remove_drawing",
+    "replace_proposal_items", "resume_watch", "search_context", "start_market_study", "update_drawing", "web_fetch", "web_search"]);
+  const chart = { ...read, name: "get_chart_context" };
+  assert.equal(parse_session_reply(reply([chart])).tools[0]?.tool_name, "get_chart_context");
+  assert.throws(() => parse_general_reply(reply([chart])));
   const next = { ...read, id: "two" };
   const parsed = parse_session_reply(reply([read, next]));
   assert.deepEqual(parsed.content, [signed, read, next]);
@@ -51,6 +80,27 @@ test("Session tool batches preserve signatures, reject truncated prefixes and ex
   assert.throws(() => parse_session_reply(reply([], "end_turn")));
   const final = parse_session_reply(reply([{ type: "text", text: "answer" }], "end_turn"));
   assert.equal(final.tools[0]?.tool_name, "record_input_processing");
+});
+
+test("account facts takes no model selectors and has a dedicated Session receipt", () => {
+  const name = "get_account_facts";
+  const block = { ...read, name };
+  assert.deepEqual(session_tools.find(tool => tool.name === name)?.input_schema,
+    { type: "object", properties: {}, additionalProperties: false });
+  assert.deepEqual(parse_session_reply(reply([block])).tools, [{ tool_use_id: "one", tool_name: name, args_json: "{}" }]);
+  assert.throws(() => parse_general_reply(reply([block])));
+  for (const input of [{ account_ref: "demo-open" }, { session_ref: "another" }, { refresh: false }, { address: "other" }]) {
+    assert.throws(() => parse_session_reply(reply([{ ...block, input }])));
+  }
+  const ref = "a9000cc5-8cd4-4357-8a50-5f0cff00dd78";
+  const value = { kind: "account_facts", account: { status: "unknown", reason: "no_active_binding" } };
+  const envelope = { kind: "session_tool", schema_version: 1, tool_name: name, tool_call_ref: ref, input_ref: ref };
+  const accepts = (tool_name: string, value: unknown) => session_receipt.safeParse({ ...envelope, tool_name,
+    outcome: { kind: "accepted", value } }).success;
+  assert.equal(accepts(name, value), true);
+  assert.equal(accepts(name, { ...value, account: { ...value.account, credential_config_ref: "secret" } }), false);
+  assert.equal(accepts(name, { record_ref: ref, revision: 1 }), false);
+  assert.equal(accepts("build_session_context", value), false);
 });
 
 test("attribution tool args carry no host or approval fields and receipts bind their input", () => {

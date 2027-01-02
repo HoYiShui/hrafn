@@ -1,18 +1,16 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { api_principal } from "../../src/adapters/http/protocol.js";
 import { parse_session_reply, session_request } from "../../src/contracts/conversation.js";
-import { run_transaction } from "../../src/store/db-connection.js";
-import { database_operations } from "../../src/store/db-operations.js";
-import { session_operations } from "../../src/tool_runtime/session.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "../scenarios/telegram-fixture.js";
+import { build_topic_callback_for_tests, seed_topic_session_for_tests } from "../scenarios/topic-confirmation-fixture.js";
+import { open_session_store_for_tests } from "./session-store-fixture.js";
 
 const model = "synthetic-order-choices";
 const system = { kind: "system_version", content: { trading_logic: "合成", entry_exit_conditions: "合成", position_management: "合成" } };
@@ -32,13 +30,7 @@ function build_orders_for_tests(version: unknown, binding: unknown) {
 }
 
 function create_session_for_tests(t: TestContext) {
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
-  db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
-  const operations = { ...database_operations, ...session_operations };
-  function execute<R>(operation: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
-    return run_transaction(db, operation.mode, 1, undefined, () => operation.run(db, args));
-  }
+  const { db, operations, execute } = open_session_store_for_tests(t);
   function post(operation: object) {
     const receipt = execute(operations.record_session_command, { origin: { channel: "http" }, operation,
       request_id: randomUUID(), now: Date.now() });
@@ -207,7 +199,7 @@ test("the model cannot mix single and grouped choices, overlap members or supply
     { choices: [one, two], input_ref: randomUUID() }]) assert.throws(() => parse(args), z.ZodError);
 });
 
-test("an HTTP edit returns to the original Topic and a native reply can also name another display", { timeout: 30_000 }, async t => {
+test("an HTTP edit returns to its Topic and only displayed buttons commit choices across displays", { timeout: 30_000 }, async t => {
   const tg = await create_telegram_fixture_for_tests(t);
   const app = await create_core_fixture_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
@@ -217,9 +209,7 @@ test("an HTTP edit returns to the original Topic and a native reply can also nam
   const db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
   t.after(() => db.close());
   const topic = (id: number, text: string, user = owner) => telegram_message_for_tests(id, text, { user, thread: topic_id });
-  tg.updates.push(topic(1, "/session orders"));
-  await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM trading_sessions").get());
-  const session = z.uuid().parse(db.prepare("SELECT id FROM trading_sessions").get()?.id);
+  const session = seed_topic_session_for_tests(app.db, "order-choices", topic_id, owner);
   async function post(body: unknown) {
     const response = await app.api(`/v1/sessions/${session}`, { method: "POST", body: z.looseObject({}).parse(body), id: randomUUID() });
     assert.equal(response.status, 200);
@@ -266,17 +256,24 @@ test("an HTTP edit returns to the original Topic and a native reply can also nam
     FROM proposal_views v JOIN outbox_messages m ON m.view_id=v.id WHERE v.proposal_id=? AND v.revision=2`).get(initial.proposal_ref);
   const revised = read_update();
   assert.ok(revised);
-  const original = JSON.parse(z.string().parse(requests[0]));
-  const { inputs } = JSON.parse(original.messages[0].content);
-  assert.deepEqual(inputs.map((row: { text: string }) => row.text), ["先看看", "我也看看", "给我解释一下", update]);
-  assert.deepEqual({ target: JSON.parse(String(revised.target)), channels: inputs.map((row: { channel: string }) => row.channel) }, {
+  const model_request = z.object({ messages: z.tuple([z.object({ content: z.string() })]).rest(z.unknown()) });
+  const model_inputs = z.object({ inputs: z.array(z.object({ active: z.boolean(), text: z.string(),
+    actor: z.string(), channel: z.enum(["telegram", "http"]) })) });
+  // The HTTP input can join after the first Run boundary. Check the speaker on each active turn.
+  const inputs = requests.flatMap(raw => {
+    const { messages: [first_message] } = model_request.parse(JSON.parse(raw));
+    return model_inputs.parse(JSON.parse(first_message.content)).inputs.filter(input => input.active);
+  });
+  assert.deepEqual(inputs.map(row => row.text), ["先看看", "我也看看", "给我解释一下", update]);
+  assert.deepEqual({ target: JSON.parse(String(revised.target)), channels: inputs.map(row => row.channel) }, {
     target: { channel: "telegram", chat_id: String(chat_id), topic: { kind: "topic", topic_id: String(topic_id) } },
     channels: ["telegram", "telegram", "telegram", "http"],
   });
-  assert.ok(inputs[0].actor);
-  assert.equal(inputs[0].actor, inputs[2].actor);
-  assert.notEqual(inputs[0].actor, inputs[1].actor);
-  assert.notEqual(inputs[0].actor, inputs[3].actor);
+  const [owner_first, other_speaker, owner_again, http_speaker] = inputs;
+  assert.ok(owner_first?.actor && other_speaker && owner_again && http_speaker);
+  assert.equal(owner_first.actor, owner_again.actor);
+  assert.notEqual(owner_first.actor, other_speaker.actor);
+  assert.notEqual(owner_first.actor, http_speaker.actor);
   assert.doesNotMatch(requests.join(""), /73501891|73501892|api-operator|telegram:781|chat_id|topic_id/u);
   await wait_for_for_tests(() => !!read_update()?.remote);
   const remote = Number(read_update()?.remote);
@@ -293,13 +290,23 @@ test("an HTTP edit returns to the original Topic and a native reply can also nam
   const packet = { ...native, message };
   tg.updates.push(packet);
   await wait_for_for_tests(() => state("5") === "processed");
+  assert.equal(db.prepare(`SELECT t.status FROM tool_calls t JOIN inbox_events e ON e.id=t.input_id
+    WHERE e.source_event_id='5' AND t.tool_name='record_order_confirmation'`).get()?.status, "failed");
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+  const next_remote = Number(db.prepare("SELECT result_remote_message_id remote FROM outbox_messages WHERE view_id=? AND status='sent'")
+    .get(next.view_ref)?.remote);
+  tg.updates.push(build_topic_callback_for_tests(tg, 6, remote, `session:approve:${updated_view}:1`, other),
+    build_topic_callback_for_tests(tg, 7, remote, `session:reject:${updated_view}:2`, other),
+    build_topic_callback_for_tests(tg, 8, next_remote, `session:defer:${next.view_ref}:2`, other));
+  await wait_for_for_tests(() => state("8") === "processed");
   const decisions = db.prepare(`SELECT d.action,d.first_selected_item_id item,json_extract(d.principal_json,'$.id') actor
-    FROM proposal_decisions d JOIN inbox_events e ON e.id=d.input_id WHERE e.source_event_id='5' ORDER BY d.rowid`).all();
+    FROM proposal_decisions d JOIN inbox_events e ON e.id=d.input_id WHERE e.source_event_id IN ('5','6','7','8') ORDER BY d.rowid`).all();
   assert.deepEqual(decisions.map(row => [row.action, row.item, row.actor]), [
     ["approve", first, String(other)], ["reject", second, String(other)], ["defer", next.item_refs[1], String(other)],
   ]);
-  await wait_for_for_tests(() => [...tg.messages.values()].some(value => value.message_thread_id === topic_id
-    && /第 1 项.*批准.*第 2 项.*拒绝.*第 2 项.*暂缓/su.test(String(value.text))));
+  for (const expected of [/第 1 项.*已批准/su, /第 2 项.*已拒绝/su, /第 2 项.*已暂缓/su]) {
+    await wait_for_for_tests(() => [...tg.messages.values()].some(value => value.message_thread_id === topic_id && expected.test(String(value.text))));
+  }
   assert.deepEqual(db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").all().map(row => row.item_id), [first]);
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 });

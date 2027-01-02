@@ -268,7 +268,12 @@ test("CLI falls back across collections when limit or bytes prevent a terminal p
   await f.start();
   const { path, session_ref } = await create_session(f, "合成大记录");
   using db = new DatabaseSync(f.db, { timeout: 1000 });
-  insert_summary(db, session_ref, "界".repeat(349_220));
+  // Budget from the real creation event, whose account guidance can change. Leave room
+  // for one summary envelope (~200 bytes), but not another summary or a signed cursor.
+  const empty = await read_page(f, session_ref, 1);
+  assert.equal(empty.data.next_cursor, null);
+  const text_bytes = response_limit - empty.bytes - 300;
+  insert_summary(db, session_ref, "界".repeat(Math.floor(text_bytes / 3)));
   insert_summary(db, session_ref, "x");
   const full = await f.api(path);
   assert.equal(full.status, 200);

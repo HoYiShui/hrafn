@@ -1,0 +1,15 @@
+Alma — 2026-12-27T20:46:47Z
+Command: alma cu get_app_state com.yetone.alma
+Alma (com.yetone.alma)
+window: Alma [0]
+screenshot: FAILED (CUError(code: "internal", message: "No SCWindow with id 0 (was the window closed?)", hint: nil))
+Accessibility: granted
+Screen Recording: granted
+CGSSessionScreenIsLocked=Yes
+
+Hrafn — 2026-12-27T21:04:12Z
+Command: alma cu get_app_state 63268
+window (pid=63268)
+window: window [0]
+screenshot: FAILED (CUError(code: "internal", message: "No SCWindow with id 0 (was the window closed?)", hint: nil))
+snapshot: s_2026-12-27T210412Z  elements: 0

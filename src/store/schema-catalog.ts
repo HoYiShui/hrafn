@@ -62,7 +62,30 @@ export function read_schema_sql(): string {
   return readFileSync(new URL("./schema.sql", import.meta.url), "utf8");
 }
 
-export function identify_schema(db: DatabaseSync, schema_sql?: string) {
+export function identify_schema(db: DatabaseSync, schema_sql = read_schema_sql()): ReturnType<typeof identify_catalog> {
+  const side_chat = schema_sql.match(/-- Side chat migration[\s\S]+?(?=PRAGMA user_version = 1;)/)?.[0];
+  if (side_chat && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='side_chats'").get()) {
+    const previous = identify_schema(db, schema_sql.replace(side_chat, ""));
+    if (previous.kind !== "current" && previous.kind !== "upgradeable") return previous;
+    return { kind: "upgradeable", sql: (previous.kind === "current" ? "" : previous.sql + ";\n") + side_chat } as const;
+  }
+  const personal = schema_sql.match(/-- Personal conversation migration[\s\S]+?(?=-- Side chat migration|PRAGMA user_version = 1;)/)?.[0];
+  if (personal && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='personal_main_conversation'").get()) {
+    const previous = identify_schema(db, schema_sql.replace(personal, ""));
+    if (previous.kind !== "current" && previous.kind !== "upgradeable") return previous;
+    return { kind: "upgradeable", sql: (previous.kind === "current" ? "" : previous.sql + ";\n") + personal } as const;
+  }
+  // Older fingerprint-based upgrades must also install the new Run and driver indexes.
+  const research = schema_sql.match(/-- Research runtime migration[\s\S]+?(?=-- Personal conversation migration|PRAGMA user_version = 1;)/)?.[0];
+  if (!research || db.prepare("SELECT 1 FROM pragma_table_info('agent_runs') WHERE name='research'").get()) {
+    return identify_catalog(db, schema_sql);
+  }
+  const previous = identify_catalog(db, schema_sql.replace(research, ""));
+  if (previous.kind !== "current" && previous.kind !== "upgradeable") return previous;
+  return { kind: "upgradeable", sql: (previous.kind === "current" ? "" : previous.sql + ";\n") + research } as const;
+}
+
+function identify_catalog(db: DatabaseSync, schema_sql: string) {
   const version = db.prepare("PRAGMA main.user_version").get()?.user_version;
   if (db.prepare("PRAGMA main.application_id").get()?.application_id !== 0 || (version !== 0 && version !== schema_version)) {
     return { kind: "unsupported", version } as const;
@@ -78,7 +101,7 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
     )));
   const catalog = JSON.stringify(objects);
   using reference = new DatabaseSync(":memory:");
-  reference.exec(schema_sql ?? read_schema_sql());
+  reference.exec(schema_sql);
   const expected = reference.prepare(catalog_query).all();
   const current_catalog = JSON.stringify(expected);
   if (catalog === current_catalog) return { kind: "current" } as const;
@@ -87,12 +110,22 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
   const telegram_objects = expected.filter(row => row.tbl_name === "telegram_config_changes");
   const provider_objects = expected.filter(row => row.tbl_name === "model_providers" || row.tbl_name === "model_provider_requests");
   const exchange_and_telegram_objects = [...exchange_objects, ...telegram_objects];
-  const provider_test_objects = expected.filter(row => row.tbl_name === "provider_test_requests");
-  const config_objects = [...exchange_and_telegram_objects, ...provider_objects, ...provider_test_objects];
+  const skills = expected.filter(row => row.tbl_name === "research_skill_versions");
+  const analyses = expected.filter(row => row.tbl_name === "study_analyses");
+  const study_objects = expected.filter(row => row.tbl_name === "market_studies" || analyses.includes(row));
+  const provider_test_objects = expected.filter(row => row.tbl_name === "provider_test_requests" || study_objects.includes(row));
+  const config_objects = [...exchange_and_telegram_objects, ...provider_objects, ...provider_test_objects, ...skills];
   // The integrated base and the separate exchange, Telegram, and provider catalogs differ by these groups.
-  for (const added of [provider_test_objects, [...provider_objects, ...provider_test_objects],
+  const study_page = study_objects.filter(row => row.name === "market_studies_page");
+  // A current database can need just the pagination index. Keep existing method versions intact.
+  if (study_page.length === 1 && catalog === JSON.stringify(expected.filter(row => !study_page.includes(row)))) {
+    return { kind: "upgradeable", sql: build_additive_schema_sql(study_page).join(";\n") } as const;
+  }
+  for (const group of [[], analyses, study_page, [...study_page, ...analyses],
+    study_objects, provider_test_objects, [...provider_objects, ...provider_test_objects],
     [...telegram_objects, ...provider_objects, ...provider_test_objects], [...exchange_objects, ...provider_objects, ...provider_test_objects],
     [...exchange_and_telegram_objects, ...provider_test_objects], config_objects]) {
+    const added = group === config_objects ? group : [...group, ...skills];
     if (added.length && catalog === JSON.stringify(expected.filter(row => !added.includes(row)))) {
       return { kind: "upgradeable", sql: build_additive_schema_sql(added).join(";\n") } as const;
     }

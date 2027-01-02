@@ -6,6 +6,8 @@ import { has_self_reported_authority } from "../contracts/ingress-authority.js";
 import { define_operation } from "../store/db-operation.js";
 import { get_telegram_permission } from "../store/telegram-config.js";
 import { telegram_target } from "../adapters/telegram/protocol.js";
+import { api_principal } from "../adapters/http/protocol.js";
+import { workspace_epoch } from "../contracts/workspace-action.js";
 import type { Database } from "../store/db.js";
 
 const identifier = z.string().min(1).refine((value) => value.isWellFormed() && !value.includes("\0"));
@@ -18,14 +20,15 @@ const inbound_event = z.strictObject({
 });
 export const event_ref = identifier.brand<"EventRef">();
 const receipt_row = z.object({ event_ref, seq: z.int().positive() });
-export const inbound_record_request = z.strictObject({ authorization, event: inbound_event, received_at: z.int().nonnegative() });
+export const inbound_record_request = z.strictObject({ authorization, event: inbound_event, received_at: z.int().nonnegative(),
+  workspace_epoch: workspace_epoch.optional() });
 const receipt_request = z.strictObject({ authorization, source_event_id: identifier });
 
 type IngressDatabase = Pick<Database, "execute">;
 export type IngressAuthorization = Readonly<z.infer<typeof authorization>>;
 export type InboundEvent = Readonly<z.infer<typeof inbound_event>>;
 export type EventRef = z.infer<typeof event_ref>;
-export type InboundReceipt = Readonly<{ kind: "accepted" } & z.infer<typeof receipt_row>>;
+export type InboundReceipt = Readonly<{ kind: "accepted"; workspace_epoch?: string } & z.infer<typeof receipt_row>>;
 type IngressRejection = { kind: "rejected"; reason: "unauthorized" | "invalid_payload" };
 export type RecordInboundOutcome = InboundReceipt | IngressRejection | { kind: "conflict" };
 export type GetInboundReceiptOutcome = InboundReceipt | IngressRejection | { kind: "not_found" };
@@ -34,10 +37,10 @@ export function record_inbound_event(
   db: IngressDatabase,
   grant: IngressAuthorization | null,
   event: unknown,
-  { received_at = Date.now(), signal }: { received_at?: number; signal?: AbortSignal } = {},
+  { received_at = Date.now(), signal, workspace_epoch }: { received_at?: number; signal?: AbortSignal; workspace_epoch?: string } = {},
 ): Promise<RecordInboundOutcome> {
   if (!grant) return Promise.resolve({ kind: "rejected", reason: "unauthorized" });
-  const request = inbound_record_request.safeParse({ authorization: grant, event, received_at });
+  const request = inbound_record_request.safeParse({ authorization: grant, event, received_at, workspace_epoch });
   if (!request.success) return Promise.resolve({ kind: "rejected", reason: "invalid_payload" });
   return db.execute("record_inbound_event", request.data, signal);
 }
@@ -90,14 +93,17 @@ function matches_principal(stored: unknown, identity: IngressAuthorization["prin
 
 export const ingress_operations = {
   record_inbound_event: define_operation("write", inbound_record_request, (db, request): RecordInboundOutcome => {
-    const { authorization: grant, event, received_at } = request;
+    const { authorization: grant, event, received_at, workspace_epoch } = request;
+    const scope = db.prepare("SELECT kind FROM conversation_scopes WHERE id=?").get(grant.scope_ref);
     const is_user_event = event.kind === "user_message" || event.kind === "user_callback";
-    if ((grant.principal.kind === "user") !== is_user_event
-        || !db.prepare("SELECT 1 FROM conversation_scopes WHERE id = ?").get(grant.scope_ref)) {
+    const is_http_session = scope?.kind === "session" && grant.source === "http" && event.kind === "user_message"
+      && isDeepStrictEqual(grant.principal, api_principal);
+    if ((grant.principal.kind === "user") !== is_user_event || !scope || (workspace_epoch && !is_http_session)) {
       return { kind: "rejected", reason: "unauthorized" };
     }
     const payload = parse_payload_json(db, event.payload_json);
-    if (payload === undefined || has_self_reported_authority(payload)) {
+    if (payload === undefined || has_self_reported_authority(payload)
+      || (is_http_session && payload && typeof payload === "object" && Object.hasOwn(payload, "workspace_epoch"))) {
       return { kind: "rejected", reason: "invalid_payload" };
     }
 
@@ -118,8 +124,11 @@ export const ingress_operations = {
       }
     }
 
-    const existing = db.prepare(`SELECT id AS event_ref, seq, scope_id, principal_json, kind, payload_json
-      FROM inbox_events WHERE source = ? AND source_event_id = ?`).get(grant.source, event.source_event_id);
+    // Core-owned receipt metadata is excluded from the caller's idempotency comparison.
+    const existing = db.prepare(`SELECT id AS event_ref, seq, scope_id, principal_json, kind,
+      CASE WHEN ? AND json_type(payload_json,'$.workspace_epoch')='text'
+        THEN json_remove(payload_json,'$.workspace_epoch') ELSE payload_json END AS payload_json
+      FROM inbox_events WHERE source = ? AND source_event_id = ?`).get(Number(is_http_session), grant.source, event.source_event_id);
     if (existing) {
       if (existing.scope_id !== grant.scope_ref || !matches_principal(existing.principal_json, grant.principal)
           || existing.kind !== event.kind || typeof existing.payload_json !== "string"
@@ -134,13 +143,13 @@ export const ingress_operations = {
       (id, scope_id, source, source_event_id, kind, seq, payload_json, principal_json,
        schema_version, received_at, semantic_status)
       VALUES (?, ?, ?, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM inbox_events WHERE scope_id = ?),
-        ?, ?, 1, ?, 'pending') RETURNING id AS event_ref, seq`).get(
+        CASE WHEN ? IS NULL THEN ? ELSE json_set(?,'$.workspace_epoch',?) END, ?, 1, ?, 'pending') RETURNING id AS event_ref, seq`).get(
       randomUUID(), grant.scope_ref, grant.source, event.source_event_id, event.kind, grant.scope_ref,
-      event.payload_json, JSON.stringify(grant.principal), received_at,
+      workspace_epoch ?? null, event.payload_json, event.payload_json, workspace_epoch ?? null, JSON.stringify(grant.principal), received_at,
     );
     const receipt = build_inbound_receipt(row);
     ensure_live_session_driver(db, grant.scope_ref, receipt.event_ref, received_at);
-    return receipt;
+    return workspace_epoch ? { ...receipt, workspace_epoch } : receipt;
   }),
 
   get_inbound_receipt: define_operation("read", receipt_request, (db, request): GetInboundReceiptOutcome => {
@@ -161,12 +170,16 @@ export function finish_idle_session_driver(db: DatabaseSync, scope_ref: string, 
 }
 
 export function ensure_live_session_driver(db: DatabaseSync, scope_ref: string, event: EventRef, received_at: number): void {
+  // The analysis receipt binds event_ref later in this transaction. Its private
+  // request_id already exists, so route the wakeup without trusting message text.
   db.prepare(`INSERT INTO jobs (id, kind, scope_id, dedupe_key, payload_json, schema_version,
-      status, available_at, max_attempts, created_at)
-    VALUES (?, 'session_driver', ?, ?, '{}', 1, 'queued', ?, 1, ?)
-    ON CONFLICT(scope_id) WHERE kind = 'session_driver' AND status IN ('queued', 'running')
+      status, available_at, max_attempts, created_at, research)
+    VALUES (?, 'session_driver', ?, ?, '{}', 1, 'queued', ?, 1, ?, EXISTS (
+      SELECT 1 FROM inbox_events e JOIN study_analyses a ON a.request_id=e.source_event_id
+      WHERE e.id=? AND e.source='http' AND a.status='queued'))
+    ON CONFLICT(scope_id,research) WHERE kind = 'session_driver' AND status IN ('queued', 'running')
     DO UPDATE SET available_at = excluded.available_at
     WHERE jobs.status = 'queued' AND jobs.available_at > excluded.available_at`).run(
-    randomUUID(), scope_ref, `session_driver:${event}`, received_at, received_at,
+    randomUUID(), scope_ref, `session_driver:${event}`, received_at, received_at, event,
   );
 }

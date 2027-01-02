@@ -1,0 +1,123 @@
+[
+  {
+    "path": "/v1/market/candles?instrument=BTC&interval=1h&limit=100&as_of_ms=1798390800000",
+    "status": "current",
+    "last": {
+      "open_time_ms": 1798387200000,
+      "close_time_ms": 1798390800000,
+      "open": "49919.0",
+      "high": "50026.0",
+      "low": "49827.0",
+      "close": "49882.0",
+      "volume": "1534.61313"
+    }
+  },
+  {
+    "path": "/v1/market/candles?instrument=BTC&interval=15m&limit=100&as_of_ms=1798390800000",
+    "status": "current",
+    "last": {
+      "open_time_ms": 1798389900000,
+      "close_time_ms": 1798390800000,
+      "open": "49919.0",
+      "high": "49943.0",
+      "low": "49857.0",
+      "close": "49882.0",
+      "volume": "470.11808"
+    }
+  },
+  {
+    "path": "/v1/market/candles?instrument=BTC&interval=15m&limit=100&as_of_ms=1798390800000",
+    "status": "stale",
+    "last": {
+      "open_time_ms": 1798389000000,
+      "close_time_ms": 1798389900000,
+      "open": "49828.0",
+      "high": "49926.0",
+      "low": "49827.0",
+      "close": "49919.0",
+      "volume": "578.7254"
+    }
+  },
+  {
+    "path": "/v1/market/candles?instrument=BTC&interval=1h&limit=100&as_of_ms=1798390800000",
+    "status": "current",
+    "last": {
+      "open_time_ms": 1798387200000,
+      "close_time_ms": 1798390800000,
+      "open": "49919.0",
+      "high": "50026.0",
+      "low": "49827.0",
+      "close": "49882.0",
+      "volume": "1534.61313"
+    }
+  },
+  {
+    "path": "/v1/market/candles?instrument=BTC&interval=15m&limit=100&as_of_ms=1798390800000",
+    "status": "failed"
+  },
+  {
+    "path": "/v1/market/candles?instrument=BTC&interval=1h&limit=100&as_of_ms=1798390800000",
+    "status": "current",
+    "last": {
+      "open_time_ms": 1798387200000,
+      "close_time_ms": 1798390800000,
+      "open": "49919.0",
+      "high": "50026.0",
+      "low": "49827.0",
+      "close": "49882.0",
+      "volume": "1534.61313"
+    }
+  },
+  {
+    "path": "/v1/market/candles?instrument=BTC&interval=15m&limit=100&as_of_ms=1798390800000",
+    "status": "current",
+    "last": {
+      "open_time_ms": 1798389900000,
+      "close_time_ms": 1798390800000,
+      "open": "49919.0",
+      "high": "49943.0",
+      "low": "49857.0",
+      "close": "49882.0",
+      "volume": "470.11808"
+    }
+  },
+  {
+    "path": "/v1/market/candles?instrument=BTC&interval=1h&limit=100&as_of_ms=1798390800000",
+    "status": "current",
+    "last": {
+      "open_time_ms": 1798387200000,
+      "close_time_ms": 1798390800000,
+      "open": "49919.0",
+      "high": "50026.0",
+      "low": "49827.0",
+      "close": "49882.0",
+      "volume": "1534.61313"
+    }
+  },
+  {
+    "path": "/v1/market/candles?instrument=BTC&interval=15m&limit=100&as_of_ms=1798390800000",
+    "status": "current",
+    "last": {
+      "open_time_ms": 1798389900000,
+      "close_time_ms": 1798390800000,
+      "open": "49919.0",
+      "high": "49943.0",
+      "low": "49857.0",
+      "close": "49882.0",
+      "volume": "470.11808"
+    }
+  },
+  {
+    "path": "/v1/market/candles?instrument=BTC&interval=1h&limit=100&as_of_ms=1798390800000",
+    "status": "current",
+    "last": {
+      "open_time_ms": 1798387200000,
+      "close_time_ms": 1798390800000,
+      "open": "49919.0",
+      "high": "50026.0",
+      "low": "49827.0",
+      "close": "49882.0",
+      "volume": "1534.61313"
+    }
+  }
+]

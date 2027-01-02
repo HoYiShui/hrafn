@@ -1,8 +1,8 @@
-import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { SessionInput } from "../contracts/session.js";
 import type { OrderSelection } from "../contracts/order-proposals.js";
+import { insert_outbox_message } from "../delivery/outbox-message.js";
 
 const view_record = z.object({ view_ref: z.uuid(), proposal_ref: z.uuid(), revision: z.int().positive(), current: z.int(),
   display_json: z.string(), calculation_basis_json: z.string(), replacement_map_json: z.string(), sealed_at: z.int().nonnegative() });
@@ -19,7 +19,7 @@ export function get_proposal_view(db: DatabaseSync, session_ref: string, view_re
   if (!row.success) return null;
   const { display_json, calculation_basis_json, replacement_map_json, current, ...identity } = row.data;
   const items = db.prepare(`SELECT i.id item_ref,i.kind,i.status,i.account_id,i.pinned_version_id,i.intent_json,i.approval_decision_id,
-    CASE WHEN i.execution_json->>'network'='TESTNET' THEN i.execution_json END testnet_execution_json
+    CASE WHEN i.execution_json->>'network' IN ('MAINNET','TESTNET') THEN i.execution_json END testnet_execution_json
     FROM proposal_view_items m JOIN proposal_items i ON i.id=m.item_id WHERE m.view_id=? ORDER BY m.ordinal`)
     .all(view_ref).map(row => member.parse(row));
   return { ...identity, current: current === 1, display: JSON.parse(display_json), calculation_basis: JSON.parse(calculation_basis_json),
@@ -47,6 +47,22 @@ export function get_delivered_topic_proposal(db: DatabaseSync, origin: {
     replacement_text: z.string().nullable() }).parse(matches[0]);
   return replacement_text === null ? { kind: "original" as const, ...original }
     : { kind: "replacement" as const, message_ref: original.message_ref };
+}
+
+const telegram_decision_origin = z.object({ message_id: z.int().positive(), event_ref: z.uuid().nullable() });
+
+export function get_telegram_decision_origin(db: DatabaseSync, input_ref: string) {
+  // Telegram button handlers record a decision only after matching the delivered card.
+  const row = db.prepare(`SELECT callback.payload_json->>'$.operation.message_id' message_id, original.id event_ref
+    FROM inbox_events callback JOIN proposal_decisions d ON d.input_id=callback.id
+      AND d.id=callback.processing_json->>'$.result.decision_ref' AND d.view_id=callback.payload_json->>'$.operation.view_ref'
+    JOIN proposal_views v ON v.id=d.view_id AND v.session_id=d.session_id
+    LEFT JOIN inbox_events original ON original.id=v.calculation_basis_json->>'$.input_ref'
+      AND original.scope_id=callback.scope_id AND original.source=callback.source
+      AND original.principal_json=callback.principal_json AND original.payload_json->'target'=callback.payload_json->'target'
+    WHERE callback.id=? AND callback.kind='user_callback' AND callback.source LIKE 'telegram:%'
+      AND callback.payload_json->>'$.operation.kind'='button'`).get(input_ref);
+  return telegram_decision_origin.safeParse(row).data;
 }
 
 export function read_proposal_view(db: DatabaseSync, session_ref: string, view_ref: string) {
@@ -95,23 +111,24 @@ export function get_actionable_order_item_refs(display: unknown) {
   return order_view_choices.parse(display).actionable_item_refs;
 }
 
-function get_actionable_order_labels(db: DatabaseSync, session_ref: string, view_ref: string) {
+function get_order_labels(db: DatabaseSync, session_ref: string, view_ref: string) {
   const view = get_proposal_view(db, session_ref, view_ref);
-  if (!view) return;
+  if (!view) return { actionable_order_labels: [] };
   const refs = get_actionable_order_item_refs(view.display);
-  return refs && view.items.flatMap(({ item_ref }, index) => refs.includes(item_ref) ? [String(index + 1)] : []);
+  const withdrawals = z.object({ withdrawal_item_refs: z.array(z.uuid()).optional() }).parse(view.display).withdrawal_item_refs;
+  const labels = (ids?: string[]) => ids && view.items.flatMap(({ item_ref }, index) => ids.includes(item_ref) ? [String(index + 1)] : []);
+  return { actionable_order_labels: labels(refs), withdrawal_order_labels: labels(withdrawals) };
 }
 
 export function enqueue_proposal_message(db: DatabaseSync, input: SessionInput, destination: object, key: string,
-  text: string, view_ref?: string, order_labels?: readonly string[]) {
-  const http = "channel" in destination && destination.channel === "http";
-  const id = randomUUID();
+  text: string, view_ref?: string, order_labels?: readonly string[],
+  recovery?: { input_ref: string; kind: "withdraw_text" | "finish_text" }) {
   const { scope_ref, now } = input;
-  const actionable_order_labels = view_ref && order_labels ? get_actionable_order_labels(db, input.session_ref, view_ref) : undefined;
-  const content = { text, session_view: view_ref, order_labels, actionable_order_labels };
-  db.prepare(`INSERT INTO outbox_messages (id,scope_id,view_id,dedupe_key,target_snapshot_json,content_json,
-    schema_version,status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,?,1,?,?,?,?,?)`)
-    .run(id, scope_ref, view_ref ?? null, key, JSON.stringify(destination), JSON.stringify(content),
-      http ? "sent" : "queued", now, now, http ? now : null, http ? JSON.stringify({ kind: "api_available" }) : null);
-  return id;
+  const labels = view_ref && order_labels ? get_order_labels(db, input.session_ref, view_ref) : undefined;
+  const individual_only = view_ref && order_labels && order_labels.length > 1 && db.prepare(`SELECT 1 FROM proposal_views v,
+    json_each(v.calculation_basis_json,'$.items') b WHERE v.id=? AND v.session_id=? AND b.value->>'$.testnet.network'='MAINNET'`)
+    .get(view_ref, input.session_ref) ? true : undefined;
+  const content = { text, session_view: view_ref, order_labels, ...labels, individual_only, recovery };
+  return insert_outbox_message(db, { scope_id: scope_ref, view_id: view_ref, key, target_json: JSON.stringify(destination),
+    content_json: JSON.stringify(content), delivery: "channel" in destination && destination.channel === "http" ? "http" : "telegram", now });
 }

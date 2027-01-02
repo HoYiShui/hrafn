@@ -22,7 +22,7 @@
 
 1. 在尚未启动实例时，用 `systemd-analyze verify /etc/systemd/system/hrafn-{core,agent,reconciler}.service` 检查 unit 和目标路径。通过后执行 `systemctl daemon-reload`，再用 `systemctl start hrafn-core.service` 启动 core。确认 journal 有 `core_ready`，并检查 `api_enabled`。启用模型时再启动 `hrafn-agent.service` 并检查 `agent_ready`，用合成请求的原请求 ID 查模型结果。`Type=exec` 的 `active` 只说明启动命令已执行。出现 `service unavailable` 时核对库路径、文件锁、端口及入口配置。
 2. 在 `/opt/hrafn/app` 用已配置私有 API 环境执行 `mise exec -- pnpm --silent hrafn health`。记录查询时的 UTC 时间、`core`、`telegram.enabled`、`connected`、`last_poll_at` 和 Outbox 计数。`last_poll_at` 是本次 core 生命周期内最近成功轮询的 Unix 毫秒时间，未成功时为 `null`。记录时间差可识别旧轮询，不能用它证明投递成功。API 只报告 core、轮询和交付视图，不汇总模型、行情或订单核对健康。验证无令牌请求得到 `401`，与 CLI 已授权请求的成功结果对照。
-3. 启用 Telegram 回放时用 `/health` 或认证 API 查看健康。修改置顶前读取 `pin.revision`，用新请求 ID 和当前 revision 调用 `hrafn health-pin`。比较 `pin.enabled` 和实际 `actual`、`pending`、`failures`。待处理、回包未知和失败都无法证明已置顶或撤顶。置顶文本是静态查询入口，没有持续的状态时间戳；停止后可能仍可见。消息发送时间、查询时间、最后轮询时间和事实来源时间各自记录。不要把任何一项当作持续监控证明。[HTTP 契约](../src/adapters/http/README.md) · [CLI](../src/cli/README.md)
+3. 启用 Telegram 回放时用 CLI `hrafn health` 或认证 API `GET /v1/health` 查看健康。修改置顶前读取 `pin.revision`，用新请求 ID 和当前 revision 调用 `hrafn health-pin`。比较 `pin.enabled` 和实际 `actual`、`pending`、`failures`。待处理、回包未知和失败都无法证明已置顶或撤顶。置顶文本是静态查询入口，没有持续的状态时间戳；停止后可能仍可见。消息发送时间、查询时间、最后轮询时间和事实来源时间各自记录。不要把任何一项当作持续监控证明。[HTTP 契约](../src/adapters/http/README.md) · [CLI](../src/cli/README.md)
 4. 停止前用 `systemctl show hrafn-core.service -p ControlGroup` 记录旧控制组。先停 agent，再停 core。用 `systemctl show hrafn-core.service -p ActiveState -p SubState -p Result -p MainPID` 核对停止结果。等待 unit 为 `inactive` 或 `failed` 且 `MainPID=0`。用 `systemd-cgls --all --no-pager <原控制组>` 确认旧组无进程或已移除。检查 journal 的退出结果和是否触发超时强杀。用回环探针确认原 API 与工具端口已关闭。用独立的进程及端口检查排除手工启动的旧角色。`KillMode=mixed` 先向 dispatcher 发送 SIGTERM，由它通知角色子进程；超过 60 秒时 systemd 清理整个控制组。健康请求超时、心跳消失、租约到期或 wrapper PID 消失均不能证明旧 core 已退出。
 
 ## 先核对未知 attempt，再恢复接管
@@ -58,6 +58,16 @@ node=/opt/hrafn/node/bin/node
 恢复命令在私有副本上检查库结构、完整性和外键，逐条核对清单后才发布目标库。遇到 `confirmed_id_missing`，保留原清单，核对快照截止时刻和缺失区间，暂停接管。只在观察端确实没有已确认输入时使用空清单。
 
 保留备份及校验值，记录快照时刻、确认记录覆盖范围和未恢复区间。将验证后的副本放到新的受限数据目录，核对所有权及文件权限，再将各角色指向同一目标库。从当前授权来源配置令牌和 Telegram 白名单。验证无权查询、提交和确认均被拒绝，并验证授权身份只取回原 scope 可见的数据。校验值证明副本内容一致。事务耐久性、权限和外部订单结果须另用各自的证据核对。不要单独复制正在使用的 SQLite 主文件。
+
+## 查询模型调用诊断
+
+已派发的模型调用返回失败结果时，Core 向 stderr 写一行 `model_invocation_error` JSON。在 systemd 主机上可按时间窗口从 Core 的 journal 查询。
+
+```sh
+journalctl -u hrafn-core.service --since '1 hour ago' --grep='"kind":"model_invocation_error"'
+```
+
+用 `model_call_ref` 对照 SQLite 的 `model_calls.id`。日志只含已核对的调用引用、`scope`、`reason`、原有 `outcome` 和已收到的 `upstream_status`。HTTP 200 后仍可能出现 `response_too_long`（既有回复或流长度限制）、`stream_interrupted`（读取中断或 SSE 缺少终止帧）、`invalid_protocol`（解析、校验或凭据回显检查失败）、`timeout` 或 `max_tokens`。`upstream_http_status` 表示收到非成功状态，`transport_error` 表示请求在取得状态前失败，`cancelled` 表示调用方中止。查询窗口取决于 journal 保留策略。
 
 ## 按依赖界定故障范围
 

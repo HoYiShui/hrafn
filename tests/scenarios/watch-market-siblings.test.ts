@@ -8,8 +8,12 @@ import { test, type TestContext } from "node:test";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import { create_hyperliquid_market } from "../../src/adapters/exchanges/hyperliquid/public-market.js";
+import { api_principal, discussion_input_prefix } from "../../src/adapters/http/protocol.js";
 import { build_session_context, get_input_memory_failure, get_readable_record, get_session_input,
-  is_session_context_result_current } from "../../src/context/conversation.js";
+  is_model_session_context_current, is_session_context_result_current } from "../../src/context/conversation.js";
+import { is_watch_feedback_allowed } from "../../src/context/watch-feedback.js";
+import { personal_context_current } from "../../src/context/personal.js";
+import { get_personal_watch_summary } from "../../src/context/personal-watch.js";
 import { parse_session_reply, session_request } from "../../src/contracts/conversation.js";
 import { candle_interval, candle_interval_ms, candles_result, market_candle } from "../../src/contracts/market.js";
 import { candle_query, parse_watch_candle } from "../../src/contracts/market-watch.js";
@@ -45,7 +49,7 @@ const close_request = z.object({ system: z.string(), tools: z.array(z.object({ n
 const close_input = z.object({ inputs: z.tuple([z.object({ active: z.literal(true),
   event: z.object({ kind: z.literal("market_observation"), checks: z.array(close_check) }) })]) });
 
-function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_path = ":memory:") {
+function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_path = ":memory:", channel: "telegram" | "http" = "telegram") {
   let db = new DatabaseSync(db_path);
   t.after(() => db.close());
   function reopen_for_tests() {
@@ -63,10 +67,10 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_p
     assert.equal(receipt.kind, "receipt");
     return z.looseObject({}).parse(JSON.parse(receipt.json).result);
   }
-  function create_session_for_tests(topic_id: string) {
+  function create_session_for_tests(topic_id: string | null) {
     const session_ref = z.uuid().parse(post_for_tests({ kind: "create", args: { name: "Synthetic market watch" } },
-      { channel: "telegram", source, user_id, raw: "synthetic", target: { channel: "telegram", chat_id,
-        topic: { kind: "topic", topic_id } } }).session_ref);
+      topic_id === null ? { channel: "http" } : { channel: "telegram", source, user_id, raw: "synthetic",
+        target: { channel: "telegram", chat_id, topic: { kind: "topic", topic_id } } }).session_ref);
     const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
     const command_for_tests = (command: unknown, request_id?: string) => post_for_tests({ kind: "command", session_ref, command }, undefined, request_id);
     const proposal = command_for_tests({ kind: "system_version", content: { trading_logic: "Synthetic context",
@@ -75,7 +79,7 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_p
     return { scope_ref, command_for_tests, draft: { kind: "observation", system_version_ref: version_ref,
       scope: { kind: "session", session_ref } } };
   }
-  const session = create_session_for_tests("10");
+  const session = create_session_for_tests(channel === "http" ? null : "10");
   const { scope_ref, command_for_tests, draft } = session;
   const session_ref = z.uuid().parse(draft.scope.session_ref);
   function register_for_tests(fields: object, target = session) {
@@ -88,7 +92,7 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_p
   }
   const btc_ref = register_for_tests(btc);
   const eth_ref = register_for_tests(eth);
-  function sample_for_tests(at: number, bid: string, missing_interval?: string) {
+  function sample_for_tests(at: number, bid: string, missing_interval?: string, close = "102.0000000000000000001") {
     const checked_at_ms = at + 11_000;
     const tickets = market_watch_operations.list_due_market_watches.run(db, { slot: at });
     const readings = tickets.map(({ query }) => {
@@ -97,7 +101,7 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_p
       const sample = query.kind === "candle_close" ? { ...identity, kind: "candles", basis: "perpetual_trade_ohlcv",
         interval: query.interval, as_of_ms: at, requested_count: 1, missing_count: 0, forming_excluded: false,
         candles: [{ open_time_ms: at - candle_interval_ms[query.interval], close_time_ms: at, open: "100", high: "103",
-          low: "99", close: "102.0000000000000000001", volume: "3" }] }
+          low: "99", close, volume: "3" }] }
         : { ...identity, kind: "best_bid", price: bid };
       return { query, sample: query.kind === "candle_close" && query.interval === missing_interval
         ? { status: "unknown", reason: "no_fresh_data" } : sample };
@@ -162,7 +166,7 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_p
       assert.equal(run(ops.finalize_run_if_idle, claim), "succeeded");
       return receipt;
     }
-    return { claim, step, auth, access_for_tests, reply_for_tests, commit_batch_for_tests, commit_for_tests, complete_for_tests };
+    return { claim, step, auth, access_for_tests, reply_for_tests, reply_batch_for_tests, commit_batch_for_tests, commit_for_tests, complete_for_tests };
   }
   const owner = randomUUID();
   const claim_reply_for_tests = () => {
@@ -180,6 +184,9 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_p
     return JSON.parse(message.content_json).text as string;
   }
   function ask_for_tests(text: string, actor = user_id, topic_id = "10", scope = scope_ref) {
+    if (channel === "http") return run(ops.record_inbound_event, { received_at: Date.now(),
+      authorization: { source: "http", scope_ref: scope, principal: api_principal },
+      event: { source_event_id: randomUUID(), kind: "user_message", payload_json: JSON.stringify({ text }) } });
     return run(ops.record_topic_text, { authorization: { scope_ref: scope, source, principal: { kind: "user", id: actor } },
       source_event_id: randomUUID(), received_at: Date.now(), text,
       target: { channel: "telegram", chat_id, topic: { kind: "topic", topic_id } } });
@@ -1219,6 +1226,7 @@ test("six Session dialogues with three model Memories share recall reads and rec
         content: `Synthetic model Memory ${round}` } });
       f.start_model_for_tests(f.scope_ref, [user_id], turn.claim).complete_for_tests(`普通回复 ${round}`);
     } else turn.complete_for_tests(`普通回复 ${round}`);
+    f.deliver_for_tests(String(501 + round));
   }
   const queries = count_recall_queries_for_tests(t, f.db);
   assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
@@ -1428,6 +1436,7 @@ test("the 32nd Session dialogue reuses delivered close reads only within its own
   for (let round = 1; round < 32; round++) {
     assert.equal(f.ask_for_tests(`普通对话 ${round}`)?.kind, "accepted");
     f.start_model_for_tests().complete_for_tests(`普通回复 ${round}`);
+    f.deliver_for_tests(String(501 + round));
   }
   const queries = count_recall_queries_for_tests(t, f.db);
   assert.equal(f.ask_for_tests("普通对话 32")?.kind, "accepted");
@@ -1614,6 +1623,31 @@ for (const disposition of ["triggered", "baseline"]) {
     assert.deepEqual(receipts(), original_receipts);
   });
 }
+
+test("pausing and resuming a crossed Watch cannot revive its old batched wake", t => {
+  const f = start_siblings_for_tests(t, undefined, undefined, "http");
+  f.sample_for_tests(f.slot - minute, "99");
+  f.sample_for_tests(f.slot, "101");
+  function control(kind: "pause_watch" | "resume_watch") {
+    const expected_revision = f.db.prepare("SELECT revision FROM watches WHERE id=?").get(f.eth_ref)?.revision;
+    return f.command_for_tests({ kind, args: { kind: "observation", watch_ref: f.eth_ref, expected_revision, reason: "Synthetic control" } });
+  }
+  assert.equal(control("pause_watch").state, "paused");
+  assert.equal(control("resume_watch").state, "resumed");
+  f.recover_for_tests();
+  const [original, sibling] = f.events_for_tests();
+  assert.equal(original?.semantic_status, "processed");
+  assert.ok(sibling);
+  assert.equal(sibling.semantic_status, "pending");
+  assert.deepEqual(sample_payload.parse(JSON.parse(sibling.payload_json)).checks, [{ watch_ref: f.btc_ref, disposition: "triggered" }]);
+  f.sample_for_tests(f.slot + minute, "101");
+  f.sample_for_tests(f.slot + 2 * minute, "99");
+  assert.equal(f.events_for_tests().length, 2);
+  f.sample_for_tests(f.slot + 3 * minute, "101");
+  f.recover_for_tests();
+  assert.deepEqual(f.events_for_tests().slice(2).map(row => sample_payload.parse(JSON.parse(row.payload_json)).checks),
+    [[{ watch_ref: f.eth_ref, disposition: "triggered" }]]);
+});
 
 test("cancelling ETH retires a queued mixed reply and evaluates only the BTC close", t => {
   const f = start_siblings_for_tests(t);
@@ -1833,4 +1867,782 @@ test("cancellation preserves the other Session's same-slot evaluation and route"
   assert.doesNotMatch(model.step.model.request_json, new RegExp(f.btc_ref + "|" + f.eth_ref));
   model.complete_for_tests("independent Topic close");
   assert.equal(JSON.parse(String(f.replies_for_tests()[0]?.target_snapshot_json)).topic.topic_id, "11");
+});
+
+const feedback_quote_for_tests = "相同的刺穿少报，收盘没收回来再提醒";
+const private_sentence_for_tests = "另一项私有讨论不用于观察";
+
+function insert_feedback_for_tests(db: DatabaseSync, session_ref: string, input_ref: string,
+  feedback: { watch_ref: string; expected_revision: number; quote: string }, supersedes_id: string | null = null) {
+  const record_ref = randomUUID();
+  db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,supersedes_id,content_json,schema_version,created_at)
+    VALUES (?,'memory',?,'{}','agent',?,?,?,1,?)`).run(record_ref, session_ref, supersedes_id ? 2 : 1, supersedes_id,
+    JSON.stringify({ input_ref, quote: `${feedback_quote_for_tests}。${private_sentence_for_tests}`,
+      content: private_sentence_for_tests, watch_feedback: feedback }), Date.now());
+  return record_ref;
+}
+
+function get_model_snapshot_for_tests(request_json: string) {
+  const request = close_request.parse(JSON.parse(request_json));
+  return JSON.parse(request.messages[0].content);
+}
+
+function silent_result_for_tests(explanation: string) {
+  return { name: "record_input_processing", input: { kind: "done", basis: "Compare the authorized observation",
+    outcome: { kind: "no_reply", reason: "already_addressed", explanation } } };
+}
+
+function start_feedback_memory_for_tests(t: TestContext, { linked = true, sent = true, http = false } = {}) {
+  const directory = mkdtempDisposableSync(join(tmpdir(), "hrafn-feedback-memory-"));
+  const f = start_siblings_for_tests(t, Date.UTC(2028, 2, 1), join(directory.path, "session.db"), http ? "http" : "telegram");
+  t.after(() => directory.remove());
+  const revision = (ref: string) => z.int().parse(f.db.prepare("SELECT revision FROM watches WHERE id=?").get(ref)?.revision);
+  const quote = feedback_quote_for_tests;
+  if (!http) f.deliver_for_tests("500");
+  const input = f.ask_for_tests(quote);
+  assert.ok(input?.kind === "accepted");
+  const first = f.start_model_for_tests();
+  const { outcome } = first.commit_for_tests({ name: "record_memory", input: { target: { kind: "create" },
+    sources: [{ kind: "current_input" }], quote, content: quote,
+    ...(linked && { watch_feedback: { watch_ref: f.btc_ref, expected_revision: revision(f.btc_ref), quote } }) } });
+  assert.equal(outcome.kind, "accepted");
+  const memory = z.object({ record_ref: z.uuid(), revision: z.literal(1) }).parse(outcome.value);
+  f.start_model_for_tests(f.scope_ref, undefined, first.claim).complete_for_tests("已保存反馈");
+  if (!http && sent) assert.match(f.deliver_for_tests("501"), /已保存反馈/);
+  t.mock.timers.tick(1);
+  const cancel = (watch_ref: string) => ({ name: "cancel_watch", input: { kind: "observation", watch_ref,
+    expected_revision: revision(watch_ref), reason: "取消观察" } });
+  return { f, memory, input_ref: input.event_ref, cancel, http };
+}
+
+function recover_feedback_tool_for_tests(t: TestContext, f: ReturnType<typeof start_siblings_for_tests>,
+  turn: ReturnType<typeof f.start_model_for_tests>, tool: { name: string; input: object }) {
+  const { model_call_ref, request } = turn.reply_for_tests(tool);
+  const invocation = { ...turn.auth, request };
+  f.run(ops.register_session_tool, invocation);
+  const receipt = f.run(ops.commit_session_tool, invocation);
+  assert.equal(receipt.outcome.kind, "accepted", JSON.stringify(receipt.outcome));
+  assert.equal(is_model_session_context_current(f.db, f.session_ref, request.host.input_ref, turn.step.model.request_json,
+    { model_call_ref: randomUUID(), include_watch_cancellations: true }), false);
+  // Core committed the effect, but the worker lost the response before completing the step.
+  f.reopen_for_tests();
+  t.mock.timers.tick(minute + 1);
+  const claim = f.run(ops.claim_scope_work, { scope_ref: f.scope_ref, lease_owner: randomUUID(), lease_ms: minute });
+  assert.ok(claim);
+  assert.equal(claim.run_ref, turn.claim.run_ref);
+  assert.equal(claim.claim_generation, turn.claim.claim_generation + 1);
+  const { scope, run_ref, claim_generation } = claim;
+  const auth = { ...turn.auth, core_instance: randomUUID() };
+  const access = f.run(ops.get_session_access, { ...auth, work: { scope, run_ref, claim_generation } });
+  assert.equal(access.allowed, true);
+  assert.deepEqual(access.receipts, [receipt]);
+  const resumed = f.run(ops.prepare_run_step, { claim, model: { provider: "anthropic", model, access } });
+  assert.equal(resumed.kind, "tools");
+  assert.equal(resumed.model_call_ref, model_call_ref);
+  const host = { ...request.host, claim_generation, core_instance: auth.core_instance };
+  assert.deepEqual(f.run(ops.commit_session_tool, { ...auth, request: { ...request, host } }), receipt);
+  assert.equal(f.run(ops.record_step_completion, { claim, model_call_ref }), "completed");
+  const next = f.start_model_for_tests(f.scope_ref, undefined, claim);
+  assert.equal(next.step.input.active_input_ref, request.host.input_ref);
+  const context = get_model_snapshot_for_tests(next.step.model.request_json).context;
+  assert.equal(context.watch_feedback, undefined);
+  assert.equal(context.memory_save_failed, undefined);
+  assert.deepEqual(JSON.parse(next.step.model.request_json).messages[2].content,
+    [{ type: "tool_result", tool_use_id: "tool-0", content: JSON.stringify(receipt.outcome.value) }]);
+  next.complete_for_tests("已处理更新");
+  return receipt.outcome.value;
+}
+
+for (const [scenario, linked, sent] of [["control", false, false], ["sent", false, true],
+  ["linked", true, false], ["linked and sent", true, true]] as const) {
+  for (const kind of ["close", "replace"]) test(`Watch feedback Memory ${kind} recovers its own receipt (${scenario})`, t => {
+    const { f, memory } = start_feedback_memory_for_tests(t, { linked, sent });
+    const quote = kind === "close" ? "撤销少报这条记忆" : "改为每次都提醒";
+    assert.equal(f.ask_for_tests(quote)?.kind, "accepted");
+    const turn = f.start_model_for_tests();
+    const context = get_model_snapshot_for_tests(turn.step.model.request_json).context;
+    assert.equal(context.watch_feedback?.[0].feedback[0].record_ref, linked ? memory.record_ref : undefined);
+    assert.equal(context.history.at(-1).reply, sent ? "已保存反馈" : null);
+    const value = recover_feedback_tool_for_tests(t, f, turn, { name: "record_memory", input: {
+      target: { kind, record_ref: memory.record_ref, expected_revision: memory.revision }, sources: [{ kind: "current_input" }],
+      quote, ...(kind === "replace" && { content: quote }) } });
+    const successors = f.db.prepare("SELECT id record_ref,revision FROM context_records WHERE supersedes_id=?").all(memory.record_ref);
+    assert.deepEqual(successors.map(row => ({ ...row })), [value]);
+    assert.equal(successors[0]?.revision, 2);
+  });
+}
+
+function correct_feedback_quote_for_tests({ f, memory, input_ref, http }: ReturnType<typeof start_feedback_memory_for_tests>) {
+  const read = () => get_readable_record(f.db, f.session_ref, memory, input_ref);
+  const original = JSON.parse(z.string().parse(read()?.content_json)).sources[0];
+  const time = { kind: "unknown", reason: "用户订正" };
+  const command = { kind: "record_evidence", args: { kind: "correction", reason: "订正反馈原话",
+    correction: { kind: "replace", record_ref: original.record_ref, expected_revision: original.revision },
+    content: { claim: "撤销少报，每次提醒", sources: [{ kind: "current_input" }], event_time: time, published_time: time,
+      acquired_time: time, market: { kind: "not_applicable", reason: "用户订正" },
+      verification: { kind: "unverified", limitations: "用户订正" }, assessments: [], dependents: [] } } };
+  const correction = f.post_for_tests({ kind: "command", session_ref: f.session_ref, command }, http ? undefined : { channel: "telegram", source,
+    user_id, raw: "synthetic", target: { channel: "telegram", chat_id, topic: { kind: "topic", topic_id: "10" } } });
+  assert.equal(correction.state, "recorded");
+  assert.equal(correction.revision, 2);
+  assert.equal(read(), undefined);
+  assert.deepEqual(get_input_memory_failure(f.db, input_ref), { saved: 0, failed: 0, unavailable: 1 });
+}
+
+test("Watch feedback rejects a queued notification and future use after a user_quote correction", t => {
+  const saved = start_feedback_memory_for_tests(t);
+  const { f } = saved;
+  f.sample_for_tests(f.slot, "101");
+  const turn = f.start_model_for_tests();
+  assert.equal(get_model_snapshot_for_tests(turn.step.model.request_json).context.watch_feedback[0].feedback[0].quote, feedback_quote_for_tests);
+  turn.complete_for_tests("按少报反馈处理");
+  const message = f.claim_reply_for_tests();
+  assert.match(message.content_json, /按少报反馈处理/);
+  const can_send = () => f.run(ops.is_outbox_claim_current, { ...message, source, users: [user_id] });
+  assert.equal(can_send(), true);
+  t.mock.timers.tick(1);
+  correct_feedback_quote_for_tests(saved);
+  const queued = can_send();
+  t.mock.timers.tick(hour);
+  f.sample_for_tests(f.slot + hour, "101");
+  const next = f.start_model_for_tests();
+  assert.equal(next.step.input.active_input_ref, f.events_for_tests().at(-1)?.id);
+  assert.deepEqual({ queued, reused: next.step.model.request_json.includes(feedback_quote_for_tests) }, { queued: false, reused: false });
+});
+
+test("Telegram text offers a confirmation card and cannot cancel a Watch directly", t => {
+  const { f, cancel } = start_feedback_memory_for_tests(t);
+  assert.equal(f.ask_for_tests("取消 BTC 观察")?.kind, "accepted");
+  const turn = f.start_model_for_tests();
+  const tools = close_request.parse(JSON.parse(turn.step.model.request_json)).tools.map(tool => tool.name);
+  assert.ok(tools.includes("get_session_options"));
+  assert.ok(tools.includes("present_session_proposal"));
+  assert.ok(!tools.includes("cancel_watch"));
+  const tool = cancel(f.btc_ref);
+  turn.commit_batch_for_tests([tool], ["rejected"]);
+  const watch = f.db.prepare("SELECT status,revision FROM watches WHERE id=?").get(f.btc_ref);
+  assert.equal(watch?.status, "active");
+  assert.equal(watch.revision, tool.input.expected_revision);
+});
+
+test("Telegram sender revocation invalidates a Watch feedback receipt and the rest of its batch", t => {
+  const { f, memory } = start_feedback_memory_for_tests(t);
+  const quote = "撤销少报这条记忆";
+  assert.equal(f.ask_for_tests(quote)?.kind, "accepted");
+  const turn = f.start_model_for_tests();
+  const [first, second] = turn.reply_batch_for_tests([{ name: "record_memory", input: {
+    target: { kind: "close", record_ref: memory.record_ref, expected_revision: memory.revision },
+    sources: [{ kind: "current_input" }], quote } }, { name: "build_session_context", input: {} }]);
+  assert.ok(first && second);
+  f.run(ops.register_session_tool, { ...turn.auth, request: first });
+  const receipt = f.run(ops.commit_session_tool, { ...turn.auth, request: first });
+  assert.equal(receipt.outcome.kind, "accepted");
+  assert.deepEqual(turn.access_for_tests().receipts, [receipt]);
+  const { scope, run_ref, claim_generation } = turn.claim;
+  const revoked = f.run(ops.get_session_access, { ...turn.auth, telegram: { ...turn.auth.telegram, users: ["99"] },
+    work: { scope, run_ref, claim_generation } });
+  assert.equal(revoked.allowed, false);
+  assert.deepEqual(revoked.receipts, []);
+  const restored = turn.access_for_tests();
+  assert.equal(restored.allowed, false);
+  assert.deepEqual(restored.receipts, []);
+});
+
+test("HTTP Watch feedback cancellation recovers its own receipt after a restart", t => {
+  const { f, cancel } = start_feedback_memory_for_tests(t, { http: true });
+  assert.equal(f.ask_for_tests("取消 BTC 观察")?.kind, "accepted");
+  const turn = f.start_model_for_tests();
+  const tool = cancel(f.btc_ref);
+  const value = recover_feedback_tool_for_tests(t, f, turn, tool);
+  assert.deepEqual(value, { status: "cancelled", watch_ref: f.btc_ref, revision: tool.input.expected_revision + 1 });
+  assert.equal(f.db.prepare("SELECT revision FROM watches WHERE id=?").get(f.btc_ref)?.revision, tool.input.expected_revision + 1);
+});
+
+for (const kind of ["close", "cancel"]) test(`Watch feedback ${kind} recovers after a Watch used the feedback`, t => {
+  const { f, memory, cancel } = start_feedback_memory_for_tests(t, { http: kind === "cancel" });
+  f.sample_for_tests(f.slot, "101");
+  f.start_model_for_tests().complete_for_tests("本次收盘需要提醒");
+  if (kind === "close") assert.match(f.deliver_for_tests("502"), /本次收盘需要提醒/);
+  t.mock.timers.tick(1);
+  const quote = kind === "close" ? "撤销少报这条记忆" : "取消 BTC 观察";
+  assert.equal(f.ask_for_tests(quote)?.kind, "accepted");
+  const turn = f.start_model_for_tests();
+  const context = get_model_snapshot_for_tests(turn.step.model.request_json).context;
+  const result = context.watch_feedback[0].previous_results[0];
+  assert.equal(result.disposition, kind === "cancel" ? "api_available" : "delivered");
+  const detail = result.event_detail;
+  assert.match(detail.notification, /本次收盘需要提醒/);
+  assert.equal(detail.feedback_in_request[0].record_ref, memory.record_ref);
+  recover_feedback_tool_for_tests(t, f, turn, kind === "cancel" ? cancel(f.btc_ref) : { name: "record_memory", input: {
+    target: { kind, record_ref: memory.record_ref, expected_revision: memory.revision }, sources: [{ kind: "current_input" }], quote } });
+});
+
+test("Watch feedback rejects a cancellation from outside the model batch", t => {
+  const { f, cancel } = start_feedback_memory_for_tests(t, { http: true });
+  assert.equal(f.ask_for_tests("取消 ETH 观察")?.kind, "accepted");
+  const turn = f.start_model_for_tests();
+  const { request } = turn.reply_for_tests(cancel(f.eth_ref));
+  f.run(ops.register_session_tool, { ...turn.auth, request });
+  f.cancel_for_tests(f.btc_ref);
+  assert.equal(turn.access_for_tests().allowed, false);
+  assert.equal(f.db.prepare("SELECT status FROM watches WHERE id=?").get(f.eth_ref)?.status, "active");
+});
+
+for (const change of ["source correction", "revocation of API access"]) {
+  test(`Watch feedback stops the second cancellation after ${change}`, t => {
+    const saved = start_feedback_memory_for_tests(t, { http: true });
+    const { f, cancel } = saved;
+    assert.equal(f.ask_for_tests("取消 BTC 和 ETH 观察")?.kind, "accepted");
+    const turn = f.start_model_for_tests();
+    const [first, second] = turn.reply_batch_for_tests([cancel(f.btc_ref), cancel(f.eth_ref)]);
+    assert.ok(first && second);
+    f.run(ops.register_session_tool, { ...turn.auth, request: first });
+    const receipt = f.run(ops.commit_session_tool, { ...turn.auth, request: first });
+    assert.equal(receipt.outcome.kind, "accepted");
+    assert.deepEqual(turn.access_for_tests().receipts, [receipt]);
+    assert.equal(f.db.prepare("SELECT status FROM watches WHERE id=?").get(f.btc_ref)?.status, "cancelled");
+    if (change === "source correction") correct_feedback_quote_for_tests(saved);
+    else {
+      const { scope, run_ref, claim_generation } = turn.claim;
+      const revoked = f.run(ops.get_session_access, { ...turn.auth, api_enabled: false,
+        work: { scope, run_ref, claim_generation } });
+      assert.equal(revoked.allowed, false);
+      assert.deepEqual(revoked.receipts, []);
+    }
+    const access = turn.access_for_tests();
+    assert.equal(access.allowed, false);
+    assert.deepEqual(access.receipts, []);
+    assert.equal(f.db.prepare("SELECT status FROM watches WHERE id=?").get(f.eth_ref)?.status, "active");
+  });
+}
+
+test("Watch feedback on the first cancellation preserves the second cancellation in the same batch", t => {
+  const { f, cancel } = start_feedback_memory_for_tests(t, { http: true });
+  assert.equal(f.ask_for_tests("取消 BTC 和 ETH 观察")?.kind, "accepted");
+  const turn = f.start_model_for_tests();
+  turn.commit_batch_for_tests([cancel(f.btc_ref), cancel(f.eth_ref)], ["accepted", "accepted"]);
+  assert.deepEqual(f.db.prepare("SELECT status FROM watches").all().map(row => row.status), ["cancelled", "cancelled"]);
+  f.start_model_for_tests(f.scope_ref, undefined, turn.claim).complete_for_tests("已取消两项观察");
+});
+
+test("Watch uses only per-observation feedback and outcomes across eight turns and a database reopen", t => {
+  const directory = mkdtempDisposableSync(join(tmpdir(), "hrafn-watch-feedback-"));
+  const f = start_siblings_for_tests(t, Date.UTC(2028, 2, 1), join(directory.path, "session.db"));
+  t.after(() => directory.remove());
+  f.deliver_for_tests("500");
+  const same_market = f.register_for_tests({ ...btc, purpose: "A different BTC Watch" });
+  f.sample_for_tests(f.slot - minute, "99");
+  f.sample_for_tests(f.slot, "101");
+  const initial = f.start_model_for_tests();
+  assert.equal(get_model_snapshot_for_tests(initial.step.model.request_json).context.watch_feedback, undefined);
+  initial.complete_for_tests("首次通知，BTC 盘中刺穿后收回。");
+  assert.match(f.deliver_for_tests("501"), /首次通知/);
+
+  t.mock.timers.setTime(f.slot + minute);
+  const feedback_input = f.ask_for_tests(`${feedback_quote_for_tests}。${private_sentence_for_tests}`);
+  assert.ok(feedback_input?.kind === "accepted");
+  const input_ref = feedback_input.event_ref;
+  const expected_revision = z.int().parse(f.db.prepare("SELECT revision FROM watches WHERE id=?").get(f.btc_ref)?.revision);
+  const feedback = { watch_ref: f.btc_ref, expected_revision, quote: feedback_quote_for_tests };
+  assert.equal(is_watch_feedback_allowed(f.db, f.session_ref, input_ref, feedback), true);
+  assert.equal(is_watch_feedback_allowed(f.db, f.session_ref, input_ref, { ...feedback, expected_revision: expected_revision - 1 }), false);
+  assert.equal(is_watch_feedback_allowed(f.db, f.session_ref, input_ref, { ...feedback, quote: "虚构的原话" }), false);
+  const record_ref = insert_feedback_for_tests(f.db, f.session_ref, input_ref, feedback);
+  f.start_model_for_tests().complete_for_tests(silent_result_for_tests("收到观察反馈"));
+  const non_owner = f.ask_for_tests(feedback_quote_for_tests, "99");
+  assert.ok(non_owner?.kind === "accepted");
+  assert.equal(is_watch_feedback_allowed(f.db, f.session_ref, non_owner.event_ref, feedback), false);
+  insert_feedback_for_tests(f.db, f.session_ref, non_owner.event_ref, { ...feedback, quote: "收盘没收回来再提醒" });
+  const other_sender = f.start_model_for_tests(f.scope_ref, [user_id, "99"]);
+  assert.equal(get_model_snapshot_for_tests(other_sender.step.model.request_json).context.watch_feedback, undefined);
+  other_sender.complete_for_tests(silent_result_for_tests("夹具略过另一发言者"));
+  const pending_inputs = new Set([input_ref, non_owner.event_ref]);
+  for (let index = 0; index < 8; index++) {
+    const input = f.ask_for_tests(`无关对话 ${index + 1}`);
+    assert.ok(input?.kind === "accepted");
+    pending_inputs.add(input.event_ref);
+    f.start_model_for_tests().complete_for_tests(silent_result_for_tests("无关对话已处理"));
+  }
+  f.reopen_for_tests();
+  function sample(at: number, close = "102") {
+    t.mock.timers.setTime(at + 11_000);
+    f.sample_for_tests(at, "101", undefined, close);
+    return f.start_model_for_tests();
+  }
+  for (const index of [1, 2]) {
+    const repeated = sample(f.slot + index * hour);
+    const request = get_model_snapshot_for_tests(repeated.step.model.request_json);
+    const relevant = request.context.watch_feedback.find((entry: { watch_ref: string }) => entry.watch_ref === f.btc_ref);
+    const sibling = request.context.watch_feedback.find((entry: { watch_ref: string }) => entry.watch_ref === same_market);
+    const check = request.inputs[0].event.checks.find((entry: { watch_ref: string }) => entry.watch_ref === f.btc_ref);
+    assert.equal(relevant.check_ref, check.record_ref);
+    assert.deepEqual(relevant.feedback, [{ record_ref, revision: 1, input_ref, quote: feedback_quote_for_tests }]);
+    assert.deepEqual(sibling.feedback, []);
+    assert.equal(relevant.previous_results.some((result: { disposition: string }) => result.disposition === "delivered"), true);
+    assert.doesNotMatch(repeated.step.model.request_json, new RegExp(private_sentence_for_tests));
+    assert.equal(get_readable_record(f.db, f.session_ref, { record_ref, revision: 1 },
+      z.uuid().parse(repeated.step.input.active_input_ref)), undefined);
+    repeated.complete_for_tests(silent_result_for_tests("盘中刺穿后收回，和前次一样"));
+  }
+  assert.equal(f.replies_for_tests().length, 1);
+
+  const counterevidence = sample(f.slot + 3 * hour, "99.5");
+  const latest = get_model_snapshot_for_tests(counterevidence.step.model.request_json);
+  const relevant = latest.context.watch_feedback.find((entry: { watch_ref: string }) => entry.watch_ref === f.btc_ref);
+  assert.deepEqual(relevant.previous_results.map((result: { disposition: string }) => result.disposition), ["no_reply", "no_reply", "delivered"]);
+  assert.equal(latest.inputs[0].event.checks.find((entry: { watch_ref: string }) => entry.watch_ref === f.btc_ref).sample.candles[0].close, "99.5");
+  counterevidence.complete_for_tests("新反证，BTC 收在 100 下方。");
+  const latest_ref = z.uuid().parse(counterevidence.step.input.active_input_ref);
+  assert.equal(is_model_session_context_current(f.db, f.session_ref, latest_ref, counterevidence.step.model.request_json,
+    { model_call_ref: counterevidence.step.model_call_ref }), true);
+  assert.equal(pending_inputs.size, 10);
+  while (pending_inputs.size) {
+    const pending = f.claim_reply_for_tests();
+    const { text, recovery } = JSON.parse(pending.content_json);
+    assert.match(text, /等前面的消息处理完.*放弃这条消息/);
+    assert.equal(recovery.kind, "withdraw_text");
+    assert.ok(pending_inputs.delete(recovery.input_ref));
+    assert.equal(f.run(ops.is_outbox_claim_current, { ...pending, source, users: [user_id, "99"] }), false);
+    f.run(ops.record_outbox_outcome, { ...pending, now: Date.now(), outcome: { kind: "cancelled" } });
+  }
+  const message = f.claim_reply_for_tests();
+  assert.match(message.content_json, /新反证/);
+  assert.equal(f.run(ops.is_outbox_claim_current, { ...message, source, users: [user_id] }), true);
+  f.run(ops.record_outbox_outcome, { ...message, now: Date.now(), outcome: { kind: "sent", remote_id: "502" } });
+
+  t.mock.timers.setTime(Date.now() + 1_000);
+  assert.equal(f.ask_for_tests("为什么这次又提醒？")?.kind, "accepted");
+  const follow_up = f.start_model_for_tests();
+  const asked = get_model_snapshot_for_tests(follow_up.step.model.request_json);
+  const recall = asked.context.watch_feedback.find((entry: { watch_ref: string }) => entry.watch_ref === f.btc_ref);
+  assert.match(recall.previous_results[0].event_detail.notification, /BTC 收在 100 下方/);
+  assert.deepEqual(recall.previous_results[0].event_detail.feedback_in_request, relevant.feedback);
+  assert.equal(recall.previous_results[1].event_detail.explanation, "盘中刺穿后收回，和前次一样");
+  const question_ref = z.uuid().parse(follow_up.step.input.active_input_ref);
+  assert.equal(is_model_session_context_current(f.db, f.session_ref, question_ref, follow_up.step.model.request_json), true);
+  insert_feedback_for_tests(f.db, f.session_ref, input_ref, feedback, record_ref);
+  assert.equal(is_model_session_context_current(f.db, f.session_ref, question_ref, follow_up.step.model.request_json), false);
+});
+
+test("Watch feedback fails closed on a different route and durable Telegram sender revocation", t => {
+  const f = start_siblings_for_tests(t);
+  const { session_ref, scope_ref } = f;
+  const input = f.ask_for_tests(feedback_quote_for_tests);
+  assert.ok(input?.kind === "accepted");
+  const expected_revision = z.int().parse(f.db.prepare("SELECT revision FROM watches WHERE id=?").get(f.btc_ref)?.revision);
+  const feedback = { watch_ref: f.btc_ref, expected_revision, quote: feedback_quote_for_tests };
+  const record_ref = insert_feedback_for_tests(f.db, session_ref, input.event_ref, feedback);
+  f.start_model_for_tests().complete_for_tests(silent_result_for_tests("收到反馈"));
+  f.sample_for_tests(f.slot, "101");
+  const model_step = f.start_model_for_tests();
+  const { model: { request_json }, model_call_ref } = model_step.step;
+  const active_input_ref = z.uuid().parse(model_step.step.input.active_input_ref);
+  const is_current = () => is_model_session_context_current(f.db, session_ref, active_input_ref, request_json, { model_call_ref });
+  assert.match(request_json, new RegExp(record_ref));
+  assert.equal(is_current(), true);
+  const route_json = String(f.db.prepare("SELECT route_json FROM trading_sessions WHERE id=?").get(session_ref)?.route_json);
+  const route = f.db.prepare("UPDATE trading_sessions SET route_json=? WHERE id=?");
+  route.run(JSON.stringify({ channel: "telegram", chat_id, topic: { kind: "topic", topic_id: "11" } }), session_ref);
+  assert.equal(is_current(), false);
+  assert.equal(build_session_context(f.db, session_ref, scope_ref, active_input_ref).watch_feedback, undefined);
+  assert.equal(is_watch_feedback_allowed(f.db, session_ref, input.event_ref, feedback), false);
+  route.run(route_json, session_ref);
+  assert.equal(is_current(), true);
+  f.db.prepare(`INSERT INTO telegram_config_changes (version,expected_version,request_id,fingerprint,operation_json,
+    settings_json,changed_at,apply_state) VALUES (1,0,?,?,'{"action":"allow","users":["99"],"chats":["-9"]}',?,?,'applied')`)
+    .run(randomUUID(), "0".repeat(64), JSON.stringify({ enabled: true, bot_id: "7", credential_ref: randomUUID(),
+      api_base: "https://api.telegram.org", users: ["99"], chats: [chat_id] }), Date.now());
+  assert.equal(is_current(), false);
+  assert.equal(build_session_context(f.db, session_ref, scope_ref, active_input_ref).watch_feedback, undefined);
+  assert.equal(model_step.access_for_tests().allowed, false);
+});
+
+test("a delivered fixed observation can be discussed through its original follow_up_ref", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  const registered = f.register_for_tests({ purpose: "合成复查", condition: "复查条件",
+    trigger: { kind: "review", due_at_ms: Date.now(), interval_ms: minute } });
+  f.advance_for_tests();
+  const reminder = f.deliver_for_tests("501");
+  assert.match(reminder, /计划复查.*合成复查.*复查条件/);
+  assert.match(reminder, /定时或条件提醒.*直接回复这条消息.*继续讨论/);
+  const follow_up_ref = z.uuid().parse(f.db.prepare("SELECT id FROM inbox_events WHERE source='core:follow'").get()?.id);
+  const origin = { channel: "telegram" as const, source, user_id, raw: "synthetic",
+    target: { channel: "telegram" as const, chat_id, topic: { kind: "topic" as const, topic_id: "10" } } };
+  const discussed = f.post_for_tests({ kind: "command", session_ref: f.session_ref,
+    command: { kind: "discuss", text: feedback_quote_for_tests, branches: [private_sentence_for_tests], follow_up_ref } }, origin);
+  assert.equal(discussed.state, "discussed");
+  const reply = f.run(ops.record_topic_text, { source_event_id: randomUUID(), received_at: Date.now(), target: origin.target,
+    authorization: { scope_ref: f.scope_ref, source, principal: { kind: "user", id: user_id } },
+    text: "复查后我怎么说的？", reply: { kind: "bot_message", bot_source: source, message_id: "501" } });
+  assert.equal(reply?.kind, "accepted");
+  const model_step = f.start_model_for_tests();
+  const { inputs, context } = get_model_snapshot_for_tests(model_step.step.model.request_json);
+  assert.equal(inputs[0].reminder.input_ref, follow_up_ref);
+  assert.equal(inputs[0].reminder.text, reminder);
+  assert.deepEqual(context.watch_feedback, [{ watch_ref: registered, system_version_ref: f.draft.system_version_ref,
+    feedback: [{ record_ref: discussed.record_ref, revision: 1, input_ref: discussed.input_ref,
+      quote: feedback_quote_for_tests, follow_up_ref }], previous_results: [] }]);
+  model_step.complete_for_tests(silent_result_for_tests("复查追问已处理"));
+  t.mock.timers.tick(minute);
+  f.advance_for_tests();
+  const next = f.start_model_for_tests();
+  const snapshot = get_model_snapshot_for_tests(next.step.model.request_json);
+  assert.equal(snapshot.inputs[0].event.watch_ref, registered);
+  assert.deepEqual(snapshot.context.watch_feedback, context.watch_feedback);
+  assert.doesNotMatch(next.step.model.request_json, new RegExp(private_sentence_for_tests));
+  next.complete_for_tests(silent_result_for_tests("固定提醒已由 Core 处理"));
+});
+
+test("HTTP Watch associates only the discussion body and distinguishes muted from available notifications", t => {
+  const f = start_siblings_for_tests(t);
+  const http = f.create_session_for_tests(null);
+  const { scope_ref, draft: { scope: { session_ref } } } = http;
+  const watch_ref = f.register_for_tests(btc, http);
+  const expected_revision = z.int().parse(f.db.prepare("SELECT revision FROM watches WHERE id=?").get(watch_ref)?.revision);
+  const quote = "这条观察每次都提醒我";
+  const encoded = discussion_input_prefix + JSON.stringify({ text: quote, discussion: { venue: "hyperliquid", network: "MAINNET",
+    instrument: "BTC", instrument_type: "perpetual", interval: "1h", as_of_ms: f.slot,
+    annotations: [{ kind: "horizontal_line", start_ms: f.slot - hour, price: "100" }] } });
+  const input = f.run(ops.record_inbound_event, { received_at: Date.now(), authorization: { source: "http", scope_ref, principal: api_principal },
+    event: { source_event_id: randomUUID(), kind: "user_message", payload_json: JSON.stringify({ text: encoded }) } });
+  assert.equal(input.kind, "accepted");
+  const feedback = { watch_ref, expected_revision, quote };
+  assert.equal(is_watch_feedback_allowed(f.db, session_ref, input.event_ref, feedback), true);
+  assert.equal(is_watch_feedback_allowed(f.db, session_ref, input.event_ref, { ...feedback, quote: "horizontal_line" }), false);
+  insert_feedback_for_tests(f.db, session_ref, input.event_ref, feedback);
+  f.start_model_for_tests(scope_ref).complete_for_tests(silent_result_for_tests("收到每次报告的反馈"));
+  function set_reminders(value: boolean, expected_version: number) {
+    assert.equal(f.run(preference_operations.update_preference, { scope: { kind: "session", session_ref },
+      request_id: randomUUID(), change: { action: "set", key: "ordinary_reminders", value, expected_version, confirmed: true } }).kind, "applied");
+  }
+  f.sample_for_tests(f.slot, "101");
+  const first = f.start_model_for_tests(scope_ref);
+  const snapshot = get_model_snapshot_for_tests(first.step.model.request_json);
+  assert.equal(snapshot.context.watch_feedback[0].feedback[0].quote, quote);
+  assert.doesNotMatch(JSON.stringify(snapshot.context.watch_feedback), /horizontal_line|另一项私有讨论/);
+  first.complete_for_tests("可查询的 HTTP 通知");
+  set_reminders(false, 0);
+  t.mock.timers.setTime(f.slot + hour + 11_000);
+  f.sample_for_tests(f.slot + hour, "101");
+  f.start_model_for_tests(scope_ref).complete_for_tests("被通道静音的草稿");
+  set_reminders(true, 1);
+  t.mock.timers.setTime(f.slot + 2 * hour + 11_000);
+  f.sample_for_tests(f.slot + 2 * hour, "101");
+  const next = f.start_model_for_tests(scope_ref);
+  const latest = get_model_snapshot_for_tests(next.step.model.request_json);
+  assert.deepEqual(latest.context.watch_feedback[0].previous_results.map((result: { disposition: string }) => result.disposition),
+    ["muted", "api_available"]);
+  assert.doesNotMatch(next.step.model.request_json, /被通道静音的草稿/);
+});
+
+for (const missing of [false, true]) {
+  test(`Personal scopes the latest confirmed check to its own market and preserves gaps (missing=${missing})`, t => {
+    const f = start_siblings_for_tests(t, 1_800_000_000_000, ":memory:", "http");
+    f.run(ops.ensure_general_scope, Date.now());
+    const scope_ref = z.uuid().parse(f.db.prepare("SELECT id FROM conversation_scopes WHERE kind='general'").get()?.id);
+    const question = f.run(ops.record_inbound_event, { received_at: Date.now(),
+      authorization: { source: "http", scope_ref, principal: api_principal },
+      event: { source_event_id: randomUUID(), kind: "user_message", payload_json: JSON.stringify({ text: "上次看到什么？" }) } });
+    assert.equal(question.kind, "accepted");
+    const read = () => get_personal_watch_summary(f.db, question.event_ref)!;
+    assert.ok(read().observations.every(entry => !entry.last_check));
+    f.sample_for_tests(f.slot, "99", missing ? "1h" : undefined, "102.500");
+    const summary = read();
+    const btc = summary.observations.find(w => w.watch_ref === f.btc_ref)?.last_check;
+    const eth = summary.observations.find(w => w.watch_ref === f.eth_ref)?.last_check;
+    const at = { as_of_ms: f.slot, checked_at_ms: f.slot + 11_000 };
+    assert.deepEqual(btc, missing ? { ...at, skipped_slots: 0, kind: "unknown", reason: "no_fresh_data" }
+      : { ...at, skipped_slots: 0, kind: "close", source_time_ms: f.slot, price: "102.500", disposition: "triggered" });
+    assert.deepEqual(eth, { ...at, skipped_slots: 1, kind: "best_bid", source_time_ms: f.slot, price: "99", disposition: "baseline" });
+    assert.doesNotMatch(JSON.stringify(summary), /synthetic (ETH|BTC)|purpose|condition|account_id|volume|previous_candles|delivered/);
+    const saved = JSON.stringify({ messages: [{ role: "user", content: JSON.stringify({ watch_summary: summary,
+      active: true, input_ref: question.event_ref }) }] });
+    assert.ok(personal_context_current(f.db, question.event_ref, saved));
+    t.mock.timers.setTime(f.slot + minute + 11_000);
+    f.sample_for_tests(f.slot + minute, "98");
+    const newer = read().observations.find(w => w.watch_ref === f.eth_ref);
+    assert.equal(newer?.revision, summary.observations.find(w => w.watch_ref === f.eth_ref)?.revision);
+    assert.partialDeepStrictEqual(newer?.last_check, { price: "98", disposition: "no_crossing", skipped_slots: 0 });
+    assert.ok(personal_context_current(f.db, question.event_ref, saved), "a newer bid does not revoke a valid historical sample");
+    assert.ok(!personal_context_current(f.db, question.event_ref, saved.replace('\\"99\\"', '\\"19\\"')));
+    assert.deepEqual(read().observations.find(w => w.watch_ref === f.btc_ref)?.last_check, btc);
+  });
+}
+
+test("Personal sees only authorized Desktop market observations and a stale request loses access after cancellation", t => {
+  const f = start_siblings_for_tests(t, 1_800_000_000_000, ":memory:", "http");
+  f.run(ops.ensure_general_scope, Date.now());
+  const scope_ref = z.uuid().parse(f.db.prepare("SELECT id FROM conversation_scopes WHERE kind='general'").get()?.id);
+  const question = f.run(ops.record_inbound_event, { received_at: Date.now(),
+    authorization: { source: "http", scope_ref, principal: api_principal },
+    event: { source_event_id: randomUUID(), kind: "user_message", payload_json: JSON.stringify({ text: "哪些观察还在跟进？" }) } });
+  assert.equal(question.kind, "accepted");
+  const claim = f.run(ops.claim_scope_work, { scope_ref, lease_owner: randomUUID(), lease_ms: 60_000 });
+  assert.ok(claim);
+  const work = { scope: claim.scope, run_ref: claim.run_ref, claim_generation: claim.claim_generation };
+  const access = f.run(ops.get_general_access, { api_enabled: true, telegram: null, work });
+  const rows = access.watch_summary?.observations;
+  assert.ok(rows);
+  assert.deepEqual(new Set(rows.map(w => w.watch_ref)), new Set([f.btc_ref, f.eth_ref]));
+  assert.ok(rows.every(w => w.status === "active" && w.session === "Synthetic market watch"));
+  const step = f.run(ops.prepare_run_step, { claim, model: { provider: "anthropic", model, access } });
+  assert.equal(step.kind, "model");
+  const saved = step.model.request_json;
+  assert.ok(saved.includes(f.btc_ref) && saved.includes(f.eth_ref));
+  assert.doesNotMatch(saved, /synthetic BTC close|Synthetic context|synthetic ETH close/);
+  assert.ok(personal_context_current(f.db, question.event_ref, saved));
+  f.cancel_for_tests(f.eth_ref);
+  assert.equal(personal_context_current(f.db, question.event_ref, saved), false);
+  assert.deepEqual(get_personal_watch_summary(f.db, question.event_ref)?.observations.map(w => w.watch_ref), [f.btc_ref]);
+  const other = f.create_session_for_tests(null);
+  for (let i = 0; i < 12; i++) f.register_for_tests({ purpose: `private note ${i}`,
+    trigger: { kind: "price_cross", price: `${48000 + i}`, instrument: "BTC", direction: "down", cooldown_ms: 0 } }, other);
+  const capped = get_personal_watch_summary(f.db, question.event_ref);
+  assert.equal(capped?.observations.length, 12);
+  assert.equal(capped?.more, true);
+  assert.doesNotMatch(JSON.stringify(capped), /private note/);
+});
+
+for (const channel of ["http", "telegram"] as const) {
+  test(`Desktop returns to the exact submitted line after only the adjusted Watch crosses and Core reopens (${channel})`,
+    t => check_desktop_watch_origin_for_tests(t, channel));
+}
+
+function check_desktop_watch_origin_for_tests(t: TestContext, channel: "http" | "telegram") {
+  using directory = mkdtempDisposableSync(join(tmpdir(), "chart-watch-"));
+  const f = start_siblings_for_tests(t, 1_800_000_000_000, join(directory.path, "watch.sqlite"), channel);
+  if (channel === "telegram") assert.match(f.deliver_for_tests("570"), /已建立 Synthetic market watch/);
+  f.cancel_for_tests(f.btc_ref);
+  f.cancel_for_tests(f.eth_ref);
+  const { scope_ref, session_ref, slot } = f;
+  function submit_line_for_tests(price: string, prices: string[], instrument = "BTC") {
+    const discussion = { venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", instrument,
+      interval: "15m", as_of_ms: slot, annotations: prices.map((price, index) => ({ kind: "horizontal_line",
+        start_ms: slot - (index + 1) * hour, price })) };
+    const text = discussion_input_prefix + JSON.stringify({ text: "按买一价下穿这条线提醒我", discussion });
+    const input = f.run(ops.record_inbound_event, { received_at: Date.now(),
+      authorization: { source: "http", scope_ref, principal: api_principal },
+      event: { source_event_id: randomUUID(), kind: "user_message", payload_json: JSON.stringify({ text }) } });
+    assert.equal(input.kind, "accepted");
+    const turn = f.start_model_for_tests();
+    const registration = turn.commit_for_tests({ name: "register_watch", input: { kind: "create", draft: {
+      kind: "observation", purpose: "回看支撑判断", trigger: { kind: "price_cross", price, instrument: "BTC", direction: "down", cooldown_ms: 0 },
+    } } }).outcome;
+    assert.equal(registration.kind, "accepted");
+    f.start_model_for_tests(scope_ref, [user_id], turn.claim).complete_for_tests("已提交登记，等待行情。");
+    const { watch_ref } = z.object({ watch_ref: z.uuid() }).parse(registration.value);
+    const pending = f.run(registration_operations.list_pending_watches, undefined).find(w => w.watch_ref === watch_ref);
+    assert.ok(pending);
+    assert.ok(f.run(registration_operations.record_registration, { ...pending, now: Date.now(), market_watch: true }));
+    return { watch_ref, event_ref: input.event_ref };
+  }
+  const original = submit_line_for_tests("48641", ["48641"]);
+  const edited = submit_line_for_tests("48816", ["48641", "48816"]);
+  const ambiguous = submit_line_for_tests("48001", ["48001", "48001"]);
+  const foreign = submit_line_for_tests("48002", ["48002"], "ETH");
+  const unrelated = submit_line_for_tests("48003", ["48004"]);
+  const personal = { source, chat_id, user_id };
+  function page_for_tests(binding: typeof personal | null = channel === "telegram" ? personal : null) {
+    const page = f.run(ops.get_session_history_page, { session_ref, limit: 100, desktop: true, ...(binding && { personal: binding }) });
+    assert.equal(page.kind, "page");
+    return page.body;
+  }
+  const level = { instrument: "BTC", interval: "15m", price: "48816", direction: "down", annotation_index: 1,
+    as_of_ms: slot, start_ms: slot - 2 * hour };
+  const watches = page_for_tests().watches;
+  const watch = (ref: string) => watches.find(row => row.watch_ref === ref);
+  assert.deepEqual(watch(edited.watch_ref)?.chart_line, level);
+  assert.equal(z.object({ event_ref: z.uuid() }).parse(watch(edited.watch_ref)?.origin).event_ref, edited.event_ref);
+  for (const ref of [ambiguous, foreign, unrelated]) assert.equal(watch(ref.watch_ref)?.chart_line, undefined);
+  function sample_for_tests(n: number, bid: string) {
+    t.mock.timers.setTime(slot + n * minute + 11_000);
+    f.sample_for_tests(slot + n * minute, bid);
+  }
+  sample_for_tests(1, "48900");
+  assert.equal(f.events_for_tests().length, 0);
+  f.reopen_for_tests();
+  sample_for_tests(2, "48816");
+  assert.equal(f.events_for_tests().length, 1);
+  const checks = sample_payload.parse(JSON.parse(f.events_for_tests()[0]!.payload_json)).checks;
+  assert.deepEqual(checks.filter(c => c.disposition === "triggered").map(c => c.watch_ref), [edited.watch_ref]);
+  assert.equal(checks.find(c => c.watch_ref === original.watch_ref)?.disposition, "no_crossing");
+  f.run(ops.ensure_general_scope, Date.now());
+  const general = z.uuid().parse(f.db.prepare("SELECT id FROM conversation_scopes WHERE kind='general'").get()?.id);
+  const ask = f.run(ops.record_inbound_event, { received_at: Date.now(),
+    authorization: { source: "http", scope_ref: general, principal: api_principal },
+    event: { source_event_id: randomUUID(), kind: "user_message", payload_json: JSON.stringify({ text: "提醒送到了吗？" }) } });
+  assert.equal(ask.kind, "accepted");
+  const read = () => get_personal_watch_summary(f.db, ask.event_ref)!;
+  const request = () => JSON.stringify({ messages: [{ role: "user", content: JSON.stringify({ active: true,
+    input_ref: ask.event_ref, watch_summary: read() }) }] });
+  const pending = request();
+  assert.doesNotMatch(pending, /http_available_at_ms/);
+  f.start_model_for_tests().complete_for_tests("调整后的水平线被触及。");
+  assert.ok(personal_context_current(f.db, ask.event_ref, pending));
+  if (channel === "http") {
+    const entries = read().observations.filter(w => w.last_check && "http_available_at_ms" in w.last_check);
+    assert.deepEqual(entries.map(w => w.watch_ref), [edited.watch_ref]);
+    assert.partialDeepStrictEqual(entries[0]?.last_check, { http_available_at_ms: Date.now(), price: "48816", disposition: "triggered" });
+    assert.doesNotMatch(request(), /调整后的水平线被触及|回看支撑判断/);
+    assert.ok(personal_context_current(f.db, ask.event_ref, request()));
+  }
+  if (channel === "telegram") {
+    const replies = f.replies_for_tests();
+    assert.equal(replies.length, 1);
+    assert.deepEqual(JSON.parse(z.string().parse(replies[0]!.target_snapshot_json)),
+      { channel: "telegram", chat_id, topic: { kind: "topic", topic_id: "10" } });
+    assert.equal(page_for_tests().follow_up.length, 0, "pending Telegram delivery");
+    assert.match(f.deliver_for_tests("571"), /调整后的水平线被触及/);
+    assert.doesNotMatch(request(), /http_available_at_ms|调整后的水平线被触及/);
+    const facts = page_for_tests().follow_up;
+    assert.equal(facts.length, 1);
+    const published = z.object({ text: z.string(), event: z.object({ checks: z.array(z.object({ watch_ref: z.uuid(),
+      sample: z.object({ price: z.string() }) })), sources: z.array(z.object({ event_ref: z.uuid() })) }) }).parse(facts[0]);
+    assert.match(published.text, /BTC 买一价 48816/);
+    assert.doesNotMatch(JSON.stringify(facts), /调整后的水平线被触及|chart_drawings/);
+    assert.deepEqual(published.event.checks, [{ watch_ref: edited.watch_ref, sample: { price: "48816" } }]);
+    assert.deepEqual(published.event.sources, [{ event_ref: edited.event_ref }]);
+    for (const other of [null, { ...personal, user_id: "9" }, { ...personal, chat_id: "-8" }, { ...personal, source: "telegram:8" }]) {
+      assert.deepEqual(page_for_tests(other).follow_up, []);
+    }
+    assert.deepEqual(f.run(ops.get_session_history, session_ref)?.follow_up, []);
+  }
+  sample_for_tests(3, "48810");
+  f.reopen_for_tests();
+  assert.equal(f.events_for_tests().length, 1);
+  assert.equal(f.replies_for_tests().length, 1);
+  assert.equal(page_for_tests().follow_up.length, 1);
+  assert.deepEqual(page_for_tests().watches.find(w => w.watch_ref === edited.watch_ref)?.chart_line, level);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+}
+
+test("Desktop shows original, revised and closed memory receipts with bidirectional message links", t => {
+  const f = start_siblings_for_tests(t);
+  const session_ref = z.uuid().parse(f.post_for_tests({ kind: "create", args: { name: "Desktop evidence projection" } }).session_ref);
+  const scope_ref = z.uuid().parse(f.db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+  const command = (command: object) => f.post_for_tests({ kind: "command", session_ref, command });
+  const proposal = command({ kind: "system_version", content: { trading_logic: "Synthetic logic",
+    entry_exit_conditions: "Synthetic rules", position_management: "Synthetic exposure" } });
+  z.uuid().parse(command(z.looseObject({}).parse(proposal.approve)).version_ref);
+  const post_text = (request_id: string, text: string) => f.run(ops.record_inbound_event, {
+    authorization: { scope_ref, source: "http", principal: api_principal },
+    event: { source_event_id: request_id, kind: "user_message", payload_json: JSON.stringify({ text }) }, received_at: Date.now(),
+  });
+  const rows = ["小时收盘后再提醒", "改成四小时收盘再提醒", "关闭这条提醒偏好"];
+  const events: string[] = [];
+  let ref: string | undefined;
+  for (const [index, quote] of rows.entries()) {
+    t.mock.timers.tick(1);
+    const event = post_text(randomUUID(), quote);
+    assert.equal(event.kind, "accepted");
+    events.push(event.event_ref);
+    const turn = f.start_model_for_tests(scope_ref);
+    const target = ref ? { kind: index === 1 ? "replace" : "close", record_ref: ref, expected_revision: index } : { kind: "create" };
+    const result = turn.commit_for_tests({ name: "record_memory", input: { target, quote,
+      sources: [{ kind: "current_input" }], ...(index < 2 && { content: quote }) } }).outcome;
+    assert.equal(result.kind, "accepted");
+    ref = z.object({ record_ref: z.uuid() }).parse(result.value).record_ref;
+    f.start_model_for_tests(scope_ref, [user_id], turn.claim).complete_for_tests("已记录。");
+    if (index >= 1 && process.env.HRAFN_REPLAY_MEMORY_PAGES === "1") {
+      const projection = f.run(ops.get_session_messages, { session_ref, limit: 50 });
+      assert.ok(projection && projection !== "item_too_large");
+      const messages = events.map(event => projection.messages.find(row => row.event_ref === event));
+      console.log("HRAFN_REPLAY_PAGE " + Buffer.from(JSON.stringify(messages)).toString("base64"));
+    }
+  }
+  const page = f.run(ops.get_session_messages, { session_ref, limit: 50 });
+  assert.ok(page && page !== "item_too_large");
+  for (const [index, event] of events.entries()) {
+    const memory: import("../../src/contracts/session-dialogue.js").DialogueMemory | undefined =
+      page.messages.find(row => row.event_ref === event)?.evidence?.memories?.[0];
+    assert.equal(memory?.quote, rows[index]);
+    assert.equal(memory?.state, index === 2 ? "closed" : "revised");
+    assert.equal(memory?.revision, index+1);
+    assert.equal(memory?.previous?.event_ref, events[index-1]);
+    assert.equal(memory?.successor?.event_ref, events[index+1]);
+  }
+});
+
+test("Desktop reads committed Memory receipts, original HTTP publication and authorized Watch checks", t => {
+  const f = start_siblings_for_tests(t);
+  const session_ref = z.uuid().parse(f.post_for_tests({ kind: "create", args: { name: "Desktop evidence projection" } }).session_ref);
+  const scope_ref = z.uuid().parse(f.db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+  const command = (command: object) => f.post_for_tests({ kind: "command", session_ref, command });
+  const proposal = command({ kind: "system_version", content: { trading_logic: "Synthetic logic",
+    entry_exit_conditions: "Synthetic rules", position_management: "Synthetic exposure" } });
+  const version_ref = z.uuid().parse(command(z.looseObject({}).parse(proposal.approve)).version_ref);
+  const post_text = (request_id: string, text: string) => f.run(ops.record_inbound_event, {
+    authorization: { scope_ref, source: "http", principal: api_principal },
+    event: { source_event_id: request_id, kind: "user_message", payload_json: JSON.stringify({ text }) }, received_at: Date.now(),
+  });
+  const prior = post_text(randomUUID(), "Synthetic prior evidence");
+  assert.equal(prior.kind, "accepted");
+  const prior_turn = f.start_model_for_tests(scope_ref);
+  const unknown = { kind: "unknown", reason: "Synthetic fixture" };
+  const prior_receipt = prior_turn.commit_for_tests({ name: "record_evidence", input: { kind: "evidence", content: {
+    claim: "Synthetic prior evidence", sources: [{ kind: "current_input" }], event_time: unknown, published_time: unknown, acquired_time: unknown,
+    market: { kind: "not_applicable", reason: "Fixture" }, verification: { kind: "unverified", limitations: "Synthetic fixture" },
+    assessments: [], dependents: [],
+  } } });
+  assert.equal(prior_receipt.outcome.kind, "accepted");
+  const evidence = z.object({ record_ref: z.uuid(), revision: z.int() }).parse(prior_receipt.outcome.value);
+  f.start_model_for_tests(scope_ref, [user_id], prior_turn.claim).complete_for_tests("已保存来源陈述。");
+  const original = "盘中刺穿少报，等收盘确认。";
+  const request_id = randomUUID();
+  const input = post_text(request_id, original);
+  assert.equal(input.kind, "accepted");
+  const turn = f.start_model_for_tests(scope_ref);
+  const completed = turn.commit_for_tests({ name: "record_memory", input: { target: { kind: "create" }, sources: [evidence],
+    content: "等待收盘确认" } });
+  assert.equal(completed.outcome.kind, "accepted");
+  const memory = z.object({ record_ref: z.uuid(), revision: z.int() }).parse(completed.outcome.value);
+  f.start_model_for_tests(scope_ref, [user_id], turn.claim).complete_for_tests("已记下这项提醒偏好。");
+  const message = () => {
+    const page = f.run(ops.get_session_messages, { session_ref, limit: 50 });
+    assert.ok(page && page !== "item_too_large");
+    const entry = page.messages.find(row => row.request_id === request_id);
+    assert.ok(entry);
+    return entry;
+  };
+  const expected_reply = f.db.prepare("SELECT id FROM outbox_messages WHERE dedupe_key=?").get(`http:reply:${input.event_ref}`);
+  assert.equal(message().evidence?.reply_ref, expected_reply?.id);
+  assert.equal(message().evidence?.memories?.[0]?.record_ref, memory.record_ref);
+  assert.equal(message().evidence?.memories?.[0]?.quote, undefined);
+  assert.equal(message().evidence?.memories?.[0]?.sources.length, 1);
+
+  // The isolated fixture upgrades the saved body to the additive P3 quote format.
+  f.db.exec("DROP TRIGGER context_records_no_update");
+  const set_quote = f.db.prepare("UPDATE context_records SET content_json=json_set(content_json,'$.quote',?) WHERE id=?");
+  set_quote.run(original, memory.record_ref);
+  assert.equal(message().evidence?.memories?.[0]?.quote, original);
+  set_quote.run("另一位发言人的原话", memory.record_ref);
+  assert.equal(message().evidence?.memories?.[0]?.quote, undefined);
+
+  const registered = command({ kind: "register_watch", args: { kind: "create", draft: {
+    ...btc, kind: "observation", system_version_ref: version_ref, scope: { kind: "session", session_ref },
+  } } });
+  const watch_ref = z.uuid().parse(registered.watch_ref);
+  const pending = f.run(registration_operations.list_pending_watches, undefined).find(watch => watch.watch_ref === watch_ref);
+  assert.ok(pending);
+  assert.ok(f.run(registration_operations.record_registration, { ...pending, now: f.slot - 2 * minute, market_watch: true }));
+  f.sample_for_tests(f.slot, "101");
+  f.start_model_for_tests(scope_ref).complete_for_tests("Synthetic published Desktop reminder");
+  const history = () => {
+    const page = f.run(ops.get_session_history_page, { session_ref, limit: 100, desktop: true });
+    assert.equal(page.kind, "page");
+    return page.body;
+  };
+  const visible = history();
+  assert.deepEqual(visible.context, { records: [], links: [] });
+  assert.deepEqual(visible.watches.map(row => [row.watch_ref, row.status, row.checked_slot_ms]), [[watch_ref, "active", f.slot]]);
+  assert.match(JSON.stringify(visible.follow_up), /Synthetic published Desktop reminder.*102\.0000000000000000001/);
+
+  // A stale grant leaves canonical records intact while removing protected fields from the read.
+  f.db.prepare("UPDATE agent_runs SET error_json=? WHERE id=?").run(
+    JSON.stringify({ kind: "access_denied", model_call_ref: turn.step.model_call_ref }), turn.claim.run_ref);
+  assert.equal(message().evidence?.memories, undefined);
+  const foreign = f.post_for_tests({ kind: "create", args: { name: "Private topic" } },
+    { channel: "telegram", source, user_id, raw: "synthetic", target: { channel: "telegram", chat_id, topic: { kind: "topic", topic_id: "91" } } });
+  assert.deepEqual(f.run(ops.get_session_history_page, { session_ref: foreign.session_ref, limit: 100, desktop: true }), { kind: "not_found" });
 });

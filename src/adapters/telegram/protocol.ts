@@ -50,6 +50,16 @@ export function parse_telegram_message_id(message: unknown): string | undefined 
   if (parsed.success) return String(parsed.data.message_id);
 }
 
+const topic_root = z.object({ reply_to_message: z.object({ message_id: native_id,
+  forum_topic_created: z.object({ name: z.string() }) }) });
+
+export function parse_telegram_topic_name(message: unknown, thread: string): string | undefined {
+  const parent = topic_root.safeParse(message);
+  if (parent.success && String(parent.data.reply_to_message.message_id) === thread) {
+    return parent.data.reply_to_message.forum_topic_created.name;
+  }
+}
+
 const native_callback = z.looseObject({
   message: native_message.extend({ from: native_reply_parent.shape.from, sender_chat: z.never().optional() })
     .refine((message) => !has_self_reported_authority(message)), from: native_user,
@@ -78,6 +88,18 @@ function parse_topic_reply(message: z.infer<typeof native_text>, thread: string)
   if (from.is_bot) return { kind: "bot_message", bot_source: `telegram:${from.id}`, message_id: String(message_id) };
   if (from.id !== message.from.id || parent.data.sender_chat !== undefined) return { kind: "invalid" };
   return { kind: "self_message", message_id: String(message_id) };
+}
+
+// General can have a non-topic thread id. A missing or unrelated parent leaves the new text independent.
+export function parse_general_reply(raw: unknown): z.infer<typeof topic_reply> | undefined {
+  const message = native_text.safeParse(raw).data;
+  if (!message || message.external_reply !== undefined) return;
+  const parent = native_reply_parent.safeParse(message.reply_to_message).data;
+  if (!parent?.from || parent.chat.id !== message.chat.id || parent.sender_chat !== undefined
+    || (parent.is_topic_message && parent.message_thread_id !== 1)) return;
+  const message_id = String(parent.message_id);
+  if (parent.from.is_bot) return { kind: "bot_message", bot_source: `telegram:${parent.from.id}`, message_id };
+  if (parent.from.id === message.from.id) return { kind: "self_message", message_id };
 }
 
 export function parse_telegram_input(update: TelegramUpdate, source?: string) {

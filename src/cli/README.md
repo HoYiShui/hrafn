@@ -27,7 +27,7 @@ mise exec -- pnpm --silent hrafn receipt --request-id demo-1
 mise exec -- pnpm --silent hrafn health
 ```
 
-For a [Session conversation](../../docs/SESSION_CONVERSATION.md#在本机发送一条合成消息), pass `--scope "session:$sid"` to `send`, `receipt`, and `result`. Set `sid` to the `session_ref` returned by `session new`. For a Telegram message or button click, use its own `--request-id=<chat_id>:<update_id>` and `--telegram-user <user_id>`. `/hrafn_receipt` identifies only that command.
+For a [Session conversation](../../docs/SESSION_CONVERSATION.md#在本机发送一条合成消息), pass `--scope "session:$sid"` to `send`, `receipt`, and `result`. Set `sid` to the `session_ref` returned by `session new`. For a Telegram message or button click, use its own `--request-id=<chat_id>:<update_id>` and `--telegram-user <user_id>`. The Telegram message ID differs from the original update ID. A follow-up question has its own ID. If a previous poller consumed the update without storing it, changing the route cannot recover it. Send a fresh standalone message after checking for an existing receipt.
 
 `send` and `receipt` confirm storage. Until the agent includes the Session input in a Run, `result` can return `NOT_FOUND` even with a valid receipt. Check the scope and sender, then repeat `result` with the same ID. If processing fails, read `notice` before taking action. [Recover a failed input or answer a clarification](../../docs/SESSION_CONVERSATION.md#处理被拒绝的确认)
 
@@ -118,6 +118,7 @@ All three purposes accept `list`, `get ID`, `add ID`, `update ID`, `rotate ID` a
 | --- | --- | --- |
 | Provider, lowercase name | `protocol` set to `messages`, `base_url`, `timeout_ms`, `models`, `api_key`, optional `enabled` | `api_key` |
 | Exchange, lowercase AccountRef UUID | `kind` set to `backpack_read`, `external_account_id`, `api_key` and `api_secret` (32 bytes each, base64) | `api_key` and `api_secret` |
+| Exchange, lowercase [Mainnet signer address](../../docs/HL_MAINNET.md) | `kind` set to `hyperliquid_mainnet_signing`, `signing_key` for the authorized API Wallet | `signing_key` matching the same address |
 | Exchange, lowercase Testnet signer address | `kind` set to `hyperliquid_testnet_signing`, `signing_key` for the authorized signer | `signing_key` matching the same address |
 | Telegram, lowercase UUIDv4 | `token`, optional `api_base` for local replay, defaults to the Bot API | `token` for the same Bot |
 
@@ -192,11 +193,18 @@ Use `CONFIG_AUTH_TOKEN` with `hrafn config status telegram` or `hrafn channel st
 ```sh
 hrafn channel rotate --credential-ref "$ref" --dry-run
 hrafn channel allow --chats="$chat_id" --users "$user_id" --dry-run
+```
+
+General is global. Once the bot can receive ordinary messages from an allowed user in an allowed chat, the first standalone text in a new regular topic creates a Session and starts the conversation. Subsequent messages use that Session. Describe changes in plain language and tap the original card to confirm, reject or defer. [Conversation and recovery](../../docs/SESSION_CONVERSATION.md)
+
+Use the optional route commands below only to assign an existing Session to a topic.
+
+```sh
 hrafn channel route --session "$sid" --chat-id="$chat_id" --topic-id "$topic_id" --dry-run
 hrafn channel route --session "$sid" --chat-id="$chat_id" --topic-id "$topic_id" --confirm --expected-version "$version" --preview-id "$preview_id" --request-id telegram-route-1
 ```
 
-Use each operation's own `expected_version` and `preview_id` for confirmation. `channel unroute --session "$sid"` removes the Topic route, `channel disable` stops Telegram, and `channel revoke` also removes access to the active credential. General always uses the global scope. Each mapped Topic uses its assigned Session, and an unmapped Topic receives no reply. Credential rotation verifies the same Bot identity before transferring polling. The Outbox retains each original destination and checks current permissions before sending.
+Use each operation's own `expected_version` and `preview_id` for confirmation. `channel unroute --session "$sid"` removes the Topic route, `channel disable` stops Telegram, and `channel revoke` also removes access to the active credential. Removing a route does not revoke access. The next eligible text in an unmapped topic can create a new Session. Credential rotation verifies the same Bot identity before transferring polling. The Outbox retains each original destination and checks current permissions before sending.
 
 ## Read Session facts
 

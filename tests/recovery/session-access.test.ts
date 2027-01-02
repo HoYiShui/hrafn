@@ -4,18 +4,27 @@ import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createServer } from "node:http";
-import { DatabaseSync } from "node:sqlite";
+import { constants, DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { api_principal, post_user_message } from "../../src/adapters/http/protocol.js";
 import { route_api_request } from "../../src/adapters/http/api.js";
 import type { TelegramClient } from "../../src/adapters/telegram/client.js";
 import { poll_telegram } from "../../src/adapters/telegram/poll.js";
+import { can_read_studies, list_personal_studies, study_operations } from "../../src/research/tasks.js";
+import { identify_schema } from "../../src/store/schema-catalog.js";
+import { build_session_model_tools } from "../../src/agent/prompt/session-tools.js";
 import type { ToolBatch } from "../../src/agent/loop.js";
 import { start_session_runtime, type SessionRuntime } from "../../src/bootstrap/session-runtime.js";
 import { refuse_session_command, type SessionInput } from "../../src/contracts/session.js";
 import { testnet_job, type TestnetGrant } from "../../src/contracts/hl-testnet.js";
-import { build_session_context, get_input_memory_failure, get_readable_record, is_session_context_result_current } from "../../src/context/conversation.js";
-import { parse_session_reply, session_batch_limit } from "../../src/contracts/conversation.js";
+import { build_session_context, get_input_memory_failure, get_readable_record, is_session_context_result_current,
+  read_session_history } from "../../src/context/conversation.js";
+import { parse_session_reply, session_receipt, session_request, session_batch_limit } from "../../src/contracts/conversation.js";
+import { web_fetch_page } from "../../src/contracts/research.js";
+import { get_model_order_approval_refusal } from "../../src/tool_runtime/order-feedback.js";
+import { apply_session_tool } from "../../src/tool_runtime/session-effects.js";
+import { enqueue_message } from "../../src/delivery/outbox-store.js";
 import { run_outbox } from "../../src/delivery/outbox-worker.js";
 import { order_intent, order_publication, order_receipt, type OrderSelection } from "../../src/contracts/order-proposals.js";
 import { present_order_proposal, record_order_confirmation, replace_order_proposal_items } from "../../src/trading/order-proposals.js";
@@ -26,6 +35,7 @@ import { database_operations } from "../../src/store/db-operations.js";
 import { open_database } from "../../src/store/db.js";
 import { record_order_choices } from "../../src/tool_runtime/order-choices.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
+import { chart_context_result, chart_drawing_result } from "../../src/contracts/chart.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
   topic_id } from "../scenarios/telegram-fixture.js";
@@ -139,6 +149,667 @@ function setup_for_tests(t: TestContext, path?: string, initialize = !path, chan
     prepare, reply, register, commit, complete, send, result, withdraw, post, approve, assert_stopped, complete_single_tool, finalize };
 }
 
+const study_args = { annotation_index: 1, instruments: ["BTC", "ETH", "SOL"], lookback_days: 365, include_volume: true };
+const study_call = { type: "tool_use", id: "study", name: "start_market_study", input: study_args };
+const study_end = Date.UTC(2025, 1, 1);
+const study_rectangle = { kind: "rectangle", start_ms: study_end - 7_200_001, end_ms: study_end + 1,
+  start_price: "9007199254740993123456789", end_price: "2900.1" };
+const study_attachment = { venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", instrument: "ETH",
+  interval: "1h", as_of_ms: study_end + 3_600_000, annotations: [
+    { kind: "horizontal_line", start_ms: study_end, price: "3000" }, study_rectangle] };
+function study_message_for_tests(discussion = study_attachment, read_only = false) {
+  return post_user_message.parse({ text: "用矩形做过去一年历史研究，比较三个币的量价", discussion,
+    ...(read_only && { discussion_only: true }) }).text;
+}
+
+test("Session market study binds the active rectangle, replays acceptance after restart and creates one request", t => {
+  const directory = mkdtempSync(join(import.meta.dirname, ".study-recovery-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const app = setup_for_tests(t, join(directory, "core.sqlite"), true, "http");
+  const input_ref = app.send(api_principal.id, study_message_for_tests(), "http");
+  const claim = app.claim();
+  const batch = app.reply(claim, [{ ...study_call, id: "line", input: { ...study_args, annotation_index: 0 } },
+    study_call, { ...study_call, id: "again" }, { ...study_call, id: "change", input: { ...study_args, lookback_days: 7 } }]);
+  const model = JSON.parse(String(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(batch.model_call_ref)?.request_json));
+  assert.match(model.system, /explicitly asks for historical research[\s\S]*Acceptance supplies no findings/);
+  const schema = model.tools.find((tool: { name: string }) => tool.name === study_call.name).input_schema;
+  assert.deepEqual(schema.required, Object.keys(study_args));
+  assert.equal(schema.additionalProperties, false);
+  const line = app.commit(app.register(claim, batch, 0));
+  assert.equal(line.outcome.kind, "rejected");
+  const request = app.register(claim, batch, 1);
+  assert.throws(() => app.commit({ ...request, host: { ...request.host, input_ref: randomUUID() } }), /Unbound Session tool/);
+  const accepted = app.commit(request);
+  const value = { task_ref: input_ref, status: "accepted", selection: { ...study_rectangle, annotation_index: 1,
+    instrument: "ETH", interval: "1h", as_of_ms: study_attachment.as_of_ms, start_ms: study_end - 7_200_000, end_ms: study_end } };
+  assert.deepEqual(accepted.outcome, { kind: "accepted", value });
+  app.reopen_for_tests();
+  const restarted = app.channels([]);
+  assert.deepEqual(app.access(claim, restarted).receipts, [line, accepted]);
+  assert.deepEqual(app.commit(app.register(claim, batch, 1, restarted), restarted), accepted);
+  const duplicate = app.commit(app.register(claim, batch, 2, restarted), restarted);
+  assert.deepEqual(duplicate.outcome, { kind: "duplicate", canonical_tool_call_ref: accepted.tool_call_ref, result: accepted.outcome });
+  assert.equal(app.commit(app.register(claim, batch, 3, restarted), restarted).outcome.kind, "rejected");
+  const rows = app.db.prepare(`SELECT t.args_json,t.result_json FROM tool_calls t JOIN inbox_events e ON e.id=t.input_id
+    WHERE t.tool_name='start_market_study' AND t.status='succeeded' AND t.canonical_call_id IS NULL AND e.id=?`).all(input_ref);
+  assert.equal(rows.length, 1);
+  assert.deepEqual(JSON.parse(String(rows[0]?.args_json)), study_args);
+  assert.deepEqual(JSON.parse(String(rows[0]?.result_json)), value);
+  assert.equal(app.complete(claim, batch), "completed");
+  const next = app.prepare(claim);
+  assert.equal(next.kind, "model");
+  const results = JSON.parse(next.model.request_json).messages.at(-1).content;
+  assert.equal(results[1].tool_use_id, "study");
+  assert.deepEqual(JSON.parse(results[1].content), value);
+  assert.deepEqual(JSON.parse(results[2].content), value);
+  assert.equal(results[3].is_error, true);
+  for (const table of ["orders", "order_attempts"]) assert.equal(app.db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n, 0);
+});
+
+test("Study runner reopens committed candle pages and retries a cancelled revision without duplicate reads", async t => {
+  const { StudyRunner } = await import("../../src/research/runner.js");
+  const directory = mkdtempSync(join(import.meta.dirname, ".study-pages-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = join(directory, "core.sqlite");
+  const app = setup_for_tests(t, file, true, "http");
+  const live = process.env.STUDY_MARKET_LIVE === "1";
+  const step = 3_600_000;
+  const end = live ? Math.floor(Date.now() / step) * step - step : study_end;
+  const attachment = { ...study_attachment, as_of_ms: end + step, annotations: [study_attachment.annotations[0]!,
+    { ...study_rectangle, start_ms: end - 2 * step - 1, end_ms: end + 1 }] };
+  const task_ref = app.send(api_principal.id, study_message_for_tests(attachment), "http");
+  const claim = app.claim();
+  const input = { ...study_args, instruments: ["BTC"], lookback_days: 21 };
+  app.complete_single_tool(claim, app.reply(claim, [{ ...study_call, input }]));
+  const target = { session_ref: app.session_ref, task_ref };
+  const ends: number[] = [];
+  const public_fetch = globalThis.fetch;
+  let stop_after = 1;
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    const { req } = JSON.parse(String(init.body));
+    if (ends.length === stop_after) {
+      await once(init.signal!, "abort");
+      throw init.signal!.reason;
+    }
+    ends.push(req.endTime + 1);
+    if (live) return public_fetch(url, init);
+    const rows = [];
+    for (let time = req.startTime; time < req.endTime; time += step) {
+      rows.push({ s: req.coin, i: req.interval, t: time, T: time + step - 1, o: "100", h: "101", l: "99", c: "100", v: "0" });
+    }
+    return Response.json(rows);
+  });
+  for (stop_after of [1, 3, Infinity]) {
+    const db = await open_database(file);
+    const shutdown = new AbortController();
+    const runner = new StudyRunner(db, true);
+    const running = runner.run(shutdown.signal);
+    try {
+      await wait_for_for_tests(() => {
+        const row = app.db.prepare("SELECT * FROM market_studies ORDER BY revision DESC LIMIT 1").get()!;
+        assert.notEqual(row.status, "failed", String(row.summary));
+        return row.completed_pages === stop_after || row.status === "completed";
+      }, 30000);
+      if (stop_after === 3) {
+        await db.execute("change_market_study", { ...target, change: { action: "cancel", expected_revision: 1 } });
+        await db.execute("change_market_study", { ...target, change: { action: "retry", expected_revision: 1 } });
+      }
+    } finally {
+      shutdown.abort();
+      await running;
+      await db.close();
+    }
+  }
+  assert.deepEqual(ends, Array.from({ length: 6 }, (_, i) => end + step - 100 * step * i));
+  if (live) t.diagnostic(`Hyperliquid BTC hourly page cutoffs ${ends.join(", ")}`);
+  const final = app.db.prepare("SELECT * FROM market_studies WHERE revision=2").get()!;
+  assert.equal(final.status, "completed");
+  assert.equal(final.completed_pages, 7);
+  assert.equal(JSON.parse(String(final.artifact_json)).results[0].data.pages.length, 6);
+});
+
+test("Study runner recovers the original selection and fences cancellation, extension and permission loss", async t => {
+  const { StudyRunner } = await import("../../src/research/runner.js");
+  const directory = mkdtempSync(join(import.meta.dirname, ".study-runner-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = join(directory, "core.sqlite");
+  const app = setup_for_tests(t, file, true, "http");
+  const task_ref = app.send(api_principal.id, study_message_for_tests(), "http");
+  const claim = app.claim();
+  const call = { ...study_call, input: { ...study_args, instruments: ["BTC"], include_volume: false } };
+  const batch = app.reply(claim, [call]);
+  app.complete_single_tool(claim, batch);
+  const session_ref = app.session_ref;
+  const target = { session_ref, task_ref };
+  const db = await open_database(file);
+  t.after(() => db.close());
+  const current = () => db.execute("read_market_study", { ...target, include_artifact: true });
+  const advance = { task_ref, revision: 1, completed_pages: 1, total_pages: 1, status: "completed" as const,
+    summary: "obsolete", artifact_json: "{}" };
+  assert.equal((await current())?.study.status, "queued");
+  assert.equal(await db.execute("read_market_study", { ...target, session_ref: randomUUID() }), undefined);
+  const first = await db.execute("next_market_study", undefined);
+  assert.equal(first?.study.task_ref, task_ref);
+  const started = Promise.withResolvers<void>();
+  const resumed: string[] = [];
+  const runner = new StudyRunner(db, true, async (spec, signal, progress) => {
+    assert.equal(spec.end_ms, study_end);
+    assert.equal(spec.start_ms, study_end - 7_200_000);
+    resumed.push(spec.instrument);
+    progress(1, 2);
+    if (!spec.include_volume) {
+      started.resolve();
+      await once(signal, "abort");
+      signal.throwIfAborted();
+    }
+    progress(2, 2);
+    return { summary: `${spec.instrument} result`, data: spec, report: { spec, after_24h: { count: 7, median_pct: "1.234567" }, after_7d: { median_pct: "-0.001234" } } };
+  });
+  const shutdown = new AbortController();
+  const running = runner.run(shutdown.signal);
+  try {
+    await Promise.race([started.promise, running]);
+    const extend = { ...target, change: { action: "extend" as const, expected_revision: 1, instruments: ["ETH" as const], include_volume: true } };
+    assert.ok(await db.execute("change_market_study", extend));
+    runner.wake(task_ref, 1);
+    assert.equal(await db.execute("change_market_study", extend), "conflict");
+    assert.equal(await db.execute("advance_market_study", advance), false);
+    await wait_for_for_tests(() => app.db.prepare("SELECT status FROM market_studies WHERE revision=2").get()?.status === "completed");
+    const final = await current();
+    assert.equal(final?.study.summary, "BTC result\n\nETH result");
+    assert.equal(final?.study.completed_pages, 4);
+    const listed = await db.execute("list_market_studies", { session_ref });
+    assert.deepEqual(listed.studies[0]?.highlights, ["BTC", "ETH"].map(instrument =>
+      ({ instrument, samples: 7, median_24h_pct: "1.234567", median_7d_pct: "-0.001234" })));
+    assert.deepEqual(final?.highlights, listed.studies[0]?.highlights);
+    assert.equal((await db.execute("read_market_study", target))?.artifact_json, null);
+    assert.ok(!JSON.stringify(listed).includes("artifact"));
+    assert.deepEqual(resumed, ["BTC", "BTC", "ETH"]);
+    assert.equal(JSON.parse(String(final?.artifact_json)).results.length, 2);
+    assert.equal((await db.execute("read_market_study", { ...target, revision: 1 }))?.study.status, "cancelled");
+    assert.equal(await db.execute("change_market_study", { ...target, change: { action: "cancel", expected_revision: 2 } }), "conflict");
+    assert.throws(() => app.db.prepare("UPDATE market_studies SET summary='replaced'").run(), /immutable/);
+    await db.execute("change_market_study", { ...extend, change: { ...extend.change, instruments: ["SOL"], expected_revision: 2 } });
+    const cancel = { ...target, change: { action: "cancel" as const, expected_revision: 3 } };
+    assert.deepEqual(await db.execute("change_market_study", cancel), await db.execute("change_market_study", cancel));
+    assert.equal((await current())?.study.status, "cancelled");
+    await db.execute("change_market_study", { ...target, change: { action: "retry", expected_revision: 3 } });
+    assert.equal((await current())?.study.revision, 4);
+    app.db.prepare("UPDATE trading_sessions SET status='archived',archived_at=? WHERE id=?").run(Date.now(), session_ref);
+    assert.equal(await current(), undefined);
+    assert.deepEqual((await db.execute("list_market_studies", { session_ref })).studies, []);
+    assert.equal(await db.execute("next_market_study", undefined), undefined);
+    assert.equal(app.db.prepare("SELECT status FROM market_studies WHERE revision=4").get()?.status, "cancelled");
+  } finally {
+    shutdown.abort();
+    await running;
+  }
+});
+
+test("Session market study rejects absent, read-only, unclosed, future and group sources even on forced calls", t => {
+  for (const [session, channel, message] of [
+    ["http", "http", "研究上一条消息的图"], ["http", "http", study_message_for_tests(study_attachment, true)],
+    ["http", "http", study_message_for_tests({ ...study_attachment, as_of_ms: study_end + 3_599_999 })],
+    ["http", "http", study_message_for_tests({ ...study_attachment, as_of_ms: Date.now() + 86_400_000 })],
+    ["telegram", "telegram", study_message_for_tests()], ["telegram", "http", study_message_for_tests()],
+  ] as const) {
+    const app = setup_for_tests(t, undefined, true, session);
+    app.send(channel === "http" ? api_principal.id : first, message, channel);
+    const claim = app.claim();
+    const batch = app.reply(claim, [study_call]);
+    const model = app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(batch.model_call_ref);
+    assert.doesNotMatch(String(model?.request_json), /start_market_study/);
+    assert.equal(app.commit(app.register(claim, batch, 0)).outcome.kind, "rejected");
+    assert.equal(app.db.prepare("SELECT count(*) n FROM tool_calls WHERE status='succeeded'").get()?.n, 0);
+  }
+});
+
+test("Personal study pages retain readable sources across new tasks and revisions", t => {
+  const app = setup_for_tests(t, undefined, true, "http");
+  function start_for_tests() {
+    const ref = app.send(api_principal.id, study_message_for_tests(), "http");
+    const claim = app.claim();
+    app.complete_single_tool(claim, app.reply(claim, [study_call]));
+    app.complete_single_tool(claim, app.reply(claim, [disposition]));
+    assert.equal(app.finalize(claim), "succeeded");
+    return ref;
+  }
+  const refs = Array.from({ length: 3 }, start_for_tests);
+  const first = list_personal_studies(app.db);
+  assert.deepEqual(first.more, []);
+  assert.deepEqual(first.studies.map(s => s.task_ref), [...refs].reverse());
+  refs.push(start_for_tests());
+  const next = list_personal_studies(app.db);
+  assert.deepEqual(next.more, ["pending"]);
+  assert.deepEqual(next.studies.map(s => s.task_ref), refs.slice(1).reverse());
+  assert.ok(can_read_studies(app.db, first));
+  const target = { session_ref: app.session_ref, task_ref: refs[0]! };
+  for (const action of ["cancel", "retry"] as const) {
+    study_operations.change_market_study.run(app.db, { ...target, change: { action, expected_revision: 1 } });
+  }
+  assert.ok(can_read_studies(app.db, first));
+  const latest = list_personal_studies(app.db);
+  assert.deepEqual(latest.studies.map(s => s.revision), [2, 1, 1]);
+  const task = study_operations.next_market_study.run(app.db, undefined)!;
+  assert.ok(study_operations.advance_market_study.run(app.db, { task_ref: task.study.task_ref, revision: task.study.revision,
+    status: "completed", completed_pages: 1, total_pages: 1, summary: "12 个样本", artifact_json: "{}" }));
+  const mixed = list_personal_studies(app.db);
+  assert.deepEqual(mixed.more, []);
+  assert.deepEqual(mixed.studies.map(s => s.status), ["queued", "queued", "queued", "completed"]);
+  app.db.prepare("UPDATE trading_sessions SET status='archived',archived_at=? WHERE id=?").run(Date.now(), app.session_ref);
+  assert.ok(!can_read_studies(app.db, first));
+  assert.deepEqual(list_personal_studies(app.db), { studies: [], more: [] });
+});
+
+function start_study_for_tests(app: ReturnType<typeof setup_for_tests>) {
+  const task_ref = app.send(api_principal.id, study_message_for_tests(), "http");
+  const claim = app.claim();
+  app.complete_single_tool(claim, app.reply(claim, [study_call]));
+  app.complete_single_tool(claim, app.reply(claim, [disposition]));
+  assert.equal(app.finalize(claim), "succeeded");
+  return task_ref;
+}
+
+const study_highlights = study_args.instruments.map(instrument =>
+  ({ instrument, samples: 2, median_24h_pct: "0.000000", median_7d_pct: "-1.250000" }));
+
+test("Study highlights preserve complete reports and legacy artifacts without publishing partial results", t => {
+  const app = setup_for_tests(t, undefined, true, "http");
+  const { db, session_ref } = app;
+  const task_ref = start_study_for_tests(app);
+  assert.ok(study_operations.next_market_study.run(db, undefined));
+  const reports = study_args.instruments.map(instrument => ({ instrument, spec: { instrument }, matches: [{}, {}],
+    after_24h: { count: 2, median_pct: "0.000000" }, after_7d: { count: 2, median_pct: "-1.250000" } }));
+  function verify(artifact: unknown, expected: typeof study_highlights = []) {
+    db.exec("SAVEPOINT report");
+    const artifact_json = JSON.stringify(artifact);
+    assert.ok(study_operations.advance_market_study.run(db, { task_ref, revision: 1, status: "completed",
+      completed_pages: 1, total_pages: 1, summary: "done", artifact_json }));
+    const detail = study_operations.read_market_study.run(db, { session_ref, task_ref, include_artifact: true });
+    assert.equal(detail?.artifact_json, artifact_json);
+    assert.deepEqual(detail?.highlights, expected, artifact_json);
+    assert.deepEqual(study_operations.list_market_studies.run(db, { session_ref }).studies[0]?.highlights, expected);
+    assert.deepEqual(JSON.parse(String(db.prepare("SELECT highlights_json FROM market_studies").get()?.highlights_json)), expected);
+    db.exec("ROLLBACK TO report; RELEASE report");
+  }
+  const btc = reports[0]!;
+  const results = reports.map(report => ({ report }));
+  verify({ results }, study_highlights);
+  verify({ private_artifact: true });
+  for (const items of [results.slice(1), [...results, results[0]], results.toReversed(), [results[0], results[0], results[2]],
+    [results[0], "broken", results[2]], { ...results }]) verify({ results: items });
+  for (const change of [
+    ...[0, -1, 1.5, 21, "2", true, null].map(count => ({ after_24h: { ...btc.after_24h, count } })),
+    ...["NaN", "Infinity", "1e999", " ", "2%", "1.2.3", "01.000000", "1", "0.00", "1.0000000", "1.250000%", 1, null, [1]].map(median_pct => ({ after_7d: { count: 2, median_pct } })),
+    { after_7d: { count: 1, median_pct: "1" } }, { matches: [{}] }, { instrument: "ETH" },
+  ]) verify({ results: [{ report: { ...btc, ...change } }, ...results.slice(1)] });
+});
+
+test("Study highlights isolate stale caches and page 51 tasks without reading artifacts", t => {
+  const app = setup_for_tests(t, undefined, true, "http");
+  const { db, session_ref } = app;
+  const refs = Array.from({ length: 51 }, () => start_study_for_tests(app)).reverse();
+  const task_ref = refs[0]!;
+  db.prepare("UPDATE market_studies SET highlights_json=?").run(JSON.stringify(study_highlights));
+  for (const status of ["queued", "running", "failed", "cancelled", "completed"]) {
+    for (const cache of [study_highlights, study_highlights.toReversed(), study_highlights.slice(1),
+      study_highlights.map(h => ({ ...h, instrument: "BTC" })), study_highlights.map(h => ({ ...h, median_24h_pct: "NaN" })), [{}]]) {
+      db.exec("SAVEPOINT cache");
+      db.prepare("UPDATE market_studies SET status=?,highlights_json=?,artifact_json=? WHERE task_ref=?")
+        .run(status, JSON.stringify(cache), status === "completed" ? "{}" : null, task_ref);
+      const expected = status === "completed" && cache === study_highlights ? study_highlights : [];
+      assert.deepEqual(study_operations.read_market_study.run(db, { session_ref, task_ref })?.highlights, expected, status);
+      assert.deepEqual(study_operations.list_market_studies.run(db, { session_ref }).studies[0]?.highlights, expected);
+      db.exec("ROLLBACK TO cache; RELEASE cache");
+    }
+  }
+  db.exec("UPDATE market_studies SET status='completed',artifact_json='{}'");
+  db.exec("DROP INDEX market_studies_page");
+  const upgrade = identify_schema(db);
+  assert.equal(upgrade.kind, "upgradeable");
+  db.exec(upgrade.sql);
+  assert.equal(identify_schema(db).kind, "current");
+  db.setAuthorizer((action, table, column) => action === constants.SQLITE_READ && table === "market_studies"
+    && column === "artifact_json" ? constants.SQLITE_DENY : constants.SQLITE_OK);
+  const first = study_operations.list_market_studies.run(db, { session_ref });
+  assert.equal(first.studies.length, 50);
+  assert.ok(first.next_before);
+  const last = study_operations.list_market_studies.run(db, { session_ref, before: first.next_before });
+  assert.equal(last.next_before, undefined);
+  assert.deepEqual([...first.studies, ...last.studies].map(s => s.task_ref), refs);
+  assert.deepEqual(study_operations.read_market_study.run(db, { session_ref, task_ref })?.highlights, study_highlights);
+  assert.throws(() => study_operations.read_market_study.run(db, { session_ref, task_ref, include_artifact: true }), /prohibited/);
+  db.setAuthorizer(null);
+});
+
+const study_read = { ...read, name: "read_market_studies" };
+
+test("Session market study follow-up reads timestamped evidence across turns and isolates another Session", t => {
+  const directory = mkdtempSync(join(import.meta.dirname, ".study-read-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, "core.sqlite");
+  const app = setup_for_tests(t, path, true, "http");
+  const refs = Array.from({ length: 4 }, () => {
+    const ref = app.send(api_principal.id, study_message_for_tests(), "http");
+    const claim = app.claim();
+    app.complete_single_tool(claim, app.reply(claim, [study_call]));
+    app.complete_single_tool(claim, app.reply(claim, [disposition]));
+    assert.equal(app.finalize(claim), "succeeded");
+    return ref;
+  });
+  const task_ref = refs[0]!;
+  const summary = "ETH 量价相似样本 12 个，7 个次日上涨，样本有限";
+  assert.equal(study_operations.next_market_study.run(app.db, undefined)?.study.task_ref, task_ref);
+  assert.ok(study_operations.advance_market_study.run(app.db, { task_ref, revision: 1, status: "completed",
+    completed_pages: 2, total_pages: 2, summary, artifact_json: '{"private_artifact":true}' }));
+  const by_ref = { ...study_read, id: "older", input: { task_ref } };
+  const follow_up = app.send(api_principal.id, "昨晚那份研究结果如何？", "http");
+  const claim = app.claim();
+  const batch = app.reply(claim, [study_read, by_ref]);
+  const model = JSON.parse(String(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(batch.model_call_ref)?.request_json));
+  assert.ok(model.tools.some((tool: { name: string }) => tool.name === study_read.name));
+  assert.match(model.system, /Only completed studies support findings/);
+  const recent = app.commit(app.register(claim, batch, 0));
+  assert.equal(recent.outcome.kind, "accepted");
+  assert.ok("studies" in recent.outcome.value);
+  assert.deepEqual(recent.outcome.value.studies.map(row => row.task_ref), refs.slice(1).reverse());
+  const older = app.commit(app.register(claim, batch, 1));
+  const times = app.db.prepare("SELECT created_at,updated_at FROM market_studies WHERE task_ref=?").get(task_ref)!;
+  const value = { studies: [{ task_ref, revision: 1, status: "completed", summary, completed_pages: 2, total_pages: 2,
+    created_at_ms: times.created_at, updated_at_ms: times.updated_at, instruments: study_args.instruments, lookback_days: 365,
+    include_volume: true, interval: "1h", start_ms: study_end - 7_200_000, end_ms: study_end,
+    original_request: "用矩形做过去一年历史研究，比较三个币的量价" }] };
+  assert.deepEqual(older.outcome, { kind: "accepted", value });
+  app.reopen_for_tests();
+  assert.ok(study_operations.next_market_study.run(app.db, undefined));
+  assert.deepEqual(app.access(claim).receipts, [recent, older]);
+  assert.deepEqual(app.access(claim, { ...app.channels([]), api_enabled: false }).receipts, []);
+  assert.equal(app.complete(claim, batch), "completed");
+  const next = app.prepare(claim);
+  assert.equal(next.kind, "model");
+  const results = JSON.parse(next.model.request_json).messages.at(-1).content;
+  assert.equal(results[1].tool_use_id, by_ref.id);
+  assert.deepEqual(JSON.parse(results[1].content), value);
+  assert.doesNotMatch(next.model.request_json, /private_artifact/);
+  assert.ok(is_session_context_result_current(app.db, app.session_ref, follow_up, value));
+  const revised = study_operations.change_market_study.run(app.db, { session_ref: app.session_ref, task_ref,
+    change: { action: "update", expected_revision: 1, lookback_days: 90 } });
+  assert.partialDeepStrictEqual(revised, { revision: 2 });
+  assert.equal(is_session_context_result_current(app.db, app.session_ref, follow_up, value), false);
+  assert.equal(study_operations.read_market_study.run(app.db, { session_ref: app.session_ref, task_ref, revision: 1 })?.study.summary, summary);
+  const other = setup_for_tests(t, path, false, "http");
+  const input = other.send(api_principal.id, "查询研究", "http");
+  const work = other.claim();
+  const foreign = other.reply(work, [study_read, by_ref]);
+  for (const index of [0, 1]) assert.deepEqual(other.commit(other.register(work, foreign, index)).outcome,
+    { kind: "accepted", value: { studies: [] } });
+  assert.equal(is_session_context_result_current(other.db, other.session_ref, input, value), false);
+  for (const table of ["orders", "order_attempts"]) assert.equal(app.db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n, 0);
+});
+
+test("Session market study progress preserves earlier replies and a fresh read sees the new status", t => {
+  const app = setup_for_tests(t, undefined, true, "http");
+  const task_ref = app.send(api_principal.id, study_message_for_tests(), "http");
+  const first = app.claim();
+  app.complete_single_tool(first, app.reply(first, [study_call]));
+  app.complete_single_tool(first, app.reply(first, [disposition]));
+  assert.equal(app.finalize(first), "succeeded");
+  const follow_up = app.send(api_principal.id, "现在什么进度？", "http");
+  const second = app.claim();
+  app.complete_single_tool(second, app.reply(second, [study_read]));
+  app.complete_single_tool(second, app.reply(second, [disposition]));
+  assert.equal(app.finalize(second), "succeeded");
+  assert.equal(study_operations.next_market_study.run(app.db, undefined)?.study.task_ref, task_ref);
+  for (const ref of [task_ref, follow_up]) assert.equal(app.result(ref)?.text, "obsolete answer");
+  app.send(api_principal.id, "再查一下", "http");
+  const third = app.claim();
+  const batch = app.reply(third, [study_read]);
+  const receipt = app.commit(app.register(third, batch, 0));
+  assert.equal(receipt.outcome.kind, "accepted");
+  assert.ok("studies" in receipt.outcome.value);
+  assert.equal(receipt.outcome.value.studies[0]?.status, "running");
+});
+
+test("Session market study reads reject Telegram, mixed ownership and model-supplied scope", t => {
+  const schema = session_request.options.find(option => option.shape.tool_name.value === study_read.name)!.shape.args;
+  for (const args of [{ session_ref: randomUUID() }, { task_ref: "invalid" }, { limit: 4 }]) assert.ok(!schema.safeParse(args).success);
+  for (const mode of ["telegram", "telegram_watch", "http_watch", "fixed_watch"] as const) {
+    assert.ok(!build_session_model_tools(mode, false).some(tool => tool.name === study_read.name));
+  }
+  for (const channel of ["telegram", "http"] as const) {
+    const app = setup_for_tests(t);
+    app.send(channel === "http" ? api_principal.id : first, "昨晚的研究", channel);
+    const claim = app.claim();
+    const batch = app.reply(claim, [study_read]);
+    const model = app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(batch.model_call_ref);
+    assert.doesNotMatch(String(model?.request_json), /read_market_studies/);
+    assert.equal(app.commit(app.register(claim, batch, 0)).outcome.kind, "rejected");
+  }
+});
+
+test("Session attachment history checks the original source and drops cached lines on HTTP revocation", t => {
+  const app = setup_for_tests(t, undefined, true, "http");
+  const body = `第一行\r\n\r\n${"甲".repeat(2048)}\n${"乙".repeat(2048)}\n尾行保密\n`;
+  const payload = post_user_message.parse({ text: "只讨论这份研究", attachment: { name: "interest.csv", body } });
+  const source = run_transaction(app.db, "write", 1, undefined, () => database_operations.record_inbound_event.run(app.db, {
+    received_at: Date.now(), authorization: { scope_ref: app.scope_ref, source: "http", principal: api_principal },
+    event: { kind: "user_message", source_event_id: randomUUID(), payload_json: JSON.stringify(payload) },
+  }));
+  assert.equal(source.kind, "accepted");
+  const input_ref = source.event_ref;
+  const claim = app.claim();
+  const server = app.channels([]);
+  const read = (start_line: number) => history_tool("read_attachment", { input_ref, start_line });
+  const initial = app.reply(claim, [read(1)], server);
+  const page = history_result(app.commit(app.register(claim, initial, 0, server), server));
+  assert.equal(page.next_line, 4);
+  assert.deepEqual(page.lines[1], { line: 2, text: "" });
+  assert.equal(app.complete(claim, initial), "completed");
+  app.complete_single_tool(claim, app.reply(claim, [history_text("已读前三行")], server), server);
+  app.send(api_principal.id, "查找之前的文件", "http");
+  const find = app.reply(claim, [history_tool("search_context", { query: "interest.csv" })], server);
+  const matches = history_result(app.commit(app.register(claim, find, 0, server), server)).matches;
+  assert.partialDeepStrictEqual(matches, [{ input_ref, excerpt: "interest.csv" }]);
+  assert.equal(app.complete(claim, find), "completed");
+  const next = app.reply(claim, [read(page.next_line)], server);
+  const request = app.register(claim, next, 0, server);
+  const tail = history_result(app.commit(request, server));
+  assert.deepEqual(tail.lines.at(-1), { line: 5, text: "尾行保密" });
+  assert.equal(tail.next_line, null);
+  assert.match(JSON.stringify(app.access(claim, server).receipts), /尾行保密/u);
+  const disabled = { ...server, api_enabled: false };
+  assert.throws(() => app.commit(request, disabled), /Ineligible Session input/);
+  const denied = app.access(claim, disabled);
+  assert.equal(denied.allowed, false);
+  assert.doesNotMatch(JSON.stringify(denied), /尾行保密/u);
+});
+
+test("Session market study cannot commit after HTTP access is revoked", t => {
+  const app = setup_for_tests(t, undefined, true, "http");
+  app.send(api_principal.id, study_message_for_tests(), "http");
+  const claim = app.claim();
+  const server = app.channels([]);
+  const batch = app.reply(claim, [study_call], server);
+  const request = app.register(claim, batch, 0, server);
+  const disabled = { ...server, api_enabled: false };
+  assert.throws(() => app.commit(request, disabled), /Ineligible Session input/);
+  assert.equal(app.access(claim, disabled).allowed, false);
+  assert.equal(app.db.prepare("SELECT status FROM tool_calls WHERE id=?").get(request.host.tool_call_ref)?.status, "failed");
+  assert.equal(app.access(claim, server).allowed, false);
+});
+
+test("Session market study rejects extra coordinates, identity and invalid argument ranges", () => {
+  const schema = session_request.options.find(option => option.shape.tool_name.value === study_call.name)!.shape.args;
+  assert.ok(schema.safeParse({ ...study_args, instruments: ["SOL"], lookback_days: 7 }).success);
+  for (const fields of [{ annotation_index: -1 }, { annotation_index: 0.1 }, { instruments: [] }, { instruments: ["BTC", "BTC"] },
+    { instruments: ["XRP"] }, { include_volume: 1 }, { lookback_days: 6 }, { lookback_days: 7.5 }, { lookback_days: 366 },
+    { start_price: "100" }, { as_of_ms: study_end }, { session_ref: randomUUID() }, { input_ref: randomUUID() }]) {
+    assert.equal(schema.safeParse({ ...study_args, ...fields }).success, false);
+  }
+});
+
+test("Session chart tools isolate authorized actors and input sources in the same Session", t => {
+  const app = setup_for_tests(t);
+  const claim_input = (actor: string, channel: "http" | "telegram" = "telegram") => {
+    const input_ref = app.send(actor, "Chart observation", channel);
+    const claim = app.claim();
+    assert.equal(app.access(claim).input_ref, input_ref);
+    return { input_ref, claim };
+  };
+  const close = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+  const read_chart = { type: "tool_use", id: "chart-context", name: "get_chart_context", input: { interval: "1h", as_of_ms: close, limit: 2 } };
+  const market_result = { kind: "candles", status: "current", venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual",
+    instrument: "BTC", basis: "perpetual_trade_ohlcv", interval: "1h", as_of_ms: close, observed_at_ms: close,
+    requested_count: 2, source_time_ms: close, forming_excluded: false, missing_count: 1,
+    candles: [{ open_time_ms: close - 3_600_000, close_time_ms: close, open: "91000", high: "92500", low: "90000", close: "92000", volume: "42" }] };
+  function read_chart_context(claim: RunClaim, batch: ToolBatch) {
+    const server = app.channels([first, second]);
+    const request = app.register(claim, batch, 0, server);
+    const { mode, run } = session_operations.commit_session_tool;
+    const result = run_transaction(app.db, mode, 1, undefined, () => run(app.db, { ...server, request, market_result }));
+    assert.equal(result.outcome.kind, "accepted");
+    return chart_context_result.parse(result.outcome.value);
+  }
+  const { claim, input_ref } = claim_input(first);
+  const read_batch = app.reply(claim, [read_chart]);
+  const context = read_chart_context(claim, read_batch);
+  assert.deepEqual(context.candles, market_result);
+  assert.equal(app.complete(claim, read_batch), "completed");
+  const create = { type: "tool_use", id: "chart-create", name: "draw_chart", input: { context_ref: context.context_ref,
+    drawings: [{ annotation: { kind: "horizontal_line", start_ms: close, price: "92000" }, label: "收盘" }] } };
+  const created = app.reply(claim, [create]);
+  const denied = app.channels([second]);
+  assert.throws(() => app.register(claim, created, 0, denied), /Ineligible Session input/);
+  const request = app.register(claim, created, 0);
+  const committed = app.commit(request);
+  assert.equal(committed.outcome.kind, "accepted");
+  const { chart_drawings } = chart_drawing_result.parse(committed.outcome.value);
+  assert.deepEqual(app.commit(request), committed);
+  assert.equal(app.complete(claim, created), "completed");
+  app.complete_single_tool(claim, app.reply(claim, [disposition]));
+  app.finalize(claim);
+  const projected = app.result(input_ref);
+  assert.equal(projected?.state, "reply");
+  assert.deepEqual(projected.chart_drawings, chart_drawings);
+
+  const [drawing] = chart_drawings;
+  assert.ok(drawing);
+  const remove = { type: "tool_use", id: "chart-remove", name: "remove_drawing", input: { drawing_ref: drawing.drawing_ref, expected_revision: 1 } };
+  for (const [actor, channel] of [[second, "telegram"], ["api-operator", "http"]] as const) {
+    const { claim } = claim_input(actor, channel);
+    const batch = app.reply(claim, [read_chart, remove]);
+    assert.deepEqual(read_chart_context(claim, batch).drawings, []);
+    assert.deepEqual(app.commit(app.register(claim, batch, 1)).outcome, { kind: "rejected", reason: "invalid_reference" });
+    assert.equal(app.complete(claim, batch), "completed");
+    app.complete_single_tool(claim, app.reply(claim, [disposition]));
+    app.finalize(claim);
+  }
+  const silent = claim_input(first);
+  app.complete_single_tool(silent.claim, app.reply(silent.claim, [remove]));
+  const no_reply = { ...disposition, input: { kind: "done", basis: "试算", outcome: {
+    kind: "no_reply", reason: "no_action_required", explanation: "未发布试算标注" } } };
+  app.complete_single_tool(silent.claim, app.reply(silent.claim, [no_reply]));
+  app.finalize(silent.claim);
+  assert.deepEqual(app.result(silent.input_ref), { state: "no_reply" });
+
+  const abandoned = claim_input(first);
+  app.complete_single_tool(abandoned.claim, app.reply(abandoned.claim, [remove]));
+  const finish = app.reply(abandoned.claim, [disposition]);
+  app.register(abandoned.claim, finish, 0);
+  const lost_access = app.access(abandoned.claim, app.channels([second]));
+  assert.equal(lost_access.allowed, false);
+  assert.equal(app.prepare(abandoned.claim, lost_access).kind, "blocked");
+  assert.equal(app.withdraw(abandoned.input_ref, first).state, "withdrawn");
+
+  const rounds = 7;
+  let latest = input_ref;
+  for (let round = 0; round < rounds; round++) {
+    const own = claim_input(first);
+    latest = own.input_ref;
+    const reread = app.reply(own.claim, [read_chart]);
+    const context = read_chart_context(own.claim, reread);
+    assert.equal(context.drawings.length, round + 1);
+    assert.deepEqual(context.drawings.at(-1), drawing);
+    assert.equal(app.complete(own.claim, reread), "completed");
+    app.complete_single_tool(own.claim, app.reply(own.claim, [{ ...create, input: { context_ref: context.context_ref,
+      drawings: [{ ...create.input.drawings[0]!, label: `Round ${round + 1}` }] } }]));
+    app.complete_single_tool(own.claim, app.reply(own.claim, [disposition]));
+    app.finalize(own.claim);
+  }
+
+  let reply_reads = 0;
+  const prepare = app.db.prepare;
+  app.db.prepare = function(sql) {
+    if (sql.includes("e.processing_json->>'$.memory_failure' memory_failure")) reply_reads++;
+    return prepare.call(this, sql);
+  };
+  try {
+    const latest_result = app.result(latest);
+    assert.equal(latest_result?.state, "reply");
+    assert.equal(latest_result.chart_drawings?.length, 1);
+    assert.equal(reply_reads, rounds + 1, "Each source reply should be revalidated once in this projection");
+  } finally {
+    app.db.prepare = prepare;
+  }
+  function revoke_reply(input_ref: string) {
+    const reply = app.db.prepare(`SELECT e.run_id,t.model_call_id FROM inbox_events e
+      JOIN tool_calls t ON t.id=e.processing_json->>'$.tool_call_ref' WHERE e.id=?`).get(input_ref);
+    assert.ok(reply);
+    app.db.prepare("UPDATE agent_runs SET error_json=? WHERE id=?")
+      .run(JSON.stringify({ kind: "access_denied", model_call_ref: reply.model_call_id }), reply.run_id ?? null);
+  }
+  const published = claim_input(first);
+  app.complete_single_tool(published.claim, app.reply(published.claim, [remove]));
+  app.complete_single_tool(published.claim, app.reply(published.claim, [disposition]));
+  app.finalize(published.claim);
+  const published_result = app.result(published.input_ref);
+  assert.equal(published_result?.state, "reply");
+  assert.deepEqual(published_result.chart_drawings, [{ ...drawing, revision: 2, removed: true }]);
+  revoke_reply(published.input_ref);
+  const check = claim_input(first);
+  const check_batch = app.reply(check.claim, [read_chart, remove]);
+  const visible = read_chart_context(check.claim, check_batch).drawings;
+  assert.equal(visible.length, rounds);
+  assert.ok(visible.every(item => item.drawing_ref !== drawing.drawing_ref));
+  assert.deepEqual(app.commit(app.register(check.claim, check_batch, 1)).outcome, { kind: "rejected", reason: "invalid_reference" });
+  assert.equal(app.complete(check.claim, check_batch), "completed");
+  app.complete_single_tool(check.claim, app.reply(check.claim, [disposition]));
+  app.finalize(check.claim);
+
+  const editing = claim_input(first);
+  const editing_read = app.reply(editing.claim, [read_chart]);
+  const editing_context = read_chart_context(editing.claim, editing_read);
+  const current = editing_context.drawings[0];
+  assert.ok(current);
+  assert.equal(app.complete(editing.claim, editing_read), "completed");
+  const editing_batch = app.reply(editing.claim, [{ type: "tool_use", id: "chart-update", name: "update_drawing", input: {
+    drawing_ref: current.drawing_ref, expected_revision: current.revision, context_ref: editing_context.context_ref, label: "更新" } }]);
+  const editing_request = app.register(editing.claim, editing_batch, 0);
+  assert.equal(app.commit(editing_request).outcome.kind, "accepted");
+
+  revoke_reply(input_ref);
+  assert.deepEqual(app.commit(editing_request).outcome, { kind: "rejected", reason: "item_not_applicable" });
+  const after_revoke = app.result(latest);
+  assert.equal(after_revoke?.state, "reply");
+  assert.equal(after_revoke.chart_drawings, undefined);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
+test("Session cannot skip a registered predecessor or resume with a stale receipt list", t => {
+  const app = setup_for_tests(t);
+  app.send(first, "Read before finishing");
+  const claim = app.claim();
+  const batch = app.reply(claim, [read, disposition]);
+  const request = app.register(claim, batch, 0);
+  const before = app.access(claim);
+  assert.throws(() => app.register(claim, batch, 1), /Unbound Session tool/);
+  assert.equal(app.commit(request).outcome.kind, "accepted");
+  assert.throws(() => app.prepare(claim, before), /Tool batch changed/);
+  assert.equal(app.prepare(claim).kind, "tools");
+  assert.equal(app.commit(app.register(claim, batch, 1)).outcome.kind, "accepted");
+  assert.equal(app.complete(claim, batch), "completed");
+});
+
 test("Session defers restored earlier text until the active sender finishes across claims", t => {
   const app = setup_for_tests(t);
   const a = app.send(first, "earlier private request");
@@ -248,7 +919,8 @@ for (const follower of [false, true]) {
     assert.deepEqual(binding.all(), original);
     const failure = app.result(a);
     assert.equal(failure?.state, "failed");
-    assert.match(String(failure.notice), /\/withdraw /);
+    assert.match(String(failure.notice), /放弃.*重发/u);
+    assert.doesNotMatch(String(failure.notice), /\/(withdraw|finish)/u);
     app.assert_stopped();
     assert.equal(app.post(app.approve, undefined, "before").reason, "pending_text");
     assert.equal(app.withdraw(a, second).reason, "not_withdrawable");
@@ -257,7 +929,8 @@ for (const follower of [false, true]) {
       assert.equal(app.post(app.approve).reason, "pending_text");
       const other = app.result(b);
       assert.equal(other?.state, "failed");
-      assert.match(String(other.notice), /\/withdraw /);
+      assert.match(String(other.notice), /放弃.*重发/u);
+      assert.doesNotMatch(String(other.notice), /\/(withdraw|finish)/u);
       assert.equal(app.withdraw(b, second).state, "withdrawn");
     }
     assert.equal(app.post(app.approve, undefined, "before").reason, "pending_text");
@@ -321,29 +994,32 @@ for (const alias of [false, true]) {
     assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='evidence'").get()?.n, 1);
     assert.equal(app.withdraw(a, first).reason, "not_withdrawable");
     const evidence_ref = app.db.prepare("SELECT id FROM context_records WHERE kind='evidence'").get()?.id;
-    if (!alias) {
-      const now = Date.now();
-      const id = randomUUID();
-      const text = `回复失败，已保存 1 条记录（${evidence_ref}）。请核对记录，勿重发。原发送者可明确结束本条讨论，保留已保存的效果。未批准任何操作，之后须重新确认。\n/finish ${a}`;
-      app.db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
-        status,next_attempt_at,created_at,attempts,claim_generation,delivery_result_json) VALUES (?,?,?,?,?,1,'queued',?,?,1,1,?)`)
-        .run(id, app.scope_ref, `telegram:failed:${a}`, JSON.stringify(target), JSON.stringify({ text }), now, now - 1,
-          JSON.stringify({ kind: "rejected", reason: "remote_rejected", retry_at: now }));
-      const owner = randomUUID();
-      let dispatch = database_operations.claim_outbox_message.run(app.db, { owner, now });
-      while (dispatch && dispatch.id !== id) {
-        database_operations.record_outbox_outcome.run(app.db, { id: dispatch.id, owner, now,
-          claim_generation: dispatch.claim_generation, outcome: { kind: "cancelled" } });
-        dispatch = database_operations.claim_outbox_message.run(app.db, { owner, now });
-      }
-      assert.equal(dispatch?.id, id);
-      assert.equal(dispatch?.attempts, 2);
-      assert.equal(database_operations.is_outbox_claim_current.run(app.db, { id, owner, source, users: [first], claim_generation: 2 }), true);
-      assert.equal(database_operations.is_outbox_claim_current.run(app.db, { id, owner, source, users: [second], claim_generation: 2 }), false);
-    }
-    const done = app.post({ kind: "finish_text", input_ref: a }, first);
+    const now = Date.now();
+    const key = `telegram:failed:${a}`;
+    const text = z.string().parse(app.result(a)?.notice);
+    assert.match(text, /已保存 1 条记录.*保留.*结束/u);
+    assert.doesNotMatch(text, /\/(withdraw|finish)/u);
+    enqueue_message(app.db, { scope_id: app.scope_ref, key, target, text, now });
+    const id = z.uuid().parse(app.db.prepare("SELECT id FROM outbox_messages WHERE dedupe_key=?").get(key)?.id);
+    const owner = randomUUID();
+    const initial = claim_session_reply_for_tests(app, id, owner, now);
+    assert.deepEqual(JSON.parse(initial.content_json), { text, recovery: { kind: "finish_text", input_ref: a } });
+    database_operations.record_outbox_outcome.run(app.db, { id, owner, now, claim_generation: initial.claim_generation,
+      outcome: { kind: "rejected", reason: "remote_rejected", retry_at: now + 1000 } });
+    const dispatch = claim_session_reply_for_tests(app, id, owner, now + 1000);
+    assert.equal(dispatch.id, id);
+    assert.equal(dispatch.attempts, 2);
+    assert.equal(dispatch.content_json, initial.content_json);
+    const identity = { id, owner, source, claim_generation: 2 };
+    assert.equal(database_operations.is_outbox_claim_current.run(app.db, { ...identity, users: [first] }), true);
+    assert.equal(database_operations.is_outbox_claim_current.run(app.db, { ...identity, users: [second] }), false);
+    const button = { kind: "recovery", session_ref: app.session_ref, action: "finish_text", input_ref: a, message_id: 701 };
+    assert.equal(app.command(button, first).reason, "invalid_display");
+    database_operations.record_outbox_outcome.run(app.db, { id, owner, now: now + 1000, claim_generation: 2,
+      outcome: { kind: "sent", remote_id: "701" } });
+    const done = app.command(button, first);
     assert.equal(done.state, "finished");
-    assert.deepEqual(done.retained_refs, [app.db.prepare("SELECT id FROM context_records WHERE kind='evidence'").get()?.id]);
+    assert.deepEqual(done.retained_refs, [evidence_ref]);
     app.assert_stopped();
   });
 }
@@ -405,6 +1081,160 @@ test("Restarted core rejects a saved disposition and agent sends only fresh text
     model.close();
     model.closeAllConnections();
   }
+});
+
+test("WebFetch continues the retained source across Core restart and denies revoked access", async t => {
+  const tg = await create_telegram_fixture_for_tests(t, 123);
+  const fixture = await create_core_fixture_for_tests(t);
+  const runtime = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID(),
+    NODE_OPTIONS: "--import=./tests/scenarios/public-research-transport.mjs", ...tg.env_for_database(fixture.db) };
+  const body = `${"a".repeat(8000)}${"b".repeat(8000)}original tail`;
+  async function start_core(text: string, users = `${first},${second}`) {
+    return fixture.start({ ...runtime, HRAFN_TEST_RESEARCH_BODY: text, TELEGRAM_ALLOWED_USER_IDS: users }, "src/bootstrap/role-process.ts");
+  }
+  async function restart_core(core: Awaited<ReturnType<typeof start_core>>, users?: string) {
+    core.child.kill("SIGTERM");
+    await core.finished;
+    return start_core("replacement document must not be read", users);
+  }
+  const before = await start_core(body);
+  const app = setup_for_tests(t, fixture.db);
+  const input_ref = app.send(first, "Check the entire statement as of the decision cutoff");
+  const claim = app.claim();
+  const { scope, run_ref, claim_generation } = claim;
+  const work = { scope, run_ref, claim_generation };
+  const post = (path: string, body: object) => fetch(`http://127.0.0.1:${runtime.TOOL_RUNTIME_PORT}/v1/${path}`, {
+    method: "POST", headers: { authorization: `Bearer ${runtime.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(4000),
+  });
+  async function get_access() {
+    const response = await post("session/access", work);
+    assert.equal(response.status, 200);
+    return z.object({ core_instance: z.uuid(), allowed: z.boolean(), receipts: z.array(session_receipt) }).parse(await response.json());
+  }
+  function make_request(batch: ToolBatch, core_instance: string) {
+    const call = batch.tools[0]!;
+    return session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
+      host: { ...work, core_instance, input_ref, tool_call_ref: call.tool_call_ref, model_call_ref: batch.model_call_ref } });
+  }
+  async function get_page(request: ReturnType<typeof make_request>) {
+    const response = await post("tools", request);
+    assert.equal(response.status, 200);
+    const { outcome } = session_receipt.parse(await response.json());
+    assert.equal(outcome.kind, "accepted");
+    return web_fetch_page.parse(outcome.value);
+  }
+  const access = await get_access();
+  assert.ok(access.allowed);
+  const url = "https://www.federalreserve.gov/newsevents/pressreleases/monetary20250101a.htm";
+  const cutoff = Date.UTC(2020, 0, 1);
+  const fetch_batch = app.reply(claim, [{ type: "tool_use", id: "head", name: "web_fetch", input: { url, known_at_ms: cutoff } }]);
+  const fetch_request = make_request(fetch_batch, access.core_instance);
+  const head = await get_page(fetch_request);
+  assert.equal(head.text, body.slice(0, 8000));
+  const recovered = await get_access();
+  assert.equal(recovered.receipts.length, 1);
+  assert.deepEqual(recovered.receipts[0]?.outcome, { kind: "accepted", value: head });
+  assert.equal(app.complete(claim, fetch_batch), "completed");
+
+  const after = await restart_core(before);
+  app.reopen_for_tests();
+  const resumed = await get_access();
+  assert.ok(resumed.allowed);
+  assert.notEqual(resumed.core_instance, access.core_instance);
+  const next = app.reply(claim, [{ type: "tool_use", id: "middle", name: "read_web_fetch", input: { page_ref: head.coverage.next_page_ref } }]);
+  const old_instance = await post("tools", make_request(next, access.core_instance));
+  assert.equal(old_instance.status, 403);
+  await old_instance.body?.cancel();
+  const middle = await get_page(make_request(next, resumed.core_instance));
+  assert.equal(middle.text, body.slice(8000, 16000));
+  assert.equal(middle.coverage.snapshot_ref, head.coverage.snapshot_ref);
+  assert.equal(middle.retrieved_at_ms, head.retrieved_at_ms);
+  assert.equal(middle.known_at_ms, cutoff);
+  assert.equal(app.complete(claim, next), "completed");
+  assert.doesNotMatch(after.stdout, /research_fixture_read/);
+
+  const last = app.reply(claim, [{ type: "tool_use", id: "tail", name: "read_web_fetch", input: { page_ref: middle.coverage.next_page_ref } }]);
+  const pending = app.register(claim, last, 0, app.channels([first, second], resumed.core_instance));
+  const revoked_core = await restart_core(after, second);
+  const denied = await get_access();
+  assert.equal(denied.allowed, false);
+  assert.deepEqual(denied.receipts, []);
+  const reply = await post("tools", make_request(last, denied.core_instance));
+  assert.equal(reply.status, 403);
+  await reply.body?.cancel();
+  const saved = app.db.prepare("SELECT status,result_json,error_json FROM tool_calls WHERE id=?").get(pending.host.tool_call_ref);
+  assert.deepEqual({ ...saved }, { status: "failed", result_json: null, error_json: '{"kind":"rejected","reason":"input_not_eligible"}' });
+  assert.doesNotMatch(revoked_core.stdout, /research_fixture_read/);
+  const restored_core = await restart_core(revoked_core);
+  const restored = await get_access();
+  assert.equal(restored.allowed, false);
+  assert.deepEqual(restored.receipts, []);
+  assert.doesNotMatch(restored_core.stdout, /research_fixture_read/);
+  t.diagnostic("Restarted Core returned original [8000,16000) with zero source reads. Revocation returned HTTP 403 and restoring access left the denied batch without receipts.");
+});
+
+test("WebFetch rereads only delivered pages for the same speaker and rejects recovery after revocation", t => {
+  const app = setup_for_tests(t);
+  const url = "https://www.federalreserve.gov/newsevents/pressreleases/monetary20250101a.htm";
+  const known_at_ms = Date.UTC(2020, 0, 1);
+  const source_input_ref = app.send(first, "Read the first page of the statement");
+  const source_claim = app.claim();
+  const read_tool = (id: string, name: string, input: object) => ({ type: "tool_use", id, name, input });
+  const fetch = app.reply(source_claim, [read_tool("fetch", "web_fetch", { url, known_at_ms })]);
+  const server = app.channels([first, second]);
+  const request = app.register(source_claim, fetch, 0, server);
+  const first_page = "a".repeat(8000);
+  const retrieved_at_ms = Date.now();
+  const { mode, run } = session_operations.commit_session_tool;
+  const streamed = run_transaction(app.db, mode, 1, undefined, () => run(app.db, { ...server, request, research_result: {
+    research_tool: "web_fetch", source: "fed", feed_url: "https://www.federalreserve.gov/feeds/press_monetary.xml",
+    retrieved_at_ms, known_at_ms, observed_after_cutoff: true, untrusted: true,
+    item: { url, title: "Synthetic statement", published_at_ms: null, updated_at_ms: null, publication: "unknown", latest_update: "unknown" },
+    text: first_page + "Retained but unread tail",
+  } }));
+  assert.equal(streamed.outcome.kind, "accepted");
+  const head = web_fetch_page.parse(streamed.outcome.value);
+  assert.equal(app.complete(source_claim, fetch), "completed");
+  app.complete_single_tool(source_claim, app.reply(source_claim, [disposition]));
+  assert.equal(app.finalize(source_claim), "succeeded");
+  const delivery_time = Date.now();
+  const owner = randomUUID();
+  const message_ref = z.uuid().parse(app.db.prepare("SELECT id FROM outbox_messages WHERE dedupe_key=?")
+    .get(`telegram:reply:${source_input_ref}`)?.id);
+  const delivery = claim_session_reply_for_tests(app, message_ref, owner, delivery_time);
+  database_operations.record_outbox_outcome.run(app.db, { id: message_ref, owner, now: delivery_time,
+    claim_generation: delivery.claim_generation, outcome: { kind: "sent", remote_id: "701" } });
+
+  const reread = (id: string, input = {}) => read_tool(id, "read_web_fetch", { source_input_ref, url, ...input });
+  app.send(second, "Try to read the other speaker's page");
+  const foreign_claim = app.claim();
+  const foreign = app.reply(foreign_claim, [reread("foreign")]);
+  const rejected = { kind: "rejected", reason: "invalid_reference" };
+  assert.deepEqual(app.commit(app.register(foreign_claim, foreign, 0)).outcome, rejected);
+  assert.equal(app.complete(foreign_claim, foreign), "completed");
+  app.complete_single_tool(foreign_claim, app.reply(foreign_claim, [disposition]));
+  assert.equal(app.finalize(foreign_claim), "succeeded");
+
+  app.send(first, "Check the original page and whether the tail was read");
+  const claim = app.claim();
+  const batch = app.reply(claim, [reread("last"), reread("missing", { start: head.coverage.end }),
+    read_tool("old-token", "read_web_fetch", { page_ref: head.coverage.next_page_ref }),
+    reread("pending", { start: 0 })], server);
+  const saved = app.commit(app.register(claim, batch, 0, server), server);
+  assert.deepEqual(saved.outcome, { kind: "accepted", value: { ...head, research_tool: "read_web_fetch", source_input_ref,
+    coverage: { ...head.coverage, next_page_ref: null } } });
+  assert.equal(head.text, first_page);
+  assert.deepEqual(app.commit(app.register(claim, batch, 1, server), server).outcome, rejected);
+  assert.deepEqual(app.commit(app.register(claim, batch, 2, server), server).outcome, rejected);
+  const pending = app.register(claim, batch, 3, server);
+  assert.ok(app.access(claim, server).receipts.some(receipt => receipt.tool_call_ref === saved.tool_call_ref));
+  const revoked = app.access(claim, app.channels([second], server.core_instance));
+  assert.equal(revoked.allowed, false);
+  assert.deepEqual(revoked.receipts, []);
+  assert.throws(() => app.commit(pending, server), /Revoked Session tool batch/);
+  assert.equal(app.access(claim, server).allowed, false);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM tool_calls WHERE tool_name='web_fetch'").get()?.n, 1);
 });
 
 test("Session completion after a lost denial cannot resume the rejected conversation", t => {
@@ -469,6 +1299,15 @@ test("Session access rechecks the whole saved request before recovering a pendin
 });
 
 const history_tool = (name: string, input: object = {}, id = name) => ({ type: "tool_use", id, name, input });
+
+test("Core refuses a spot depth call outside the bound research catalog", t => {
+  const app = setup_for_tests(t, undefined, true, "http");
+  const input_ref = app.send("api-operator", "/attribute {}", "http");
+  const claim = app.claim();
+  const batch = app.reply(claim, [history_tool("get_spot_order_book", { symbol: "BTCUSDT" })]);
+  assert.throws(() => app.register(claim, batch, 0), /Research tool unavailable for this input/);
+  assert.deepEqual(app.db.prepare("SELECT tool_name FROM tool_calls WHERE input_id=?").all(input_ref), []);
+});
 const history_text = (text: string) => ({ type: "text", text });
 type HistoryFixture = ReturnType<typeof setup_for_tests>;
 
@@ -479,13 +1318,13 @@ function history_result(receipt: ReturnType<HistoryFixture["commit"]>) {
 }
 
 function history_record(app: HistoryFixture, kind: string, content: object, options: { session?: string; scope?: object;
-  account?: string; predecessor?: string; source?: string } = {}) {
+  account?: string; predecessor?: string; source?: string; created_at_ms?: number; observed_at_ms?: number } = {}) {
   const ref = randomUUID();
   app.db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,supersedes_id,scope_json,source,revision,
-    content_json,schema_version,created_at) VALUES (?,?,?,?,?,?,?,?,?,1,?)`)
+    content_json,schema_version,created_at,observed_at) VALUES (?,?,?,?,?,?,?,?,?,1,?,?)`)
     .run(ref, kind, options.session ?? app.session_ref, options.account ?? null, options.predecessor ?? null,
       JSON.stringify(options.scope ?? {}), options.source ?? "synthetic", options.predecessor ? 2 : 1,
-      JSON.stringify(content), Date.now() - 5);
+      JSON.stringify(content), options.created_at_ms ?? Date.now() - 5, options.observed_at_ms ?? null);
   return { record_ref: ref, revision: options.predecessor ? 2 : 1 };
 }
 
@@ -523,11 +1362,333 @@ function create_history_version(app: HistoryFixture, session = app.session_ref) 
   return z.uuid().parse(post(z.looseObject({}).parse(draft.approve)).version_ref);
 }
 
+const from_current_input = [{ kind: "current_input" }];
+const memory_receipt = z.object({ record_ref: z.uuid(), revision: z.int().positive() });
+
+function save_memory_for_tests(app: HistoryFixture, text: string, content: string) {
+  const input_ref = app.send(first, text);
+  const claim = app.claim();
+  const batch = app.reply(claim, [history_tool("record_memory", { target: { kind: "create" }, sources: from_current_input,
+    quote: text, content }), disposition]);
+  const receipt = app.commit(app.register(claim, batch, 0)).outcome;
+  assert.equal(receipt.kind, "accepted");
+  assert.equal(app.commit(app.register(claim, batch, 1)).outcome.kind, "accepted");
+  assert.equal(app.complete(claim, batch), "completed");
+  assert.equal(app.finalize(claim), "succeeded");
+  return { ...memory_receipt.parse(receipt.value), input_ref };
+}
+
+test("Session replaces and closes current memory while recovering its own original read and receipt", t => {
+  const directory = mkdtempSync(join(import.meta.dirname, ".memory-recovery-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const app = setup_for_tests(t, join(directory, "core.sqlite"), true);
+  create_history_version(app);
+  const original = save_memory_for_tests(app, "均线周期用10", "均线周期用10");
+  const independent = save_memory_for_tests(app, "入场用12", "入场用12");
+  const quote = "把均线周期10改成12";
+  const active = app.send(first, quote);
+  const claim = app.claim();
+  const search = app.reply(claim, [history_tool("search_context", { query: "均线周期用10" })]);
+  const old_search = history_result(app.commit(app.register(claim, search, 0)));
+  const old_matches = old_search.matches.filter((match: { excerpt: string }) => match.excerpt === "均线周期用10");
+  assert.equal(old_matches.length, 1);
+  const original_sources = [old_matches[0], ...old_matches[0].sources ?? []];
+  assert.ok(original_sources.some(match => match.source?.record_ref === original.record_ref && match.source.revision === 1));
+  assert.equal(app.complete(claim, search), "completed");
+  const change = { target: { kind: "replace", record_ref: original.record_ref, expected_revision: 1 }, sources: from_current_input,
+    quote, content: "均线周期用12" };
+  const revision = app.reply(claim, [history_tool("record_memory", change), history_tool("record_memory", change, "duplicate"),
+    history_tool("build_session_context"), disposition]);
+  const replace = app.register(claim, revision, 0);
+  const saved = app.commit(replace);
+  assert.equal(saved.outcome.kind, "accepted", JSON.stringify(saved.outcome));
+  const replacement = memory_receipt.parse(saved.outcome.value);
+  assert.equal(replacement.revision, 2);
+  app.reopen_for_tests();
+  const restarted = app.channels([first, second]);
+  assert.deepEqual(app.access(claim, restarted).receipts, [saved]);
+  assert.deepEqual(app.commit(app.register(claim, revision, 0, restarted), restarted), saved);
+  const duplicate = app.commit(app.register(claim, revision, 1, restarted), restarted);
+  assert.deepEqual(duplicate.outcome, { kind: "duplicate", canonical_tool_call_ref: saved.tool_call_ref, result: saved.outcome });
+  const current = history_result(app.commit(app.register(claim, revision, 2, restarted), restarted));
+  assert.ok(current.records.some((row: { record_ref: string }) => row.record_ref === replacement.record_ref));
+  assert.ok(current.records.some((row: { record_ref: string }) => row.record_ref === independent.record_ref));
+  assert.ok(!current.records.some((row: { record_ref: string }) => row.record_ref === original.record_ref));
+  assert.equal(app.commit(app.register(claim, revision, 3, restarted), restarted).outcome.kind, "accepted");
+  assert.equal(app.complete(claim, revision), "completed");
+  assert.equal(app.finalize(claim), "succeeded");
+  assert.equal(get_input_memory_failure(app.db, active), undefined);
+  assert.equal(get_readable_record(app.db, app.session_ref, original, active)?.successor_ref, replacement.record_ref);
+
+  const close_quote = "停用这项均线偏好";
+  const closing = app.send(first, close_quote);
+  const close_claim = app.claim();
+  const close = app.reply(close_claim, [history_tool("record_memory", { target: { kind: "close", record_ref: replacement.record_ref,
+    expected_revision: 2 }, sources: from_current_input, quote: close_quote }), disposition]);
+  const closed = app.commit(app.register(close_claim, close, 0)).outcome;
+  assert.equal(closed.kind, "accepted");
+  const tombstone = memory_receipt.parse(closed.value);
+  assert.equal(tombstone.revision, 3);
+  assert.equal(app.commit(app.register(close_claim, close, 1)).outcome.kind, "accepted");
+  assert.equal(app.complete(close_claim, close), "completed");
+  assert.equal(get_input_memory_failure(app.db, closing), undefined);
+  assert.equal(get_readable_record(app.db, app.session_ref, replacement, closing)?.successor_ref, tombstone.record_ref);
+  assert.equal(get_readable_record(app.db, app.session_ref, tombstone, closing)?.supersedes_id, replacement.record_ref);
+  const records = build_session_context(app.db, app.session_ref, app.scope_ref, closing).records;
+  assert.deepEqual(records.filter(row => row.kind === "memory").map(row => row.record_ref), [independent.record_ref]);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE supersedes_id=?").get(original.record_ref)?.n, 1);
+});
+
+for (const [kind, independent] of [["replace", false], ["close", true]] as const) {
+  test(`Session Memory ${kind} retries the same target revision and ${independent ? "keeps an independent proposal block" : "allows a proposal"}`, t => {
+    const app = setup_for_tests(t);
+    const version_ref = create_history_version(app);
+    const binding = app.post(app.approve);
+    assert.equal(binding.state, "active");
+    const original = save_memory_for_tests(app, "记住入场判断", "原入场判断");
+    const other = save_memory_for_tests(app, "记住退出判断", "原退出判断");
+    const quote = "更新这项判断";
+    const input_ref = app.send(first, `${quote}，再拟订一项订单`);
+    const claim = app.claim();
+    const args = { target: { kind, record_ref: original.record_ref, expected_revision: 2 }, sources: from_current_input, quote,
+      ...(kind === "replace" && { content: "新的判断" }) };
+    const attempts = [history_tool("record_memory", args, "stale")];
+    if (independent) attempts.push(history_tool("record_memory", { ...args, target: { ...args.target, record_ref: other.record_ref } }, "other-target"));
+    const failed = app.reply(claim, attempts);
+    const rejection = { kind: "rejected", reason: "invalid_reference" };
+    for (const index of attempts.keys()) assert.deepEqual(app.commit(app.register(claim, failed, index)).outcome, rejection);
+    assert.deepEqual(get_input_memory_failure(app.db, input_ref), { saved: 0, failed: attempts.length, unavailable: 0 });
+    assert.equal(app.complete(claim, failed), "completed");
+
+    const corrected = { ...args, target: { ...args.target, expected_revision: original.revision } };
+    const retried = app.reply(claim, [history_tool("record_memory", corrected, "corrected"), history_tool("record_memory", corrected, "replay")]);
+    const request = app.register(claim, retried, 0);
+    const saved = app.commit(request);
+    assert.equal(saved.outcome.kind, "accepted");
+    const successor = memory_receipt.parse(saved.outcome.value);
+    assert.equal(successor.revision, original.revision + 1);
+    assert.deepEqual(app.commit(request), saved);
+    assert.deepEqual(app.commit(app.register(claim, retried, 1)).outcome,
+      { kind: "duplicate", canonical_tool_call_ref: saved.tool_call_ref, result: saved.outcome });
+    assert.equal(get_readable_record(app.db, app.session_ref, original, input_ref)?.successor_ref, successor.record_ref);
+    assert.equal(get_readable_record(app.db, app.session_ref, other, input_ref)?.successor_ref, null);
+    assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE supersedes_id=?").get(original.record_ref)?.n, 1);
+    assert.deepEqual(get_input_memory_failure(app.db, input_ref), independent ? { saved: 1, failed: 1, unavailable: 0 } : undefined);
+    assert.equal(app.complete(claim, retried), "completed");
+
+    const intent = order_intent.parse({ action: "place", account_ref: "demo-empty", binding_ref: binding.binding_ref,
+      system_version_ref: version_ref, market: "BTC", side: "buy", position_effect: "increase", method: { kind: "market" },
+      protections: [], quantity: { kind: "absolute", quantity: "0.125", unit: "BTC" }, account_impact: "Synthetic proposal" });
+    const core = app.channels([first]);
+    const simulation = { ...core, simulate: true };
+    const proposal = app.reply(claim, [history_tool("create_proposal", { items: [{ kind: "order", intent }] })], core);
+    const outcome = app.commit(app.register(claim, proposal, 0, core), simulation).outcome;
+    if (independent) assert.deepEqual(outcome, rejection);
+    else assert.equal(outcome.kind, "accepted");
+    assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_items WHERE kind='order'").get()?.n, independent ? 0 : 1);
+    assert.equal(app.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  });
+}
+
+test("Session Memory retries preserve failures from a different system version", t => {
+  const app = setup_for_tests(t);
+  const version_ref = create_history_version(app);
+  app.db.prepare("UPDATE trading_sessions SET default_version_id=NULL WHERE id=?").run(app.session_ref);
+  const quote = "记住这项判断";
+  const input_ref = app.send(first, quote);
+  const claim = app.claim();
+  const save = history_tool("record_memory", { target: { kind: "create" }, sources: from_current_input, quote, content: "偏好" });
+  const old = app.reply(claim, [save]);
+  const request = app.register(claim, old, 0);
+  app.db.prepare("UPDATE trading_sessions SET default_version_id=? WHERE id=?").run(version_ref, app.session_ref);
+  assert.deepEqual(app.commit(request).outcome, { kind: "rejected", reason: "item_not_applicable" });
+  assert.equal(app.complete(claim, old), "completed");
+  app.complete_single_tool(claim, app.reply(claim, [save]));
+  assert.deepEqual(get_input_memory_failure(app.db, input_ref), { saved: 1, failed: 1, unavailable: 0 });
+});
+
+for (const mode of ["wrong author", "stale revision", "competing successor", "unrelated successor", "revoked caller"] as const) {
+  test(`Session memory revision preserves authorization and current versions (${mode})`, t => {
+    const app = setup_for_tests(t);
+    const version_ref = create_history_version(app);
+    const original = save_memory_for_tests(app, "出口判断原文", "出口判断原文");
+    const independent = save_memory_for_tests(app, "入场判断原文", "入场判断原文");
+    const quote = "更正出口判断";
+    const input_ref = app.send(mode === "wrong author" ? second : first, quote);
+    const claim = app.claim();
+    const args = { target: { kind: "replace", record_ref: original.record_ref, expected_revision: mode === "stale revision" ? 2 : 1 },
+      sources: from_current_input, quote, content: "出口判断已更正" };
+    const batch = app.reply(claim, [history_tool("record_memory", args), history_tool("record_memory", args, "retry"), disposition]);
+    const first_call = app.register(claim, batch, 0);
+    const competing = (old: typeof original) => history_record(app, "memory", { content: "旁路更正", input_ref: old.input_ref },
+      { predecessor: old.record_ref, scope: { system_version_ref: version_ref } });
+    if (mode === "competing successor") competing(original);
+    const original_result = app.commit(first_call);
+    if (mode === "unrelated successor" || mode === "revoked caller") {
+      assert.equal(original_result.outcome.kind, "accepted");
+      const alias = app.register(claim, batch, 1);
+      if (mode === "unrelated successor") {
+        competing(independent);
+        assert.deepEqual(app.commit(first_call).outcome, { kind: "rejected", reason: "item_not_applicable" });
+        assert.deepEqual(app.commit(alias).outcome, { kind: "rejected", reason: "item_not_applicable" });
+      } else {
+        const no_access = app.channels([second]);
+        assert.throws(() => app.commit({ ...alias, host: { ...alias.host, core_instance: no_access.core_instance } }, no_access),
+          /Ineligible Session input/);
+        const lost = app.access(claim, no_access);
+        assert.equal(lost.allowed, false);
+        assert.deepEqual(lost.receipts, []);
+        assert.throws(() => app.commit(first_call), /Revoked Session tool batch/);
+      }
+      const result = app.access(claim);
+      assert.equal(result.allowed, false);
+      assert.deepEqual(result.receipts, []);
+      assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE supersedes_id=?").get(original.record_ref)?.n, 1);
+    } else {
+      assert.deepEqual(original_result.outcome, { kind: "rejected", reason: mode === "competing successor" ? "item_not_applicable" : "invalid_reference" });
+      assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE content_json->>'$.input_ref'=?").get(input_ref)?.n, 0);
+    }
+  });
+}
+
+test("Session rolls back a revision and its excerpt when storing the tool receipt fails", t => {
+  const app = setup_for_tests(t);
+  create_history_version(app);
+  const original = save_memory_for_tests(app, "保留最初参数", "最初参数");
+  const quote = "关闭这个参数";
+  const input_ref = app.send(first, quote);
+  const claim = app.claim();
+  const batch = app.reply(claim, [history_tool("record_memory", { target: { kind: "close", record_ref: original.record_ref,
+    expected_revision: 1 }, sources: from_current_input, quote })]);
+  const request = app.register(claim, batch, 0);
+  app.db.exec(`CREATE TEMP TRIGGER fail_memory_receipt BEFORE UPDATE ON tool_calls
+    WHEN NEW.tool_name='record_memory' AND NEW.status='succeeded' BEGIN SELECT RAISE(ABORT,'synthetic receipt fault'); END`);
+  assert.throws(() => app.commit(request), /synthetic receipt fault/);
+  assert.equal(app.db.prepare("SELECT status FROM tool_calls WHERE id=?").get(request.host.tool_call_ref)?.status, "running");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE content_json->>'$.input_ref'=?").get(input_ref)?.n, 0);
+  assert.equal(get_readable_record(app.db, app.session_ref, original, input_ref)?.successor_ref, null);
+  app.db.exec("DROP TRIGGER fail_memory_receipt");
+  const saved = app.commit(request);
+  assert.equal(saved.outcome.kind, "accepted");
+  assert.deepEqual(app.commit(request), saved);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE content_json->>'$.input_ref'=?").get(input_ref)?.n, 2);
+});
+
+test("Model evidence resolves exact sources and targets before activating only dependent Watches", t => {
+  const app = setup_for_tests(t);
+  const version_ref = create_history_version(app);
+  const target = history_record(app, "evidence", { content: { claim: "收盘支撑仍有效" } });
+  const unrelated = history_record(app, "evidence", { content: { claim: "独立市场假设" } });
+  const market_source = history_record(app, "observation", { content: { claim: "市场收盘样本" } });
+  const register_watch = (basis: typeof target) => {
+    const result = app.post({ kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
+      system_version_ref: version_ref, scope: { kind: "session", session_ref: app.session_ref }, basis: [basis],
+      purpose: "验证依赖", condition: "前低", trigger: { kind: "candle_close", instrument: "BTC", interval: "15m" } } } }, first);
+    assert.equal(result.state, "registered");
+    const watch_ref = z.uuid().parse(result.watch_ref);
+    const row = app.db.prepare("SELECT id watch_ref,revision,intent_json,created_at FROM watches WHERE id=?").get(watch_ref);
+    assert.ok(row);
+    assert.equal(session_operations.record_registration.run(app.db, { ...row, now: Date.now(), market_watch: true }), true);
+    return watch_ref;
+  };
+  const dependent = register_watch(target);
+  register_watch(unrelated);
+  const retired = register_watch(target);
+  assert.equal(app.post({ kind: "cancel_watch", args: { kind: "observation", watch_ref: retired, expected_revision: 2,
+    reason: "取消独立观察" } }, first).state, "cancelled");
+  const other_input = app.send(second, "仅另一发言者所见");
+  const other_claim = app.claim();
+  app.complete_single_tool(other_claim, app.reply(other_claim, [history_text("收到")]));
+  assert.equal(app.finalize(other_claim), "succeeded");
+  const private_source = history_record(app, "evidence", { input_ref: other_input, content: { claim: "私有记录" } });
+  const input_ref = app.send(first, "新市场样本改变了先前判断");
+  const claim = app.claim();
+  const unknown = { kind: "unknown", reason: "样本未提供" };
+  const claim_text = "完整小时收盘低于旧支撑";
+  const assessment = (relation: string, source = market_source, against = target) => ({ kind: "evidence", content: {
+    claim: claim_text, sources: [{ kind: "record", source }], event_time: unknown, published_time: unknown, acquired_time: unknown,
+    market: { kind: "market", venue: "synthetic", instrument: "BTC", basis: "mark", description: "小时收盘" },
+    verification: { kind: "unverified", limitations: "单个来源" },
+    assessments: [{ relation, target: { kind: "record", source: against }, reason: "重新评估此前支撑假设" }], dependents: [],
+  } });
+  const requests = [assessment("contradicts", private_source), assessment("contradicts", market_source, private_source),
+    assessment("contradicts", market_source, { ...target, revision: 2 }),
+    assessment("contradicts", target, target), assessment("supports"), assessment("contradicts"), assessment("contradicts")];
+  const batch = app.reply(claim, requests.map((args, index) => history_tool("record_evidence", args, `assessment-${index}`)));
+  for (const index of [0, 1, 2, 3]) {
+    assert.deepEqual(app.commit(app.register(claim, batch, index)).outcome, { kind: "rejected", reason: "invalid_reference" });
+  }
+  const effects = () => app.db.prepare(`SELECT id,payload_json FROM inbox_events WHERE source='core:follow'
+    AND payload_json->>'$.kind'='evidence' ORDER BY seq`).all();
+  assert.deepEqual(effects(), []);
+  const support = app.commit(app.register(claim, batch, 4)).outcome;
+  assert.equal(support.kind, "accepted");
+  const contradict = app.register(claim, batch, 5);
+  app.db.exec(`CREATE TEMP TRIGGER fail_evidence_delivery BEFORE INSERT ON outbox_messages
+    BEGIN SELECT RAISE(ABORT,'synthetic delivery fault'); END`);
+  assert.throws(() => app.commit(contradict), /synthetic delivery fault/);
+  assert.equal(effects().length, 1);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE content_json->>'$.input_ref'=?").get(input_ref)?.n, 1);
+  app.db.exec("DROP TRIGGER fail_evidence_delivery");
+  const counter = app.commit(contradict);
+  assert.equal(counter.outcome.kind, "accepted");
+  assert.deepEqual(app.commit(contradict), counter);
+  assert.deepEqual(app.commit(app.register(claim, batch, 6)).outcome,
+    { kind: "duplicate", canonical_tool_call_ref: counter.tool_call_ref, result: counter.outcome });
+  for (const row of effects()) {
+    assert.deepEqual(JSON.parse(z.string().parse(row.payload_json)).dependents, [dependent]);
+    assert.doesNotMatch(z.string().parse(app.db.prepare("SELECT content_json FROM outbox_messages WHERE dedupe_key=?")
+      .get(`follow:${row.id}`)?.content_json), new RegExp(claim_text));
+  }
+  assert.equal(effects().length, 2);
+  const actual = app.db.prepare(`SELECT relation,target_record_id FROM context_links l JOIN context_records r ON r.id=l.source_record_id
+    WHERE r.content_json->>'$.input_ref'=? ORDER BY l.rowid`).all(input_ref).map(row => [row.relation, row.target_record_id]);
+  assert.deepEqual(actual, [["supports", target.record_ref], ["derived_from", market_source.record_ref],
+    ["contradicts", target.record_ref], ["derived_from", market_source.record_ref]]);
+  assert.equal(get_readable_record(app.db, app.session_ref, target, input_ref)?.successor_ref, null);
+});
+
+test("Session preserves both original branch memories after registering two observed outcomes", t => {
+  const app = setup_for_tests(t);
+  create_history_version(app);
+  const quotes = ["收回之后观察新区间", "跌破后再讨论趋势"];
+  const active = app.send("api-operator", quotes.join("，"), "http");
+  const claim = app.claim();
+  const list = app.reply(claim, [history_tool("list_watches", {}, "before-branches")]);
+  assert.deepEqual(history_result(app.commit(app.register(claim, list, 0))).watches, []);
+  assert.equal(app.complete(claim, list), "completed");
+  const saved = quotes.map((quote, index) => {
+    const batch = app.reply(claim, [history_tool("record_memory", {
+      target: { kind: "create" }, sources: [{ kind: "current_input" }], quote, content: quote,
+    }, "memory-" + index)]);
+    const result = app.commit(app.register(claim, batch, 0)).outcome;
+    assert.equal(result.kind, "accepted");
+    assert.equal(app.complete(claim, batch), "completed");
+    return z.object({ record_ref: z.uuid(), revision: z.int() }).parse(result.value);
+  });
+  const batch = app.reply(claim, quotes.map((purpose, index) => history_tool("register_watch", {
+    kind: "create", draft: { kind: "observation", purpose, condition: purpose,
+      trigger: { kind: "candle_close", instrument: "BTC", interval: index === 0 ? "1d" : "1h" } },
+  }, "watch-" + index)));
+  for (const i of [0, 1]) {
+    const result = app.commit(app.register(claim, batch, i)).outcome;
+    assert.equal(result.kind, "accepted");
+    for (const ref of saved) assert.ok(get_readable_record(app.db, app.session_ref, ref, active));
+  }
+  assert.equal(app.complete(claim, batch), "completed");
+  const next = app.prepare(claim, app.access(claim));
+  assert.equal(next.kind, "model");
+  const context = JSON.parse(JSON.parse(next.model.request_json).messages[0].content).context;
+  assert.equal(context.watch_registrations.length, 2);
+  assert.equal(context.memory_failure, undefined);
+  assert.equal(app.db.prepare("SELECT COUNT(*) n FROM context_records WHERE kind='memory'").get()?.n, 2);
+});
+
 for (const mode of ["regenerate", "cancel before regeneration", "cancel after regeneration", "revoke after regeneration"] as const) {
   test(`Session Watch registration receipts ${mode} with the active input`, t => {
     const app = setup_for_tests(t);
     const version_ref = create_history_version(app);
-    const active = app.send(first, "只观察 BTC 的 15m 收盘，不交易");
+    const active = app.send("api-operator", "只观察 BTC 的 15m 收盘，不交易", "http");
     const claim = app.claim();
     const draft = { kind: "observation", purpose: "观察 BTC 收盘", condition: "是否收回前低",
       trigger: { kind: "candle_close", instrument: "BTC", interval: "15m" } };
@@ -565,7 +1726,7 @@ for (const mode of ["regenerate", "cancel before regeneration", "cancel after re
     assert.deepEqual(snapshot.context.watch_registrations ?? [], mode === "cancel before regeneration" ? [] : [receipt]);
     if (mode === "cancel after regeneration") cancel();
     if (mode !== "regenerate" && mode !== "cancel before regeneration") {
-      const denied = app.access(claim, mode === "revoke after regeneration" ? app.channels([second]) : restarted_core);
+      const denied = app.access(claim, mode === "revoke after regeneration" ? { ...restarted_core, api_enabled: false } : restarted_core);
       assert.equal(denied.allowed, false);
       assert.equal(app.prepare(claim, denied).kind, "blocked");
       assert.equal(app.result(active)?.state, "failed");
@@ -647,7 +1808,7 @@ for (const mode of ["boolean", "text", "no_reply", "oversized", "corrected", "du
 test("Session preserves registration and cancellation after memory rejection", t => {
   const app = setup_for_tests(t);
   create_history_version(app);
-  const active = app.send(first, "查询观察，登记一次复查再取消，并记住临时 EMA20 偏好");
+  const active = app.send("api-operator", "查询观察，登记一次复查再取消，并记住临时 EMA20 偏好", "http");
   const claim = app.claim();
   const rejected = { kind: "rejected", reason: "invalid_reference" };
   const batch = app.reply(claim, [history_tool("list_watches", {}, "old-list"),
@@ -689,7 +1850,7 @@ test("Session preserves registration and cancellation after memory rejection", t
   assert.equal(JSON.parse(fresh.messages[0].content).context.memory_save_failed, true);
   assert.deepEqual(fresh.messages[2].content, [{ type: "tool_result", tool_use_id: "saved-cancellation",
     content: JSON.stringify(cancelled.value) }]);
-  assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`telegram:reply:${active}`)?.n, 0);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`http:reply:${active}`)?.n, 0);
   app.complete_single_tool(claim, unacknowledged);
   const result = app.result(active);
   assert.equal(result?.state, "reply");
@@ -918,7 +2079,7 @@ for (const mode of ["continue", "restart", "correct", "revoke"] as const) {
     const app = setup_disk_session_for_tests(t);
     create_history_version(app);
     const evidence = history_record(app, "evidence", { content: { claim: "Synthetic basis for memory" } });
-    const previous = app.send(first, "登记两项观察并记住本次偏好");
+    const previous = app.send("api-operator", "登记两项观察并记住本次偏好", "http");
     const claim = app.claim();
     const registration = app.reply(claim, [register_observation_for_tests("观察 A"), register_observation_for_tests("观察 B")]);
     const a = get_watch_receipt_for_tests(app.commit(app.register(claim, registration, 0)).outcome);
@@ -933,8 +2094,9 @@ for (const mode of ["continue", "restart", "correct", "revoke"] as const) {
     const old_reply = "两项观察登记已保存，偏好已记下。";
     app.complete_single_tool(claim, app.reply(claim, [history_text(old_reply)]));
     assert.equal(app.result(previous)?.text, old_reply);
+    assert.equal(app.db.prepare("SELECT status FROM outbox_messages WHERE dedupe_key=?").get(`http:reply:${previous}`)?.status, "sent");
 
-    const active = app.send(first, "取消刚才两项观察");
+    const active = app.send("api-operator", "取消刚才两项观察", "http");
     const batch = app.reply(claim, [cancel_observation_for_tests(a, "cancel-a"), cancel_observation_for_tests(b, "cancel-b")]);
     const request = JSON.parse(get_request_for_tests(app, batch));
     assert.equal(JSON.parse(request.messages[0].content).context.history.at(-1).reply, old_reply);
@@ -946,7 +2108,7 @@ for (const mode of ["continue", "restart", "correct", "revoke"] as const) {
       return;
     }
     if (mode === "revoke") {
-      assert.equal(app.access(claim, app.channels([second])).allowed, false);
+      assert.equal(app.access(claim, { ...app.channels([first, second]), api_enabled: false }).allowed, false);
       assert.equal(app.access(claim).allowed, false);
       assert.equal(app.db.prepare("SELECT status FROM watches WHERE id=?").get(b.watch_ref)?.status, "pending");
       return;
@@ -968,7 +2130,7 @@ for (const restart of [false, true]) test(`Memory #43 B replays the cancellation
   create_history_version(app);
   const obsolete = "synthetic-private-old-material";
   const evidence = history_record(app, "evidence", { content: { claim: obsolete } });
-  const active = app.send(first, "登记再取消观察，另存合成偏好");
+  const active = app.send("api-operator", "登记再取消观察，另存合成偏好", "http");
   const claim = app.claim();
   const registration = app.reply(claim, [register_observation_for_tests("待取消观察")]);
   const watch = get_watch_receipt_for_tests(app.commit(app.register(claim, registration, 0)).outcome);
@@ -1000,7 +2162,7 @@ for (const mode of ["continue", "restart", "cancel", "later failure"] as const) 
   test(`Memory #43 C summarizes committed registrations at completion (${mode})`, t => {
     const app = setup_disk_session_for_tests(t);
     const version = create_history_version(app);
-    const active = app.send(first, "记住偏好并登记观察");
+    const active = app.send("api-operator", "记住偏好并登记观察", "http");
     const claim = app.claim();
     const earlier = app.reply(claim, [failed_memory_for_tests(active)]);
     assert.equal(app.commit(app.register(claim, earlier, 0)).outcome.kind, "rejected");
@@ -1044,7 +2206,7 @@ for (const mode of ["continue", "restart", "cancel", "later failure"] as const) 
     if (mode === "cancel") assert.doesNotMatch(text, /观察登记/);
     else assert.match(text, /已保存 1 项观察登记/);
     assert.equal(app.db.prepare("SELECT count(*) n FROM watches").get()?.n, 1);
-    assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`telegram:reply:${active}`)?.n, 1);
+    assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`http:reply:${active}`)?.n, 1);
   });
 }
 
@@ -1221,6 +2383,55 @@ for (const mode of ["retry", "corrected context", "wrong receipt", "prior closur
   });
 }
 
+// Before confirmation cards, a Telegram model turn could write these effects directly.
+// Recreate only the historical transaction. The caller replays it through the current host.
+function record_legacy_effect_for_tests(app: HistoryFixture, claim: RunClaim, batch: ToolBatch, request: object) {
+  const call = session_request.parse(request);
+  const { input_ref, tool_call_ref } = call.host;
+  const { model_call_ref } = batch;
+  assert.equal(call.host.model_call_ref, model_call_ref);
+  const { db, scope_ref, session_ref } = app;
+  run_transaction(db, "write", 1, undefined, () => {
+    const row = db.prepare(`SELECT e.seq,s.system_id system_ref,s.default_version_id version_ref FROM inbox_events e
+      JOIN conversation_scopes c ON c.id=e.scope_id JOIN trading_sessions s ON s.id=c.session_id
+      WHERE e.id=? AND e.scope_id=? AND e.run_id=? AND e.source=? AND e.semantic_status='pending'`)
+      .get(input_ref, scope_ref, claim.run_ref, source);
+    const fields = z.object({ seq: z.int(), system_ref: z.uuid(), version_ref: z.uuid() }).parse(row);
+    const now = Date.now();
+    const input: SessionInput = { ...fields, input_ref, session_ref, scope_ref, now, channel: "http" };
+    let value: unknown;
+    if (call.tool_name === "record_order_confirmation") {
+      const { args } = call;
+      const choices = "choices" in args ? args.choices : [args];
+      const approvals = choices.flatMap(choice => choice.decision === "approve" ? choice.item_refs : []);
+      const refusal = get_model_order_approval_refusal(db, input, approvals, { claim, model_call_ref });
+      const result = "choices" in args ? record_order_choices(db, input, args.choices, refusal)
+        : record_order_confirmation(db, input, args, { request_id: JSON.stringify(["session_tool", input_ref, args.view_ref]),
+          ...(refusal && { refusal }) });
+      assert.ok(result);
+      const message_ref = enqueue_proposal_message(db, { ...input, channel: "telegram" }, target,
+        `telegram:reply:${input_ref}`, result.text);
+      db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=?,processing_json=? WHERE id=?`)
+        .run(now, JSON.stringify({ kind: "session", result: { session_ref }, message_ref, tool_call_ref, outcome: { kind: "reply" } }), input_ref);
+      value = { ...result, message_ref };
+    } else {
+      assert.ok(call.tool_name === "register_watch" || call.tool_name === "cancel_watch");
+      value = apply_session_tool(db, { input, kind: "user", target: { channel: "http" } }, call);
+      assert.ok(value);
+    }
+    const saved = db.prepare(`UPDATE tool_calls SET status='succeeded',result_json=?,finished_at=?
+      WHERE id=? AND input_id=? AND status='running'`).run(JSON.stringify(value), now, tool_call_ref, input_ref);
+    assert.equal(saved.changes, 1);
+  });
+}
+
+function omit_legacy_memory_lookup_for_tests(t: TestContext, db: DatabaseSync) {
+  // The legacy writer did not consult Memory attempts. Restore the lookup before exercising recovery.
+  const prepare = db.prepare.bind(db);
+  const memory_attempts = "WHERE t.input_id=? AND t.tool_name='record_memory' AND t.status IN ('succeeded','failed')";
+  return t.mock.method(db, "prepare", (sql: string) => prepare(sql.replace(memory_attempts, `${memory_attempts} AND 0`)));
+}
+
 for (const mode of ["current", "corrected model", "ended", "revoked", "http", "simulation enabled", "simulation disabled"] as const) {
   test(`Memory #43 recovers a legacy proposal after Telegram 429 (${mode})`, async t => {
     const sealed_simulation = mode === "simulation disabled";
@@ -1242,9 +2453,7 @@ for (const mode of ["current", "corrected model", "ended", "revoked", "http", "s
     assert.deepEqual(app.commit(app.register(claim, memory, 0)).outcome, { kind: "rejected", reason: "invalid_reference" });
     assert.equal(app.complete(claim, memory), "completed");
     // Legacy commits skipped the failed Memory lookup, including when they served the first attempt.
-    const prepare = app.db.prepare.bind(app.db);
-    const legacy = t.mock.method(app.db, "prepare", (sql: string) => prepare(sql.includes("SELECT t.id,t.status,t.args_json->>'$.content' content")
-      ? sql.replace(" ORDER BY t.rowid DESC", " AND 0 ORDER BY t.rowid DESC") : sql));
+    const legacy = omit_legacy_memory_lookup_for_tests(t, app.db);
     const core = app.channels([first]);
     const proposal = app.reply(claim, [history_tool("create_proposal", { items: [{ kind: "order", intent }] })], core);
     const commit_core = { ...core, simulate: sealed_simulation };
@@ -1390,14 +2599,14 @@ for (const mode of ["current", "corrected model", "ended", "revoked", "http", "s
       if (evidence) {
         const parent = { ...telegram_message_for_tests(Number(remote_id), text, { thread: topic_id }).message,
           from: { id: 123, is_bot: true } };
-        const choose = telegram_message_for_tests(501, "/choose approve 1", { thread: topic_id });
+        const choose = telegram_callback_for_tests(501, Number(first));
         const button = telegram_callback_for_tests(502, Number(first));
         const reply = telegram_message_for_tests(503, "那就按第一项执行", { thread: topic_id });
         await using sessions = await start_session_runtime(app.path);
         const polling = new AbortController();
         await poll_telegram(db, { ...client, async get_updates(offset) {
           if (offset !== undefined) { polling.abort(); return []; }
-          return [{ ...choose, message: { ...choose.message, reply_to_message: parent } },
+          return [{ ...choose, callback_query: { ...choose.callback_query, message: parent, data: `session:approve:${view_ref}` } },
             { ...button, callback_query: { ...button.callback_query, message: parent, data: `session:approve:${view_ref}:1` } },
             { ...reply, message: { ...reply.message, reply_to_message: parent } }];
         } }, access, { last_poll_at: null, connected: false }, sessions, polling.signal);
@@ -1473,9 +2682,7 @@ for (const [channel, mode] of [
     assert.deepEqual(app.commit(app.register(claim, memory, 0)).outcome, { kind: "rejected", reason: "invalid_reference" });
     assert.equal(app.complete(claim, memory), "completed");
     // 92e44dd wrote the order reply through the host without consulting failed Memory calls.
-    const prepare = app.db.prepare.bind(app.db);
-    const legacy = t.mock.method(app.db, "prepare", (sql: string) => prepare(sql.includes("SELECT t.id,t.status,t.args_json->>'$.content' content")
-      ? sql.replace(" ORDER BY t.rowid DESC", " AND 0 ORDER BY t.rowid DESC") : sql));
+    const legacy = omit_legacy_memory_lookup_for_tests(t, app.db);
     const batch = app.reply(claim, [history_tool("create_proposal", { items: [{ kind: "order", intent }] })]);
     const server = app.channels([first]);
     const { outcome } = app.commit(app.register(claim, batch, 0, server), { ...server, testnet: grant });
@@ -1675,6 +2882,9 @@ for (const [kind, mode] of [
       const system_ref = z.uuid().parse(app.db.prepare("SELECT system_id FROM trading_sessions WHERE id=?").get(app.session_ref)?.system_id);
       const seq = z.int().parse(app.db.prepare("SELECT seq FROM inbox_events WHERE id=?").get(input_ref)?.seq);
       const input: SessionInput = { session_ref: app.session_ref, scope_ref: app.scope_ref, system_ref, version_ref, input_ref, seq, now, channel };
+      // Seed persisted pre-button decisions through the direct business path. Keep the original
+      // Telegram input, delivery destination and sender for the recovery checks below.
+      const direct = { ...input, channel: "http" as const };
       let view_ref: string | undefined;
       let labels: string[] | undefined;
       let result: { text: string } & Record<string, unknown>;
@@ -1686,13 +2896,20 @@ for (const [kind, mode] of [
         view_ref = publication.approve.args.view_ref;
         labels = publication.approve.args.item_refs.map((_, index) => String(index + 1));
       } else if (kind === "single decision") {
-        const decision = record_order_confirmation(app.db, input, approval, {
+        const decision = record_order_confirmation(app.db, direct, approval, {
           request_id: JSON.stringify(["session_tool", input_ref, approval.view_ref]),
         });
         result = order_receipt.parse(decision);
       } else {
         const barrier = mode === "wrong refusal reason" ? refuse_session_command("pending_text", "仍有待处理的文本。") : undefined;
-        const decisions = record_order_choices(app.db, input, selections, barrier);
+        if (prior_decision) {
+          // Earlier versions accepted a second deferral of the same item. Preserve both decisions
+          // so substituting a valid receipt from the wrong input still exercises attribution.
+          const reset = app.db.prepare("UPDATE proposal_items SET status='proposed' WHERE id=? AND status='deferred'")
+            .run(z.uuid().parse(deferral.item_refs[0]));
+          assert.equal(reset.changes, 1);
+        }
+        const decisions = record_order_choices(app.db, direct, selections, barrier);
         assert.ok(decisions);
         if (barrier) {
           assert.ok(decisions.choices.every(choice => choice.state === "refused"));
@@ -1832,16 +3049,18 @@ for (const [kind, mode] of [
     };
     // 92e44dd persisted failed Memory calls but neither the order commit nor history projection consulted them.
     // Run both turns through the host and order transactions with that lookup disabled until the upgrade.
-    const prepare = app.db.prepare.bind(app.db);
-    const legacy = t.mock.method(app.db, "prepare", (sql: string) => prepare(sql.includes("SELECT t.id,t.status,t.args_json->>'$.content' content")
-      ? sql.replace(" ORDER BY t.rowid DESC", " AND 0 ORDER BY t.rowid DESC") : sql));
+    const legacy = omit_legacy_memory_lookup_for_tests(t, app.db);
     const fail_memory = (input_ref: string, claim: RunClaim) => {
       const batch = app.reply(claim, [failed_memory_for_tests(input_ref)]);
       assert.deepEqual(app.commit(app.register(claim, batch, 0)).outcome, { kind: "rejected", reason: "invalid_reference" });
       assert.equal(app.complete(claim, batch), "completed");
     };
     const finish_order = (claim: RunClaim, batch: ToolBatch, later?: string) => {
-      const { outcome } = app.commit(app.register(claim, batch, 0));
+      const request = app.register(claim, batch, 0);
+      if (channel === "telegram" && request.tool_name === "record_order_confirmation") {
+        record_legacy_effect_for_tests(app, claim, batch, request);
+      }
+      const { outcome } = app.commit(request);
       assert.equal(outcome.kind, "accepted");
       assert.equal(app.complete(claim, batch), "completed");
       if (later) assert.equal(app.post({ kind: "withdraw_text", input_ref: later }, channel === "telegram" ? first : undefined).state, "withdrawn");
@@ -1956,7 +3175,7 @@ for (const [kind, mode] of [
         async get_updates() { assert.fail("Outbox must not poll"); },
         async request(method, args) {
           assert.equal(method, "sendMessage");
-          if (later && "text" in args && z.string().parse(args.text).startsWith(`已放弃误发文本 ${later}。`)) {
+          if (later && "text" in args && z.string().parse(args.text).startsWith("已放弃这条消息。")) {
             return { kind: "ok", value: { chat: { id: chat_id }, message_thread_id: topic_id, message_id: 1003 } };
           }
           sends.push(args);
@@ -2059,6 +3278,11 @@ for (const channel of ["telegram", "http"] as const) {
     const item_ref = z.uuid().parse(app.db.prepare("SELECT id FROM proposal_items WHERE session_id=? AND kind='account_bind'")
       .get(app.session_ref)?.id);
     const send = (text: string) => app.send(channel === "http" ? "api-operator" : first, text, channel);
+    const commit_watch = (batch: ToolBatch, index: number) => {
+      const request = app.register(claim, batch, index);
+      if (channel === "telegram") record_legacy_effect_for_tests(app, claim, batch, request);
+      return app.commit(request).outcome;
+    };
     const question = send("先核对绑定安排");
     const claim = app.claim();
     app.complete_single_tool(claim, app.reply(claim, [history_tool("record_input_processing", {
@@ -2066,7 +3290,7 @@ for (const channel of ["telegram", "http"] as const) {
     })]));
     send("另行登记一次观察");
     const registration = app.reply(claim, [register_observation_for_tests("previous-input-watch")]);
-    const watch = get_watch_receipt_for_tests(app.commit(app.register(claim, registration, 0)).outcome);
+    const watch = get_watch_receipt_for_tests(commit_watch(registration, 0));
     assert.equal(app.complete(claim, registration), "completed");
     app.complete_single_tool(claim, app.reply(claim, [history_text("观察已登记。") ]));
     const active = send("保持绑定安排，记住偏好并取消观察");
@@ -2074,7 +3298,8 @@ for (const channel of ["telegram", "http"] as const) {
       resolution: { kind: "clarified_without_change", explanation: "保持原绑定" } }), failed_memory_for_tests(active),
       cancel_observation_for_tests(watch, "cancel-other-input-watch")]);
     for (const [index, kind] of ["accepted", "rejected", "accepted"].entries()) {
-      assert.equal(app.commit(app.register(claim, batch, index)).outcome.kind, kind);
+      const outcome = index === 2 ? commit_watch(batch, index) : app.commit(app.register(claim, batch, index)).outcome;
+      assert.equal(outcome.kind, kind);
     }
     assert.equal(app.complete(claim, batch), "completed");
     assert.equal(app.db.prepare("SELECT resolved_by_event_id FROM inbox_events WHERE id=?").get(question)?.resolved_by_event_id, active);
@@ -2197,6 +3422,158 @@ test("Session history searches beyond the recent window by literal phrase and re
   assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_decisions").get()?.n, 0);
 });
 
+test("P2 finds BTC synonyms and delivered assistant words, compacts discussion copies, and recalls beyond eight turns", t => {
+  const app = setup_for_tests(t, undefined, true, "http");
+  const actor = "api-operator";
+  const send = (text: string) => app.send(actor, text, "http");
+  const original = "BTC 小时线回踩企稳后再观察。";
+  const reply = "仅助手说过的承接力度仍待核实。";
+  const prior = send(original);
+  const claim = app.claim();
+  app.complete_single_tool(claim, app.reply(claim, [history_text(reply)]));
+  const message_ref = app.db.prepare("SELECT processing_json->>'$.message_ref' ref FROM inbox_events WHERE id=?").get(prior)?.ref;
+  const discussion = app.post({ kind: "discuss", text: "钴蓝复盘要点", branches: ["钴蓝复盘分支甲", "钴蓝复盘分支乙"] });
+  assert.equal(discussion.state, "discussed");
+  const work = session_operations.claim_memory_work.run(app.db, randomUUID());
+  assert.ok(work);
+  assert.equal(session_operations.commit_memory.run(app.db, work), true);
+  for (let index = 0; index < 8; index++) {
+    send(`日常闲聊 ${index}`);
+    app.complete_single_tool(claim, app.reply(claim, [history_text("收到") ]));
+  }
+  send("比特币回踩站稳了吗？");
+  const tools = [history_tool("search_context", { query: "比特币回踩站稳" }, "btc"),
+    history_tool("search_context", { query: "承接力度" }, "assistant"), history_tool("search_context", { query: "钴蓝复盘" }, "copies"),
+    history_tool("search_context", { query: "原提问", alternatives: ["承接力度", "比特币回踩站稳"] }, "alternatives")];
+  const batch = app.reply(claim, tools);
+  const context = JSON.parse(JSON.parse(z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?")
+    .get(batch.model_call_ref)?.request_json)).messages[0].content).context;
+  const [btc, assistant, copies, alternatives] = tools.map((_, index) => history_result(app.commit(app.register(claim, batch, index))));
+  assert.deepEqual({ btc: btc.matches.some((hit: { excerpt: string }) => hit.excerpt === original),
+    assistant: assistant.matches.some((hit: { excerpt: string; message_ref?: string }) => hit.excerpt === reply && hit.message_ref === message_ref),
+    copies: copies.matches.length, recalled: JSON.stringify(context.history_recall)?.includes(original) ?? false },
+  { btc: true, assistant: true, copies: 3, recalled: true });
+  assert.equal(context.history.length, 6);
+  assert.equal(context.recent_history_truncated, true);
+  assert.ok(context.history_recall.matches.length <= 4);
+  assert.ok(btc.matches.some((hit: { kind: string; message_ref?: string; excerpt: string }) =>
+    hit.kind === "assistant" && hit.message_ref === message_ref && hit.excerpt === reply),
+    "include the separately attributed answer when only the question matches");
+  assert.equal(context.records.filter((record: { source: string }) => record.source === "discussion").length, 1);
+  assert.deepEqual(copies.matches.map((hit: { excerpt: string }) => hit.excerpt).sort(), ["钴蓝复盘分支乙", "钴蓝复盘分支甲", "钴蓝复盘要点"].sort());
+  for (const hit of copies.matches) {
+    assert.equal(hit.source.record_ref, discussion.record_ref);
+    assert.equal(hit.sources.length, 1);
+    assert.equal(hit.sources[0].record_kind, "memory");
+  }
+  assert.equal(alternatives.history_query.args.query, "原提问");
+  assert.deepEqual(alternatives.history_query.args.alternatives, ["承接力度", "比特币回踩站稳"]);
+  assert.ok(alternatives.matches.some((hit: { excerpt: string }) => hit.excerpt === original));
+  assert.ok(alternatives.matches.some((hit: { excerpt: string }) => hit.excerpt === reply));
+  const original_hit = btc.matches.find((hit: { input_ref?: string }) => hit.input_ref === prior);
+  const legacy = { history_query: { tool_name: "search_context", args: { query: "小时线" } }, input_ref: btc.input_ref,
+    access_digest: btc.access_digest, matches: [original_hit], truncated: false };
+  assert.equal(is_session_context_result_current(app.db, app.session_ref, btc.input_ref, { context_json: JSON.stringify(legacy) }), true);
+  assert.equal(app.complete(claim, batch), "completed");
+  const continued = app.reply(claim, [history_text("见 BTC 旧判断和上次答复。")]);
+  const request = z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(continued.model_call_ref)?.request_json);
+  assert.match(request, /仅助手说过的承接力度仍待核实/u);
+  app.complete_single_tool(claim, continued);
+});
+
+test("P2 replays the selected citations, with independent counterevidence and the exact version known at the cutoff", t => {
+  const app = setup_for_tests(t);
+  const cutoff = Date.now() - 1000;
+  const claim = (claim: string) => ({ content: { claim } });
+  const old = history_record(app, "evidence", claim("均线周期先用10"), { created_at_ms: cutoff - 10 });
+  const counter = history_record(app, "correction", claim("均线周期缺少量能支持"), { created_at_ms: cutoff - 5 });
+  app.db.prepare(`INSERT INTO context_links (id,source_record_id,target_record_id,relation,created_at)
+    VALUES (?,?,?,'contradicts',?)`).run(randomUUID(), counter.record_ref, old.record_ref, cutoff - 5);
+  const next = history_record(app, "correction", claim("均线周期改用12"), { predecessor: old.record_ref, created_at_ms: cutoff + 1 });
+  history_record(app, "evidence", claim("均线周期迟到的依据"), { created_at_ms: cutoff - 6, observed_at_ms: cutoff + 2 });
+  const active = app.send(first, "查询先前的设置");
+  const run = app.claim();
+  const tool = history_tool("search_context", { query: "均线周期", known_at_ms: cutoff });
+  const batch = app.reply(run, [tool, history_tool("search_context", { query: "均线周期" }, "current")]);
+  const invocation = app.register(run, batch, 0);
+  const historical = history_result(app.commit(invocation));
+  const current = history_result(app.commit(app.register(run, batch, 1)));
+  assert.equal(historical.known_at_ms, cutoff);
+  assert.deepEqual(historical.matches.map((hit: { source: object; excerpt: string; counterevidence?: boolean }) =>
+    [hit.source, hit.excerpt, hit.counterevidence]), [[counter, "均线周期缺少量能支持", true], [old, "均线周期先用10", undefined]]);
+  assert.ok(current.matches.some((hit: { source: typeof next; replacement?: boolean }) => hit.source.record_ref === next.record_ref && hit.replacement));
+  assert.ok(current.matches.some((hit: { excerpt: string }) => hit.excerpt.includes("迟到")));
+  assert.ok(!current.matches.some((hit: { source: typeof old }) => hit.source.record_ref === old.record_ref));
+
+  // A newly visible candidate can change a fresh ranking without replacing the saved tool selection.
+  const late = history_record(app, "evidence", claim("均线周期另一个同分来源"), { created_at_ms: cutoff });
+  const fresh = read_session_history(app.db, app.session_ref, active, { tool_name: "search_context", args: tool.input as { query: string; known_at_ms: number } });
+  assert.ok(fresh && "matches" in fresh && fresh.matches.some(hit => hit.kind === "record" && hit.source.record_ref === late.record_ref));
+  assert.deepEqual(history_result(app.commit(invocation)), historical);
+  assert.equal(is_session_context_result_current(app.db, app.session_ref, randomUUID(), { context_json: JSON.stringify(historical) }), false);
+  assert.equal(app.complete(run, batch), "completed");
+  const answer = app.reply(run, [history_text("先用10，之后修订为12。")]);
+  assert.match(z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(answer.model_call_ref)?.request_json), /先用10/u);
+  app.complete_single_tool(run, answer);
+});
+
+test("P2 gates assistant history by delivery time, route, and current read access", t => {
+  const app = setup_for_tests(t);
+  const account_ref = randomUUID();
+  app.db.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,capabilities_json,
+    read_authorization_json,schema_version,created_at) VALUES (?,'backpack','replay','synthetic-history','core:backpack:read',
+    '{"read_only":true}','{"account_facts":true,"revision":1}',1,0)`).run(account_ref);
+  const binding_ref = confirm_history_command(app, { kind: "account_bind", account_ref }).binding_ref;
+  history_record(app, "evidence", { content: { claim: "读取受限的合成依据" } }, { scope: { binding_ref, generation: 1, read_grant_revision: 1 } });
+  const origin = app.send(first, "有什么依据？");
+  const claim = app.claim();
+  const answer = "来自受限依据的翡翠回收系数";
+  app.complete_single_tool(claim, app.reply(claim, [history_text(answer)]));
+  const message_ref = z.uuid().parse(app.db.prepare("SELECT processing_json->>'$.message_ref' ref FROM inbox_events WHERE id=?").get(origin)?.ref);
+  const before = app.send(first, "看看先前答复");
+  const query = { tool_name: "search_context" as const, args: { query: "翡翠回收系数" } };
+  const search = (active: string, known_at_ms?: number) => {
+    const result = read_session_history(app.db, app.session_ref, active, { ...query, args: { ...query.args, known_at_ms } });
+    assert.ok(result && "matches" in result);
+    return result;
+  };
+  const context = (active: string) => build_session_context(app.db, app.session_ref, app.scope_ref, active);
+  assert.equal(search(before).coverage.unavailable, true);
+  assert.deepEqual(search(before).matches, []);
+  assert.equal(context(before).history[0]?.reply, null);
+  const owner = randomUUID();
+  const finished_at = z.int().parse(app.db.prepare("SELECT received_at FROM inbox_events WHERE id=?").get(before)?.received_at) + 1;
+  const delivery = claim_session_reply_for_tests(app, message_ref, owner, finished_at);
+  database_operations.record_outbox_outcome.run(app.db, { id: message_ref, owner, now: finished_at,
+    claim_generation: delivery.claim_generation, outcome: { kind: "sent", remote_id: "101" } });
+  assert.deepEqual(search(before).matches, []);
+  app.complete_single_tool(claim, app.reply(claim, [history_text("可以按当前权限复核。") ]));
+
+  const after = app.send(first, "翡翠回收系数是什么？");
+  assert.deepEqual(search(after, finished_at - 1).matches, []);
+  const saved = search(after);
+  assert.ok(saved.matches.some(hit => hit.kind === "assistant" && hit.input_ref === origin && hit.message_ref === message_ref
+    && hit.delivered_at_ms === finished_at && hit.excerpt === answer));
+  assert.ok(context(after).history.some(turn => turn.reply === answer));
+  const current = () => is_session_context_result_current(app.db, app.session_ref, after, { context_json: JSON.stringify(saved) });
+  assert.equal(current(), true);
+  const cross_speaker = app.send(second, "翡翠回收系数是什么？");
+  assert.deepEqual(search(cross_speaker).matches, []);
+  assert.doesNotMatch(JSON.stringify(context(cross_speaker)), /翡翠回收系数/u);
+  const cross_channel = app.send("api-operator", "翡翠回收系数是什么？", "http");
+  assert.deepEqual(search(cross_channel).matches, []);
+  app.db.prepare("UPDATE trading_sessions SET route_json=? WHERE id=?").run(JSON.stringify({ ...target, topic: { kind: "topic", topic_id: "999" } }), app.session_ref);
+  assert.equal(read_session_history(app.db, app.session_ref, after, query), undefined);
+  assert.deepEqual(context(after).history, []);
+  assert.equal(current(), false);
+  app.db.prepare("UPDATE trading_sessions SET route_json=? WHERE id=?").run(JSON.stringify(target), app.session_ref);
+  app.db.prepare("UPDATE accounts SET read_authorization_json=? WHERE id=?").run('{"account_facts":false,"revision":2}', account_ref);
+  assert.equal(current(), false);
+  assert.deepEqual(search(after).matches, []);
+  assert.equal(context(after).history.find(turn => turn.input_ref === origin)?.reply, null);
+  assert.equal(context(after).recent_reply_unavailable, true);
+});
+
 test("Session history gives separate bounded Episode and Watch projections with pinned versions", t => {
   const app = setup_for_tests(t);
   const version = create_history_version(app);
@@ -2283,6 +3660,8 @@ for (const change of ["revision", "read grant", "binding", "connection"] as cons
     const pending = change === "binding" ? null : (() => {
       app.send(second, "再次查历史追溯词");
       const batch = app.reply(claim, [find]);
+      const request = z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(batch.model_call_ref)?.request_json);
+      assert.doesNotMatch(request, /受保护正文/u);
       const invocation = app.register(claim, batch, 0);
       assert.match(JSON.stringify(history_result(app.commit(invocation))), /受保护正文/u);
       assert.equal(app.access(claim).receipts[0]?.outcome.kind, "accepted");

@@ -14,7 +14,8 @@ import { chat_id, create_telegram_fixture_for_tests } from "../scenarios/telegra
 
 const samples = new URL("../../ops/systemd/", import.meta.url);
 const receipt = z.object({ kind: z.literal("accepted"), event_ref: z.string(), scope_ref: z.string() });
-const subprocess_env = { TMPDIR: process.env.TMPDIR, TSX_DISABLE_CACHE: "1" };
+// Let isolated Core restarts reuse the test runner's TypeScript transforms.
+const subprocess_env = { TMPDIR: tmpdir() };
 
 function read_sample_for_tests(name: string) {
   return readFileSync(new URL(name, samples), "utf8");
@@ -126,7 +127,7 @@ test("a stalled poll retains its last success until restart while the Telegram p
   assert.ok(last_poll_at >= released_at && last_poll_at <= Date.now());
   assert.deepEqual(health.pin.actual, [{ state: "pinned" }]);
   const remote_pin = z.int().parse(tg.pins.get(String(chat_id)));
-  assert.equal(tg.messages.get(remote_pin)?.text, "Hrafn core health. For current status, send /health or query the authenticated API.");
+  assert.equal(tg.messages.get(remote_pin)?.text, "想检查服务状态，直接在这里问「现在服务正常吗？」。");
 
   assert.ok(core.child.kill("SIGTERM"));
   assert.equal((await core.finished).status, 0);
@@ -139,9 +140,16 @@ test("a stalled poll retains its last success until restart while the Telegram p
   assert.equal(tg.pins.get(String(chat_id)), remote_pin);
 });
 
+test("Core startup reports a rejected configuration as an exit before readiness", async t => {
+  const f = await create_core_fixture_for_tests(t);
+  await assert.rejects(f.start({ API_PORT: "invalid" }), {
+    message: 'Core exited before signaling readiness ({"exitCode":1,"signalCode":null,"codes":[]})',
+  });
+});
+
 test("a private SQLite backup restores a receipt but inspect omits identifying data and old API authorization fails", { timeout: 20_000 }, async t => {
   const f = await create_core_fixture_for_tests(t);
-  const core = await f.start(subprocess_env);
+  const core = await f.start();
   const request_id = randomUUID();
   const text = `synthetic private message ${randomUUID()}`;
   const written = await f.api("/v1/messages", { method: "POST", body: { text }, id: request_id });

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
@@ -8,7 +9,7 @@ import { create_core_fixture_for_tests, run_entry_for_tests, wait_for_for_tests 
 import { create_simulator_for_tests } from "../scenarios/simulator/fixture.js";
 
 const display = z.object({ approve: z.looseObject({ kind: z.string() }) });
-const subprocess_env = { TMPDIR: process.env.TMPDIR, TSX_DISABLE_CACHE: "1" };
+const subprocess_env = { TMPDIR: tmpdir() };
 
 test("takeover reconciles the original unknown order with core and agent offline and sends no duplicate", { timeout: 30_000 }, async t => {
   const f = await create_core_fixture_for_tests(t);

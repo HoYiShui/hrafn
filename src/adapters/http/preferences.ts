@@ -1,6 +1,7 @@
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
 import { config_status_path, is_config_status_path, preference_change, preference_edit, preference_path, preference_scope } from "../../contracts/preferences.js";
 import { get_request_id } from "./api.js";
+import { read_config_input, reject_config_error } from "./config.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
 
 export async function route_preference_request(sessions: SessionRuntime, request: ApiRequest): Promise<ApiResponse> {
@@ -14,30 +15,17 @@ export async function route_preference_request(sessions: SessionRuntime, request
   const scope = preference_scope.safeParse(selector === "/global" ? { kind: "global" }
     : { kind: "session", session_ref: /^\/session\/([^/]+)$/.exec(selector)?.[1] });
   if (!scope.success) reject_http(400, "INVALID_SCOPE");
-  if (method === "GET") {
-    const result = is_status ? await sessions.get_config_status(scope.data, signal) : await sessions.get_preferences(scope.data, signal);
-    if (result.kind === "not_found") reject_http(404, "NOT_FOUND");
-    if (result.kind === "session_archived") reject_http(409, "SESSION_ARCHIVED");
-    return { status: 200, body: result };
-  }
-  if (preview) {
-    const edit = preference_edit.safeParse(await request.read_json());
-    if (!edit.success) reject_http(400, "INVALID_PREFERENCE_CHANGE");
-    const result = await sessions.get_preference_preview({ scope: scope.data, edit: edit.data }, signal);
-    if (result.kind === "not_found") reject_http(404, "NOT_FOUND");
-    if (result.kind === "session_archived") reject_http(409, "SESSION_ARCHIVED");
+  if (method === "GET" || preview) {
+    const result = preview
+      ? await sessions.get_preference_preview({ scope: scope.data,
+        edit: await read_config_input(request, preference_edit, "INVALID_PREFERENCE_CHANGE") }, signal)
+      : is_status ? await sessions.get_config_status(scope.data, signal) : await sessions.get_preferences(scope.data, signal);
+    if (result.kind === "not_found" || result.kind === "session_archived") reject_config_error(result.kind);
     return { status: 200, body: result };
   }
   const request_id = get_request_id(request);
-  const change = preference_change.safeParse(await request.read_json());
-  if (!change.success) reject_http(400, "INVALID_PREFERENCE_CHANGE");
-  const result = await sessions.update_preference({ scope: scope.data, change: change.data, request_id }, signal);
-  switch (result.kind) {
-    case "not_found": reject_http(404, "NOT_FOUND");
-    case "session_archived": reject_http(409, "SESSION_ARCHIVED");
-    case "revision_conflict": reject_http(409, "REVISION_CONFLICT");
-    case "preview_conflict": reject_http(409, "PREVIEW_CONFLICT");
-    case "idempotency_conflict": reject_http(409, "IDEMPOTENCY_CONFLICT");
-    case "applied": return { status: 200, body: result };
-  }
+  const change = await read_config_input(request, preference_change, "INVALID_PREFERENCE_CHANGE");
+  const result = await sessions.update_preference({ scope: scope.data, change, request_id }, signal);
+  if (result.kind !== "applied") reject_config_error(result.kind);
+  return { status: 200, body: result };
 }

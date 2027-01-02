@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { restore_user_message } from "../adapters/http/protocol.js";
 import type { Evidence, EvidenceTarget } from "../contracts/evidence.js";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { enqueue_follow_up } from "../watch/events.js";
@@ -53,7 +54,9 @@ function list_dependents(db: DatabaseSync, ref: string) {
     ORDER BY w.session_id,w.id`).all(ref).map(row => z.object({ id: z.uuid(), session_id: z.uuid() }).parse(row));
 }
 
-export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evidence): SessionResult {
+type ModelEvidence = { can_reference: (source: Source) => boolean };
+
+export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evidence, model?: ModelEvidence): SessionResult {
   const { session_ref, now, input_ref } = input;
   const { content } = args;
   const denied = refuse_session_command("invalid_evidence", "来源、时点或依赖不能在本会话核实，请核对原始记录。未改写证据。");
@@ -61,12 +64,13 @@ export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evi
     AND semantic_status='pending' AND (kind='watch' OR (kind='user_message' AND principal_json IS NOT NULL))`)
     .get(input_ref, input.scope_ref, input.seq);
   if (!origin || [content.event_time, content.published_time, content.acquired_time].some(t => t.kind === "known" && t.at_ms > now)) return denied;
+  if (model && (origin.kind !== "user_message" || content.dependents.length)) return denied;
   const from_input = content.sources.some(source => source.kind === "current_input");
   let review_ref: string | null = null;
   for (const source of content.sources) {
     if (source.kind !== "record") continue;
     const record = get_evidence_source(db, session_ref, source.source);
-    if (!record) return denied;
+    if (!record || (model && !model.can_reference(source.source))) return denied;
     if (record.source === "position_review") {
       if (origin.kind !== "user_message" || !from_input || content.verification.kind !== "unverified"
         || (review_ref && review_ref !== source.source.record_ref)) return denied;
@@ -86,16 +90,23 @@ export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evi
   if (supersedes && db.prepare(`SELECT 1 FROM context_links l JOIN context_records r ON r.id=l.target_record_id
     WHERE l.source_record_id=? AND l.relation='derived_from' AND r.source='position_review' AND r.id IS NOT ?`)
     .get(supersedes, review_ref)) return denied;
-  const dependents = parent ? list_dependents(db, parent.record_ref) : [];
-  if (content.dependents.some(target => target.kind !== "watch" || !dependents.some(d =>
-    d.session_id === session_ref && d.id === target.watch_ref))) return denied;
+  const dependents = new Map((parent ? list_dependents(db, parent.record_ref) : []).map(watch => [watch.id, watch]));
+  if (content.dependents.some(target => target.kind !== "watch" || dependents.get(target.watch_ref)?.session_id !== session_ref)) return denied;
   const links = new Map<string, { column: string; id: string; relation: string }>();
   function link(column: string, id: string, relation: string) {
     links.set(`${column}:${id}:${relation}`, { column, id, relation });
   }
+  const assessed = new Set<string>();
   for (const assessment of content.assessments) {
     const target = get_target(db, input, assessment.target);
     if (!target) return denied;
+    if (model) {
+      if (assessment.target.kind !== "record" || !assessment.reason || assessed.has(target.id)
+        || content.sources.some(source => source.kind === "record" && source.source.record_ref === target.id)
+        || !model.can_reference(assessment.target.source)) return denied;
+      assessed.add(target.id);
+      for (const watch of list_dependents(db, target.id)) if (watch.session_id === session_ref) dependents.set(watch.id, watch);
+    }
     link(target.column, target.id, assessment.relation);
   }
   for (const source of content.sources) if (source.kind === "record") link("target_record_id", source.source.record_ref, "derived_from");
@@ -106,8 +117,12 @@ export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evi
   const payload: unknown = JSON.parse(z.string().parse(origin.payload_json));
   const statement = from_input && source === "user" ? user_statement.safeParse(payload) : undefined;
   if (statement && !statement.success) return denied;
+  const original = source === "watch" ? payload : model && input.channel === "http" && statement?.data !== undefined
+    ? restore_user_message(statement.data).text : statement?.data;
+  if (from_input && original === null) return denied;
   const saved = { ...args, input_ref, source, received_at_ms: origin.received_at, verification_by: source,
-    ...(from_input && { original: source === "watch" ? payload : statement?.data }),
+    ...(model && content.assessments.length > 0 && { model_assessment: true }),
+    ...(from_input && { original }),
     boundary: "来源陈述按原样保存，未独立核实。未知不等于反证。" };
   db.prepare(`INSERT INTO context_records (id,kind,session_id,supersedes_id,scope_json,source,revision,
     content_json,schema_version,observed_at,created_at) VALUES (?,?,?,?,?,?,?, ?,1,?,?)`)
@@ -118,9 +133,10 @@ export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evi
       .run(randomUUID(), record_ref, relation, id, now);
   }
   const affected_sessions = [];
-  const change = correction?.kind === "counterevidence" ? "新增独立反证材料" : "证据已更正";
-  for (const [session, rows] of Map.groupBy(dependents, row => row.session_id)) {
-    const detail = session === session_ref ? `\n${content.claim}\n核实限制：${content.verification.limitations}` : "";
+  const change = model && assessed.size ? (content.assessments.some(item => item.relation === "contradicts")
+    ? "新增独立反证材料" : "新增支持材料") : correction?.kind === "counterevidence" ? "新增独立反证材料" : "证据已更正";
+  for (const [session, rows] of Map.groupBy(dependents.values(), row => row.session_id)) {
+    const detail = !model && session === session_ref ? `\n${content.claim}\n核实限制：${content.verification.limitations}` : "";
     const event = enqueue_follow_up(db, session, `evidence:${record_ref}:${session}`,
       { kind: "evidence", record_ref, revision, dependents: rows.map(row => row.id) },
       `${change}，请复核依赖它的 ${rows.length} 项观察。${detail}\n材料尚未独立核实，未改变系统或持仓安排。`, now);

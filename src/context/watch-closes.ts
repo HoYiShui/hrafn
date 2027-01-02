@@ -6,21 +6,24 @@ import { telegram_message_id, telegram_target } from "../adapters/telegram/proto
 import { source_version } from "../contracts/facts.js";
 import { instant, market_watch_reply, market_watch_source } from "../contracts/watch.js";
 import { read_proposal_view } from "../trading/proposal-views.js";
+import { get_candle_reclaim_check } from "../watch/candle-reclaim.js";
+import { is_watch_chart_result_current } from "../watch/chart-evidence.js";
 import { format_close_time_utc, get_closed_candle_check, market_observation } from "../watch/close-display.js";
 
 const delivered_brief = z.object({ input_ref: z.uuid(), target_json: z.string(), remote_id: telegram_message_id,
   payload_json: z.string(), terminal_model_call_ref: z.uuid() });
-const watch_request = z.object({ request_json: z.string(), run_ref: z.uuid(), boundary_sequence: z.int(), boundary_at: z.int(),
+const watch_request = z.object({ request_json: z.string(), run_ref: z.uuid(), scope_ref: z.uuid(), boundary_sequence: z.int(), boundary_at: z.int(),
   claim_generation: z.int().positive(), schema_version: z.union([z.literal(1), z.literal(2)]), provenance_json: z.string() });
 const legacy_watch_batch = z.object({ model_call_ref: z.uuid(), request_json: z.string(), response_json: z.string(),
   boundary_at: z.int(), boundary_sequence: z.int() });
 const watch_request_checkpoint = z.strictObject({ version: z.literal(1), kind: z.literal("watch_request"),
   model_call_ref: z.uuid(), replayed_model_call_refs: z.array(z.uuid()).max(11), request_digest: z.string() });
 const observation = market_observation.extend({ slot_ms: instant });
-const candle_entry = z.object({ query: z.object({ kind: z.literal("candle_close") }), disposition: z.string().optional() });
+const candle_entry = z.object({ query: z.object({ kind: z.literal("candle_close") }), disposition: z.string().optional(),
+  trigger: z.object({ kind: z.string() }).optional() });
 const watch_basis = z.array(source_version).max(16);
 const saved_receipt = z.object({ tool_call_ref: z.uuid(),
-  tool_name: z.enum(["build_session_context", "get_proposal_view", "record_input_processing"]),
+  tool_name: z.enum(["build_session_context", "get_proposal_view", "draw_chart", "record_input_processing"]),
   args_json: z.string(), status: z.enum(["succeeded", "failed"]), content: z.string(), finished_at: z.int() });
 const saved_tools = z.array(z.strictObject({ ...saved_receipt.pick({ tool_call_ref: true, tool_name: true, args_json: true }).shape,
   tool_use_id: z.string(), host_call_id: z.uuid() })).min(1).max(32);
@@ -107,11 +110,16 @@ function list_watch_receipts(db: DatabaseSync, input: string, model_call_ref: st
       reply.state_json->'$.tools' saved_tools_json,done.state_json->'$.completed_tool_result' completed_tools_json,
       done.sequence completed_sequence,
       (SELECT json_group_array(json_object(
-        'tool_call_ref',CASE WHEN dep.step_id=s.id AND dep.host_call_id=dep.id AND dep.canonical_call_id IS NULL
-          AND dep.claim_generation<=:generation THEN dep.id END,
+        'tool_call_ref',CASE WHEN dep.step_id=s.id AND dep.host_call_id=dep.id AND dep.claim_generation<=:generation
+          AND (dep.canonical_call_id IS NULL OR original.id IS NOT NULL) THEN dep.id END,
         'tool_name',dep.tool_name,'args_json',dep.args_json,'status',dep.status,'finished_at',dep.finished_at,
-        'content',CASE dep.status WHEN 'succeeded' THEN dep.result_json WHEN 'failed' THEN dep.error_json END))
-        FROM tool_calls dep WHERE dep.model_call_id=m.id AND dep.input_id=:input
+        'content',CASE dep.status WHEN 'succeeded' THEN coalesce(original.result_json,dep.result_json) WHEN 'failed' THEN dep.error_json END))
+        FROM tool_calls dep LEFT JOIN tool_calls original ON original.id=dep.canonical_call_id
+          AND dep.tool_name='draw_chart' AND dep.status='succeeded' AND original.tool_name=dep.tool_name
+          AND original.input_id=dep.input_id AND original.args_json=dep.args_json AND original.args_digest=dep.args_digest
+          AND original.status='succeeded' AND original.host_call_id=original.id AND original.canonical_call_id IS NULL
+          AND original.claim_generation<=dep.claim_generation AND original.finished_at<=dep.created_at
+        WHERE dep.model_call_id=m.id AND dep.input_id=:input
           AND dep.status IN ('succeeded','failed')) receipts_json
     FROM model_calls m JOIN agent_steps s ON s.id=m.step_id AND s.run_id=:run AND s.kind='model' AND s.status='succeeded'
     JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id AND c.state_json->>'$.kind'='run_input'
@@ -168,7 +176,7 @@ export function get_watch_request_contexts(db: DatabaseSync, session: string, in
   get_contexts: (request_json: string, reads: WatchReadReceipt[]) => unknown[] | undefined,
   select_legacy_reads: (request_json: string, reads: WatchReadReceipt[], batches: LegacyWatchBatch[],
     boundary_at: number, boundary_sequence: number) => { reads: WatchReadReceipt[]; earlier_reads: Map<string, WatchReadReceipt[]> } | undefined) {
-  const find_request = db.prepare(`SELECT m.request_json,m.schema_version,r.id run_ref,r.claim_generation,c.sequence boundary_sequence,
+  const find_request = db.prepare(`SELECT m.request_json,m.schema_version,r.id run_ref,r.scope_id scope_ref,r.claim_generation,c.sequence boundary_sequence,
     min(c.created_at,m.created_at) boundary_at,
     (SELECT json_group_array(json(p.state_json)) FROM checkpoints p WHERE p.step_id=s.id AND p.run_id=r.id
       AND p.sequence>c.sequence AND p.state_json->>'$.kind'='watch_request') provenance_json
@@ -206,8 +214,13 @@ export function get_watch_request_contexts(db: DatabaseSync, session: string, in
       }
     }
     const snapshots = get_contexts(request.request_json, reads);
-    if (!snapshots || reads.some(read => read.status === "succeeded" && read.tool_name === "get_proposal_view"
-      && !is_watch_proposal_read_current(db, session, read.args_json, read.content))) return;
+    if (!snapshots) return;
+    for (const read of reads) {
+      if (read.status !== "succeeded") continue;
+      if (read.tool_name === "get_proposal_view" && !is_watch_proposal_read_current(db, session, read.args_json, read.content)) return;
+      if (read.tool_name === "draw_chart" && !is_watch_chart_result_current(db,
+        { input_ref, scope_ref: request.scope_ref, session_ref: session }, JSON.parse(read.args_json), JSON.parse(read.content))) return;
+    }
     contexts.push(...snapshots);
     for (const { model_call_ref: source } of reads) pending.add(source);
   }
@@ -227,7 +240,11 @@ function list_delivered_watch_checks(db: DatabaseSync, session: string, brief: D
     FROM context_records r JOIN watches w ON w.id=r.scope_json->>'watch_ref' AND w.session_id=r.session_id
       AND w.pinned_version_id=r.scope_json->>'system_version_ref' AND w.kind='observation'
       AND w.intent_json->'$.scope'=w.scope_json AND w.intent_json->>'system_version_ref'=w.pinned_version_id
-      AND w.intent_json->'$.trigger'=?1->'$.trigger' AND json_remove(?1->'$.query','$.as_of_ms')=w.intent_json->'$.trigger'
+      AND w.intent_json->'$.trigger'=?1->'$.trigger'
+      AND CASE WHEN w.intent_json->>'$.trigger.kind'='candle_reclaim' THEN
+        w.intent_json->>'$.trigger.instrument'=?1->>'$.query.instrument'
+        AND w.intent_json->>'$.trigger.interval'=?1->>'$.query.interval'
+        ELSE json_remove(?1->'$.query','$.as_of_ms')=w.intent_json->'$.trigger' END
     WHERE r.id=?1->>'record_ref' AND r.session_id=?2 AND r.kind='receipt' AND r.source='${market_watch_source}' AND r.account_id IS NULL
       AND r.scope_json->>'watch_ref'=?1->>'watch_ref' AND r.scope_json->>'system_version_ref'=?1->>'system_version_ref'
       AND r.source_revision=?3 AND r.content_json->>'slot_ms'=?4 AND r.observed_at=?5
@@ -244,7 +261,8 @@ function list_delivered_watch_checks(db: DatabaseSync, session: string, brief: D
     const entry = candle_entry.safeParse(raw);
     if (!entry.success) continue;
     const check = get_closed_candle_check(raw);
-    const basis_json = check && entry.data.disposition === "triggered" && check.query.as_of_ms === at
+    const reclaim_valid = entry.data.trigger?.kind !== "candle_reclaim" || !!get_candle_reclaim_check(raw);
+    const basis_json = check && reclaim_valid && entry.data.disposition === "triggered" && check.query.as_of_ms === at
       ? receipt.get(JSON.stringify(raw), session, String(at), at, check.sample.observed_at_ms)?.basis_json : undefined;
     const basis = typeof basis_json === "string" && watch_basis.safeParse(JSON.parse(basis_json));
     if (!check || !basis || !basis.success) {
@@ -257,7 +275,7 @@ function list_delivered_watch_checks(db: DatabaseSync, session: string, brief: D
   return checks;
 }
 
-function get_verified_watch_read<Value>(read: () => Value) {
+export function get_verified_watch_read<Value>(read: () => Value) {
   try {
     return read();
   } catch (error) {

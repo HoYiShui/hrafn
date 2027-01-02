@@ -8,6 +8,7 @@ import type { ModelCallRef } from "../contracts/protocols.js";
 import type { SessionInput } from "../contracts/session.js";
 import { get_input_memory_failure, get_session_input, prior_user_discussion } from "../context/conversation.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
+import { unresolved_session_text } from "../runtime/session-queue.js";
 import { get_exchange_account_ownership } from "../store/exchange-ownership.js";
 import { present_order_proposal, record_order_confirmation, replace_order_proposal_items } from "../trading/order-proposals.js";
 import { enqueue_proposal_message, read_proposal_view } from "../trading/proposal-views.js";
@@ -25,8 +26,14 @@ function get_model_order_input(db: DatabaseSync, input: SessionInput, snapshot: 
   const original = get_session_input(db, input.scope_ref, input.input_ref);
   if (!saved.success || original.kind !== "user_message") return null;
   const active = saved.data.inputs.filter(value => value.active);
+  if (active.length !== 1) return null;
   const expected = JSON.parse(JSON.stringify({ ...original, active: true }));
-  return active.length === 1 && isDeepStrictEqual(active[0], expected) ? original : null;
+  if (isDeepStrictEqual(active[0], expected)) return original;
+  // Older Core requests predate speaker fields and the history projection marker.
+  const legacy = z.object({ context: z.looseObject({ history_projection: z.never().optional() }) }).safeParse(snapshot);
+  if (!legacy.success) return null;
+  const { actor: _actor, channel: _channel, ...legacy_input } = original;
+  return isDeepStrictEqual(active[0], JSON.parse(JSON.stringify({ ...legacy_input, active: true }))) ? original : null;
 }
 
 function is_order_view_referenced(original: NonNullable<ReturnType<typeof get_model_order_input>>, view_ref: string) {
@@ -49,8 +56,8 @@ function get_clarifications_for_replacement(db: DatabaseSync, input: SessionInpu
     if (!prior?.success || prior.data.targets.some(target => target.kind === "proposal"
       ? target.proposal_ref !== proposal_ref : !affected.includes(target.item_ref))) return null;
   }
-  const earlier = db.prepare(`SELECT 1 FROM inbox_events WHERE scope_id=? AND seq<? AND kind='user_message'
-    AND semantic_status IN ('pending','needs_clarification') AND id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`)
+  const earlier = db.prepare(`SELECT 1 FROM inbox_events e WHERE e.scope_id=? AND e.seq<? AND e.kind='user_message'
+    AND ${unresolved_session_text} AND e.id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`)
     .get(input.scope_ref, input.seq, JSON.stringify(refs));
   return earlier ? null : refs;
 }
@@ -103,6 +110,7 @@ export function apply_order_tool(db: DatabaseSync, origin: SessionOrigin, reques
   const original = get_model_order_input(db, input, binding.snapshot);
   if (!original) return null;
   if (request.tool_name === "record_order_confirmation") {
+    if (input.channel !== "http") return null;
     const { args } = request;
     const choices = "choices" in args ? args.choices : [args];
     if (!choices.every(choice => is_order_view_referenced(original, choice.view_ref))) return null;

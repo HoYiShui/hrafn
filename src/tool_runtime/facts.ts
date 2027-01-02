@@ -99,12 +99,13 @@ export function create_fact_reader(db: DatabaseClient<typeof session_operations>
     return result;
   }
 
-  async function get_session_facts(session_ref: string, refresh: boolean, signal: AbortSignal) {
+  async function get_session_facts(session_ref: string, refresh: boolean, signal: AbortSignal, { account_only = false } = {}) {
     const scope = await db.execute("get_fact_scope", session_ref, signal);
-    if (!scope) return null;
-    const [account] = await Promise.all([query_account(scope.account, refresh, signal), refresh && refresh_market(signal)]);
-    return db.execute("record_session_facts", { scope, account,
-      market: market ? { ...market_facts.parse(market.feed.get()), network: market.network } : null }, signal);
+    // Model reads of demo accounts use the committed simulator snapshot.
+    if (!scope || (account_only && scope.account?.demo)) return null;
+    const [account] = await Promise.all([query_account(scope.account, refresh, signal), refresh && !account_only && refresh_market(signal)]);
+    return db.execute("record_session_facts", { scope, account, ...(account_only && { account_only: true as const }),
+      market: market && !account_only ? { ...market_facts.parse(market.feed.get()), network: market.network } : null }, signal);
   }
   return { get_session_facts, refresh_market };
 }

@@ -6,10 +6,11 @@ import { record_market } from "../context/facts.js";
 import { market_facts } from "../contracts/facts.js";
 import type { CoreWatchCommands, WatchInvalidationCommand } from "../contracts/protocols.js";
 import { instant, observation, watch_invalidation } from "../contracts/watch.js";
-import { are_ordinary_reminders_enabled, build_reminder_delivery } from "../delivery/ordinary-reminders.js";
+import { are_ordinary_reminders_enabled } from "../delivery/ordinary-reminders.js";
+import { insert_outbox_message } from "../delivery/outbox-message.js";
 import { ensure_live_session_driver, event_ref, finish_idle_session_driver } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
-import { applicable, dismiss_stale_events, invalidation_reason, stale_follow_up } from "./lifecycle.js";
+import { applicable, dismiss_stale_events, invalidation_reason, is_watch_expired_at, stale_follow_up } from "./lifecycle.js";
 import { discussion_time } from "./timer.js";
 
 export function enqueue_follow_up(db: DatabaseSync, session_ref: string, key: string,
@@ -23,12 +24,9 @@ export function enqueue_follow_up(db: DatabaseSync, session_ref: string, key: st
   ensure_live_session_driver(db, scope.scope_id, input_ref, now);
   const http = JSON.parse(scope.route_json).channel === "http";
   const muted = payload.kind === "observation" && !are_ordinary_reminders_enabled(db, scope.scope_id);
-  const delivery = build_reminder_delivery(muted, http, now);
-  db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
-    status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)`)
-    .run(message_ref, scope.scope_id, `follow:${input_ref}`, scope.route_json,
-      JSON.stringify({ text: `${text}\n固定提醒，未含模型分析。\n/discuss ${input_ref} <回复>` }),
-      delivery.status, now, now, delivery.finished_at, delivery.result);
+  insert_outbox_message(db, { id: message_ref, scope_id: scope.scope_id, key: `follow:${input_ref}`, target_json: scope.route_json,
+    content_json: JSON.stringify({ text: `${text}\n这是定时或条件提醒。直接回复这条消息就能继续讨论。` }),
+    delivery: muted ? "muted" : http ? "http" : "telegram", now });
   return { session_ref, input_ref, message_ref };
 }
 
@@ -103,6 +101,7 @@ function invalidate_watch_if_inapplicable(db: DatabaseSync, command: WatchInvali
   return { kind: "accepted", value: { watch_ref, revision: expected_revision, disposition: "still_applicable" } };
 }
 
+const expired_watch = is_watch_expired_at("?");
 const invalid = `w.finished_at IS NULL AND NOT ${applicable}`;
 const ticket = watch_row.pick({ id: true, revision: true });
 export const watch_operations = {
@@ -156,10 +155,12 @@ export const watch_operations = {
     return null;
   }),
   has_watch_work: define_operation("read", instant, (db, now) => !!db.prepare(`SELECT 1 FROM watches w
-    WHERE (status='active' AND next_due_at<=?) OR (${invalid})
-    UNION ALL SELECT 1 FROM inbox_events e WHERE ${stale_follow_up} LIMIT 1`).get(now, now)),
-  advance_watches: define_operation("write", z.undefined(), db => {
-    const now = Date.now();
+    WHERE (status='active' AND next_due_at<=?) OR (${invalid}) OR (${expired_watch})
+    UNION ALL SELECT 1 FROM inbox_events e WHERE ${stale_follow_up} LIMIT 1`).get(now, now, now)),
+  advance_watches: define_operation("write", instant.optional(), (db, now = Date.now()) => {
+    db.prepare(`UPDATE watches AS w SET status='completed',finished_at=?,revision=revision+1,
+      registration_json=json_set(registration_json,'$.reason','expired','$.detail','观察已到期')
+      WHERE ${expired_watch} AND ${applicable}`).run(now, now);
     const expired = db.prepare(`SELECT session_id session_ref,id watch_ref,revision expected_revision,
       ${invalidation_reason} reason FROM watches w WHERE ${invalid} LIMIT 32`).all();
     for (const row of expired) {

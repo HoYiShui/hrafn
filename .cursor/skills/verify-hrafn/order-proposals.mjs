@@ -66,8 +66,9 @@ export async function verify_order_proposals({ cli, db_path, start_core, stop_co
   assert.notEqual(current_ref, original_ref);
   const previous = await read(original_ref);
   const current = await read(current_ref);
-  assert.partialDeepStrictEqual(previous, { proposal_ref, view_ref: original_ref, revision: 1, current: false,
-    text: original.text, approve: original.approve });
+  const { approve: _original_approve, ...original_readback } = original;
+  assert.deepEqual(previous, { ...original_readback, current: false, actionable_item_refs: [],
+    items: [original.items[0], { ...original.items[1], status: "superseded" }, original.items[2]] });
   assert.partialDeepStrictEqual(current, { proposal_ref, view_ref: current_ref, revision: 2, current: true,
     text: revised.text, approve: revised.approve });
   assert.match(current.text, /ETH.*卖出减仓/u);
@@ -89,7 +90,7 @@ export async function verify_order_proposals({ cli, db_path, start_core, stop_co
   assert.equal(other.state, "created");
   const scoped_exit = await cli(["session", uuid.parse(other.session_ref), "--view", current_ref], not_found);
   const invalid_selection_exit = await write(select(current, [btc, eth]), randomUUID(), invalid_arguments);
-  const stale_selection = select(previous, [btc]);
+  const stale_selection = select(original, [btc]);
   const stale_id = randomUUID();
   const stale = await write(stale_selection, stale_id);
   assert.partialDeepStrictEqual(stale, { state: "refused", reason: "stale_view" });
@@ -110,7 +111,8 @@ export async function verify_order_proposals({ cli, db_path, start_core, stop_co
       .all().map((row) => ({ ...row }));
   };
   assert.deepEqual(read_jobs(), []);
-  assert.deepEqual(await read(current_ref), current);
+  const { approve: _current_approve, ...current_readback } = current;
+  assert.deepEqual(await read(current_ref), { ...current_readback, actionable_item_refs: [] });
   assert.partialDeepStrictEqual(await write({ kind: "withdraw_text", input_ref: pending_input_ref }), { state: "withdrawn" });
   assert.deepEqual(await write(chosen, blocked_id), blocked);
 
@@ -122,7 +124,7 @@ export async function verify_order_proposals({ cli, db_path, start_core, stop_co
   assert.deepEqual(jobs.map(({ item_id, status, scope_id }) => ({ item_id, status, scope_id })),
     [btc, sol].sort().map((item_id) => ({ item_id, status: "queued", scope_id: accepted.scope_ref })));
   assert.equal(new Set(jobs.map(({ id }) => uuid.parse(id))).size, 2);
-  const approved_view = { ...current, items: [
+  const approved_view = { ...current, actionable_item_refs: [new_eth], approve: select(current, [new_eth]), items: [
     { ...current.items[0], status: "approved" }, current.items[1], { ...current.items[2], status: "approved" },
   ] };
   assert.deepEqual(await read(current_ref), approved_view);

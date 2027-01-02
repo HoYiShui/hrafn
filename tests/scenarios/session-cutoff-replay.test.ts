@@ -9,6 +9,7 @@ import { order_publication } from "../../src/contracts/order-proposals.js";
 import { calculate_execution } from "../../src/trading/execution-sizing.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { demo_empty_btc_execution_facts, record_execution_observation_for_tests } from "./execution-sizing-fixture.js";
+import { replay_order_card_for_tests } from "./order-card-desktop.js";
 import { silence, start_model_for_tests, tool } from "./watch-model-fixture.js";
 
 const first_cutoff = Date.parse("2026-01-29T09:25:00+08:00");
@@ -153,7 +154,7 @@ const model_input = z.object({ inputs: z.array(z.object({ input_ref: z.uuid(), t
 test("Session replays cutoff evidence, the A9–U11 discussion and U12 approval of the original three reductions", async t => {
   const app = await create_core_fixture_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  await app.start(tools);
+  const core = await app.start(tools);
   async function post_for_tests(path: string, body: object) {
     const response = await app.api(path, { method: "POST", id: randomUUID(), body });
     const result = object.parse(await response.json());
@@ -236,7 +237,7 @@ test("Session replays cutoff evidence, the A9–U11 discussion and U12 approval 
   const { input_ref, text } = z.object({ input_ref: z.uuid(), text: z.string() }).parse(notice);
   for (const detail of ["历史合成回放", "59917.3", "63358.3", "62321.4", "5.74%", "收回前一 UTC 日低点", "复核原止盈条件",
     "日线与流动性尚未确认", "成交量、主动买入、盘口、清算及 ADL 未知", "是否继续讨论？",
-    `/discuss ${input_ref} <回复>`]) assert.ok(text.includes(detail), detail);
+    "直接回复这条消息就能继续讨论"]) assert.ok(text.includes(detail), detail);
   const jobs = db.prepare("SELECT item_id,status FROM jobs WHERE scope_id=? AND kind='submit_order' ORDER BY rowid");
   assert.deepEqual(jobs.all(scope_ref), []);
   const watch_input = get_session_input(db, scope_ref, input_ref);
@@ -350,14 +351,24 @@ test("Session replays cutoff evidence, the A9–U11 discussion and U12 approval 
   assert.equal(item_refs.length, reductions.length);
   const displayed_items = a11.text.split("\n\n").filter(block => /^\d+\. /u.test(block));
   assert.equal(displayed_items.length, reductions.length);
-  for (const [index, { market, position }] of reductions.entries()) {
+  for (const [index, { market, position, target }] of reductions.entries()) {
     const item = z.string().parse(displayed_items[index]);
     assert.ok(item.startsWith(`${index + 1}. ${market} 买入减仓 · 市价\n`), item);
     assert.ok(item.includes(`项 ${item_refs[index]}\n`), item);
     assert.ok(item.includes(`比例 0.5 × 空仓 ${position}（${basis.record_ref} v1`), item);
-    assert.ok(item.includes("；按展示空仓数量减半；floor\n保护 未要求"), item);
+    assert.ok(item.includes(`；按展示空仓数量减半；floor\n理论减仓量 ${target} ${market}（步长换算前）\n保护 未要求`), item);
   }
   assert.deepEqual(jobs.all(scope_ref), []);
+
+  const desktop_evidence = process.env.HRAFN_ORDER_CARD_FRAMES;
+  if (desktop_evidence) {
+    await replay_order_card_for_tests(t, app, desktop_evidence, session_ref, scope_ref, a11, async () => {
+      core.child.kill("SIGTERM");
+      await core.finished;
+      await app.start(tools);
+    });
+    return;
+  }
 
   // U12 has structured button semantics. Select in reverse display order so each new approval can
   // be sized before any preceding member is approved. Core can then enforce its normal group order.

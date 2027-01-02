@@ -18,4 +18,4 @@ globalThis.fetch = async (input, init) => {
 
 const config = parse_role_config("core", process.env);
 assert.ok(config.kind === "ok" && config.value.kind === "core");
-await start_core(config.value);
+await start_core(config.value, undefined, undefined, undefined, "minute");

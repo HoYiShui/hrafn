@@ -1,16 +1,41 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { createServer, type ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { discussion_input_prefix } from "../../src/adapters/http/protocol.js";
+import { account_facts, source_version } from "../../src/contracts/facts.js";
+import { execution_operations } from "../../src/trading/execution.js";
 import { is_model_session_context_current } from "../../src/context/conversation.js";
 import { list_input_watch_registrations } from "../../src/context/session-search.js";
-import { parse_session_reply } from "../../src/contracts/conversation.js";
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
-import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "../scenarios/telegram-fixture.js";
+import { parse_session_reply, session_account_facts_result } from "../../src/contracts/conversation.js";
+import { account_directory, account_directory_path, exchange_path, exchange_preview, exchange_receipt } from "../../src/contracts/exchange-connections.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, start_agent_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
+import { start_session } from "../../src/runtime/start-session.js";
+import { run_transaction } from "../../src/store/db-connection.js";
+import { record_topic_intent_for_tests } from "../scenarios/telegram-intent-fixture.js";
+import { seed_topic_session_for_tests } from "../scenarios/topic-confirmation-fixture.js";
+import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
+  topic_id, user_id } from "../scenarios/telegram-fixture.js";
+
+function click_button_for_tests(id: number, message_id: number, data: string, user = user_id, thread = topic_id) {
+  const { callback_query } = telegram_callback_for_tests(id, user);
+  return { update_id: id, callback_query: { ...callback_query, data,
+    message: { ...callback_query.message, message_id, message_thread_id: thread, from: { id: 781, is_bot: true } } } };
+}
+
+function get_recovery_button_for_tests(message: Record<string, unknown>, action: "withdraw_text" | "finish_text", ref: string) {
+  const button = z.object({ text: z.string(), callback_data: z.literal(`recover:${action}:${ref}`) });
+  const markup = z.object({ inline_keyboard: z.tuple([z.tuple([button])]) }).parse(message.reply_markup);
+  const [[control]] = markup.inline_keyboard;
+  assert.match(control.text, action === "withdraw_text" ? /放弃/u : /保留.*结束/u);
+  assert.doesNotMatch(String(message.text), /\/(withdraw|finish)|[0-9a-f]{8}-[0-9a-f]{4}-/u);
+  assert.equal(message.message_thread_id, topic_id);
+  assert.equal(String(message.chat_id), String(chat_id));
+  return control.callback_data;
+}
 
 const unknown = { kind: "unknown", reason: "未提供" };
 const evidence = { kind: "evidence", content: { claim: "现货承接尚未核实", sources: [{ kind: "current_input" }],
@@ -25,43 +50,30 @@ function answer(res: ServerResponse, content: object[], stop_reason = content.so
   res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(), usage, content, stop_reason }));
 }
 
-test("Session evidence accepts only one current input and no assessments or dependents", () => {
+test("Session evidence parses legacy input and exact record assessments without dependent selection", () => {
   const parse = (fields: object) => parse_session_reply(JSON.stringify({ model, role: "assistant", type: "message",
     id: "message", usage, stop_reason: "tool_use", content: [tool("record_evidence", { ...evidence,
       content: { ...evidence.content, ...fields } })] }));
-  assert.equal(parse({}).tools.length, 1);
+  const [legacy] = parse({}).tools;
+  assert.equal(legacy?.args_json, JSON.stringify(evidence));
+  const against = { kind: "record", source: { record_ref: randomUUID(), revision: 1 } };
+  const another = { ...against, source: { ...against.source, record_ref: randomUUID() } };
+  assert.equal(parse({ sources: [...evidence.content.sources, another],
+    assessments: [{ relation: "contradicts", target: against, reason: "报出的收盘未收回原价位" }] }).tools.length, 1);
   for (const fields of [{ sources: [] }, { sources: [...evidence.content.sources, ...evidence.content.sources] },
-    { sources: [{ kind: "current_input", input_ref: randomUUID() }] }, { assessments: [{}] }, { dependents: [{}] }]) {
+    { sources: [{ kind: "current_input", input_ref: randomUUID() }] },
+    { assessments: [{ relation: "supports", target: against }] },
+    { assessments: [{ relation: "supports", target: { kind: "watch", watch_ref: randomUUID() }, reason: "对照观察" }] },
+    { dependents: [{ kind: "watch", watch_ref: randomUUID() }] }]) {
     assert.throws(() => parse(fields), z.ZodError);
   }
 });
 
-async function listen_for_tests(t: TestContext, callback: (body: string, path: string, res: ServerResponse) => Promise<void>) {
-  const errors: unknown[] = [];
-  const server = createServer(async (req, res) => {
-    try {
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk);
-      await callback(Buffer.concat(chunks).toString(), req.url ?? "", res);
-    } catch (error) { errors.push(error); res.destroy(); }
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  t.after(async () => {
-    const closed = new Promise<void>(resolve => server.close(() => resolve()));
-    server.closeAllConnections();
-    await closed;
-    assert.deepEqual(errors, []);
-  });
-  return String(address.port);
-}
-
-async function setup_for_tests(t: TestContext, respond: (body: string, res: ServerResponse) => void, telegram?: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>>) {
+async function setup_for_tests(t: TestContext, respond: (body: string, res: ServerResponse) => void,
+  telegram?: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>>, fixture?: { core_entry: string; env: NodeJS.ProcessEnv }) {
   const app = await create_core_fixture_for_tests(t);
   const requests: string[] = [];
-  const port = await listen_for_tests(t, async (body, path, res) => {
+  const port = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
     assert.equal(path, "/v1/messages");
     for (const value of [app.token, env.TOOL_RUNTIME_TOKEN, env.TEST_MODEL_KEY]) assert.ok(!body.includes(value));
     requests.push(body);
@@ -70,14 +82,11 @@ async function setup_for_tests(t: TestContext, respond: (body: string, res: Serv
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
   const env = { ...tools, HRAFN_DB_PATH: app.db, TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model,
     TEST_MODEL_URL: `http://127.0.0.1:${port}`, TEST_MODEL_TIMEOUT: "2000" };
-  const core = await app.start({ ...tools, ...telegram?.env_for_database(app.db) });
+  const core = await app.start({ ...tools, ...telegram?.env_for_database(app.db), ...fixture?.env }, fixture?.core_entry);
   const db = new DatabaseSync(app.db, { timeout: 1000 });
   t.after(() => db.close());
   async function start_agent(options: NodeJS.ProcessEnv = {}) {
-    const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...env, ...options });
-    t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
-    await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
-    return agent;
+    return start_agent_for_tests(t, { ...env, ...options }, 8000);
   }
   async function post(session: string, body: object, id: string = randomUUID()) {
     const res = await app.api(`/v1/sessions${session && `/${session}`}`, { method: "POST", id, body });
@@ -99,9 +108,311 @@ async function setup_for_tests(t: TestContext, respond: (body: string, res: Serv
   return { ...app, database: app.db, db, core, tools, requests, start_agent, create, post, send, result, state };
 }
 
+test("Telegram Session refreshes only the bound account through the model and persists read receipts", async t => {
+  const telegram = await create_telegram_fixture_for_tests(t);
+  const master = `0x${"31".repeat(20)}`;
+  const subaccount = `0x${"32".repeat(20)}`;
+  const management_token = randomUUID();
+  const calls: string[] = [];
+  let quantity = "-0.125";
+  const port = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
+    assert.equal(path, "/info");
+    const { type, user } = JSON.parse(body);
+    const send = (value: unknown) => res.end(JSON.stringify(value));
+    if (type === "userRole" || type === "subAccounts") {
+      assert.equal(user, master);
+      return void send(type === "userRole" ? { role: "user" }
+        : [{ master, subAccountUser: subaccount, name: "Synthetic subaccount" }]);
+    }
+    assert.equal(user, subaccount);
+    calls.push(type);
+    switch (type) {
+      case "clearinghouseState": return void send({ user, time: Date.now(), assetPositions: [{ position: { coin: "BTC", szi: quantity } }],
+        marginSummary: { accountValue: "12.5", totalMarginUsed: "1.2" } });
+      case "openOrders": return void send([{ oid: 71, coin: "BTC", side: "A", sz: "0.1", limitPx: "99000" }]);
+      case "userAbstraction": return void send("unifiedAccount");
+      case "spotClearinghouseState": return void send({ time: Date.now(), user, balances: [{ coin: "USDC", token: 0, total: "12.5", hold: "1.2" }],
+        tokenToAvailableAfterMaintenance: [[0, "11.3"]] });
+      default: assert.fail(`Unexpected query ${type}`);
+    }
+  });
+  const name = "get_account_facts";
+  const account_receipt = z.strictObject({ session_data: z.strictObject({ account: session_account_facts_result.shape.account }) });
+  const returned: (z.infer<typeof account_receipt> & { request: string })[] = [];
+  const app = await setup_for_tests(t, (body, res) => {
+    const { tools, messages, system } = JSON.parse(body);
+    assert.deepEqual(tools.find((entry: { name: string }) => entry.name === name)?.input_schema,
+      { type: "object", properties: {}, additionalProperties: false });
+    assert.match(system, /call get_account_facts with \{\}/iu);
+    if (messages.length === 1) return answer(res, [tool(name, {}, "account-read")]);
+    assert.deepEqual(messages[1].content, [tool(name, {}, "account-read")]);
+    const [result] = messages[2].content;
+    assert.equal(result.tool_use_id, "account-read");
+    assert.equal(result.is_error, undefined);
+    assert.doesNotMatch(body, /credential_config_ref|external_account_id|read_authorization_json|account_value/u);
+    for (const private_value of [telegram.token, management_token, master, subaccount]) assert.ok(!body.includes(private_value));
+    returned.push({ ...account_receipt.parse(JSON.parse(result.content)), request: body });
+    return answer(res, [tool("record_input_processing", { kind: "done", basis: "Read collected by the test",
+      outcome: { kind: "no_reply", reason: "already_addressed", explanation: "Synthetic query" } })]);
+  }, telegram, { core_entry: "tests/scenarios/exchange-connection-core.ts", env: { C2_MAINNET_PORT: port,
+    C2_TESTNET_PORT: String(await reserve_port_for_tests()), CONFIG_AUTH_TOKEN: management_token } });
+  async function configure_for_tests(path: string, body?: object) {
+    const response = await fetch(`http://127.0.0.1:${app.port}${path}`, {
+      headers: { authorization: `Bearer ${management_token}`, ...(path === exchange_path && { "Idempotency-Key": randomUUID() }),
+        ...(body && { "content-type": "application/json" }) },
+      ...(body && { method: "POST", body: JSON.stringify(body) }), signal: AbortSignal.timeout(6000),
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+  }
+  const versioned = { schema_version: z.literal(1) };
+  async function apply_exchange_change_for_tests(edit: object) {
+    const preview = await configure_for_tests(`${exchange_path}/preview`, edit);
+    const { expected_version, preview_id } = exchange_preview.extend(versioned).parse(preview);
+    const connected = exchange_receipt.extend(versioned).parse(await configure_for_tests(exchange_path,
+      { edit, expected_version, preview_id, confirmed: true }));
+    assert.equal(connected.apply_state, "applied");
+    return connected.connection_ref;
+  }
+  const connection_ref = await apply_exchange_change_for_tests({ action: "connect", target: {
+    exchange: "hyperliquid", network: "MAINNET", master_address: master,
+  } });
+  await apply_exchange_change_for_tests({ action: "sync", connection_ref });
+  const { accounts } = account_directory.extend(versioned).parse(await configure_for_tests(account_directory_path));
+  const selected = accounts.find(account => account.address === subaccount);
+  assert.ok(selected);
+  assert.equal(selected.role, "sub");
+  const { account_ref } = selected;
+  const session = seed_topic_session_for_tests(app.database, "account read");
+  await app.start_agent();
+  async function query_for_tests(id: number) {
+    telegram.updates.push(telegram_message_for_tests(id, "查询本会话持仓、挂单和保证金", { thread: topic_id }));
+    await wait_for_for_tests(() => app.state(String(id)) === "processed");
+    const row = app.db.prepare(`SELECT t.result_json,t.idempotency_key,t.canonical_call_id,e.id input_ref FROM tool_calls t
+      JOIN inbox_events e ON e.id=t.input_id WHERE e.source_event_id=? AND t.tool_name=? AND t.status='succeeded'`).get(String(id), name);
+    assert.ok(row);
+    assert.equal(row.idempotency_key, null);
+    assert.equal(row.canonical_call_id, null);
+    assert.equal(app.db.prepare("SELECT 1 FROM outbox_messages WHERE dedupe_key=?").get(`telegram:reply:${row.input_ref}`), undefined);
+    const last = returned.at(-1);
+    assert.ok(last);
+    const { request, ...value } = last;
+    assert.deepEqual(JSON.parse(String(row.result_json)), value);
+    return { account: value.session_data.account, request, input_ref: String(row.input_ref) };
+  }
+  async function change_grant_for_tests(action: "grant" | "revoke", expected_revision: number) {
+    const response = await app.api(`/v1/accounts/${account_ref}/read-authorization`, { method: "POST",
+      body: { action, expected_revision, confirmed: true } });
+    assert.equal(response.status, 200);
+    assert.equal(z.object({ account_facts: z.boolean() }).parse(await response.json()).account_facts, action === "grant");
+  }
+  assert.deepEqual((await query_for_tests(2)).account, { status: "unknown", reason: "no_active_binding" });
+  assert.deepEqual(calls, []);
+  await change_grant_for_tests("grant", 0);
+  const draft = await app.post(session, { kind: "account_bind", account_ref });
+  const binding = await app.post(session, z.looseObject({}).parse(draft.approve));
+  assert.equal(binding.state, "active");
+  const first = await query_for_tests(3);
+  assert.partialDeepStrictEqual(first.account, { account_ref, binding_ref: binding.binding_ref, status: "current", network: "MAINNET",
+    positions: { kind: "known", value: [{ market: "BTC", side: "short", quantity: "0.125" }] },
+    open_orders: { kind: "known", value: [{ exchange_order_id: "71", market: "BTC", side: "sell", remaining_quantity: "0.1" }] },
+    balances: { kind: "known", value: [{ asset: "USDC", total: "12.5", available: "11.3" }] } });
+  quantity = "-0.250";
+  const second = await query_for_tests(4);
+  assert.partialDeepStrictEqual(second.account, { status: "current", positions: { kind: "known", value: [{ quantity: "0.250" }] } });
+  assert.deepEqual(calls.sort(), ["clearinghouseState", "clearinghouseState", "openOrders", "openOrders",
+    "spotClearinghouseState", "spotClearinghouseState", "userAbstraction", "userAbstraction"]);
+  for (const observation of [first.account, second.account]) {
+    assert.ok("source" in observation);
+    assert.partialDeepStrictEqual({ ...app.db.prepare("SELECT session_id,account_id,source FROM context_records WHERE id=?")
+      .get(observation.source.record_ref) }, { session_id: session, account_id: account_ref, source: "hyperliquid:MAINNET:account" });
+  }
+  assert.ok("margin" in second.account);
+  const cached = await app.api(`/v1/sessions/${session}/facts`);
+  assert.equal(cached.status, 200);
+  const cached_account = session_account_facts_result.shape.account.parse(z.object({ account: z.unknown() }).parse(await cached.json()).account);
+  assert.ok("margin" in cached_account);
+  assert.deepEqual(second.account.margin, cached_account.margin);
+  const current = () => is_model_session_context_current(app.db, session, second.input_ref, second.request);
+  assert.equal(current(), true);
+  assert.equal(is_model_session_context_current(app.db, randomUUID(), second.input_ref, second.request), false);
+  await change_grant_for_tests("revoke", 1);
+  assert.equal(current(), false);
+  assert.deepEqual((await query_for_tests(5)).account, { status: "unknown", reason: "no_read_authorization" });
+  assert.equal(calls.length, 8);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key LIKE 'position-review:%'").get()?.n, 0);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_items WHERE kind='order'").get()?.n, 0);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
 const memory_request = z.object({ messages: z.array(z.object({ role: z.string(), content: z.unknown() })) });
+
+test("HTTP Session uses its stored simulated positions for one independently approvable reduction display", async t => {
+  const positions = [
+    { market: "BTC", side: "short", quantity: "0.012" },
+    { market: "ETH", side: "short", quantity: "0.76" },
+    { market: "SOL", side: "short", quantity: "18.4" },
+  ];
+  const branches = ["如果走强，等新区间形成再考虑平掉剩余仓位", "如果再破低点，重新评估是否继续持有"];
+  const request = `BTC、ETH、SOL 空仓各减四成。${branches.join("。")}。请出订单。`;
+  const missing_reply = "当前已绑定模拟账户，但未观测到可用于三笔减仓的当前仓位快照。已保存两条后续判断。尚无观察在运行，未生成提案或提交订单。";
+  const tool_results = z.array(z.object({ tool_use_id: z.string(), content: z.string(), is_error: z.boolean().optional() }));
+  const model_request = z.object({ tools: z.array(z.object({ name: z.string() })), messages: memory_request.shape.messages });
+  const snapshot = z.object({ inputs: z.array(z.object({ active: z.boolean(), text: z.string().optional() })), context: z.object({
+    order_binding: z.object({ binding_ref: z.uuid() }).optional(), records: z.array(z.object({ record_ref: z.uuid(),
+      source: z.string(), revision: z.int(), content_json: z.string() })),
+  }) });
+  let version_ref: string, binding_ref: string, replay_ref: string;
+  const proposal = (basis: { record_ref: string; revision: number }) => tool("create_proposal", { items: positions.map(({ market }) => ({
+    kind: "order", intent: { action: "place", market, system_version_ref: version_ref, side: "buy", position_effect: "reduce",
+      quantity: { kind: "proportion", ratio: "0.4", basis, basis_description: "当前空仓", rounding_policy: "按交易场所数量规则" },
+      method: { kind: "market" }, protections: [], account_impact: "降低名义空头敞口" },
+  })) }, "proposal");
+  const app = await setup_for_tests(t, (body, res) => {
+    const { messages, tools } = model_request.parse(JSON.parse(body));
+    assert.ok(tools.some(({ name }) => name === "get_account_facts"));
+    const { inputs, context } = snapshot.parse(JSON.parse(z.string().parse(messages[0]?.content)));
+    const tail = messages.length > 1 ? tool_results.parse(messages.at(-1)?.content) : [];
+    if (inputs.find(input => input.active)?.text === "另一个未绑定会话的当前仓位？") {
+      assert.equal(context.order_binding, undefined);
+      if (!tail.length) return answer(res, [tool("get_account_facts", {}, "account")]);
+      assert.deepEqual(JSON.parse(tail[0]!.content), { session_data: { account: { status: "unknown", reason: "no_active_binding" } } });
+      return answer(res, [text("当前会话没有绑定账户。")]);
+    }
+    assert.equal(context.order_binding?.binding_ref, binding_ref);
+    const replay = context.records.find(record => record.source === "mark_replay");
+    assert.equal(replay?.record_ref, replay_ref);
+    assert.deepEqual(JSON.parse(replay!.content_json).net, { BTC: "-1", ETH: "-2", SOL: "-3" });
+    if (inputs.find(input => input.active)?.text === "用回放仓位作为减仓依据") {
+      if (!tail.length) return answer(res, [proposal({ record_ref: replay_ref, revision: 1 })]);
+      assert.deepEqual(JSON.parse(tail[0]!.content), { kind: "rejected", reason: "invalid_reference" });
+      return answer(res, [text(missing_reply)]);
+    }
+    const saved_branches = context.records.filter(record => branches.includes(JSON.parse(record.content_json).content));
+    if (!tail.length && !saved_branches.length) return answer(res, branches.map((quote, i) => tool("record_memory", {
+      sources: [{ kind: "current_input" }], quote, content: quote, target: { kind: "create" },
+    }, i === 0 ? "strong" : "weak")));
+    assert.equal(saved_branches.length, 2);
+    if (!tail.length || tail[0]?.tool_use_id === "strong") return answer(res, [tool("get_account_facts", {}, "account")]);
+    const returned = JSON.parse(tail[0]!.content).session_data.account;
+    if (returned.status === "unknown") {
+      assert.deepEqual(returned, { status: "unknown", reason: "not_observed" });
+      return answer(res, [text(missing_reply)]);
+    }
+    const facts = account_facts.parse(returned);
+    assert.equal(facts.status, "current");
+    assert.equal(facts.binding_ref, binding_ref);
+    assert.deepEqual(facts.positions.kind === "known" && facts.positions.value.map(({ market, side, quantity }) => ({ market, side, quantity })), positions);
+    assert.deepEqual(facts.reducible, { kind: "known", value: positions });
+    assert.notEqual(facts.source.record_ref, replay_ref);
+    return answer(res, [proposal(facts.source)]);
+  });
+  const session = await app.create("Position-relative proposals");
+  const other_session = await app.create("Unbound account read");
+  version_ref = z.uuid().parse((await app.post(session, (await app.post(session, { kind: "system_version", content: {
+    trading_logic: "合成测试", entry_exit_conditions: "退出时降低敞口", position_management: "按用户比例" },
+  })).approve as object)).version_ref);
+  const bound = await app.post(session, (await app.post(session, { kind: "account_bind", account_ref: "demo-open" })).approve as object);
+  binding_ref = z.uuid().parse(bound.binding_ref);
+  const cutoff = Date.UTC(2025, 0, 1, 1);
+  const replay = await app.post(session, { kind: "replay_mark", as_of_ms: cutoff,
+    fills: positions.map(({ market }, i) => ({ market, trade_id: String(i), delta: `-${i + 1}`, event_at_ms: cutoff - 1, acquired_at_ms: cutoff - 1 })),
+    text: JSON.stringify({ exchange: "backpack", price_type: "Mark", source: "synthetic", bars: [{ symbol: "BTC_USDC_PERP", interval: "1h",
+      open_at_ms: cutoff - 3_600_000, observed_at_ms: cutoff, open: "60000", high: "61000", low: "59000", close: "60500" }] }) });
+  replay_ref = z.uuid().parse(replay.record_ref);
+  const send = async (id: string, message: string, target = session) => {
+    const input = await app.send(target, id, message);
+    await wait_for_for_tests(() => app.state(id) === "processed");
+    return { ...input, result: await app.result(target, id) };
+  };
+  const submit_count = () => app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n;
+  await app.start_agent();
+  const missing = await send("ratio-missing-account", request);
+  assert.equal(missing.result.text, missing_reply);
+  const forged = await send("ratio-replay-reference", "用回放仓位作为减仓依据");
+  assert.equal(app.db.prepare("SELECT status FROM tool_calls WHERE input_id=? AND tool_name='create_proposal'").get(forged.event_ref)?.status, "failed");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_items WHERE kind='order'").get()?.n, 0);
+  assert.equal(submit_count(), 0);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM watches WHERE status='active'").get()?.n, 0);
+
+  const record = execution_operations.record_simulated_account;
+  assert.ok(run_transaction(app.db, record.mode, 1, undefined, () => record.run(app.db, {
+    binding: { session_ref: session, binding_ref, generation: bound.generation, account_ref: "demo-open" },
+    account: { account_id: "sim-demo-open", observed_at_ms: Date.now(), positions, open_orders: [],
+      margin: { kind: "known", value: { asset: "USDC", available: "2000" } },
+      execution: { frozen: false, combination: "independent", reducible: positions, accounted_attempt_refs: [] } },
+  })));
+  await send("ratio-unbound-session", "另一个未绑定会话的当前仓位？", other_session);
+  const shown = await send("ratio-current-account", request);
+  assert.equal(shown.result.state, "reply");
+  assert.match(String(shown.result.text), /BTC.*买入减仓[\s\S]*ETH.*买入减仓[\s\S]*SOL.*买入减仓/u);
+  const calls = app.db.prepare("SELECT tool_name,status,result_json FROM tool_calls WHERE input_id=? ORDER BY rowid").all(shown.event_ref);
+  assert.deepEqual(calls.map(({ tool_name, status }) => [tool_name, status]), [["get_account_facts", "succeeded"], ["create_proposal", "succeeded"]]);
+  const receipt = z.object({ state: z.literal("presented"), approve: z.object({ kind: z.literal("record_order_confirmation"),
+    args: z.object({ view_ref: z.uuid(), item_refs: z.tuple([z.uuid(), z.uuid(), z.uuid()]), decision: z.literal("approve") }) }),
+  }).parse(JSON.parse(String(calls[1]?.result_json)));
+  const basis = source_version.parse(JSON.parse(String(calls[0]?.result_json)).session_data.account.source);
+  const items = app.db.prepare(`SELECT i.status,i.intent_json FROM proposal_view_items m JOIN proposal_items i ON i.id=m.item_id
+    WHERE m.view_id=? ORDER BY m.ordinal`).all(receipt.approve.args.view_ref);
+  assert.deepEqual(items.map(({ status, intent_json }) => {
+    const { market, side, position_effect, method, quantity } = JSON.parse(String(intent_json));
+    return { status, market, side, position_effect, method, ratio: quantity.ratio, basis: quantity.basis };
+  }), positions.map(({ market }) => ({ status: "proposed", market, side: "buy", position_effect: "reduce",
+    method: { kind: "market" }, ratio: "0.4", basis })));
+  assert.equal(submit_count(), 0);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  const [selected, ...remaining] = receipt.approve.args.item_refs;
+  const approved = await app.post(session, { ...receipt.approve, args: { ...receipt.approve.args, item_refs: [selected] } });
+  assert.equal(approved.state, "approved");
+  assert.deepEqual(app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").all().map(row => row.item_id), [selected]);
+  assert.deepEqual(remaining.map(id => app.db.prepare("SELECT status FROM proposal_items WHERE id=?").get(id)?.status), ["proposed", "proposed"]);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
 const ema_preference = "这次临时看 EMA20，帮我记住这个偏好。";
 const memory_notice = /这次保存记忆未成功/;
+
+for (const draw of [false, true]) {
+  test(`Session can withdraw a failed reply after ${draw ? "an unpublished chart edit" : "a chart read"}`, async t => {
+    let withdrawn_input = false;
+    const app = await setup_for_tests(t, (_, res) => {
+      if (withdrawn_input) return answer(res, [text("已继续对话。")]);
+      if (app.requests.length === 1) return answer(res, [tool("get_chart_context", {}, "read")]);
+      if (draw && app.requests.length === 2) {
+        const call = app.db.prepare("SELECT id FROM tool_calls WHERE tool_name='get_chart_context' AND status='succeeded'").get();
+        return answer(res, [tool("draw_chart", { context_ref: call?.id, drawings: [{ label: "测试支撑",
+          annotation: { kind: "horizontal_line", price: "49000", start_ms: Math.floor(Date.now() / 3600000) * 3600000 - 3600000 } }] })]);
+      }
+      return answer(res, [], "end_turn");
+    });
+    const session = await app.create("Chart recovery");
+    const { event_ref: input_ref } = await app.send(session, "chart-failure", "分析并画图");
+    await app.start_agent();
+    await wait_for_for_tests(() => !!app.db.prepare("SELECT 1 FROM agent_runs WHERE status='failed'").get(), 10000);
+    const completed = app.db.prepare("SELECT tool_name FROM tool_calls WHERE input_id=? AND status='succeeded' ORDER BY rowid")
+      .all(input_ref).map(row => row.tool_name);
+    assert.deepEqual(completed, draw ? ["get_chart_context", "draw_chart"] : ["get_chart_context"]);
+    const failure = await app.result(session, "chart-failure");
+    assert.equal(failure.state, "failed");
+    assert.equal(failure.chart_drawings, undefined);
+    assert.match(String(failure.notice), /withdraw_text/);
+    assert.equal((await app.post(session, { kind: "withdraw_text", input_ref })).state, "withdrawn");
+    const withdrawn = await app.result(session, "chart-failure");
+    assert.equal(withdrawn.state, "no_reply");
+    assert.equal(app.state("chart-failure"), "processed");
+    assert.equal(withdrawn.chart_drawings, undefined);
+    const { progress } = z.object({ progress: z.object({ stage: z.string() }) }).parse(await (
+      await app.api(`/v1/results/chart-failure?scope=session:${session}&progress=1`)).json());
+    assert.equal(progress.stage, "withdrawn");
+    withdrawn_input = true;
+    await app.send(session, "after-chart-failure", "继续对话。");
+    await wait_for_for_tests(() => app.state("after-chart-failure") === "processed");
+    const next = await app.result(session, "after-chart-failure");
+    assert.equal(next.state, "reply");
+    assert.equal(next.text, "已继续对话。");
+    assert.equal(next.chart_drawings, undefined);
+  });
+}
 
 for (const ending of ["text", "done", "no_reply", "retry", "mixed", "withdraw_text", "finish_text"] as const) {
   test(`Session makes a rejected EMA20 memory visible through ${ending}`, async t => {
@@ -265,10 +576,24 @@ test("Session parses a selected order from active text and blocks approval if la
   await send("nonterminal-confirmation", `展示 ${args.view_ref} 先登记第一项`);
   await wait_for_for_tests(() => app.state("nonterminal-confirmation") === "processed");
   assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
-  const next = await app.api(`/v1/messages?scope=session:${session}`, { method: "POST", id: "explicit-again", body: { text: first } });
+  await send("missing-view-ref", "只批准第一项");
+  await wait_for_for_tests(() => app.state("missing-view-ref") === "processed");
+  assert.equal(app.db.prepare(`SELECT t.status FROM tool_calls t JOIN inbox_events e ON e.id=t.input_id
+    WHERE e.source_event_id='missing-view-ref' AND t.tool_name='record_order_confirmation'`).get()?.status, "failed");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+  const replayable = () => app.api(`/v1/messages?scope=session:${session}`, { method: "POST", id: "explicit-again", body: { text: first } });
+  const next = await replayable();
   assert.equal(next.status, 201);
+  const { workspace_epoch, ...original_receipt } = z.looseObject({ workspace_epoch: z.uuidv4() }).parse(await next.json());
+  assert.ok(workspace_epoch);
   await wait_for_for_tests(() => app.state("explicit-again") === "processed");
-  assert.equal(app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").get()?.item_id, args.item_refs[0]);
+  const replay = await replayable();
+  assert.equal(replay.status, 201);
+  assert.deepEqual(await replay.json(), original_receipt);
+  assert.deepEqual(app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").all().map(row => row.item_id), [args.item_refs[0]]);
+  assert.equal(app.db.prepare(`SELECT count(*) n FROM proposal_decisions d JOIN inbox_events e ON e.id=d.input_id
+    WHERE e.source_event_id='explicit-again'`).get()?.n, 1);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 
   await send("unparsed-approval", `展示 ${args.view_ref} 这次只确认第二项`);
   const failure = app.db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
@@ -286,34 +611,76 @@ test("Session parses a selected order from active text and blocks approval if la
   assert.equal((await app.post(session, second)).state, "approved");
 });
 
-test("Session discusses the exact Desktop snapshot and Core rejects all order writes for its active input", async t => {
+test("Session discusses and recalls the exact mixed chart snapshot while Core rejects its order writes", async t => {
+  const start_ms = 1_800_000_000_000;
+  const end_ms = 1_800_003_600_000;
+  const long = { direction: "long", start_ms, end_ms, entry: "98000", take_profit: "100010", stop_loss: "96000" };
+  const support = { kind: "horizontal_line", start_ms, price: "9007199254740993123456789" };
+  const trend = { kind: "trend_line", start_ms, end_ms, start_price: "96000", end_price: "97500" };
+  const rectangle = { kind: "rectangle", start_ms, end_ms, start_price: "99999", end_price: "98001" };
+  const short = { direction: "short", start_ms, end_ms, entry: "98000", take_profit: "96000", stop_loss: "100000" };
   const discussion = { venue: "hyperliquid", network: "MAINNET", instrument: "BTC", instrument_type: "perpetual",
-    interval: "1h", as_of_ms: 1_800_003_600_000, annotations: [
-      { direction: "long", start_ms: 1_800_000_000_000, end_ms: 1_800_007_200_000,
-        entry: "98000", take_profit: "100000", stop_loss: "96000" },
-      { direction: "short", start_ms: 1_800_000_000_000, end_ms: 1_800_003_600_000,
-        entry: "98000", take_profit: "96000", stop_loss: "100000" },
-    ] };
+    interval: "4h", as_of_ms: end_ms, annotations: [long, support, trend, short, rectangle] };
   const order_tools = ["create_proposal", "replace_proposal_items", "record_order_confirmation"] as const;
   const discussion_calls: object[] = [];
+  const follow_up = "上一轮图里的支撑线价格是多少？它来自哪里？";
+  const separate_session = "这个 Session 有可核实的支撑线吗？";
+  const line_question = "只讨论这条支撑线。";
+  const low_support = { ...support, price: "0.0001" };
+  const line_only = { ...discussion, instrument: "SOL", interval: "1d", annotations: [low_support] };
+  const chart_context = { instrument: "BTC", interval: discussion.interval, as_of_ms: discussion.as_of_ms,
+    visible_from_ms: support.start_ms, visible_to_ms: discussion.as_of_ms };
+  const line_context = { ...chart_context, instrument: line_only.instrument, interval: line_only.interval };
   let question: string;
   let approval: { view_ref: string; item_refs: string[]; decision: "approve" };
+  let prior: { input_ref: string; seq: number; received_at_ms: number };
   let discussion_round = 0;
   const app = await setup_for_tests(t, (body, res) => {
     const request = JSON.parse(body);
-    const active = JSON.parse(request.messages[0].content).inputs.find((input: { active: boolean }) => input.active);
+    const snapshot = JSON.parse(request.messages[0].content);
+    const active = snapshot.inputs.find((input: { active: boolean }) => input.active);
     const names = request.tools.map((entry: { name: string }) => entry.name);
     if (active.text.startsWith(discussion_input_prefix)) {
-      assert.deepEqual(JSON.parse(active.text.slice(discussion_input_prefix.length)), { text: question, discussion });
+      const attached = JSON.parse(active.text.slice(discussion_input_prefix.length));
       assert.match(request.system, /user annotations for discussion only/u);
       assert.ok(names.includes("get_candles"));
       assert.ok(names.includes("get_proposal_view"));
       assert.ok(order_tools.every(name => !names.includes(name)));
+      if (attached.text === line_question) {
+        assert.equal(snapshot.context.position_metrics, undefined);
+        assert.deepEqual(attached, { text: line_question, discussion: line_only });
+        assert.deepEqual(active.chart_context, line_context);
+        return answer(res, [text("可以讨论这条支撑线。")]);
+      }
+      assert.deepEqual(attached, { text: question, discussion });
+      assert.deepEqual(snapshot.context.position_metrics, [
+        { annotation_index: 0, risk_per_unit: "2000", reward_per_unit: "2010", reward_to_risk: "1.01" },
+        { annotation_index: 3, risk_per_unit: "2000", reward_per_unit: "2000", reward_to_risk: "1.00" },
+      ]);
       const call = discussion_calls[discussion_round++];
-      return answer(res, call ? [call] : [text("可以讨论图上的两个标注。")]);
+      return answer(res, call ? [call] : [text("可以讨论图上的五个标注。")]);
+    }
+    assert.ok(order_tools.every(name => names.includes(name)));
+    if (active.text === follow_up) {
+      assert.equal(active.discussion, undefined);
+      assert.match(request.system, /cite the user's drawing, instrument, interval and cutoff/u);
+      const expected = { ...prior, text: question, discussion, reply: "可以讨论图上的五个标注。" };
+      assert.deepEqual(snapshot.context.history, [expected]);
+      if (request.messages.length === 1) return answer(res, [tool("build_session_context", {})]);
+      const [result] = request.messages[2].content;
+      assert.equal(result.is_error, undefined);
+      const source = JSON.parse(JSON.parse(result.content).context_json).history[0];
+      assert.deepEqual(source, expected);
+      const { instrument, interval, as_of_ms, annotations: [, line] } = source.discussion;
+      assert.ok(line && "price" in line);
+      return answer(res, [text(`上一轮你画的 ${instrument} ${interval} 支撑线是 ${line.price}，图表截止于 ${as_of_ms}。`)]);
+    }
+    if (active.text === separate_session) {
+      assert.deepEqual(snapshot.context.history, []);
+      assert.ok(!body.includes(support.price));
+      return answer(res, [text("本会话没有支撑线标注。")]);
     }
     assert.equal(active.text, question);
-    assert.ok(order_tools.every(name => names.includes(name)));
     return answer(res, [tool("record_order_confirmation", approval)]);
   });
   const session = await app.create("Desktop discussion");
@@ -347,10 +714,10 @@ test("Session discusses the exact Desktop snapshot and Core rejects all order wr
   assert.equal(retry.status, 201);
   assert.deepEqual(await retry.json(), receipt);
   assert.equal((await send({ text: question, discussion: { ...discussion, as_of_ms: discussion.as_of_ms + 1 } })).status, 409);
+  assert.equal((await send({ text: question, discussion: { ...discussion, annotations: [support, long, trend, short, rectangle] } })).status, 409);
   assert.equal((await send({ text: question, discussion }, "general-discussion", "/v1/messages")).status, 400);
   assert.equal((await send({ text: question, discussion }, "missing-session", `/v1/messages?scope=session:${randomUUID()}`)).status, 404);
   assert.equal((await app.api(endpoint, { method: "POST", id: "unauthorized-discussion", body: { text: question, discussion }, authorized: false })).status, 401);
-  const long = discussion.annotations[0]!;
   for (const body of [
     { text: `${discussion_input_prefix}{}` }, { text: "", discussion }, { text: question + "问", discussion },
     { text: question, discussion, extra: true }, { text: question, discussion: { ...discussion, network: "TESTNET" } },
@@ -367,9 +734,16 @@ test("Session discusses the exact Desktop snapshot and Core rejects all order wr
   }
   assert.equal((await app.api(`/v1/receipts/invalid-discussion?scope=session:${session}`)).status, 404);
 
+  const stored = app.db.prepare(`SELECT payload_json,seq,received_at received_at_ms FROM inbox_events WHERE id=?`).get(receipt.event_ref);
+  assert.ok(stored);
+  assert.deepEqual(JSON.parse(z.string().parse(stored.payload_json)), {
+    text: discussion_input_prefix + JSON.stringify({ text: question, discussion }),
+  });
+  prior = { input_ref: receipt.event_ref, ...z.object({ seq: z.int(), received_at_ms: z.int() }).parse(stored) };
+
   await app.start_agent();
   await wait_for_for_tests(() => app.state("desktop-discussion") === "processed");
-  assert.equal((await app.result(session, "desktop-discussion")).text, "可以讨论图上的两个标注。");
+  assert.equal((await app.result(session, "desktop-discussion")).text, "可以讨论图上的五个标注。");
   const calls = app.db.prepare("SELECT tool_name,status,error_json FROM tool_calls WHERE input_id=? ORDER BY rowid").all(receipt.event_ref);
   const order_calls = calls.filter(row => order_tools.some(name => name === row.tool_name));
   assert.deepEqual(order_calls.map(({ tool_name, status, error_json }) => [tool_name, status, error_json]), order_tools.map(tool_name => [
@@ -379,7 +753,55 @@ test("Session discusses the exact Desktop snapshot and Core rejects all order wr
   assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_decisions WHERE input_id=?").get(receipt.event_ref)?.n, 0);
   assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
 
-  await app.send(session, "ordinary-confirmation", question);
+  const insert_other_origin = app.db.prepare(`INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,
+    payload_json,principal_json,schema_version,received_at,semantic_status,processed_at,processing_json)
+    SELECT ?,scope_id,?,?,kind,seq+?,payload_json,coalesce(?,principal_json),schema_version,received_at,
+    'processed',processed_at,'{"kind":"session"}' FROM inbox_events WHERE id=?`);
+  insert_other_origin.run(randomUUID(), "http", "other-principal-drawing", 1,
+    JSON.stringify({ kind: "user", id: "other-user" }), receipt.event_ref);
+  insert_other_origin.run(randomUUID(), "telegram:fixture", "other-channel-drawing", 2, null, receipt.event_ref);
+  const history = await app.api(`/v1/sessions/${session}/messages?limit=50`);
+  assert.equal(history.status, 200);
+  assert.deepEqual(z.object({ messages: z.array(z.object({ event_ref: z.uuid(), text: z.string(), discussion: z.unknown() })) })
+    .parse(await history.json()).messages, [{ event_ref: prior.input_ref, text: question, discussion }]);
+
+  await app.send(session, "recall-drawing", follow_up);
+  await wait_for_for_tests(() => app.state("recall-drawing") === "processed");
+  assert.equal((await app.result(session, "recall-drawing")).text,
+    `上一轮你画的 BTC 4h 支撑线是 ${support.price}，图表截止于 ${discussion.as_of_ms}。`);
+  const other_session = await app.create("Isolated discussion");
+  await app.send(other_session, "isolated-drawing", separate_session);
+  await wait_for_for_tests(() => app.state("isolated-drawing") === "processed");
+  assert.equal((await app.result(other_session, "isolated-drawing")).text, "本会话没有支撑线标注。");
+  const other_endpoint = `/v1/messages?scope=session:${other_session}`;
+  const line_body = { text: line_question, discussion: line_only, chart_context: line_context };
+  for (const chart_context of [{ ...line_context, instrument: "ETH" }, { ...line_context, interval: "4h" }]) {
+    const mismatch = await send({ ...line_body, chart_context }, "mismatched-chart", other_endpoint);
+    assert.equal(mismatch.status, 400);
+    assert.deepEqual(await mismatch.json(), { schema_version: 1, error: { code: "INVALID_MESSAGE" } });
+  }
+  const excess_precision = { ...low_support, price: "10.1234" };
+  assert.equal((await send({ ...line_body, discussion: { ...line_only, annotations: [low_support, excess_precision] } },
+    "excess-significant-digits", other_endpoint)).status, 400);
+  const eth_attachment = { ...line_only, instrument: "ETH" };
+  assert.equal((await send({ ...line_body, discussion: eth_attachment, chart_context: { ...line_context, instrument: "ETH" } },
+    "invalid-eth-price", other_endpoint)).status, 400);
+  const line_post = await send({ ...line_body, discussion: { ...line_only, annotations: [{ ...low_support, price: "0.00010000" }] } },
+    "line-only", other_endpoint);
+  assert.equal(line_post.status, 201);
+  const line_retry = await send(line_body, "line-only", other_endpoint);
+  assert.equal(line_retry.status, 201);
+  assert.deepEqual(await line_retry.json(), await line_post.json());
+  await wait_for_for_tests(() => app.state("line-only") === "processed");
+  assert.equal((await app.result(other_session, "line-only")).text, "可以讨论这条支撑线。");
+  const low_history = await app.api(`/v1/sessions/${other_session}/messages?limit=50`);
+  assert.equal(low_history.status, 200);
+  assert.deepEqual(z.object({ messages: z.array(z.object({ text: z.string(), discussion: z.unknown() })) })
+    .parse(await low_history.json()).messages.at(-1), { text: line_question, discussion: line_only });
+  assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+
+  assert.equal((await send({ text: question, chart_context }, "general-chart-context", "/v1/messages")).status, 400);
+  assert.equal((await send({ text: question, chart_context }, "ordinary-confirmation")).status, 201);
   await wait_for_for_tests(() => app.state("ordinary-confirmation") === "processed");
   assert.equal(app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").get()?.item_id, btc);
 });
@@ -427,9 +849,10 @@ test("a native reply keeps its original order display and closes a change questi
     }
     assert.equal(active.text, approve);
     assert.equal(active.proposal_reply.view_ref, view);
-    return answer(res, [tool("record_order_confirmation", { view_ref: view, item_refs: [btc], decision: "approve" })]);
+    assert.ok(!request.tools.some((item: { name: string }) => item.name === "record_order_confirmation"));
+    return answer(res, [text("请点新卡上的第一项确认。")]);
   }, tg);
-  tg.updates.push(telegram_message_for_tests(1, "/session original display", { thread: topic_id }));
+  record_topic_intent_for_tests(app.database, 1, "开始讨论", { kind: "create", args: { name: "original display" } });
   await wait_for_for_tests(() => !!app.db.prepare("SELECT 1 FROM trading_sessions").get());
   const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
   const draft = await app.post(session, { kind: "system_version", content: { trading_logic: "合成", entry_exit_conditions: "合成",
@@ -479,9 +902,138 @@ test("a native reply keeps its original order display and closes a change questi
   view = z.uuid().parse(second?.id);
   reply(6, approve, second?.remote);
   await wait_for_for_tests(() => app.state("8") === "processed");
-  assert.equal(app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").get()?.item_id, btc);
+  const jobs = app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'");
+  assert.deepEqual(jobs.all(), []);
+  tg.updates.push(click_button_for_tests(9, Number(first?.remote), `session:approve:${first?.id}:1`));
+  await wait_for_for_tests(() => tg.calls.some(call => call.args.offset === 10));
+  assert.deepEqual(jobs.all(), []);
+  const data = `session:approve:${view}:1`;
+  const card = tg.messages.get(Number(second?.remote));
+  assert.ok(JSON.stringify(card?.reply_markup).includes(data));
+  tg.updates.push(click_button_for_tests(10, Number(second?.remote), data));
+  await wait_for_for_tests(() => !!jobs.get());
+  assert.deepEqual(jobs.all().map(row => row.item_id), [btc]);
   assert.equal(app.db.prepare("SELECT status FROM proposal_items WHERE id=?").get(eth)?.status, "superseded");
   await wait_for_for_tests(() => [...tg.messages.values()].some(message => String(message.text).includes("已批准所选项")));
+});
+
+test("Session dialogue joins a late reply and restores the BTC discussion over loopback HTTP", async t => {
+  const first_reply = "先核对回踩时的成交量与止损距离。";
+  let held_a: ServerResponse | undefined;
+  let held_b: ServerResponse | undefined;
+  const app = await setup_for_tests(t, (_, res) => {
+    if (!held_a) held_a = res;
+    else held_b = res;
+  });
+  const session_ref = await app.create("BTC 回撤观察");
+  const scope = `session:${session_ref}`;
+  const message_path = `/v1/sessions/${session_ref}/messages?limit=50`;
+  const discussion = { venue: "hyperliquid", network: "MAINNET", instrument: "BTC", instrument_type: "perpetual",
+    interval: "1h", as_of_ms: 1798192800000, annotations: [{ direction: "long", start_ms: 1798185600000,
+      end_ms: 1798189200000, entry: "90000", take_profit: "93000", stop_loss: "89000" }] };
+  const question = "如果回踩入场价，这个标注的风险是什么？";
+  const sent_a = await app.api(`/v1/messages?scope=${scope}`, { method: "POST", id: "discussion-a", body: { text: question, discussion } });
+  assert.equal(sent_a.status, 201);
+  const receipt_schema = z.object({ event_ref: z.uuid(), seq: z.int() });
+  const receipt_a = receipt_schema.parse(await sent_a.json());
+  const sent_b = await app.api(`/v1/messages?scope=${scope}`, { method: "POST", id: "discussion-b", body: { text: "下次复查时记录什么？" } });
+  assert.equal(sent_b.status, 201);
+  const receipt_b = receipt_schema.parse(await sent_b.json());
+  const cli_receipt = await app.cli(["receipt", "--scope", scope, "--request-id", "discussion-a"]);
+  assert.equal(cli_receipt.status, 0, cli_receipt.stderr);
+  assert.deepEqual(receipt_schema.parse(JSON.parse(cli_receipt.stdout)), receipt_a);
+  const result_path = (id: string) => `/v1/results/${id}?scope=${scope}`;
+  assert.equal((await app.api(result_path("discussion-a"))).status, 404);
+  const unauthorized = await fetch(`http://127.0.0.1:${app.port}${message_path}`);
+  assert.equal(unauthorized.status, 401);
+  assert.deepEqual(await unauthorized.json(), { schema_version: 1, error: { code: "UNAUTHORIZED" } });
+  async function read() {
+    const response = await app.api(message_path);
+    assert.equal(response.status, 200);
+    return z.object({ schema_version: z.literal(1), session_ref: z.uuid(), name: z.string(), next_before: z.null(),
+      messages: z.array(receipt_schema.extend({ session_ref: z.uuid(), request_id: z.string(), received_at_ms: z.int().positive(),
+        text: z.string(), discussion: z.unknown(), result: z.looseObject({ state: z.string() }) })) }).parse(await response.json());
+  }
+  const received = await read();
+  assert.equal(received.name, "BTC 回撤观察");
+  assert.equal(received.session_ref, session_ref);
+  assert.deepEqual(received.messages.map(({ event_ref, seq, request_id, result }) => ({ event_ref, seq, request_id, result })), [
+    { ...receipt_a, request_id: "discussion-a", result: { state: "received" } },
+    { ...receipt_b, request_id: "discussion-b", result: { state: "received" } },
+  ]);
+  assert.partialDeepStrictEqual(received.messages[0], { session_ref, text: question, discussion });
+  assert.partialDeepStrictEqual(received.messages[1], { session_ref, discussion: null });
+
+  await app.start_agent();
+  await wait_for_for_tests(() => !!held_a);
+  assert.equal((await read()).messages[0]?.result.state, "pending");
+  assert.ok(held_a);
+  answer(held_a, [text(first_reply)]);
+  await wait_for_for_tests(() => !!held_b && app.state("discussion-a") === "processed");
+  const late = await read();
+  const result_response = await app.api(result_path("discussion-a"));
+  assert.equal(result_response.status, 200);
+  const { schema_version: _schema, kind: _kind, event_ref, ...result_a } = z.looseObject({
+    schema_version: z.literal(1), kind: z.literal("result"), event_ref: z.uuid(),
+  }).parse(await result_response.json());
+  assert.equal(event_ref, receipt_a.event_ref);
+  assert.deepEqual(late.messages[0], { ...received.messages[0], result: result_a });
+  assert.partialDeepStrictEqual(result_a, { state: "reply", text: first_reply, delivery: { status: "available" } });
+  assert.deepEqual(late.messages[1], { ...received.messages[1], result: { state: "pending" } });
+  assert.ok(held_b);
+  answer(held_b, [tool("record_input_processing", { kind: "done", basis: "讨论完毕",
+    outcome: { kind: "no_reply", reason: "already_addressed", explanation: "已处理" } })]);
+  await wait_for_for_tests(() => app.state("discussion-b") === "processed");
+  assert.deepEqual((await read()).messages[1]?.result, { state: "no_reply" });
+  const cli_result = await app.cli(["result", "--scope", scope, "--request-id", "discussion-a"]);
+  assert.equal(cli_result.status, 0, cli_result.stderr);
+  assert.partialDeepStrictEqual(JSON.parse(cli_result.stdout), { ...result_a, event_ref });
+  t.diagnostic(JSON.stringify({ session_ref, receipt_a, receipt_b, before_agent: received.messages.map(row => row.result.state),
+    after_late_reply: late.messages.map(row => ({ request_id: row.request_id, result: row.result })),
+    discussion: late.messages[0]?.discussion, unauthorized_status: unauthorized.status, cli_receipt: cli_receipt.status, cli_result: cli_result.status }));
+});
+
+test("Session history roundtrips only the viewport submitted with the matching HTTP chart attachment", async t => {
+  const app = await setup_for_tests(t, () => assert.fail("Unexpected model call"));
+  const session = await app.create("选区对照");
+  const other_session = await app.create("另一会话");
+  const hour = 3_600_000;
+  const start = Date.UTC(2026, 11, 26, 15);
+  const identity = { instrument: "BTC", interval: "1h", as_of_ms: Date.UTC(2026, 11, 28, 21) };
+  const discussion = { venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", ...identity,
+    annotations: [{ kind: "rectangle", start_ms: start, end_ms: start + 6 * hour, start_price: "47000", end_price: "51000" }] };
+  const viewport = { ...identity, visible_from_ms: start - 2 * hour, visible_to_ms: start + 9 * hour };
+  const endpoint = `/v1/messages?scope=session:${session}`;
+  const receipt = z.object({ event_ref: z.uuid(), seq: z.int() });
+  const submit = async (id: string, fields: object) => {
+    const response = await app.api(endpoint, { method: "POST", id, body: { text: id, ...fields } });
+    assert.equal(response.status, 201);
+    return receipt.parse(await response.json());
+  };
+  const matching = await submit("matching", { discussion, chart_context: viewport });
+  const legacy = await submit("legacy", { discussion });
+  const other_cutoff = await submit("other-cutoff", { discussion, chart_context: { ...viewport, as_of_ms: identity.as_of_ms + hour } });
+  const text_only = await submit("text-only", { chart_context: viewport });
+  const rejected = await app.api(endpoint, { method: "POST", id: "other-market",
+    body: { text: "other-market", discussion, chart_context: { ...viewport, instrument: "ETH" } } });
+  assert.equal(rejected.status, 400);
+
+  const history = (session_ref: string) => `/v1/sessions/${session_ref}/messages?limit=50`;
+  const get = async (session_ref: string) => {
+    const response = await app.api(history(session_ref));
+    assert.equal(response.status, 200);
+    return z.object({ schema_version: z.literal(1), messages: z.array(receipt.extend({
+      discussion: z.unknown(), chart_context: z.unknown().optional(),
+    })) }).parse(await response.json()).messages;
+  };
+  assert.deepEqual(await get(session), [
+    { ...matching, discussion, chart_context: viewport },
+    { ...legacy, discussion },
+    { ...other_cutoff, discussion },
+    { ...text_only, discussion: null },
+  ]);
+  assert.deepEqual(await get(other_session), []);
+  assert.equal((await fetch(`http://127.0.0.1:${app.port}${history(session)}`)).status, 401);
 });
 
 test("Session and General progress independently and preserve the first confirmation refusal", async t => {
@@ -617,7 +1169,7 @@ for (const origin of ["reply", "memory"] as const) {
     const prior = await app.send(session, "register-pair");
     const resumed_access: unknown[] = [];
     let paused = false;
-    const proxy = restart ? await listen_for_tests(t, async (body, path, res) => {
+    const proxy = restart ? await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
       const response = await fetch(`http://127.0.0.1:${app.tools.TOOL_RUNTIME_PORT}${path}`, { method: "POST",
         headers: { authorization: `Bearer ${app.tools.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" }, body });
       const result = await response.text();
@@ -730,7 +1282,7 @@ test("Session retries a rejected Watch registration after the agent restarts and
   await confirm_system_for_tests(app, session);
   let paused = false;
   const recovered: string[] = [];
-  const proxy = await listen_for_tests(t, async (body, path, res) => {
+  const proxy = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
     const response = await fetch(`http://127.0.0.1:${app.tools.TOOL_RUNTIME_PORT}${path}`, { method: "POST",
       headers: { authorization: `Bearer ${app.tools.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" }, body });
     const result = await response.text();
@@ -785,7 +1337,7 @@ for (const [stop_reason, max_tokens] of [["tool_use"], ["max_tokens"], ["tool_us
       else if (app.requests.length === 2) answer(res, [finish], stop_reason);
       else answer(res, [text("ordinary reply")]);
     }, tg);
-    tg.updates.push(telegram_message_for_tests(1, "/session fixed review", { thread: topic_id }));
+    record_topic_intent_for_tests(app.database, 1, "开始讨论", { kind: "create", args: { name: "fixed review" } });
     await wait_for_for_tests(() => tg.messages.size === 1);
     const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
     const system_version_ref = await confirm_system_for_tests(app, session);
@@ -837,6 +1389,8 @@ for (const [stop_reason, max_tokens] of [["tool_use"], ["max_tokens"], ["tool_us
     assert.equal(models().length, 2);
     const sent_requests = app.requests.map(body => JSON.parse(body));
     assert.equal(sent_requests.length, 4);
+    assert.deepEqual(sent_requests.map(request => request.tools.some((entry: { name: string }) => entry.name === "get_account_facts")),
+      [false, false, true, false]);
     for (const request of sent_requests) {
       assert.equal(Object.hasOwn(request, "max_tokens"), max_tokens !== undefined);
       assert.equal(request.max_tokens, max_tokens);
@@ -857,12 +1411,14 @@ async function verify_telegram_reminder_reply_for_tests(t: TestContext, agent_st
   const tg = await create_telegram_fixture_for_tests(t, 781);
   const app = await setup_for_tests(t, (body, res) => answer(res, [text(body.includes("native-question") ? "native-answer" : "silent-watch")]), tg);
   const topic = (id: number, text: string) => telegram_message_for_tests(id, text, { thread: topic_id });
-  tg.updates.push(topic(1, "/session native"));
+  record_topic_intent_for_tests(app.database, 1, "开始讨论", { kind: "create", args: { name: "native" } });
   await wait_for_for_tests(() => tg.messages.size === 1);
   const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
-  tg.updates.push(telegram_message_for_tests(2, "/session other topic", { thread: topic_id + 1 }),
-    telegram_message_for_tests(3, "/session other chat", { thread: topic_id, chat: -222 }));
-  await wait_for_for_tests(() => tg.messages.size === 3);
+  record_topic_intent_for_tests(app.database, 2, "另一个话题", { kind: "create", args: { name: "other topic" } }, topic_id + 1);
+  run_transaction(app.db, "write", 1, undefined, () => start_session(app.db, "other chat", {
+    channel: "telegram", chat_id: "-222", topic: { kind: "topic", topic_id: String(topic_id) },
+  }, Date.now()));
+  await wait_for_for_tests(() => tg.messages.size === 2);
   const system_version_ref = await confirm_system_for_tests(app, session);
   await app.post(session, { kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
     scope: { kind: "session", session_ref: session }, system_version_ref, purpose: "复查", condition: "前低",
@@ -914,7 +1470,7 @@ async function verify_telegram_reminder_reply_for_tests(t: TestContext, agent_st
     const message = tg.messages.get(Number(notice.remote));
     assert.partialDeepStrictEqual(message, { text: notice.text, message_thread_id: topic_id });
     assert.equal(String(message?.chat_id), String(chat_id));
-    assert.equal(tg.messages.size, 5);
+    assert.equal(tg.messages.size, 4);
     assert.equal(app.requests.length, 0);
     t.diagnostic(`pending notice delivered after ${elapsed_ms} ms, before agent startup`);
     await app.start_agent();
@@ -925,7 +1481,7 @@ async function verify_telegram_reminder_reply_for_tests(t: TestContext, agent_st
   // The queued question can finish before the reminder's own model turn.
   if (agent_start === "after_notice") await wait_for_for_tests(() => !!processed_watch.get(reminder.remote));
   assert.equal(outbox.get(pending_key)?.status, agent_start === "before_question" ? "cancelled" : "sent");
-  assert.equal(tg.messages.size, agent_start === "before_question" ? 5 : 6);
+  assert.equal(tg.messages.size, agent_start === "before_question" ? 4 : 5);
   const replies = [...tg.messages.values()].filter(message => message.text === "native-answer");
   assert.equal(replies.length, 1);
   assert.equal(replies[0]?.message_thread_id, topic_id);
@@ -971,10 +1527,8 @@ test("Telegram Session reports model and delivery failures and rechecks a retry 
     assert.ok(active);
     answer(res, [text(`answer-${active.name}`)], active.name === "truncated" ? "max_tokens" : "end_turn");
   }, tg);
-  tg.updates.push(...cases.map(({ name, thread }, index) => telegram_message_for_tests(index + 1, `/session ${name}`, { thread })));
-  await wait_for_for_tests(() => tg.messages.size === cases.length);
   await app.start_agent();
-  const result = app.db.prepare(`SELECT o.status,o.attempts,c.session_id FROM inbox_events e
+  const result = app.db.prepare(`SELECT e.id,o.status,o.attempts,c.session_id FROM inbox_events e
     JOIN conversation_scopes c ON c.id=e.scope_id JOIN outbox_messages o ON o.scope_id=e.scope_id AND
       o.dedupe_key IN ('telegram:reply:'||e.id,'telegram:failed:'||e.id) WHERE e.source_event_id=?`);
   tg.hooks.set("sendMessage", ({ args }, res) => {
@@ -999,10 +1553,12 @@ test("Telegram Session reports model and delivery failures and rechecks a retry 
     const row = result.get(String(10 + index));
     return row?.status === item.delivery && row.attempts === 1;
   }));
-  const delivered = [...tg.messages.values()].slice(cases.length);
+  const delivered = [...tg.messages.values()];
   assert.equal(delivered.length, 2);
   const failure = delivered.find(message => message.message_thread_id === topic_id);
-  assert.match(String(failure?.text), /处理失败.*\/withdraw /s);
+  assert.ok(failure);
+  assert.match(String(failure.text), /没处理完.*放弃.*重发/u);
+  get_recovery_button_for_tests(failure, "withdraw_text", z.uuid().parse(result.get("10")?.id));
   assert.equal(delivered.find(message => message.message_thread_id === topic_id + 2)?.text, "answer-lost");
   assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key LIKE 'telegram:pending:%' AND status='sent'")
     .get()?.n, 0);
@@ -1044,37 +1600,50 @@ test("Telegram Topic reports only the failed input of a paused Session Run acros
     answer(res, [text("follow-up reply")]);
   }, tg);
   const publish = (id: number, text: string) => tg.updates.push(telegram_message_for_tests(id, text, { thread: topic_id }));
-  publish(1, "/session queue");
-  await wait_for_for_tests(() => tg.messages.size === 1);
+  publish(2, "first Topic text");
+  publish(3, "second Topic text");
+  await wait_for_for_tests(() => app.state("2") === "pending" && app.state("3") === "pending");
   const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
   const read_result = async (id: number) => {
     const res = await app.api(`/v1/results/${chat_id}:${id}?scope=session:${session}&telegram_user_id=${user_id}`);
     assert.equal(res.status, 200);
     return z.looseObject({ state: z.string(), event_ref: z.uuid() }).parse(await res.json());
   };
-  publish(2, "first Topic text");
-  publish(3, "second Topic text");
-  await wait_for_for_tests(() => app.state("2") === "pending" && app.state("3") === "pending");
+  assert.equal(app.db.prepare("SELECT seq FROM inbox_events WHERE source_event_id='2'").get()?.seq, 1);
   await app.start_agent();
   const paused = app.db.prepare(`SELECT r.status FROM agent_runs r JOIN inbox_events e ON e.run_id=r.id
     WHERE e.source_event_id='2' AND EXISTS (SELECT 1 FROM checkpoints f WHERE f.run_id=r.id
       AND json_extract(f.state_json,'$.kind')='session_input_failed')`);
   await wait_for_for_tests(() => paused.get()?.status === "queued", 8000);
   const failure = await read_result(2);
-  const command = `/withdraw ${failure.event_ref}`;
   assert.equal(failure.state, "failed");
-  assert.ok(String(failure.notice).includes(command));
+  assert.match(String(failure.notice), /放弃.*重发/u);
   assert.equal((await read_result(3)).state, "pending");
   assert.deepEqual(batches, [["first Topic text", "second Topic text"]]);
-  const notices = () => tg.calls.filter(call => call.method === "sendMessage" && /处理失败|回复失败/.test(String(call.args.text)));
-  await wait_for_for_tests(() => notices().length > 0);
+  const notices = () => tg.calls.filter(call => call.method === "sendMessage"
+    && /没处理完|回复中断|处理失败|回复失败/u.test(String(call.args.text)));
+  const failed = app.db.prepare(`SELECT dedupe_key,result_remote_message_id remote FROM outbox_messages
+    WHERE dedupe_key LIKE 'telegram:failed:%' AND status='sent'`);
+  await wait_for_for_tests(() => !!failed.get());
+  assert.deepEqual(failed.all().map(row => row.dedupe_key), [`telegram:failed:${failure.event_ref}`]);
   assert.deepEqual(notices().map(call => [call.args.text, call.args.message_thread_id]), [[failure.notice, topic_id]]);
 
   app.core.child.kill("SIGTERM");
   assert.equal((await app.core.finished).status, 0);
   await app.start({ ...app.tools, ...tg.env_for_database(app.database) });
   assert.equal((await read_result(3)).state, "pending");
-  publish(4, command);
+  const sent = [...tg.messages].find(([, message]) => message.text === failure.notice);
+  assert.ok(sent);
+  const [remote, card] = sent;
+  const data = get_recovery_button_for_tests(card, "withdraw_text", failure.event_ref);
+  tg.updates.push(click_button_for_tests(4, remote, data, 43), click_button_for_tests(5, remote + 100, data));
+  await wait_for_for_tests(() => tg.calls.some(call => call.args.offset === 6));
+  const refusals = app.db.prepare(`SELECT processing_json->>'$.result.reason' reason FROM inbox_events
+    WHERE source='telegram:781' AND source_event_id IN ('4','5') ORDER BY seq`).all();
+  assert.deepEqual(refusals.map(row => row.reason), ["not_withdrawable", "invalid_display"]);
+  assert.equal((await read_result(2)).state, "failed");
+  assert.equal((await read_result(3)).state, "pending");
+  tg.updates.push(click_button_for_tests(6, remote, data));
   const replies = () => tg.calls.filter(call => call.method === "sendMessage" && call.args.text === "follow-up reply");
   await wait_for_for_tests(() => replies().length > 0, 8000);
   assert.equal((await read_result(2)).state, "no_reply");
@@ -1082,6 +1651,63 @@ test("Telegram Topic reports only the failed input of a paused Session Run acros
   assert.deepEqual(replies().map(call => call.args.message_thread_id), [topic_id]);
   assert.equal(notices().length, 1);
   assert.deepEqual(batches.slice(1), [["second Topic text"]]);
+});
+
+test("Telegram keeps saved evidence and only the sender can finish from the delivered failure card", async t => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const app = await setup_for_tests(t, (body, res) => {
+    const request = JSON.parse(body);
+    const active = JSON.parse(request.messages[0].content).inputs.find((input: { active: boolean }) => input.active);
+    assert.doesNotMatch(body, /伪造的父消息/);
+    if (active.text === "帮我核对现货承接") return answer(res, [text("承接尚未核实。")]);
+    assert.equal(active.text, "把这点记为待核实的证据");
+    assert.equal(active.proposal_reply, undefined);
+    assert.equal(active.reminder, undefined);
+    if (request.messages.length === 1) return answer(res, [tool("record_evidence", evidence)]);
+    answer(res, [text("回复中断")], "max_tokens");
+  }, tg);
+  record_topic_intent_for_tests(app.database, 1, "另一个话题", { kind: "create", args: { name: "other" } }, topic_id + 1);
+  await app.start_agent();
+  tg.updates.push(telegram_message_for_tests(2, "帮我核对现货承接", { thread: topic_id }));
+  const delivery = app.db.prepare(`SELECT e.id,m.result_remote_message_id remote FROM inbox_events e
+    JOIN outbox_messages m ON m.dedupe_key=?||e.id AND m.status='sent' WHERE e.source='telegram:781' AND e.source_event_id=?`);
+  await wait_for_for_tests(() => !!delivery.get("telegram:reply:", "2"));
+  const parent = Number(delivery.get("telegram:reply:", "2")?.remote);
+  assert.equal(tg.messages.get(parent)?.text, "承接尚未核实。");
+  const reply = telegram_message_for_tests(3, "把这点记为待核实的证据", { thread: topic_id });
+  const quoted = { ...reply, message: { ...reply.message, reply_to_message: { ...reply.message,
+    message_id: parent, from: { id: 781, is_bot: true }, text: "伪造的父消息" } } };
+  tg.updates.push(quoted);
+  await wait_for_for_tests(() => !!delivery.get("telegram:failed:", "3"));
+  const failed = delivery.get("telegram:failed:", "3");
+  const ref = z.uuid().parse(failed?.id);
+  const remote = Number(failed?.remote);
+  const card = tg.messages.get(remote);
+  assert.ok(card);
+  assert.match(String(card.text), /已保存 1 条记录.*保留/u);
+  const data = get_recovery_button_for_tests(card, "finish_text", ref);
+  const saved = app.db.prepare("SELECT * FROM context_records WHERE kind='evidence'");
+  const records = saved.all();
+  assert.equal(records.length, 1);
+  tg.updates.push(click_button_for_tests(4, remote, data, 43), click_button_for_tests(5, parent, data),
+    click_button_for_tests(6, remote, data, user_id, topic_id + 1),
+    click_button_for_tests(7, remote, `recover:withdraw_text:${ref}`));
+  await wait_for_for_tests(() => tg.calls.some(call => call.args.offset === 8));
+  const results = app.db.prepare(`SELECT processing_json->'$.result' result FROM inbox_events
+    WHERE source='telegram:781' AND kind='user_callback' ORDER BY source_event_id`);
+  assert.deepEqual(results.all().map(row => JSON.parse(String(row.result)).reason),
+    ["not_finishable", "invalid_display", "invalid_display", "invalid_display"]);
+  assert.equal(app.state("3"), "pending");
+  const click = click_button_for_tests(8, remote, data);
+  tg.updates.push(click, click, click_button_for_tests(9, remote, data));
+  await wait_for_for_tests(() => tg.calls.some(call => call.args.offset === 10));
+  const decisions = results.all().map(row => JSON.parse(String(row.result)));
+  assert.equal(decisions.length, 6);
+  assert.partialDeepStrictEqual(decisions[4], { state: "finished", retained_refs: [records[0]?.id] });
+  assert.equal(decisions[5].reason, "not_finishable");
+  assert.equal(app.state("3"), "processed");
+  assert.deepEqual(saved.all(), records);
+  assert.equal(app.requests.length, 3);
 });
 
 test("Session regenerates a rejected text reply with current evidence and paired tool results", async t => {

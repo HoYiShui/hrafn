@@ -1,9 +1,17 @@
+import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
+import { stored_recap_authorization } from "../../src/contracts/recap.js";
+import { read_session_recap } from "../../src/context/active-recap.js";
 import { build_session_context, get_readable_record, is_model_session_context_current } from "../../src/context/conversation.js";
+import { build_recap_result, recap_operations } from "../../src/context/recap.js";
+import { outbox_operations, type OutboxClaim } from "../../src/delivery/outbox-store.js";
+import { run_transaction } from "../../src/store/db-connection.js";
+import { create_episode_fixture_for_tests } from "./closed-episode.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
 
@@ -26,9 +34,13 @@ async function confirm_system(f: Core, session: string) {
   assert.equal((await post(f, session, command)).state, "confirmed");
 }
 
+type Episode = { id: string; session: string; at: number; authorization: {
+  episode_refs: string[]; sources: { record_ref: string; revision: number }[]; target: { kind: "create" };
+} };
+
 // Start at the persisted boundary supplied by the Episode and recap workers.
 function store_episode_for_tests(db: DatabaseSync, session: string, at: number, ended = true,
-  binding?: { binding_ref: string; generation: number; read_grant_revision: number; quantity: string; price: string }) {
+  binding?: { binding_ref: string; generation: number; read_grant_revision: number; quantity: string; price: string }): Episode {
   const id = randomUUID();
   const participation = randomUUID();
   const closure = ended ? randomUUID() : null;
@@ -44,8 +56,6 @@ function store_episode_for_tests(db: DatabaseSync, session: string, at: number, 
   const sources = [closure, participation].filter(ref => ref !== null).map(record_ref => ({ record_ref, revision: 1 }));
   return { id, session, at, authorization: { episode_refs: [id], sources, target: { kind: "create" } } };
 }
-
-type Episode = ReturnType<typeof store_episode_for_tests>;
 
 function store_recap_job_for_tests(db: DatabaseSync, episode: Episode, status: "queued" | "running" | "succeeded" | "cancelled") {
   const running = status === "running";
@@ -101,6 +111,13 @@ test("CLI reads the latest ended Episode and independently replies to each new r
   await confirm_system(f, session);
   const path = `/v1/sessions/${session}`;
   const command = { kind: "read_recap" };
+  async function read_desktop_recap(episode_ref: string) {
+    const response = await f.api(`${path}?limit=100&desktop=1`);
+    assert.equal(response.status, 200);
+    const history = z.object({ episodes: z.array(z.object({ episode_ref: z.uuid(), recap: result_schema.pick({ state: true, text: true }) })) })
+      .parse(await response.json());
+    return history.episodes.find(row => row.episode_ref === episode_ref)?.recap;
+  }
   assert.equal((await f.api(path, { method: "POST", id: "unauthorized", authorized: false, body: command })).status, 401);
 
   async function read(request_id: string, body: object = command) {
@@ -122,6 +139,8 @@ test("CLI reads the latest ended Episode and independently replies to each new r
   assert.equal(first.state, "recap_pending");
   assert.equal(first.progress, "running");
   assert.equal(first.episode_ref, in_flight.id);
+  assert.equal((await read_desktop_recap(in_flight.id))?.state, "recap_pending");
+  assert.equal((await read_desktop_recap(ongoing.id))?.state, "recap_unavailable");
   assert.equal((await read("ongoing", { ...command, episode_ref: ongoing.id })).reason, "episode_ongoing");
   assert.deepEqual(protected_state(audit), before);
 
@@ -154,6 +173,17 @@ test("CLI reads the latest ended Episode and independently replies to each new r
   assert.deepEqual(protected_state(audit), completed);
   assert.equal((await f.api(path, { method: "POST", id: "first", body: { ...command, episode_ref: in_flight.id } })).status, 409);
   assert.equal((await f.api(path, { method: "POST", id: "invalid", body: { ...command, episode_ref: "wrong" } })).status, 400);
+  assert.deepEqual(await read_desktop_recap(in_flight.id), {
+    state: "recap_available", text: recap_text, episode_ref: in_flight.id, record_ref,
+  });
+  const small_page = await f.api(`${path}?limit=1&desktop=1`);
+  const cursor = z.object({ next_cursor: z.string() }).parse(await small_page.json()).next_cursor;
+  assert.equal((await f.api(`${path}?limit=1&cursor=${cursor}`)).status, 400);
+  assert.equal((await f.api(`${path}?limit=1&desktop=1&cursor=${cursor}`)).status, 200);
+  supersede_recap_source_for_tests(seed, in_flight);
+  const revoked = await read_desktop_recap(in_flight.id);
+  assert.equal(revoked?.state, "recap_unavailable");
+  assert.notEqual(revoked?.text, recap_text);
 });
 
 test("recap details require the original current binding, read grant and source revisions across reads and replays", async t => {
@@ -428,17 +458,172 @@ test("HTTP combines requested recaps in order and retains the original receipt",
   assert.deepEqual(protected_state(audit), completed);
 });
 
+test("combined recap fees come from current authorized fills on new reads and receipt replay", t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  using db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
+  const tick = () => { t.mock.timers.tick(1); return Date.now(); };
+  const origin = { channel: "telegram", source: "telegram:7", user_id: "8", raw: "synthetic",
+    target: { channel: "telegram", chat_id: "-9", topic: { kind: "topic", topic_id: "10" } } } as const;
+  const { session_ref, scope_ref, fill_order_for_tests, close, post, run } = create_episode_fixture_for_tests(db, tick, origin);
+  // Attach fees before the Episode worker freezes the simulated fills as participation records.
+  db.exec(`CREATE TEMP TRIGGER record_fixture_fee AFTER INSERT ON main.fills
+    WHEN NEW.exchange_fill_id IN ('fill-1','fill-3','fill-4') BEGIN
+      UPDATE fills SET fee=CASE NEW.exchange_fill_id WHEN 'fill-1' THEN '0.003125' WHEN 'fill-3' THEN '-0.0005' ELSE '0.00001' END,
+        fee_asset=CASE NEW.exchange_fill_id WHEN 'fill-4' THEN 'BTC' ELSE 'USDC' END,revision=revision+1 WHERE id=NEW.id;
+    END;`);
+  const owner = randomUUID();
+  const close_and_publish_for_tests = (split?: string[]) => {
+    fill_order_for_tests("increase", true, split);
+    const { ended } = close();
+    const claim = run(recap_operations.claim_recap_work, owner);
+    assert.equal(claim?.authorized.episode_refs[0], ended.id);
+    assert.ok(claim);
+    const product = build_recap_result(claim);
+    const published = run(recap_operations.submit_background_result, { owner, request: product });
+    assert.ok(published);
+    return { ended, published, product };
+  };
+  const first = close_and_publish_for_tests();
+  const second = close_and_publish_for_tests();
+  const request_id = randomUUID();
+  const command = { kind: "read_recap" as const, episode_refs: [first.ended.id, second.ended.id] };
+  const read_for_tests = (id = randomUUID(), selection: object = command) =>
+    post({ kind: "command", session_ref, command: selection }, undefined, id);
+  const combined = combined_schema.parse(read_for_tests(request_id));
+  const fees = /累计成交费（依据第 1、2 项）0\.002625 USDC、0\.00001 BTC（3\/4 笔有记录）。缺失金额未知。资金费及净损益未核实。/u;
+  assert.match(combined.text, fees);
+  assert.deepEqual(combined.recaps.map(item => item.record_ref), [first.published.record_ref, second.published.record_ref]);
+  assert.match(combined.recaps[1]!.text, /成交费 -0\.0005 USDC、0\.00001 BTC/u);
+  const single = result_schema.parse(read_for_tests(randomUUID(), { kind: "read_recap", episode_ref: first.ended.id }));
+  assert.equal(single.text, first.product.payload.content);
+  assert.doesNotMatch(single.text, /累计成交费/u);
+  assert.match(single.text, /成交费 0\.003125 USDC（1\/2 笔有记录）/u);
+  assert.deepEqual(combined_schema.parse(read_for_tests(request_id)), combined);
+  const partial = combined_schema.parse(read_for_tests(randomUUID(), { ...command, episode_refs: [randomUUID(), first.ended.id] }));
+  assert.match(partial.text, /累计成交费（依据第 2 项）0\.003125 USDC（1\/2 笔有记录）/u);
+
+  const input_ref = z.uuid().parse(combined.input_ref);
+  const old_text = combined.text.slice(combined.text.indexOf("\n\n") + 2);
+  assert.equal(db.prepare("UPDATE inbox_events SET processing_json=json_set(processing_json,'$.result.text',?) WHERE id=?")
+    .run(old_text, input_ref).changes, 1);
+  assert.deepEqual(combined_schema.parse(read_for_tests(request_id)), combined);
+  assert.equal(db.prepare(`UPDATE inbox_events SET processing_json=json_insert(processing_json,'$.result.recaps[#]',
+    json_extract(processing_json,'$.result.recaps[0]')) WHERE id=?`).run(input_ref).changes, 1);
+  const duplicate = combined_schema.parse(read_for_tests(request_id));
+  assert.equal(duplicate.recaps.length, 3);
+  assert.match(duplicate.text, fees);
+
+  const authorization = stored_recap_authorization.parse(JSON.parse(z.string().parse(db.prepare(
+    "SELECT payload_json FROM jobs WHERE kind='recap' AND dedupe_key=?").get(`recap:${second.ended.id}`)?.payload_json))).authorized;
+  const episode = { id: second.ended.id, session: session_ref, at: tick(), authorization };
+  const telegram = () => run_transaction(db, "read", 1, undefined,
+    () => combined_schema.parse(read_session_recap(db, { session_ref, scope_ref, channel: "telegram" }, command)));
+  const queued = (selection: object) => {
+    const id = randomUUID();
+    const read = () => result_schema.parse(post({ kind: "command", session_ref, command: selection }, origin, id));
+    const result = read();
+    const row = db.prepare(`SELECT id,content_json->>'text' text FROM outbox_messages
+      WHERE dedupe_key='telegram:reply:'||? AND status='queued' AND target_snapshot_json->>'channel'='telegram'`)
+      .get(z.uuid().parse(result.input_ref));
+    assert.equal(row?.text, result.text);
+    assert.ok(result.text.length <= 4096);
+    assert.deepEqual(read(), result);
+    t.diagnostic(JSON.stringify({ queued: row?.id, units: result.text.length, text: result.text.slice(0, 240) }));
+    return { ...result, message: row?.id, read };
+  };
+  t.diagnostic(JSON.stringify({ duplicate_items: duplicate.recaps.length, fees: duplicate.text.split("\n")[0] }));
+  const exact = second.product.payload.content + "合".repeat(4096 - combined.text.length - 2) + "📖";
+  store_recap_for_tests(db, episode, { text: exact });
+  assert.equal(telegram().text.length, 4096);
+  assert.equal(queued(command).text, telegram().text);
+  store_recap_for_tests(db, { ...episode, at: tick() }, { text: `${exact}。` });
+  const compact = telegram();
+  assert.equal(compact.text_omitted, true);
+  assert.ok(compact.text.length < 4096);
+  assert.match(compact.text, fees);
+  assert.ok(compact.text.includes(first.published.record_ref));
+  assert.doesNotMatch(compact.text, /事前依据/u);
+  assert.ok(read_for_tests(request_id).text === duplicate.text);
+  const grouped = queued(command);
+  assert.equal(grouped.text, compact.text);
+  const selection = { kind: "read_recap", episode_ref: second.ended.id };
+  const single_fees = /成交费 -0\.0005 USDC、0\.00001 BTC（2\/2 笔有记录）。资金费及净损益未核实。/u;
+  const legacy = "旧版回顾正文。";
+  store_recap_for_tests(db, { ...episode, at: tick() }, { text: legacy });
+  const legacy_read = queued(selection);
+  assert.match(legacy_read.text, single_fees);
+  assert.ok(legacy_read.text.includes(legacy));
+  const padded = legacy + "合".repeat(4096 - legacy_read.text.length - 2) + "📖";
+  store_recap_for_tests(db, { ...episode, at: tick() }, { text: padded });
+  const full = queued(selection);
+  assert.equal(full.text.length, 4096);
+  assert.match(full.text, single_fees);
+  store_recap_for_tests(db, { ...episode, at: tick() }, { text: padded + "。" });
+  const shortened = queued(selection);
+  assert.match(shortened.text, /回顾太长/u);
+  assert.match(shortened.text, single_fees);
+  const http = result_schema.parse(read_for_tests(randomUUID(), selection));
+  assert.equal(http.text.length, 4097);
+  assert.match(http.text, single_fees);
+  // Equal fees on distinct fills of one order must both count. Other assets overflow even without the body.
+  const amount = "1".repeat(64) + "." + "2".repeat(64);
+  db.exec(`CREATE TEMP TRIGGER split_fees AFTER INSERT ON main.fills WHEN NEW.exchange_fill_id LIKE 'fill-5-%' BEGIN
+    UPDATE fills SET fee=CASE WHEN NEW.exchange_fill_id IN ('fill-5-0','fill-5-1') THEN '0.25' ELSE '${amount}' END,
+      fee_asset=CASE WHEN NEW.exchange_fill_id IN ('fill-5-0','fill-5-1') THEN 'USDC' ELSE NEW.exchange_fill_id END,
+      revision=revision+1 WHERE id=NEW.id;
+    END;`);
+  const large = close_and_publish_for_tests(Array.from({ length: 40 }, () => "0.0005"));
+  const one = { kind: "read_recap", episode_ref: large.ended.id };
+  const many = { kind: "read_recap", episode_refs: [large.ended.id, first.ended.id] };
+  for (const [query, total, coverage] of [[one, "0.5 USDC", "40/41"], [many, "0.503125 USDC", "41/43"]] as const) {
+    const unbounded = result_schema.parse(read_for_tests(randomUUID(), query));
+    assert.ok(unbounded.text.length > 4096 && unbounded.text.includes(total) && unbounded.text.includes(coverage));
+    const reply = queued(query);
+    assert.match(reply.text, /明细超出消息长度上限.*缺失金额未知。资金费及净损益未核实/u);
+    assert.ok(reply.text.includes(coverage) && !reply.text.includes(amount));
+    t.diagnostic(JSON.stringify({ http_units: unbounded.text.length, total, coverage }));
+  }
+  const notice = z.string().parse(db.prepare("SELECT content_json->>'text' text FROM outbox_messages WHERE id=?")
+    .get(large.published.message_ref)?.text);
+  t.diagnostic(JSON.stringify({ notice_units: notice.length, notice: notice.slice(0, 180) }));
+  assert.ok(notice.length <= 4096);
+  assert.match(notice, /明细超出消息长度上限.*40\/41/u);
+  const claims: OutboxClaim[] = [];
+  for (;;) {
+    const claim = run(outbox_operations.claim_outbox_message, { owner, now: tick(), simulate: true });
+    if (!claim) break;
+    if (claim.id === grouped.message || claim.id === shortened.message || claim.id === large.published.message_ref) claims.push(claim);
+  }
+  const current = () => claims.map(claim => run(outbox_operations.is_outbox_claim_current,
+    { ...claim, owner, source: origin.source, users: [origin.user_id], simulate: true }));
+  assert.deepEqual(current(), [true, true, true]);
+
+  assert.equal(db.prepare(`UPDATE accounts SET read_authorization_json='{"account_facts":false,"revision":2}' WHERE id='demo-empty'`)
+    .run().changes, 1);
+  assert.deepEqual(current(), [false, false, false]);
+  t.diagnostic(JSON.stringify({ http_units: http.text.length, revoked_claims_current: current(), replay: shortened.read().text }));
+  for (const output of [read_for_tests(), read_for_tests(request_id), telegram(), grouped.read(), shortened.read(),
+    legacy_read.read(), queued(selection).read()]) {
+    assert.match(JSON.stringify(output), /当前只能查看回顾摘要和可读的依据/u);
+    assert.doesNotMatch(JSON.stringify(output), /累计成交费|成本口径|0\.002625|0\.003125|0\.00001/u);
+  }
+});
+
 test("Telegram Topic replies use the current authorized user and replay the original receipt", async t => {
   const tg = await create_telegram_fixture_for_tests(t);
   const f = await create_core_fixture_for_tests(t);
   const core = await f.start(tg.env_for_database(f.db));
   using audit = new DatabaseSync(f.db, { readOnly: true });
-  function send(id: number, text: string, user = user_id, thread = topic_id) {
+  function send(id: number, text: string, command: object, user = user_id, thread = topic_id) {
+    const json = record_topic_intent_for_tests(f.db, id, text, command, thread, user);
+    // Replay the same update through polling. It must not create another input or reply.
     tg.updates.push(telegram_message_for_tests(id, text, { thread, user }));
+    return json;
   }
   const offset = (id: number) => wait_for_for_tests(() => tg.calls.some(c => c.method === "getUpdates" && c.args.offset === id + 1));
-  send(1, "/session recap topic");
-  send(2, "/session other topic", user_id, topic_id + 1);
+  send(1, "复盘", { kind: "create", args: { name: "recap topic" } });
+  send(2, "其他话题", { kind: "create", args: { name: "other topic" } }, user_id, topic_id + 1);
   await offset(2);
   await wait_for_for_tests(() => tg.messages.size === 2);
   const session = z.uuid().parse(audit.prepare("SELECT id FROM trading_sessions WHERE route_json->>'$.topic.topic_id'=?").get(String(topic_id))?.id);
@@ -448,16 +633,19 @@ test("Telegram Topic replies use the current authorized user and replay the orig
   store_recap_job_for_tests(seed, episode, "succeeded");
   store_recap_for_tests(seed, episode);
   const before = protected_state(audit);
-  send(3, "/recap", 999);
-  send(4, `/recap ${episode.id}`, user_id, topic_id + 1);
-  send(5, "/recap invalid");
-  send(6, "/recap");
-  send(7, `/recap ${episode.id}`, 43);
+  const latest = { kind: "read_recap" };
+  const selected = { ...latest, episode_ref: episode.id };
+  tg.updates.push(telegram_message_for_tests(3, "复盘最近一轮", { thread: topic_id, user: 999 }));
+  send(4, "查看指定轮次", selected, user_id, topic_id + 1);
+  send(5, "复盘未知轮次", { ...latest, episode_ref: "invalid" });
+  send(6, "复盘最近一轮", latest);
+  const saved = send(7, "复盘指定轮次", selected, 43);
   await offset(7);
+  assert.equal(record_topic_intent_for_tests(f.db, 7, "复盘指定轮次", selected, topic_id, 43), saved);
   await wait_for_for_tests(() => tg.messages.size === 6);
   const deliveries = [...tg.messages.values()].slice(2);
   assert.ok(deliveries.some(m => m.message_thread_id === topic_id + 1 && /未找到/u.test(String(m.text))));
-  assert.ok(deliveries.some(m => m.message_thread_id === topic_id && /\/recap/u.test(String(m.text)) && /UUID/u.test(String(m.text))));
+  assert.ok(deliveries.some(m => m.message_thread_id === topic_id && /说明.*复盘.*轮次/u.test(String(m.text))));
   assert.equal(deliveries.filter(m => m.message_thread_id === topic_id && m.text === recap_text && !m.reply_markup).length, 2);
   assert.equal(audit.prepare("SELECT id FROM inbox_events WHERE source='telegram:781' AND source_event_id='3'").get(), undefined);
   assert.deepEqual(protected_state(audit), before);
@@ -479,8 +667,8 @@ test("Telegram Topic replies use the current authorized user and replay the orig
   assert.deepEqual([prior.get("6"), prior.get("7")], original);
   assert.equal(tg.messages.size, 6);
   assert.equal((await f.cli([...args, "43"])).status, 9);
-  send(8, "/recap", 43);
-  send(9, "/recap");
+  tg.updates.push(telegram_message_for_tests(8, "复盘最近一轮", { thread: topic_id, user: 43 }));
+  send(9, "复盘最近一轮", latest);
   await offset(9);
   await wait_for_for_tests(() => tg.messages.size === 7);
   assert.equal(prior.get("8"), undefined);
@@ -494,10 +682,9 @@ test("Telegram delivers combined recaps up to its text limit and offers single l
   await f.start(tg.env_for_database(f.db));
   using audit = new DatabaseSync(f.db, { readOnly: true });
   let id = 0;
-  async function send(text: string) {
+  async function send(command: object, text = "按顺序复盘这些轮次") {
     const count = tg.messages.size;
-    tg.updates.push(telegram_message_for_tests(++id, text, { thread: topic_id }));
-    await wait_for_for_tests(() => tg.calls.some(c => c.method === "getUpdates" && c.args.offset === id + 1));
+    record_topic_intent_for_tests(f.db, ++id, text, command);
     await wait_for_for_tests(() => tg.messages.size === count + 1);
     const message = [...tg.messages.values()].at(-1);
     assert.equal(message?.message_thread_id, topic_id);
@@ -505,7 +692,7 @@ test("Telegram delivers combined recaps up to its text limit and offers single l
     return z.string().min(1).max(4096).parse(message?.text);
   }
 
-  await send("/session combined recap topic");
+  await send({ kind: "create", args: { name: "combined recap topic" } }, "合并复盘");
   const session = z.uuid().parse(audit.prepare("SELECT id FROM trading_sessions WHERE route_json->>'$.topic.topic_id'=?")
     .get(String(topic_id))?.id);
   await confirm_system(f, session);
@@ -520,12 +707,13 @@ test("Telegram delivers combined recaps up to its text limit and offers single l
   store_recap_for_tests(seed, older);
   const newer_text = "合成新轮回顾。";
   const newer_record = store_recap_for_tests(seed, newer, { text: newer_text });
-  const command = `/recap ${newer.id}  ${older.id} ${pending.id}`;
+  const command = { kind: "read_recap", episode_refs: [newer.id, older.id, pending.id] };
+  const single = { kind: "read_recap", episode_ref: older.id };
   const before = protected_state(audit);
   const normal = await send(command);
   assert.ok(normal.indexOf(newer_text) >= 0 && normal.indexOf(newer_text) < normal.indexOf(recap_text));
   assert.ok(normal.includes(newer_record) && normal.includes(pending.id) && normal.includes("正在排队"));
-  assert.match(await send(`/recap ${older.id} ${older.id}`), /以空格分隔/u);
+  assert.match(await send({ ...command, episode_refs: [older.id, older.id] }), /说明.*复盘.*轮次/u);
   assert.deepEqual(protected_state(audit), before);
 
   const exact_text = `${recap_text}${"合".repeat(4096 - normal.length - 2)}📖`;
@@ -537,7 +725,7 @@ test("Telegram delivers combined recaps up to its text limit and offers single l
   const older_record = store_recap_for_tests(seed, older, { text: long_text });
   const after = protected_state(audit);
   const compact = await send(command);
-  assert.match(compact, /超过 Telegram 字数限制.*逐个发送 \/recap/u);
+  assert.match(compact, /一次放不下.*展开第 1 项/u);
   for (const ref of [newer.id, newer_record, older.id, older_record, pending.id]) assert.ok(compact.includes(ref));
   assert.match(compact, /正在排队/u);
   assert.ok(!compact.includes(recap_text) && !compact.includes(newer_text));
@@ -555,11 +743,11 @@ test("Telegram delivers combined recaps up to its text limit and offers single l
   assert.equal(http.text_omitted, false);
   assert.equal(http.text.length, 4097);
   assert.ok(http.text.includes(long_text));
-  assert.equal(await send(`/recap ${older.id}`), long_text);
+  assert.equal(await send(single, "展开第 2 项"), long_text);
   assert.deepEqual(protected_state(audit), after);
 
   const oversized = `${recap_text}${"合".repeat(4097 - recap_text.length)}`;
   store_recap_for_tests(seed, older, { text: oversized });
-  assert.match(await send(`/recap ${older.id}`), /超过 Telegram 字数限制.*CLI 或 HTTP 单查/u);
+  assert.match(await send(single, "展开第 2 项"), /回顾太长.*分开问/u);
   assert.equal((await post(f, session, { kind: "read_recap", episode_ref: older.id })).text, oversized);
 });

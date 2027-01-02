@@ -1,4 +1,4 @@
-import { isLosslessNumber, parse, type LosslessNumber } from "lossless-json";
+import { parse } from "lossless-json";
 import { z } from "zod";
 import type { MarketWatchSource } from "../../../contracts/market-watch.js";
 import { book_stale_after_ms, candles_result, default_candle_count, get_candle_window, market_context_fields,
@@ -6,6 +6,7 @@ import { book_stale_after_ms, candles_result, default_candle_count, get_candle_w
   public_market_identity, type MarketArgsByName, type MarketTool } from "../../../contracts/market.js";
 import { check_json_keys } from "../../../contracts/strict-json.js";
 import { Finance } from "../wire.js";
+import { build_candle, has_valid_candle_prices, native_bar, native_number, native_time } from "./candle.js";
 
 const info_url = "https://api.hyperliquid.xyz/info";
 const response_limit = 512 * 1024;
@@ -13,12 +14,6 @@ const transient_network_codes = new Set([
   "EAI_AGAIN", "ECONNABORTED", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "EPIPE", "ETIMEDOUT",
   "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET",
 ]);
-const native_number = z.custom<LosslessNumber>(isLosslessNumber);
-const native_time = native_number.transform(value => value.value)
-  .pipe(z.string().regex(/^\d{1,16}$/)).transform(Number).pipe(market_timestamp);
-const native_bar = z.object({ s: market_instrument, i: z.string(), t: native_time, T: native_time,
-  o: positive_market_decimal, h: positive_market_decimal, l: positive_market_decimal, c: positive_market_decimal,
-  v: nonnegative_market_decimal });
 const native_candle_rows = z.array(z.unknown()).max(200);
 const native_bars = native_candle_rows.pipe(z.array(native_bar));
 const native_candle_open = z.object({ t: native_number });
@@ -105,16 +100,10 @@ function decode_candles(raw: unknown, args: MarketArgsByName["get_candles"], win
       throw new Error("Unexpected candle identity or interval");
     }
     if (bar.t < start || bar.T >= end) continue;
-    const low = new Finance(bar.l);
-    const high = new Finance(bar.h);
-    if (selected.has(bar.t) || low.gt(high) || low.gt(bar.o) || low.gt(bar.c) || high.lt(bar.o) || high.lt(bar.c)) {
-      throw new Error("Invalid closed candle");
-    }
+    if (selected.has(bar.t) || !has_valid_candle_prices(bar)) throw new Error("Invalid closed candle");
     selected.set(bar.t, bar);
   }
-  return [...selected.values()].sort((a, b) => a.t - b.t).map(bar => ({
-    open_time_ms: bar.t, close_time_ms: bar.T + 1, open: bar.o, high: bar.h, low: bar.l, close: bar.c, volume: bar.v,
-  }));
+  return [...selected.values()].sort((a, b) => a.t - b.t).map(build_candle);
 }
 
 function decode_watch_candles(raw: unknown, args: MarketArgsByName["get_candles"], window: ReturnType<typeof get_candle_window>) {

@@ -5,13 +5,15 @@ import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
-import type { ObservationEnvelope } from "../../src/adapters/exchanges/hyperliquid/observations.js";
+import { parse_exchange_observation, type ObservationEnvelope } from "../../src/adapters/exchanges/hyperliquid/observations.js";
+import { order_intent } from "../../src/contracts/order-proposals.js";
+import { merge_replay_facts } from "../../src/trading/hyperliquid-facts.js";
 import { account_scope } from "../../src/adapters/exchanges/hyperliquid/scope.js";
 import { initialize_connection, run_transaction } from "../../src/store/db-connection.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
 import { create_hyperliquid_replay_core, type ReplaySender } from "../../src/trading/hyperliquid-execution.js";
 import { create_hyperliquid_replay_reconciler } from "../../src/trading/hyperliquid-reconciliation.js";
-import type { ReplayRequest } from "../../src/trading/hyperliquid-replay.js";
+import { prepare_replay_action, type ReplayRequest } from "../../src/trading/hyperliquid-replay.js";
 import { create_replay_session_for_tests, open_replay_for_tests } from "./hyperliquid-fixture.js";
 import { market, native_fill, native_order, other_address, shared_oid, wire_json } from "./hyperliquid-replay.js";
 
@@ -301,6 +303,28 @@ for (const delivery of ["early", "late"]) {
     assert.equal(sends, 1);
   });
 }
+
+test("valid replay history cannot bind fill observations from another account or network", async () => {
+  using db = open_replay_for_tests();
+  const { fixture, request, attempt_ref, at, item } = await dispatch_for_tests(db);
+  const prepared = prepare_replay_action(db, request, item, order_intent.parse(fixture.intent));
+  assert.ok(prepared);
+  const scope = { ...fixture.binding, attempt_ref, client_order_id: request.client_order_id };
+  const [history, fills] = feedback(request, at, "0", [native_fill({ time: at, sz: "1" })])
+    .map(entry => parse_exchange_observation(prepared.account.scope, entry));
+  assert.ok(history && fills?.kind === "fills");
+  for (const change of [{ external_account_id: other_address }, { network: "testnet" }, { account_id: crypto.randomUUID() }]) {
+    const foreign = account_scope.parse({ ...fills.scope, ...change });
+    for (const batch of [fills.fills, []]) {
+      const observations = [history, { ...fills, scope: foreign, fills: batch }];
+      run_transaction(db, "write", 1, undefined, () => {
+        assert.equal(merge_replay_facts(db, scope, prepared, observations, at, Date.now()).kind, "conflict");
+      });
+      assert.equal(db.prepare("SELECT count(*) n FROM orders").get()?.n, 0);
+      assert.equal(db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+    }
+  }
+});
 
 test("a mismatched order id or conflicting fill never overwrites evidence or advances the order", async () => {
   using db = open_replay_for_tests();

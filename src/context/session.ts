@@ -6,10 +6,15 @@ import { cursor_signature_bytes, episode_evidence_source, history_collections, h
 import { instant, market_watch_reply, market_watch_source } from "../contracts/watch.js";
 import { define_operation } from "../store/db-operation.js";
 import type { DbValue } from "../store/db-protocol.js";
-import { current_market_watch, session_watch_columns } from "../watch/lifecycle.js";
+import { session_watch_columns } from "../watch/lifecycle.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "./active-recap.js";
 import { is_session_reply_current } from "./conversation.js";
+import { delivered_topic_sample, list_watch_chart_drawings, readable_http_market_reply } from "./watch-charts.js";
 import { execution_notification_query } from "./execution-notifications.js";
+import { can_accept_telegram } from "../store/telegram-config.js";
+import { can_read_client_session } from "./session-dialogue.js";
+import { desktop_history_collections, project_desktop_episode, project_desktop_follow_up, project_desktop_watch,
+  project_topic_price_alert } from "./desktop-history.js";
 import { episode_history_query, fill_history_query, get_episode_evidence_content, get_episode_history_grants, get_recap_content, is_episode_evidence,
   is_readable_account_attribution, is_session_recap, order_history_query } from "./episode-history.js";
 
@@ -23,19 +28,6 @@ const follow_up = z.object({ input_ref: z.uuid(), seq: z.int(), received_at_ms: 
   semantic_status: z.string(), payload_json: z.string(), message_ref: z.uuid(), delivery: z.string(),
   text: z.string(), queued_at_ms: instant, source: z.string() });
 
-const readable_http_market_reply = `(${current_market_watch}
-  AND m.operation='send' AND m.view_id IS NULL AND m.health_revision IS NULL
-  AND m.status='sent' AND m.delivery_result_json->>'kind'='api_available'
-  AND m.target_snapshot_json='{"channel":"http"}' AND s.route_json=m.target_snapshot_json
-  AND e.payload_json->'$.target'=m.target_snapshot_json AND typeof(m.content_json->>'text')='text'
-  AND e.semantic_status='processed' AND e.processing_json->>'kind'='session'
-  AND e.processing_json->>'$.result.session_ref'=s.id AND e.processing_json->>'$.outcome.kind'='reply'
-  AND e.processing_json->>'message_ref'=m.id
-  AND EXISTS (SELECT 1 FROM tool_calls t JOIN json_each(t.result_json,'$.message_refs') ref
-    WHERE t.id=e.processing_json->>'tool_call_ref' AND t.input_id=e.id AND t.model_call_id IS NOT NULL
-      AND t.tool_name='record_input_processing' AND t.status='succeeded' AND t.canonical_call_id IS NULL
-      AND t.result_json->>'input_ref'=e.id AND ref.value=m.id))`;
-
 type HistoryCollection = typeof history_collections[number];
 type Row = Record<string, SQLOutputValue>;
 type HistoryRow = { [key: string]: DbValue };
@@ -48,6 +40,14 @@ type HistoryQuery<Result extends HistoryRow> = {
   account_scoped?: true;
 };
 const keep_row = (row: Row) => row;
+
+function follow_up_scope(market: string) {
+  return `FROM conversation_scopes c JOIN trading_sessions s ON s.id=c.session_id
+    JOIN inbox_events e ON c.id=e.scope_id
+    JOIN outbox_messages m ON m.scope_id=e.scope_id AND m.dedupe_key=(CASE e.source
+      WHEN 'core:follow' THEN 'follow:' WHEN '${market_watch_source}' THEN '${market_watch_reply}' END)||e.id
+    WHERE c.session_id=? AND (e.source='core:follow' OR ${market})`;
+}
 
 const legacy_record = `(r.kind NOT IN ('attribution','recap') AND
   (r.kind IN ('evidence','correction','memory','summary') OR r.source IN ('mark_replay','discussion')))`;
@@ -80,7 +80,9 @@ const queries = {
     },
   },
   watches: {
-    columns: session_watch_columns, scope: "FROM watches WHERE session_id=?", key: "rowid", parse: keep_row,
+    columns: session_watch_columns, scope: "FROM watches WHERE session_id=?", key: "rowid", parse(row, db, history) {
+      return history.desktop ? project_desktop_watch(db, history.session_ref, row) : row;
+    },
   },
   records: {
     columns: `${record_columns},CASE WHEN NOT ${is_episode_evidence} THEN r.content_json END content_json`,
@@ -103,21 +105,35 @@ const queries = {
   },
   follow_up: {
     columns: `e.id input_ref,e.seq,e.received_at received_at_ms,e.semantic_status,e.payload_json,e.source,
-      m.id message_ref,m.status delivery,json_extract(m.content_json,'$.text') text,m.created_at queued_at_ms`,
-    scope: `FROM conversation_scopes c JOIN trading_sessions s ON s.id=c.session_id
-      JOIN inbox_events e ON c.id=e.scope_id
-      JOIN outbox_messages m ON m.scope_id=e.scope_id AND m.dedupe_key=(CASE e.source
-        WHEN 'core:follow' THEN 'follow:' WHEN '${market_watch_source}' THEN '${market_watch_reply}' END)||e.id
-      WHERE c.session_id=? AND (e.source='core:follow' OR ${readable_http_market_reply})`,
+      m.id message_ref,m.status delivery, m.target_snapshot_json->>'channel' channel,
+      CASE WHEN e.source='${market_watch_source}' AND m.target_snapshot_json->>'channel'='telegram'
+        THEN '' ELSE json_extract(m.content_json,'$.text') END text,m.created_at queued_at_ms`,
+    scope: follow_up_scope(readable_http_market_reply),
     key: "e.seq",
-    parse(row, db) {
+    parse(row, db, history) {
+      const topic = row.channel === "telegram" && row.source === market_watch_source;
+      if (topic && !history.topic) return null;
       const { payload_json, source, ...fields } = follow_up.parse(row);
       if (source === market_watch_source && !is_session_reply_current(db, fields.input_ref)) return null;
-      return { ...fields, event: JSON.parse(payload_json) };
+      if (topic) {
+        const event = project_topic_price_alert(db, history.session_ref, payload_json);
+        if (!event?.checks?.length) return null;
+        const prices = event.checks.map(({sample}) => `${sample.instrument} 买一价 ${sample.price}`);
+        return { ...fields, event, text: `${prices.join("、")}，已触发画线观察。提醒已送达原 Telegram 话题。` };
+      }
+      const event = history.desktop ? project_desktop_follow_up(db, history.session_ref, fields, payload_json) : JSON.parse(payload_json);
+      if (!event) return null;
+      const drawings = source === market_watch_source ? list_watch_chart_drawings(db, history.session_ref, fields.input_ref) : [];
+      return { ...fields, event, ...(drawings.length && { chart_drawings: drawings }) };
     },
   },
   execution_notifications: execution_notification_query,
-  episodes: episode_history_query,
+  episodes: {
+    ...episode_history_query,
+    parse(row, db, history) {
+      return history.desktop ? project_desktop_episode(db, history.session_ref, history.account_grants, row) : episode_history_query.parse(row);
+    },
+  },
   episode_records: {
     columns: `${record_columns},CASE WHEN r.kind='recap' THEN r.content_json END content_json`,
     scope: `FROM context_records r WHERE r.session_id=?1 AND NOT ${legacy_record}
@@ -130,7 +146,7 @@ const queries = {
       const content = typeof content_json === "string"
         ? get_recap_content(db, history.session_ref, history.account_grants, z.uuid().parse(row.record_ref), content_json)
         : row.kind === "attribution" && source.success && typeof row.record_ref === "string"
-          ? get_episode_evidence_content(db, history.session_ref, history.account_grants, row.record_ref, source.data)
+          ? get_episode_evidence_content(db, history.session_ref, history.account_grants, row.record_ref, source.data, true)
           : null;
       return { ...row, content };
     },
@@ -147,8 +163,17 @@ function get_session_metadata(db: DatabaseSync, session_ref: string) {
 
 type SessionMetadata = NonNullable<ReturnType<typeof get_session_metadata>>;
 
-function get_history_scope(db: DatabaseSync, session: SessionMetadata) {
-  return { ...session, account_grants: get_episode_history_grants(db, session.session_ref) };
+function get_history_scope(db: DatabaseSync, session: SessionMetadata, desktop = false, personal?: HistoryPageRequest["personal"]) {
+  // Only the original Topic owner can see their own Desktop-triggered price observations.
+  const topic = !!(desktop && personal && can_accept_telegram(db, personal.source, personal.chat_id, personal.user_id)
+    && db.prepare(`SELECT 1 FROM trading_sessions s JOIN conversation_scopes c ON c.session_id=s.id
+      JOIN inbox_events owner ON owner.scope_id=c.id AND owner.seq=1 AND owner.kind='user_message'
+      WHERE s.id=? AND s.status='active' AND owner.source=? AND owner.principal_json->>'kind'='user'
+        AND owner.principal_json->>'id'=? AND owner.payload_json->'target'=s.route_json
+        AND s.route_json->>'chat_id'=? AND s.route_json->>'$.topic.kind'='topic'
+        AND CAST(s.route_json->>'$.topic.topic_id' AS INTEGER)>1`)
+      .get(session.session_ref, personal.source, personal.user_id, personal.chat_id));
+  return { ...session, desktop, topic, account_grants: get_episode_history_grants(db, session.session_ref) };
 }
 
 type HistoryScope = ReturnType<typeof get_history_scope>;
@@ -179,9 +204,16 @@ export const get_session_history = define_operation("read", z.uuid(), (db, sessi
     fills: list_history_rows(db, queries.fills, history) };
 });
 
+function history_query(collection: HistoryCollection, history: HistoryScope): HistoryQuery<HistoryRow> {
+  const query = queries[collection];
+  if (collection !== "follow_up" || !history.topic) return query;
+  return { ...query, scope: follow_up_scope(delivered_topic_sample) };
+}
+
 function get_history_upper_bounds(db: DatabaseSync, history: HistoryScope) {
   return history_cursor_payload.shape.through.parse(Object.fromEntries(history_collections.map(collection => {
-    const query: HistoryQuery<HistoryRow> = queries[collection];
+    if (history.desktop && !desktop_history_collections.has(collection)) return [collection, 0];
+    const query = history_query(collection, history);
     const last = db.prepare(`SELECT ${query.key} AS key ${query.scope} ORDER BY ${query.key} DESC LIMIT 1`)
       .get(...scope_args(query, history));
     return [collection, history_cursor_payload.shape.through.shape[collection].isOptional() ? last?.key : last?.key ?? 0];
@@ -195,16 +227,18 @@ function* list_history_page_rows(db: DatabaseSync, history: HistoryScope, bounds
   cursor: HistoryPageRequest["cursor"]) {
   const start = cursor ? history_collections.indexOf(cursor.collection) : 0;
   for (const collection of history_collections.slice(start)) {
+    if (history.desktop && !desktop_history_collections.has(collection)) continue;
     const after = cursor?.collection === collection ? cursor.after : 0;
     const upper = bounds.through[collection] ?? 0;
     if (after >= upper) continue;
-    const query: HistoryQuery<HistoryRow> = queries[collection];
+    const query = history_query(collection, history);
     const outbox_through = collection === "follow_up" ? bounds.follow_up_outbox_through : undefined;
     const publication_bound = outbox_through === undefined ? "" : "AND m.rowid<=?";
     const rows = db.prepare(`SELECT ${query.key} AS history_key,${query.columns} ${query.scope}
       AND ${query.key}>? AND ${query.key}<=? ${publication_bound} ORDER BY ${query.key}`)
       .iterate(...scope_args(query, history), after, upper, ...(outbox_through === undefined ? [] : [outbox_through]));
     for (const { history_key, ...row } of rows) {
+      if (history.desktop && collection === "execution_notifications" && row.delivery !== "available") continue;
       const item = query.parse(row, db, history);
       if (item !== null) yield { collection, after: z.int().positive().parse(history_key), item };
     }
@@ -213,8 +247,8 @@ function* list_history_page_rows(db: DatabaseSync, history: HistoryScope, bounds
 
 export const get_session_history_page = define_operation("read", history_page_request, (db, request) => {
   const session = get_session_metadata(db, request.session_ref);
-  if (!session) return { kind: "not_found" } as const;
-  const history = get_history_scope(db, session);
+  if (!session || (request.desktop && !can_read_client_session(db, request.session_ref))) return { kind: "not_found" } as const;
+  const history = get_history_scope(db, session, request.desktop, request.personal);
   const bounds: HistoryBounds = request.cursor ? {
     through: request.cursor.through, follow_up_outbox_through: request.cursor.follow_up_outbox_through,
   } : {

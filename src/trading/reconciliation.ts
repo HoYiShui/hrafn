@@ -8,6 +8,7 @@ import {
 } from "../adapters/exchanges/simulator/protocol.js";
 import { Finance } from "../adapters/exchanges/wire.js";
 import { demo_account } from "../contracts/session.js";
+import { insert_outbox_message } from "../delivery/outbox-message.js";
 import type { DatabaseClient } from "../store/db-client.js";
 import { define_operation } from "../store/db-operation.js";
 import { retry_database_while_busy } from "../store/db.js";
@@ -75,12 +76,9 @@ function record_feedback(db: DatabaseSync, attempt: Attempt, kind: "receipt" | "
 function enqueue_notice(db: DatabaseSync, attempt: Attempt, key: string, text: string, now: number): void {
   const target = z.object({ channel: z.enum(["http", "telegram"]) }).safeParse(JSON.parse(attempt.route_json));
   if (!target.success) return;
-  const http = target.data.channel === "http";
-  db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
-    status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)
-    ON CONFLICT(dedupe_key) DO NOTHING`).run(randomUUID(), attempt.scope_id, `reconcile_order:${attempt.attempt_ref}:${key}`,
-    attempt.route_json, JSON.stringify({ text: `模拟订单 ${attempt.client_order_id}（${attempt.account_id}）。${text}` }),
-    http ? "sent" : "queued", now, now, http ? now : null, http ? '{"kind":"api_available"}' : null);
+  insert_outbox_message(db, { scope_id: attempt.scope_id, key: `reconcile_order:${attempt.attempt_ref}:${key}`,
+    target_json: attempt.route_json, content_json: JSON.stringify({ text: `模拟订单 ${attempt.client_order_id}（${attempt.account_id}）。${text}` }),
+    delivery: target.data.channel, now }, "ignore_dedupe");
 }
 
 function request_manual_review(db: DatabaseSync, attempt: Attempt, reason: ReviewReason, now: number, evidence?: object): void {

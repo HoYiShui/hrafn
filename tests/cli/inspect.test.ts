@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -34,28 +33,22 @@ function snapshot_files_for_tests(directory: string) {
 }
 
 function run_cli_for_tests(home: string, ...args: string[]) {
-  return run_command_for_tests(home, "pnpm", ["--silent", "hrafn", ...args]);
+  return run_cli_process_for_tests(home, args);
 }
 
 function run_cli_with_preload_for_tests(home: string, path: string, preload: string) {
-  return run_command_for_tests(home, process.execPath, [
-    "--disable-warning=ExperimentalWarning", "--import", `data:text/javascript,${encodeURIComponent(preload)}`,
-    "--import", "tsx", "src/cli/main.ts", "inspect", "--db", path,
-  ]);
+  return run_cli_process_for_tests(home, ["inspect", "--db", path],
+    ["--import", `data:text/javascript,${encodeURIComponent(preload)}`]);
 }
 
-function run_command_for_tests(home: string, command: string, args: string[]) {
-  const result = spawnSync(command, args, {
+function run_cli_process_for_tests(home: string, args: string[], node_args: string[] = []) {
+  // Reuse the selected Node binary after replacing HOME and clearing tool-manager configuration.
+  const result = spawnSync(process.execPath, [
+    "--disable-warning=ExperimentalWarning", ...node_args, "--import", "tsx", "src/cli/main.ts", ...args,
+  ], {
     cwd: root,
     encoding: "utf8",
-    env: {
-      PATH: process.env.PATH,
-      HOME: home,
-      TMPDIR: home,
-      COREPACK_HOME: process.env.COREPACK_HOME ?? join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "node/corepack"),
-      COREPACK_ENABLE_NETWORK: "0",
-      TSX_DISABLE_CACHE: "1",
-    },
+    env: { HOME: home, TMPDIR: home, TSX_DISABLE_CACHE: "1" },
     timeout: 10_000,
   });
   assert.ifError(result.error);

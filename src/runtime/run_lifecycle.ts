@@ -9,7 +9,7 @@ import { run_model_binding } from "../contracts/model-config.js";
 import { define_operation } from "../store/db-operation.js";
 import { bind_run_model, get_effective_model_config } from "../store/model-config.js";
 import { bind_model_parameters, get_effective_session_model } from "../store/session-model-config.js";
-import { failed_session_input } from "./session-queue.js";
+import { failed_session_input, unresolved_session_text } from "./session-queue.js";
 
 const identifier = z.string().min(1).refine(value => value.isWellFormed() && !value.includes("\0"));
 const scope_ref = z.custom<ConversationScopeRef>(value => identifier.safeParse(value).success);
@@ -39,7 +39,7 @@ function get_run_scope(db: DatabaseSync, id: string) {
 export function verify_run_claim(db: DatabaseSync, claim: RunClaim): number {
   const now = Date.now();
   const valid = db.prepare(`SELECT 1 FROM agent_runs r JOIN conversation_scopes c ON c.id=r.scope_id
-    JOIN jobs j ON j.run_id=r.id AND j.kind='session_driver' AND j.status='running'
+    JOIN jobs j ON j.run_id=r.id AND j.research=r.research AND j.kind='session_driver' AND j.status='running'
     WHERE r.id=? AND r.status='running' AND r.scope_id=? AND c.kind=? AND c.session_id IS ?
       AND r.lease_owner=? AND r.claim_generation=? AND r.lease_expires_at=? AND r.lease_expires_at>?`)
     .get(claim.run_ref, claim.scope.scope_ref, claim.scope.kind,
@@ -64,27 +64,29 @@ export function append_run_event(db: DatabaseSync, claim: RunClaim, { kind, ...p
     .run(randomUUID(), claim.run_ref, claim.run_ref, kind, JSON.stringify(payload), now);
 }
 
-function has_pending_input(db: DatabaseSync, id: string, run: string | null, bound_inputs_only = false): boolean {
+function has_pending_input(db: DatabaseSync, id: string, run: string | null, bound_inputs_only = false, research = 0): boolean {
   return !!db.prepare(`SELECT 1 FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
-    AND (run_id=? OR (?=0 AND run_id IS NULL)) LIMIT 1`).get(id, run, Number(bound_inputs_only));
+    AND (run_id=? OR (?=0 AND run_id IS NULL AND EXISTS (SELECT 1 FROM study_analyses WHERE event_ref=inbox_events.id)
+      = coalesce((SELECT research FROM agent_runs WHERE id=?),?))) LIMIT 1`).get(id, run, Number(bound_inputs_only), run, research);
 }
 
 const awaits_input_recovery = `EXISTS (SELECT 1 FROM inbox_events e WHERE e.scope_id=r.scope_id AND e.run_id=r.id
   AND e.semantic_status='pending' AND ${failed_session_input})`;
 
-function claim_scope_work(db: DatabaseSync, request: RunWorker & { scope_ref: string }): RunClaim | null {
+function claim_scope_work(db: DatabaseSync, request: RunWorker & { scope_ref: string; research?: boolean | undefined }): RunClaim | null {
   const { scope_ref: id, lease_owner, lease_ms } = request;
   const now = Date.now();
+  const research = Number(!!request.research);
   const current = db.prepare(`SELECT id,lease_expires_at,started_at,(status='queued' AND ${awaits_input_recovery}) paused
-    FROM agent_runs r WHERE scope_id=? AND status IN ('queued','running')`).get(id);
+    FROM agent_runs r WHERE scope_id=? AND research=? AND status IN ('queued','running')`).get(id, research);
   if (current && (current.paused === 1 || Number(current.lease_expires_at) > now)) return null;
   db.prepare(`UPDATE jobs SET status=CASE WHEN r.status='succeeded' THEN 'succeeded' ELSE 'cancelled' END,
       finished_at=max(?,jobs.created_at,r.finished_at) FROM agent_runs r
     WHERE jobs.scope_id=? AND jobs.kind='session_driver' AND jobs.status IN ('queued','running')
       AND jobs.run_id=r.id AND r.status IN ('succeeded','failed','cancelled')`).run(now, id);
-  if (!current && !has_pending_input(db, id, null)) {
+  if (!current && !has_pending_input(db, id, null, false, research)) {
     db.prepare(`UPDATE jobs SET status='succeeded', finished_at=max(?,created_at)
-      WHERE scope_id=? AND kind='session_driver' AND status='queued' AND available_at<=?`).run(now, id, now);
+      WHERE scope_id=? AND research=? AND kind='session_driver' AND status='queued' AND available_at<=?`).run(now, id, research, now);
     return null;
   }
 
@@ -96,16 +98,16 @@ function claim_scope_work(db: DatabaseSync, request: RunWorker & { scope_ref: st
         WHERE id=? AND (status='queued' OR (status='running' AND lease_expires_at<=?))
         RETURNING claim_generation`).get(now, lease_owner, expires, run, now)
     : db.prepare(`INSERT INTO agent_runs
-        (id,scope_id,status,claim_generation,lease_owner,lease_expires_at,created_at,started_at)
-        VALUES (?,?,'running',1,?,?,?,?) RETURNING claim_generation`).get(run, id, lease_owner, expires, now, now);
+        (id,scope_id,status,claim_generation,lease_owner,lease_expires_at,created_at,started_at,research)
+        VALUES (?,?,'running',1,?,?,?,?,?) RETURNING claim_generation`).get(run, id, lease_owner, expires, now, now, research);
   const claim = run_claim.parse({ run_ref: run, scope: get_run_scope(db, id), lease_owner,
     lease_expires_at_ms: expires, claim_generation: row?.claim_generation });
   const driver = randomUUID();
   const result = db.prepare(`INSERT INTO jobs (id,kind,scope_id,run_id,dedupe_key,payload_json,schema_version,
-      status,available_at,max_attempts,created_at) VALUES (?,'session_driver',?,?,?,'{}',1,'running',?,1,?)
-    ON CONFLICT(scope_id) WHERE kind='session_driver' AND status IN ('queued','running')
+      status,available_at,max_attempts,created_at,research) VALUES (?,'session_driver',?,?,?,'{}',1,'running',?,1,?,?)
+    ON CONFLICT(scope_id,research) WHERE kind='session_driver' AND status IN ('queued','running')
     DO UPDATE SET status='running', run_id=excluded.run_id WHERE jobs.run_id IS NULL OR jobs.run_id=excluded.run_id`)
-    .run(driver, id, run, `session_driver:${driver}`, now, now);
+    .run(driver, id, run, `session_driver:${driver}`, now, now, research);
   if (result.changes !== 1) throw new Error("Conflicting session driver");
   if (!current || current.started_at === null) append_run_event(db, claim, { kind: "run_started" });
   return claim;
@@ -121,7 +123,8 @@ export function has_approval_barrier(db: DatabaseSync, claim: RunClaim, call: Mo
       AND active.kind IN ('user_message','user_callback') AND active.semantic_status='pending'
       AND active.principal_json IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM inbox_events e WHERE e.scope_id=active.scope_id AND e.kind='user_message'
-        AND e.semantic_status IN ('pending','needs_clarification') AND (e.seq<active.seq OR NOT EXISTS (
+        AND NOT EXISTS (SELECT 1 FROM study_analyses a WHERE a.event_ref=e.id)
+        AND ${unresolved_session_text} AND (e.seq<active.seq OR NOT EXISTS (
           SELECT 1 FROM json_each(c.state_json,'$.visible_input_refs') v WHERE v.value=e.id)))`)
     .get(call, claim.run_ref);
 }
@@ -137,6 +140,10 @@ export function has_unfinished_steps(db: DatabaseSync, run: RunRef): boolean {
       JOIN checkpoints c ON c.id=m.input_checkpoint_id AND e.id=json_extract(c.state_json,'$.active_input_ref')
       WHERE f.run_id=s.run_id AND f.step_id=s.id AND json_extract(f.state_json,'$.kind')='session_input_failed'
         AND json_extract(f.state_json,'$.model_call_ref')=m.id AND e.run_id=s.run_id AND e.semantic_status='processed'))
+    AND NOT (s.status='failed' AND EXISTS (SELECT 1 FROM checkpoints c JOIN inbox_events e
+      ON e.id=c.state_json->>'$.active_input_ref' AND e.run_id=s.run_id
+      WHERE c.id=m.input_checkpoint_id AND e.semantic_status='processed'
+        AND e.processing_json->>'$.kind'='generation_stopped' AND e.processing_json->>'$.model_call_ref'=m.id))
     AND (s.status<>'succeeded' OR m.status<>'succeeded'
     OR (s.kind='model' AND (m.id IS NULL OR NOT EXISTS (
       SELECT 1 FROM checkpoints c WHERE c.run_id=s.run_id AND c.step_id=s.id AND c.schema_version=1
@@ -162,21 +169,22 @@ function finalize_run_if_idle(db: DatabaseSync, claim: RunClaim): FinalizeOutcom
 }
 
 export const run_operations = {
-  scan_ready_scopes: define_operation("read", z.undefined(), db => {
+  scan_ready_scopes: define_operation("read", z.literal("research").optional(), (db, lane) => {
     const now = Date.now();
-    return db.prepare(`WITH work(scope_id) AS (
-      SELECT scope_id FROM agent_runs WHERE status='queued' OR (status='running' AND lease_expires_at<=?)
-      UNION SELECT scope_id FROM jobs WHERE kind='session_driver' AND status='queued' AND available_at<=?
-      UNION SELECT j.scope_id FROM jobs j JOIN agent_runs r ON r.id=j.run_id
+    return db.prepare(`WITH work(scope_id,research) AS (
+      SELECT scope_id,research FROM agent_runs WHERE status='queued' OR (status='running' AND lease_expires_at<=?)
+      UNION SELECT scope_id,research FROM jobs WHERE kind='session_driver' AND status='queued' AND available_at<=?
+      UNION SELECT j.scope_id,j.research FROM jobs j JOIN agent_runs r ON r.id=j.run_id
         WHERE j.kind='session_driver' AND j.status IN ('queued','running') AND r.status IN ('succeeded','failed','cancelled')
-      UNION SELECT scope_id FROM inbox_events WHERE semantic_status='pending' AND run_id IS NULL
-    ) SELECT scope_id FROM work WHERE NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.scope_id=work.scope_id
+      UNION SELECT scope_id,EXISTS (SELECT 1 FROM study_analyses WHERE event_ref=inbox_events.id) FROM inbox_events WHERE semantic_status='pending' AND run_id IS NULL
+    ) SELECT scope_id FROM work WHERE research=? AND NOT EXISTS (SELECT 1 FROM agent_runs r
+      WHERE r.scope_id=work.scope_id AND r.research=work.research
       AND ((r.status='running' AND r.lease_expires_at>?) OR (r.status='queued' AND ${awaits_input_recovery})))
-      ORDER BY scope_id`).all(now, now, now)
+      ORDER BY scope_id`).all(now, now, Number(lane === "research"), now)
       .map(row => scope_ref.parse(row.scope_id));
   }),
   claim_scope_work: define_operation("write", lease.extend({ scope_ref: identifier }), claim_scope_work),
-  claim_model_scope_work: define_operation("write", lease.extend({ scope_ref: identifier }),
+  claim_model_scope_work: define_operation("write", lease.extend({ scope_ref: identifier, research: z.boolean().optional() }),
     (db, request) => {
       const config = get_effective_model_config(db);
       const scope = db.prepare("SELECT session_id FROM conversation_scopes WHERE id=?").get(request.scope_ref);
@@ -185,8 +193,8 @@ export const run_operations = {
       const session = preference_scope.kind === "session" && config.kind !== "disabled"
         ? get_effective_session_model(db, preference_scope) : null;
       const existing = db.prepare(`SELECT r.id,r.started_at,b.binding_json FROM agent_runs r
-        LEFT JOIN run_model_bindings b ON b.run_id=r.id WHERE r.scope_id=? AND r.status IN ('queued','running')`)
-        .get(request.scope_ref);
+        LEFT JOIN run_model_bindings b ON b.run_id=r.id WHERE r.scope_id=? AND r.research=? AND r.status IN ('queued','running')`)
+        .get(request.scope_ref, Number(!!request.research));
       if (!session?.selection && config.kind === "startup") {
         if (typeof existing?.binding_json !== "string") return null;
         const binding = run_model_binding.safeParse(JSON.parse(existing.binding_json));
@@ -207,6 +215,11 @@ export const run_operations = {
       });
       return { claim, binding };
     }),
+  release_agent_run_claims: define_operation("write", lease.pick({ lease_owner: true }), (db, { lease_owner }) => {
+    // Keep the driver and checkpoints bound. The next claim increments the generation before authorization.
+    return db.prepare(`UPDATE agent_runs SET status='queued', lease_owner=NULL, lease_expires_at=NULL
+      WHERE status='running' AND lease_owner=? AND lease_expires_at>?`).run(lease_owner, Date.now()).changes;
+  }),
   renew_run_claim: define_operation("write", z.strictObject({ claim: run_claim, lease_ms: z.int().positive() }),
     (db, { claim, lease_ms }): RunClaim => {
       const now = verify_run_claim(db, claim);

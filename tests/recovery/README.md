@@ -1,5 +1,29 @@
 # Inbox 与 Run 恢复验收
 
+## 交易研究后台执行
+
+在工作树根目录运行。测试使用临时 SQLite、独立 Core 和 Agent 端口，不连接正式 Core。默认使用受控行情与模型回复。在没有 Linux 沙箱的机器上，默认用例检查执行失败时没有报告。
+
+```sh
+mise exec -- node --import tsx --test --test-name-pattern='Study analysis binds|Study runner|market study' tests/recovery/session-{access,stream}.test.ts
+STUDY_MARKET_LIVE=1 mise exec -- node --import tsx --test --test-name-pattern='Study runner reopens' tests/recovery/session-access.test.ts
+STUDY_MODEL_LIVE=1 STUDY_PYTHON_LIVE=1 mise exec -- node --import tsx --test --test-name-pattern='Study analysis binds' tests/recovery/session-stream.test.ts
+```
+
+第二条命令只读 Hyperliquid BTC 小时线。测试在第一、三页之后分别停止 Worker 和取消研究，重开数据库并重试，检查 504 根行情的六个请求截止点及最终证据。中断发生在下一页发出前。尚未提交的页遇到网络或进程故障仍可能重取。
+
+第三条命令使用环境中的 `ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL` 和 `LLM_MODEL`，产生真实模型用量。`STUDY_PYTHON_LIVE` 使用已有的 omarchy SSH 配置执行 Bubblewrap 和 seccomp 隔离脚本。测试用本地 HTTP 中转控制返回顺序，真实模型处理前台提问和样本计数脚本，研究请求保持打开直到同会话插话完成。研究附件、Personal 来源回复、错误格式、慢脚本、分组修改及撤权竞态使用固定样本或受控回复。检查来源、环境、脚本和报告摘要，Core 在回复持久化后被杀死并重启，已提交回复只消费一次。此用例不验证供应商已收到请求但本地尚未收到回复时的计费次数。
+
+在 Omarchy 本机用已授权的 Astra 与 Linux Python 沙箱复跑原会话追问。环境变量沿用上文。固定样本来自 [study_evidence](../../ops/test_study_evidence.py) 的 `fixture()`，包含 21 根 BTC 日线。分段对照基于同一批输入，每三根一组，得出 7 个完整样本。
+
+```sh
+sample_dir=$(mktemp -d)
+STUDY_MODEL_LIVE=1 STUDY_PYTHON_LOCAL=1 HRAFN_STUDY_RECALL_EVIDENCE="$sample_dir/recall.json" \
+  mise exec -- node --import tsx --test --test-name-pattern='Study analysis binds' tests/recovery/session-stream.test.ts
+```
+
+JSON 样本包含原研究、Desktop 保存的结果、原会话新输入及读取收据。测试启动独立 Core 和 Agent，重启后提交「刚才的统计跑完了吗，样本数与结果是什么？依据呢？」并查验实际工具回执。
+
 ## 04 接续同一会话
 
 从仓库根目录运行本地重放。`pnpm test:recovery` 已通过通配符注册这两个测试文件。

@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { source_version } from "../contracts/facts.js";
-import type { BackgroundJobAuthorization, EpisodeRef, SourceVersion } from "../contracts/protocols.js";
+import type { EpisodeRef, SourceVersion } from "../contracts/protocols.js";
+import type { stored_recap_authorization } from "../contracts/recap.js";
 import { define_operation } from "../store/db-operation.js";
 import { get_closure } from "./episode-closure.js";
 import { get_confirmed_fill, pending_participation, type ConfirmedFill } from "./episode-facts.js";
@@ -103,7 +104,6 @@ function record_participation(db: DatabaseSync, fact: ConfirmedFill, current: Ep
 }
 
 type Closure = Extract<ReturnType<typeof get_closure>, { kind: "verified" }>;
-type Recap = Extract<BackgroundJobAuthorization, { job_kind: "recap" }>;
 
 // The closure evidence, terminal state and fixed authorization must commit together.
 function finish_episode(db: DatabaseSync, current: Episode, proof: Closure, now: number) {
@@ -125,9 +125,9 @@ function finish_episode(db: DatabaseSync, current: Episode, proof: Closure, now:
     WHERE id=? AND status='ongoing' AND attribution_record_id=?`)
     .run(proof.finished_at, closure.record_ref, proof.participation_ref, id, current.attribution_record_id);
   if (updated.changes !== 1) throw new Error("Episode closure conflict");
-  const payload = { job_kind: "recap", product_kind: "recap", authorized: {
+  const payload = { job_kind: "recap", product_kind: "recap", format: "episode_review", authorized: {
     kind: "recap", episode_refs: [id], sources: [closure, ...proof.sources], target: { kind: "create" },
-  } } satisfies Recap;
+  } } satisfies z.output<typeof stored_recap_authorization>;
   db.prepare(`INSERT INTO jobs (id,kind,scope_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
     VALUES (?,'recap',(SELECT id FROM conversation_scopes WHERE session_id=?),?,?,1,'queued',?,3,?)`)
     .run(randomUUID(), session_id, `recap:${id}`, JSON.stringify(payload), now, now);

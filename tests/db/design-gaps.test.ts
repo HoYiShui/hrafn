@@ -6,14 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { open_schema_database_for_tests } from "./schema-fixture.js";
 
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
 const target = '{"channel":"telegram","chat_id":"test-chat","topic":{"kind":"general"}}';
 
 function create_database_for_tests(t: TestContext): DatabaseSync {
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
-  db.exec(schema);
+  const db = open_schema_database_for_tests(t);
   db.exec("INSERT INTO conversation_scopes VALUES ('general','general',NULL,0)");
   return db;
 }
@@ -103,7 +102,9 @@ test("General persists input, Run, checkpoint, driver and reply without a tradin
   assert.equal(db.prepare("SELECT incorporated_checkpoint_id FROM inbox_events").get()?.incorporated_checkpoint_id, "checkpoint-global-run");
   assert.throws(() => create_run_for_tests(db, "duplicate-run", "general"), /UNIQUE constraint/);
   assert.throws(() => create_input_for_tests(db, "duplicate-seq", "general", 1), /UNIQUE constraint/);
-  assert.throws(() => db.exec("INSERT INTO conversation_scopes VALUES ('another-general','general',NULL,0)"), /UNIQUE constraint/);
+  db.exec("INSERT INTO conversation_scopes VALUES ('another-general','general',NULL,0)");
+  db.exec("INSERT INTO personal_main_conversation VALUES (1,'general')");
+  assert.throws(() => db.exec("INSERT INTO personal_main_conversation VALUES (1,'another-general')"), /UNIQUE constraint/);
   assert.throws(() => db.exec("INSERT INTO conversation_scopes VALUES ('fake-session','session',NULL,0)"), /CHECK constraint/);
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
 });

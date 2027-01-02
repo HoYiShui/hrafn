@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { request_id } from "../adapters/http/protocol.js";
@@ -6,8 +5,9 @@ import { are_model_parameters_supported, model_selection, session_model_preview,
   type ModelParameters, type ModelSelection, type RunModelBinding } from "../contracts/model-config.js";
 import { model_choice, provider_confirmation } from "../contracts/model-provider.js";
 import { session_preference_scope, type PreferenceScope } from "../contracts/preferences.js";
+import { fingerprint_config, get_config_confirmation_conflict, get_config_preview_id } from "./config-confirmation.js";
 import { define_operation } from "./db-operation.js";
-import { get_effective_model_config, get_model_preview_id, model_choice_resolution } from "./model-config.js";
+import { get_effective_model_config, model_choice_resolution } from "./model-config.js";
 import { get_preference_session_error, get_preferences } from "./preferences.js";
 
 type SessionScope = z.infer<typeof session_preference_scope>;
@@ -71,7 +71,7 @@ function get_session_model_preview(db: DatabaseSync, scope: SessionScope, select
   if (selection && parameters && !are_model_parameters_supported(selection, {
     timeout_ms: parameters.timeout_ms.value, max_tokens: parameters.max_tokens.value,
   })) return { kind: "unsupported_model_parameters" } as const;
-  const preview_id = conflict ? null : get_model_preview_id(db, ["session", scope, version, target, parameters]);
+  const preview_id = conflict ? null : get_config_preview_id(db, ["session", scope, version, target, parameters]);
   return session_model_preview.parse({ kind: "session_model_preview", ...resource, scope,
     expected_version: version, preview_id, selection, target, parameters,
     conflicts: conflict ? ["MODEL_DISABLED"] : [],
@@ -92,7 +92,7 @@ export const session_model_config_operations = {
   apply_session_model_config: define_operation("write", z.strictObject({ scope: session_preference_scope, request_id,
     change: provider_confirmation.extend({ choice: model_choice.nullable() }), target: model_choice_resolution.nullable() }),
     (db, { scope, change, request_id, target }) => {
-      const fingerprint = createHash("sha256").update(JSON.stringify([scope, change])).digest("hex");
+      const fingerprint = fingerprint_config([scope, change]);
       const prior = db.prepare("SELECT version, fingerprint FROM session_model_config_changes WHERE request_id=?").get(request_id);
       if (prior) {
         if (prior.fingerprint !== fingerprint) return { kind: "idempotency_conflict" } as const;
@@ -101,8 +101,8 @@ export const session_model_config_operations = {
       if (target && "kind" in target) return target;
       const preview = get_session_model_preview(db, scope, target);
       if (preview.kind !== "session_model_preview") return preview;
-      if (preview.expected_version !== change.expected_version) return { kind: "revision_conflict" } as const;
-      if (preview.preview_id !== change.preview_id) return { kind: "preview_conflict" } as const;
+      const conflict = get_config_confirmation_conflict(preview, change);
+      if (conflict) return conflict;
       const version = change.expected_version + 1;
       db.prepare(`INSERT INTO session_model_config_changes
         (session_id,version,expected_version,request_id,fingerprint,selection_json,changed_at,apply_state) VALUES (?,?,?,?,?,?,?,'applied')`)

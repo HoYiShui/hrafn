@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { resolve_personal_binding } from "../context/personal.js";
 import { create_telegram_client, type TelegramClient } from "../adapters/telegram/client.js";
 import { get_telegram_bot_id, open_telegram_credentials } from "../adapters/telegram/credentials.js";
 import { poll_telegram, type TelegramPollCursor, type TelegramPollStatus } from "../adapters/telegram/poll.js";
@@ -51,8 +52,11 @@ export function create_telegram_runtime(db: Database, config: Extract<RoleConfig
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, shutdown]);
     const access = build_telegram_access(settings);
-    const tasks = [poll_telegram(db, client, access, poll_status, sessions, signal, proposal_sends, { cursor, connection_signal: shutdown }),
-      run_outbox(db, client, access, signal, { proposal_sends, ...sessions.order_mode, settle_signal: shutdown })];
+    const tasks = [poll_telegram(db, client, access, poll_status, sessions, signal, proposal_sends, {
+      cursor, connection_signal: shutdown, personal: resolve_personal_binding(config.HRAFN_PERSONAL_TELEGRAM, access),
+    }),
+      run_outbox(db, client, access, signal, { proposal_sends, ...sessions.order_mode, settle_signal: shutdown,
+        personal: resolve_personal_binding(config.HRAFN_PERSONAL_TELEGRAM, access) })];
     for (const testnet_access of testnet_accesses) {
       tasks.push(run_outbox(db, client, access, signal, { testnet_access, settle_signal: shutdown }));
     }

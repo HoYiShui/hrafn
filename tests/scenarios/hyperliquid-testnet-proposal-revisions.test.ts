@@ -10,8 +10,8 @@ import type { TestnetGrant } from "../../src/contracts/hl-testnet.js";
 import { order_publication, type OrderSelection } from "../../src/contracts/order-proposals.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_testnet_credential_for_tests } from "./hyperliquid-testnet-credentials.js";
-import { create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
-  topic_id, user_id } from "./telegram-fixture.js";
+import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
+import { build_topic_callback_for_tests, get_pending_callback_for_tests, seed_topic_session_for_tests } from "./topic-confirmation-fixture.js";
 
 const entry = "tests/scenarios/hyperliquid-testnet-process.ts";
 const response_body = z.looseObject({});
@@ -101,10 +101,7 @@ async function setup_proposals_for_tests(t: TestContext, telegram?: Awaited<Retu
   t.after(() => db.close());
   let session: string;
   if (telegram) {
-    telegram.updates.push(telegram_message_for_tests(1, "/session Synthetic Testnet proposal revisions", { thread: topic_id }));
-    const read_session = db.prepare("SELECT id FROM trading_sessions");
-    await wait_for_for_tests(() => !!read_session.get());
-    session = z.uuid().parse(read_session.get()?.id);
+    session = seed_topic_session_for_tests(app.db, "Synthetic Testnet proposal revisions");
   } else {
     session = z.uuid().parse((await post("/v1/sessions", { name: "Synthetic Testnet proposal revisions" })).session_ref);
   }
@@ -170,21 +167,20 @@ test("an HTTP-created Testnet proposal guides choices on the delivered Telegram 
   const [a, b, c] = z.tuple([z.uuid(), z.uuid(), z.uuid()]).parse(first.approve.args.item_refs);
   const original = await get_delivery_for_tests(first);
   assert.deepEqual(original.buttons?.filter(button => button.startsWith("session:approve:")),
-    [view_ref, `${view_ref}:1`, `${view_ref}:2`, `${view_ref}:3`].map(ref => `session:approve:${ref}`));
-  const refused = await send_update_for_tests(reply_for_tests(2, "/choose approve 1", original.remote));
-  assert.equal(refused.reason, "invalid_selection");
+    [1, 2, 3].map(index => `session:approve:${view_ref}:${index}`).concat(`session:approve:${view_ref}`));
+  assert.doesNotMatch(original.text, /\/choose|HTTP|record_order_confirmation|item_refs/u);
+  assert.match(original.text, /确认后.*测试网.*提交。.*按下方项号确认、拒绝或暂缓/su);
+  const request = reply_for_tests(2, "批准第一项", original.remote);
+  telegram.updates.push(request);
+  const pending = f.db.prepare("SELECT id,payload_json FROM inbox_events WHERE source_event_id='2' AND semantic_status='pending'");
+  await wait_for_for_tests(() => !!pending.get());
+  const input = z.object({ id: z.uuid(), payload_json: z.string() }).parse(pending.get());
+  assert.partialDeepStrictEqual(JSON.parse(input.payload_json), { text: request.message.text, reply_to: String(original.remote) });
   assert.equal(f.job(a), undefined);
-  assert.doesNotMatch(original.text, /\/choose approve/u);
-  assert.match(original.text, /原展示.*对应项.*按钮/u);
-  assert.match(original.text, /HTTP.*record_order_confirmation.*item_refs/u);
-  assert.match(z.string().parse(refused.text), /原展示.*对应项.*按钮.*HTTP/u);
-
-  const callback = telegram_callback_for_tests(3, user_id);
-  callback.callback_query.message.message_id = original.remote;
-  const button = original.buttons?.find(value => value === `session:approve:${view_ref}:2`);
-  assert.ok(button);
-  callback.callback_query.data = button;
+  assert.equal((await send_update_for_tests(await get_pending_callback_for_tests(f.db, telegram, 3, input.id))).state, "withdrawn");
+  const callback = build_topic_callback_for_tests(telegram, 4, original.remote, `session:approve:${view_ref}:2`);
   assert.equal((await send_update_for_tests(callback)).state, "approved");
+  assert.equal(f.job(a), undefined);
   assert.ok(f.job(b));
   assert.equal(f.job(c), undefined);
 
@@ -192,17 +188,19 @@ test("an HTTP-created Testnet proposal guides choices on the delivered Telegram 
   const revised = await get_delivery_for_tests(second);
   assert.deepEqual(second.actionable_item_refs, [a]);
   assert.deepEqual(revised.buttons, ["approve", "reject", "defer"]
-    .map(decision => `session:${decision}:${second.approve.args.view_ref}:1`));
-  assert.doesNotMatch(revised.text, /\/choose approve/u);
-  assert.match(revised.text, /可操作项 1。/u);
-  assert.match(revised.text, /撤回.*\/choose reject 2.*HTTP/u);
+    .map(decision => `session:${decision}:${second.approve.args.view_ref}:1`).concat(`session:reject:${second.approve.args.view_ref}:2`));
+  assert.doesNotMatch(revised.text, /\/choose|HTTP/u);
+  assert.match(revised.text, /可确认第 1 项。/u);
+  assert.match(revised.text, /撤回第 2 项/u);
   const third = publication.parse(await f.revise(second, [b], [remove(a)]));
-  const without_buttons = await get_delivery_for_tests(third);
-  assert.equal(without_buttons.buttons, undefined);
-  assert.match(without_buttons.text, /当前没有可批准项/u);
-  assert.doesNotMatch(without_buttons.text, /按钮|\/choose approve/u);
-  assert.match(without_buttons.text, /撤回.*\/choose reject 1.*HTTP/u);
-  assert.equal((await send_update_for_tests(reply_for_tests(4, "/choose reject 1", without_buttons.remote))).state, "rejected");
+  const withdrawal = await get_delivery_for_tests(third);
+  const reject = `session:reject:${third.approve.args.view_ref}:1`;
+  assert.deepEqual(withdrawal.buttons, [reject]);
+  assert.match(withdrawal.text, /当前没有可批准项/u);
+  assert.doesNotMatch(withdrawal.text, /\/choose|HTTP/u);
+  assert.match(withdrawal.text, /撤回第 1 项/u);
+  const cancel = build_topic_callback_for_tests(telegram, 5, withdrawal.remote, reject);
+  assert.equal((await send_update_for_tests(cancel)).state, "rejected");
   assert.equal(f.job(b)?.status, "cancelled");
   assert.deepEqual(f.attempts(), []);
   assert.deepEqual(f.sends, []);
@@ -298,7 +296,6 @@ test("a changed Testnet basis retires an unsent approval and a replacement needs
   assert.notEqual(new_approval.decision_ref, approved.decision_ref);
   assert.equal(f.item(replacement)?.approved_view_id, third.approve.args.view_ref);
   const fourth = publication.parse(await f.revise(third, [replacement], [remove(c)]));
-  assert.match(fourth.text, /撤回.*HTTP.*record_order_confirmation.*reject.*item_refs/u);
   assert.match(fourth.text, /当前没有可批准项/u);
   assert.doesNotMatch(fourth.text, /按钮|\/choose/u);
   assert.equal((await f.confirm(third, replacement, "reject")).reason, "stale_view");
@@ -309,4 +306,5 @@ test("a changed Testnet basis retires an unsent approval and a replacement needs
   assert.equal((await f.confirm(fourth, replacement)).reason, "already_decided");
   assert.deepEqual(f.attempts(), []);
   assert.equal(f.sends.length, 0);
+  assert.match(fourth.text, /撤回.*HTTP.*record_order_confirmation.*reject.*item_refs/u);
 });

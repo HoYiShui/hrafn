@@ -68,7 +68,7 @@ async function round_for_tests(t: TestContext) {
   const trace = z.object({ follow_up: z.array(z.object({ input_ref: z.uuid(), delivery: z.literal("sent") })) })
     .parse(await (await f.api(path)).json());
   const rows = outbox.all();
-  const received = [...tg.messages.values()].filter(row => String(row.text).includes("/discuss "));
+  const received = [...tg.messages.values()].filter(row => String(row.text).includes("直接回复这条消息"));
   const expected = new Set([...due, matching]);
   assert.equal(trace.follow_up.length, expected.size);
   assert.equal(rows.length, expected.size);
@@ -78,7 +78,7 @@ async function round_for_tests(t: TestContext) {
   for (const row of rows) {
     assert.ok(trace.follow_up.some(entry => entry.input_ref === row.id));
     assert.equal(received.filter(msg => msg.message_thread_id === topic_id && msg.text === row.text).length, 1);
-    assert.match(String(row.text), /\/discuss .* <\u56DE\u590D>/);
+    assert.match(String(row.text), /直接回复这条消息就能继续讨论/u);
     assert.doesNotMatch(String(row.text), /已取消/);
     if (row.watch_ref === matching) continue;
     assert.equal(row.due, due_at_ms);

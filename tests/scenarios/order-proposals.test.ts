@@ -3,9 +3,10 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { session_navigation_listing } from "../../src/contracts/session-dialogue.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
-import { create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
-  topic_id, user_id } from "./telegram-fixture.js";
+import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
+import { build_topic_callback_for_tests, get_pending_callback_for_tests, seed_topic_session_for_tests } from "./topic-confirmation-fixture.js";
 
 const system = { kind: "system_version", content: { trading_logic: "synthetic", entry_exit_conditions: "synthetic",
   position_management: "synthetic" } };
@@ -41,6 +42,10 @@ test("HTTP seals specific orders and refuses a retained item from the preceding 
   const draft = await post(app, session, { kind: "order", items: [order("demo-open", binding, version, "BTC"),
     order("demo-open", binding, version, "ETH")] });
   assert.equal(draft.status, 200, "the current Session should publish the requested order display");
+  const navigation = await app.api("/v1/sessions?navigation=1");
+  assert.equal(navigation.status, 200);
+  const { sessions } = z.object({ sessions: z.array(session_navigation_listing) }).parse(await navigation.json());
+  assert.equal(sessions.find(row => row.session_ref === session)?.activity.awaiting_confirmation, true);
   const first = display.parse(draft.body);
   assert.match(first.text, /BTC.*买入.*减仓/u);
   assert.match(first.text, /0\.1234567890123456789/u);
@@ -103,9 +108,7 @@ async function setup_orders_for_tests(t: TestContext, topic = false, extra: Node
       response.end(JSON.stringify({ ok: true, result: tg.updates.filter(update => update.update_id >= Number(call.args.offset ?? 0)).slice(0, 100) }));
       return true;
     });
-    tg.updates.push(telegram_message_for_tests(1, "/session order replay", { thread: topic_id }));
-    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM trading_sessions").get());
-    session = z.uuid().parse(db.prepare("SELECT id FROM trading_sessions").get()?.id);
+    session = seed_topic_session_for_tests(app.db, "order replay");
   } else {
     session = z.uuid().parse((await post(app, "", { name: "order replay" })).body.session_ref);
   }
@@ -187,14 +190,6 @@ test("deferral retires a recorded Job and fresh confirmation requires a new Item
     [{ item_id: first, status: "cancelled" }, { item_id: replacement, status: "queued" }]);
 });
 
-function callback_for_tests(update: number, view: string, message: number, ordinal: number, user = user_id, thread = topic_id) {
-  const callback = telegram_callback_for_tests(update, user);
-  callback.callback_query.data = `session:approve:${view}:${ordinal}`;
-  callback.callback_query.message.message_id = message;
-  callback.callback_query.message.message_thread_id = thread;
-  return callback;
-}
-
 function get_native_receipt(db: DatabaseSync, update: number) {
   const row = db.prepare("SELECT processing_json FROM inbox_events WHERE source LIKE 'telegram:%' AND source_event_id=?")
     .get(String(update));
@@ -207,20 +202,25 @@ test("the original Topic selects explicit items and preserves a blocked callback
   assert.ok(f.tg);
   const tg = f.tg;
   const original = await f.propose([f.intent("BTC"), f.intent("ETH"), f.intent("SOL")]);
-  assert.match(original.text, /确认只登记待办。.*\/choose approve 1,2/u);
+  assert.match(original.text, /可确认第 1、2、3 项。确认只登记待办，不会发送订单。/u);
+  assert.doesNotMatch(original.text, /\/choose/u);
   const { view_ref, item_refs } = original.approve.args;
   const [btc, eth, sol] = z.tuple([z.uuid(), z.uuid(), z.uuid()]).parse(item_refs);
   const remote = await f.remote(view_ref);
-  tg.updates.push(callback_for_tests(2, view_ref, remote, 1, 999), callback_for_tests(3, view_ref, remote, 1, user_id, topic_id + 1),
-    callback_for_tests(4, view_ref, remote + 9999, 1));
+  const first = (update: number, user = user_id) => build_topic_callback_for_tests(tg, update, remote, `session:approve:${view_ref}:1`, user);
+  const cross_topic = first(3);
+  cross_topic.callback_query.message.message_thread_id = topic_id + 1;
+  const forged = first(4);
+  forged.callback_query.message.message_id += 9999;
+  tg.updates.push(first(2, 999), cross_topic, forged);
   await wait_for_for_tests(() => get_native_receipt(f.db, 4)?.reason === "invalid_display");
   assert.equal(get_native_receipt(f.db, 2), null);
   assert.equal(get_native_receipt(f.db, 3), null);
-  tg.updates.push(telegram_message_for_tests(5, "改 ETH 的参数，先等等", { thread: topic_id }), callback_for_tests(6, view_ref, remote, 1));
+  tg.updates.push(telegram_message_for_tests(5, "改 ETH 的参数，先等等", { thread: topic_id }), first(6));
   await wait_for_for_tests(() => get_native_receipt(f.db, 6)?.reason === "pending_text");
   const refused = get_native_receipt(f.db, 6);
   const pending = z.uuid().parse(refused?.pending_input_ref);
-  tg.updates.push(telegram_message_for_tests(7, `/withdraw ${pending}`, { thread: topic_id }));
+  tg.updates.push(await get_pending_callback_for_tests(f.db, tg, 7, pending));
   await wait_for_for_tests(() => get_native_receipt(f.db, 7)?.state === "withdrawn");
   const replacement = order_display.parse((await f.send({ kind: "replace_proposal_items", args: {
     proposal_ref: original.proposal_ref, expected_view_ref: view_ref, retained_item_refs: [btc, sol],
@@ -233,14 +233,9 @@ test("the original Topic selects explicit items and preserves a blocked callback
   await f.app.start(f.env);
   await wait_for_for_tests(() => tg.calls.some(call => call.method === "getUpdates" && call.args.offset === 8));
   assert.deepEqual(get_native_receipt(f.db, 6), refused);
-  tg.updates.push(callback_for_tests(8, view_ref, remote, 1));
+  tg.updates.push(first(8));
   await wait_for_for_tests(() => get_native_receipt(f.db, 8)?.reason === "stale_view");
-  const choose = telegram_message_for_tests(9, "/choose approve 1,2", { thread: topic_id });
-  const replying = { ...choose, message: { ...choose.message, reply_to_message: {
-    chat: choose.message.chat, message_id: new_remote, is_topic_message: true, message_thread_id: topic_id,
-    from: { id: 781, is_bot: true }, date: 1, text: "本字段不会替换已封存原文",
-  } } };
-  tg.updates.push(replying);
+  tg.updates.push(build_topic_callback_for_tests(tg, 9, new_remote, `session:approve:${new_view}`));
   await wait_for_for_tests(() => get_native_receipt(f.db, 9)?.state === "approved");
   const result = get_native_receipt(f.db, 9);
   assert.deepEqual(result?.item_refs, [btc, sol]);
@@ -319,7 +314,7 @@ test("native callbacks and HTTP race for the same selected ItemRef", { timeout: 
     }));
     first_update += size;
     const round_start = performance.now();
-    tg.updates.push(...pairs.map(pair => callback_for_tests(pair.update, pair.view_ref, pair.remote, 1)));
+    tg.updates.push(...pairs.map(pair => build_topic_callback_for_tests(tg, pair.update, pair.remote, `session:approve:${pair.view_ref}:1`)));
     const http_requests = pairs.map(async pair => {
       const started = performance.now();
       const receipt = await f.send(confirm(pair.view_ref, [pair.selected]), `order-race-${pair.update}`);
@@ -389,7 +384,7 @@ test("both channels can commit first and the later choice leaves the same single
       const update = 2000 + round * size + index;
       const position = index % 2;
       const item = z.uuid().parse(item_refs[position]);
-      const callback = callback_for_tests(update, view_ref, await f.remote(view_ref), position + 1);
+      const callback = build_topic_callback_for_tests(tg, update, await f.remote(view_ref), `session:approve:${view_ref}:${position + 1}`);
       return { item, update, callback, choose: () => f.send(confirm(view_ref, [item]), `mixed-${update}`) };
     }));
     const native_first = pairs.slice(0, size / 2);

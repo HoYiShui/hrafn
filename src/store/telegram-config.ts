@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { request_id } from "../adapters/http/protocol.js";
 import { telegram_target } from "../adapters/telegram/protocol.js";
 import { telegram_change, telegram_confirmation_args, telegram_failure, telegram_settings,
   telegram_version, type TelegramChange, type TelegramSettings } from "../contracts/telegram-config.js";
+import { fingerprint_config, get_config_confirmation_conflict } from "./config-confirmation.js";
 import { define_operation } from "./db-operation.js";
 
 const resource = { resource: "telegram", owner_role: "core" } as const;
@@ -39,10 +39,6 @@ export function can_accept_telegram(db: DatabaseSync, source: string, chat: stri
   const settings = get_telegram_permission(db);
   if (!settings) return !explicit_route;
   return settings.enabled && `telegram:${settings.bot_id}` === source && settings.chats.includes(chat) && settings.users.includes(user);
-}
-
-function digest(data: unknown) {
-  return createHash("sha256").update(JSON.stringify(data)).digest("hex");
 }
 
 function is_credential_revoked(db: DatabaseSync, ref: string) {
@@ -112,7 +108,7 @@ function get_telegram_preview(db: DatabaseSync, startup: Startup, operation: Tel
     conflict ??= "CHANGE_PENDING";
   }
   const expected_version = desired?.version ?? 0;
-  const preview_id = digest({ operation, expected_version, target, previous_target, conflict });
+  const preview_id = fingerprint_config({ operation, expected_version, target, previous_target, conflict });
   return { ...resource, kind: "telegram_preview" as const, source, operation, expected_version, target, previous_target, preview_id,
     conflicts: conflict ? [conflict] : [], pending_confirmation: conflict ? [] : ["UPDATE_INSTANCE_TELEGRAM"] };
 }
@@ -134,14 +130,14 @@ export const telegram_config_operations = {
     candidate: credential_identity, now: z.int().nonnegative() }),
   (db, { startup, change, candidate, now }) => {
     const { request_id: id, operation, expected_version, preview_id } = change;
-    const fingerprint = digest({ operation, expected_version, preview_id });
+    const fingerprint = fingerprint_config({ operation, expected_version, preview_id });
     const prior = read_change(db.prepare("SELECT * FROM telegram_config_changes WHERE request_id=?").get(id));
     if (prior) return prior.fingerprint === fingerprint
       ? build_confirmation(prior.version, id, needs_verification(prior.operation.action, prior.settings))
       : { kind: "idempotency_conflict" as const };
     const preview = get_telegram_preview(db, startup, operation, candidate);
-    if (expected_version !== preview.expected_version) return { kind: "revision_conflict" as const };
-    if (preview_id !== preview.preview_id) return { kind: "preview_conflict" as const };
+    const conflict = get_config_confirmation_conflict(preview, change);
+    if (conflict) return conflict;
     if (preview.conflicts.length) return { kind: "config_conflict" as const, code: preview.conflicts[0]! };
     const settings = preview.target;
     if (operation.action === "route" || operation.action === "unroute") {

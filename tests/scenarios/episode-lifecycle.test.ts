@@ -13,10 +13,11 @@ import { session_operations } from "../../src/tool_runtime/session.js";
 import { episode_operations } from "../../src/trading/episodes.js";
 import { execution_operations as execution } from "../../src/trading/execution.js";
 import { reconciliation_operations as reconciliation } from "../../src/trading/reconciliation.js";
+import { build_simulated_account_for_tests, claim_order_reconciliation_for_tests, create_simulated_session_for_tests,
+  record_order_history_for_tests, start_simulated_submission_for_tests, type SimulatedOrderImpact } from "./simulated-episode.js";
 
 type Positions = SimulatorAccount["positions"];
 type Market = Positions[number]["market"];
-type Impact = NonNullable<SimulatorAccount["execution"]["order_impacts"]>[number];
 const account_ref = "demo-empty";
 const short = (market: Market, quantity: string) => ({ market, side: "short" as const, quantity });
 
@@ -47,33 +48,15 @@ function setup_for_tests(t: TestContext, storage: "memory" | "disk" | { db: Data
     t.mock.timers.tick(ms);
     return Date.now();
   }
-  function record(operation: object) {
-    const result = write(() => session_operations.record_session_command.run(db, {
-      origin: { channel: "http" }, operation, request_id: randomUUID(), now: tick(), simulate: true,
-    }));
-    assert.equal(result.kind, "receipt");
-    return z.looseObject({ state: z.string(), session_ref: z.uuid() }).parse(JSON.parse(result.json).result);
-  }
-  const { session_ref } = record({ kind: "create", args: { name: "episode" } });
-  function approve(draft: object) {
-    const send = (command: unknown) => record({ kind: "command", session_ref, command });
-    const view = send(draft);
-    assert.equal(view.state, "presented", String(view.reason));
-    return send(view.approve);
-  }
-  const version_ref = z.uuid().parse(approve({ kind: "system_version", content: { trading_logic: "synthetic",
-    entry_exit_conditions: "synthetic", position_management: "synthetic" } }).version_ref);
+  const { session_ref, approve, version_ref, prepare_order } = create_simulated_session_for_tests(db, tick, "episode");
   const binding_ref = z.uuid().parse(approve({ kind: "account_bind", account_ref }).binding_ref);
   const binding = { account_ref, session_ref, binding_ref, generation: 1 };
-  const impacts: Impact[] = [];
+  const impacts: SimulatedOrderImpact[] = [];
   let positions: Positions = [];
   function account(): SimulatorAccount {
     const available = impacts.reduce((total, impact) => impact.trade.position_effect === "increase"
       ? total.minus(impact.collateral) : total.plus(impact.collateral), new Finance("50000"));
-    return { account_id, observed_at_ms: tick(), positions, open_orders: [],
-      margin: { kind: "known", value: { asset: "USDC", available: available.toFixed() } },
-      execution: { frozen: false, combination: "independent", reducible: positions, order_impacts: impacts,
-        accounted_attempt_refs: impacts.map(i => i.client_order_id.slice("synthetic-".length)) } };
+    return build_simulated_account_for_tests(account_id, tick(), positions, impacts, available.toFixed());
   }
   function refresh(next: Positions) {
     positions = next;
@@ -81,22 +64,12 @@ function setup_for_tests(t: TestContext, storage: "memory" | "disk" | { db: Data
   }
   refresh([]);
   function submit(market: Market, quantity: string, position_effect: "increase" | "reduce" = "increase", version = version_ref) {
-    const trade: Impact["trade"] = { market, side: position_effect === "increase" ? "sell" : "buy", position_effect };
-    const approval = approve({ kind: "order", items: [{ action: "place", ...trade, account_ref, binding_ref,
-      system_version_ref: version, quantity: { kind: "absolute", unit: "base", quantity },
-      method: { kind: "market" }, protections: [], account_impact: "synthetic" }] });
-    assert.equal(approval.state, "approved");
-    const [item_ref] = z.tuple([z.uuid()]).parse(approval.item_refs);
-    const prepared = write(() => execution.prepare_submission.run(db, {
-      item_ref, owner: randomUUID(), binding, account: account(), fault: "normal",
-    }));
-    assert.equal(prepared?.kind, "prepared");
-    const { attempt_ref } = prepared.claim;
-    const dispatch = write(() => execution.start_submission.run(db, prepared.claim));
-    assert.equal(dispatch?.kind, "dispatch");
-    const { client_order_id } = dispatch.request;
+    const trade: SimulatedOrderImpact["trade"] = { market, side: position_effect === "increase" ? "sell" : "buy", position_effect };
+    const claim = prepare_order(binding, trade, quantity, account, version);
+    const { attempt_ref } = claim;
+    const { client_order_id } = start_simulated_submission_for_tests(db, claim);
     const collateral = (amount: string) => new Finance(amount).times(simulator_collateral_per_unit[market].toString()).toFixed();
-    const impact: Impact = { trade, client_order_id, accepted_at_ms: tick(), cumulative_filled: "0",
+    const impact: SimulatedOrderImpact = { trade, client_order_id, accepted_at_ms: tick(), cumulative_filled: "0",
       remaining_quantity: quantity, collateral: position_effect === "increase" ? collateral(quantity) : "0" };
     const order_id = impacts.push(impact);
     write(() => execution.record_submission_result.run(db, { attempt_ref, result: { kind: "accepted", order_id, duplicate: false } }));
@@ -107,27 +80,17 @@ function setup_for_tests(t: TestContext, storage: "memory" | "disk" | { db: Data
       impact.cumulative_filled = new Finance(impact.cumulative_filled).plus(amount).toFixed();
       impact.remaining_quantity = new Finance(quantity).minus(impact.cumulative_filled).toFixed();
       if (position_effect === "reduce") impact.collateral = collateral(impact.cumulative_filled);
-      const owner = "reconciler";
-      function claim() {
-        const job = write(() => reconciliation.claim_reconciliation.run(db, { now: tick(), owner }));
-        assert.equal(job?.attempt_ref, attempt_ref);
-        return job.generation;
-      }
+      const claim = () => claim_order_reconciliation_for_tests(db, attempt_ref, tick());
       const first = claim();
       if (history === "unknown") {
         const now = tick();
-        write(() => reconciliation.apply_reconciliation.run(db, { attempt_ref, generation: first, now, owner,
+        write(() => reconciliation.apply_reconciliation.run(db, { attempt_ref, generation: first, now, owner: "reconciler",
           history: { kind: "unknown", observed_at_ms: now } }));
       }
       return () => {
         const generation = history === "unknown" ? claim() : first;
         const now = tick();
-        write(() => reconciliation.apply_reconciliation.run(db, { attempt_ref, generation, now, owner, history: {
-          kind: "found", observed_at_ms: now, visible_at_ms: now, fills,
-          order: { account_id, order_id, client_order_id, quantity, accepted_at_ms: impact.accepted_at_ms,
-            cumulative_filled: impact.cumulative_filled, remaining_quantity: impact.remaining_quantity,
-            status: impact.remaining_quantity === "0" ? "filled" : "partially_filled", protection: "not_requested" },
-        } }));
+        record_order_history_for_tests(db, { attempt_ref, generation, now }, { account_id, order_id, quantity }, impact, fills);
         assert.ok(db.prepare("SELECT 1 FROM fills WHERE exchange_fill_id=?").get(fill_id));
         return executed_at_ms;
       };
@@ -615,7 +578,7 @@ test("partial exits, one flat market and stale snapshots wait, all flat commits 
     WHERE j.kind='recap' AND j.status='queued' AND j.dedupe_key=? AND c.session_id=?`).get(`recap:${episode.id}`, f.session_ref);
   const payload = JSON.parse(z.string().parse(job?.payload_json));
   const sources = z.array(z.object({ record_ref: z.uuid(), revision: z.int() })).parse(payload.authorized.sources);
-  assert.deepEqual(payload, { job_kind: "recap", product_kind: "recap", authorized: {
+  assert.deepEqual(payload, { job_kind: "recap", product_kind: "recap", format: "episode_review", authorized: {
     kind: "recap", episode_refs: [episode.id], target: { kind: "create" }, sources,
   } });
   const ids = new Set(sources.map(s => s.record_ref));

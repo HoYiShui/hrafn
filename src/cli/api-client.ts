@@ -1,3 +1,4 @@
+import { read_utf8_bounded } from "../adapters/read-utf8.js";
 import { parseArgs } from "node:util";
 import { z } from "zod";
 import { api_port, api_token, loopback, max_body_bytes, request_id, scope_selector, user_message } from "../adapters/http/protocol.js";
@@ -8,15 +9,17 @@ import { model_config_receipt, model_disable_change, model_disable_path, model_d
   model_status_path, model_status_response, session_model_status, session_model_status_path } from "../contracts/model-config.js";
 import { config_status, config_status_path, preference_change, preference_edit, preference_path, preference_preview, preference_receipt,
   preference_scope, preference_state, requires_preference_preview } from "../contracts/preferences.js";
+import { build_config_request, parse_config_confirmation, parse_config_flags, parse_config_scope, revision_arg } from "./config-request.js";
 import { credential_usage, parse_credential_options } from "./credentials.js";
 import { parse_provider_options, provider_usage } from "./model-provider.js";
 import { execution_notifications, max_api_response_bytes, session_history_cursor, session_history_limit,
   session_episode_history, session_history_page } from "../contracts/session-history.js";
+import { skill, skill_edit, skill_result, skill_summary } from "../contracts/research.js";
 
 import { exchange_config_usage, exchange_usage, parse_exchange_options } from "./exchange-connections.js";
 
 export const api_commands = z.enum(["session", "send", "receipt", "result", "health", "health-pin", "facts", "account-read", "preferences", "config",
-  "exchange", "account", "channel", "credential", "provider", "model"]);
+  "exchange", "account", "channel", "credential", "provider", "model", "research-skill"]);
 type ApiCommand = z.infer<typeof api_commands>;
 
 export const api_usage = {
@@ -37,6 +40,7 @@ export const api_usage = {
     + `\n  pnpm --silent hrafn ${exchange_config_usage}`,
   exchange: exchange_usage,
   account: "account list [--scope <global|session:id>]",
+  "research-skill": "research-skill list\n  pnpm --silent hrafn research-skill get <skill>\n  pnpm --silent hrafn research-skill apply --confirm --request-id <id> < skill.json",
 } satisfies Record<ApiCommand, string>;
 
 export const api_help = `The client uses API_AUTH_TOKEN for ordinary commands and CONFIG_AUTH_TOKEN for configuration, preferences, exchanges, account listing, channels, providers, and model selection.
@@ -51,7 +55,7 @@ const receipt = z.object({ schema_version: z.literal(1), kind: z.literal("accept
   delivery: z.object({ status, attempts: z.int().nonnegative(), finished_at: z.int().nonnegative().nullable() }).optional() });
 const result = z.object({ schema_version: z.literal(1), kind: z.literal("result"), event_ref: z.uuid() });
 const general_result = z.discriminatedUnion("state", [
-  result.extend({ state: z.enum(["pending", "no_reply", "failed"]), notice: z.string().max(1024).optional() }),
+  result.extend({ state: z.enum(["pending", "no_reply", "failed", "stopped"]), notice: z.string().max(1024).optional() }),
   result.extend({ state: z.literal("reply"), text: user_message.shape.text,
     delivery: z.object({ status: z.union([status, z.literal("available")]), attempts: z.int().nonnegative(),
       finished_at: z.int().nonnegative().nullable() }) }),
@@ -89,11 +93,9 @@ export const api_errors = {
 };
 
 type ApiError = keyof typeof api_errors | "invalid_arguments";
-const revision_arg = z.string().regex(/^(0|[1-9][0-9]*)$/).transform(Number).pipe(z.int().nonnegative());
 
 function parse_preference_target(selector: string | undefined, prefix: string) {
-  const scope = preference_scope.safeParse(selector === "global" ? { kind: "global" }
-    : { kind: "session", session_ref: /^session:([^:]+)$/.exec(selector ?? "")?.[1] });
+  const scope = parse_config_scope(selector);
   if (!scope.success) return;
   const suffix = scope.data.kind === "session" ? `session/${scope.data.session_ref}` : "global";
   return { path: `${prefix}/${suffix}`, scope: scope.data };
@@ -103,8 +105,9 @@ function parse_preference_options(args: string[]) {
   const [selector, action, key, ...rest] = args;
   const target = parse_preference_target(selector, preference_path);
   if (!target) return;
-  const options = { kind: "preferences" as const, ...target };
-  if (args.length === 1) return { ...options, body: undefined, preview: false };
+  const kind = "preferences";
+  const { path, scope } = target;
+  if (args.length === 1) return { ...build_config_request(kind, path, preference_state), scope };
   if (action !== "set" && action !== "clear") return;
   let value: string | number | boolean | undefined = rest[0];
   if (key === "ordinary_reminders" && (value === "true" || value === "false")) value = value === "true";
@@ -112,61 +115,66 @@ function parse_preference_options(args: string[]) {
   const edit = preference_edit.safeParse({ action, key, ...(action === "set" && { value }) });
   if (!edit.success) return;
   const flags = action === "set" ? rest.slice(1) : rest;
-  if (flags.length === 1 && flags[0] === "--dry-run") {
-    return { ...options, path: `${options.path}/preview`, body: JSON.stringify(edit.data), preview: true };
+  const values = parse_config_flags(flags, {});
+  const state = values && parse_config_confirmation(values);
+  if (!state) return;
+  if (state.kind === "preview") {
+    if (flags.length !== 1) return;
+    return { ...build_config_request(kind, `${path}/preview`, preference_preview, { input: edit.data }), scope };
   }
-  const { values } = parseArgs({ args: flags, options: {
-    "request-id": { type: "string", multiple: true },
-    "expected-version": { type: "string", multiple: true },
-    "preview-id": { type: "string", multiple: true },
-    confirm: { type: "boolean", multiple: true },
-  } });
-  if (Object.values(values).some(entries => entries.length !== 1)) return;
-  const id = request_id.safeParse(values["request-id"]?.[0]);
-  const version = revision_arg.safeParse(values["expected-version"]?.[0]);
-  if (!id.success || !version.success) return;
-  const preview_id = values["preview-id"]?.[0];
-  if (!preview_id && requires_preference_preview(edit.data.key)) return;
-  const change = preference_change.safeParse({ ...edit.data, expected_version: version.data, confirmed: values.confirm?.[0], preview_id });
-  if (change.success) return { ...options, id: id.data, body: JSON.stringify(change.data), preview: false };
+  if (!state.fields.preview_id && requires_preference_preview(edit.data.key)) return;
+  const change = preference_change.safeParse({ ...edit.data, ...state.fields });
+  if (change.success) return { ...build_config_request(kind, path, preference_receipt, { input: change.data, id: state.id }), scope };
 }
 
 function parse_config_options(args: string[]) {
   const [action, target] = args;
   const session = /^model:session:([^:]+)$/.exec(target ?? "")?.[1];
   const session_ref = z.uuid().safeParse(session);
+  const kind = "model-config";
   if (action === "status" && args.length === 2) {
-    if (target === "model") return { kind: "model-status" as const };
-    if (session_ref.success) return { kind: "model-config" as const, path: `${session_model_status_path}/${session_ref.data}`, schema: session_model_status };
-    const scope = parse_preference_target(target, config_status_path);
-    if (scope) return { kind: "config" as const, ...scope };
+    if (target === "model") return build_config_request("model-status", model_status_path, model_status_response);
+    if (session_ref.success) return build_config_request(kind, `${session_model_status_path}/${session_ref.data}`, session_model_status);
+    const scoped = parse_preference_target(target, config_status_path);
+    if (scoped) return { ...build_config_request("config", scoped.path, config_status), scope: scoped.scope };
     return;
   }
   if (action !== "disable" || target !== "model") return;
-  if (args[2] === "--dry-run" && args.length === 3) {
-    return { kind: "model-config" as const, path: model_disable_preview_path, schema: model_disable_preview };
+  const values = parse_config_flags(args.slice(2), {});
+  const state = values && parse_config_confirmation(values);
+  if (!state) return;
+  if (state.kind === "preview") {
+    if (args.length === 3) return build_config_request(kind, model_disable_preview_path, model_disable_preview);
+    return;
   }
-  const { values } = parseArgs({ args: args.slice(2), options: {
-    "request-id": { type: "string", multiple: true },
-    "expected-version": { type: "string", multiple: true },
-    "preview-id": { type: "string", multiple: true },
-    confirm: { type: "boolean", multiple: true },
-  } });
-  if (Object.values(values).some(entries => entries.length !== 1)) return;
-  const id = request_id.safeParse(values["request-id"]?.[0]);
-  const version = revision_arg.safeParse(values["expected-version"]?.[0]);
-  if (!id.success || !version.success) return;
-  const change = { expected_version: version.data, confirmed: values.confirm?.[0], preview_id: values["preview-id"]?.[0] };
-  const parsed = model_disable_change.safeParse(change);
-  if (!parsed.success) return;
+  const change = model_disable_change.safeParse(state.fields);
   const schema = model_config_receipt.extend({ action: z.literal(action) });
-  return { kind: "model-config" as const, path: model_disable_path,
-    schema, body: JSON.stringify(parsed.data), id: id.data };
+  if (change.success) return build_config_request(kind, model_disable_path, schema, { input: change.data, id: state.id });
+}
+
+function parse_research_skill_options(args: string[]) {
+  const [action, ref] = args;
+  const kind = "research-skill" as const;
+  const path = "/v1/research-skills";
+  if (action === "list" && args.length === 1) return { kind, path, schema: z.object({ skills: z.array(skill_summary) }) };
+  const selected = skill.safeParse(ref);
+  if (action === "get" && args.length === 2 && selected.success) return { kind, path, skill: selected.data, schema: skill_result };
+  if (action !== "apply") return;
+  const values = parseArgs({ args: args.slice(1), options: { confirm: { type: "boolean", multiple: true },
+    "request-id": { type: "string", multiple: true } } }).values;
+  const id = request_id.safeParse(values["request-id"]?.[0]);
+  if (values.confirm?.length !== 1 || values["request-id"]?.length !== 1 || !id.success) return;
+  return { kind, path, id: id.data, schema: z.object({ kind: z.literal("saved"), skill, version: z.int().positive(),
+    enabled: z.boolean(), request_id: z.literal(id.data) }) };
 }
 
 function parse_client_options(command: ApiCommand, args: string[]) {
-  if (command === "credential") return parse_credential_options(args);
-  if (command === "provider" && args[0] !== "test") return parse_credential_options(["provider", ...args]);
+  if (command === "research-skill") return parse_research_skill_options(args);
+  if (command === "credential" || (command === "provider" && args[0] !== "test")) {
+    const options = parse_credential_options(command === "credential" ? args : ["provider", ...args]);
+    if (options) return { ...options, management: true as const };
+    return;
+  }
   if (command === "provider" || command === "model") return parse_provider_options(command, args);
   if (command === "preferences") return parse_preference_options(args);
   if (command === "exchange" || command === "account" || (command === "config" && args[1] === "exchange")) {
@@ -243,15 +251,8 @@ function parse_client_options(command: ApiCommand, args: string[]) {
 
 async function read_message(json = false): Promise<string | undefined> {
   if (process.stdin.isTTY) return;
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of process.stdin) {
-    const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    size += data.length;
-    if (size > max_body_bytes) return;
-    chunks.push(data);
-  }
-  const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size));
+  const text = await read_utf8_bounded(process.stdin, max_body_bytes);
+  if (text === undefined) return;
   if (json) return text;
   if (user_message.safeParse({ text }).success) return JSON.stringify({ text });
 }
@@ -260,14 +261,9 @@ class ResponseTooLarge extends Error {}
 
 async function read_response(response: Response): Promise<unknown> {
   if (!response.body) return;
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for await (const chunk of response.body) {
-    size += chunk.length;
-    if (size > max_api_response_bytes) throw new ResponseTooLarge();
-    chunks.push(chunk);
-  }
-  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)));
+  const text = await read_utf8_bounded(response.body, max_api_response_bytes);
+  if (text === undefined) throw new ResponseTooLarge();
+  return JSON.parse(text);
 }
 
 export async function run_api_command(command: ApiCommand, args: string[], write_error: (kind: ApiError) => number): Promise<number> {
@@ -281,9 +277,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
     return write_error("invalid_arguments");
   }
   if (!options) return write_error("invalid_arguments");
-  const management = options.kind === "credential" || options.kind === "preferences" || options.kind === "config" ||
-    options.kind === "model-config" || options.kind === "model-status" || options.kind === "exchange-config" || options.kind === "telegram-config";
-  const token = api_token.safeParse(management ? process.env.CONFIG_AUTH_TOKEN : process.env.API_AUTH_TOKEN);
+  const token = api_token.safeParse("management" in options ? process.env.CONFIG_AUTH_TOKEN : process.env.API_AUTH_TOKEN);
   const port = api_port.safeParse(process.env.API_PORT ?? "8000");
   if (!token.success || !port.success) return write_error("api_config");
   const url = new URL(`http://${loopback}:${port.data}/v1/health`);
@@ -311,25 +305,21 @@ export async function run_api_command(command: ApiCommand, args: string[], write
   } else if (options.kind === "health-pin") {
     url.pathname = "/v1/health/pin";
     body = options.body;
-  } else if (options.kind === "model-status") {
-    url.pathname = model_status_path;
-  } else if (options.kind === "credential") {
+  } else if (options.kind === "research-skill") {
     url.pathname = options.path;
+    if (options.skill !== undefined) url.searchParams.set("skill", options.skill);
+    if (options.id !== undefined) {
+      try {
+        const text = await read_message(true);
+        if (text === undefined) return write_error("invalid_arguments");
+        body = JSON.stringify(skill_edit.parse(JSON.parse(text)));
+      } catch { return write_error("invalid_arguments"); }
+    }
+  } else if ("management" in options) {
+    url.pathname = options.path;
+    if (options.kind === "exchange-config" && "scope" in options && typeof options.scope === "string") url.searchParams.set("scope", options.scope);
     try { body = "read_input" in options ? await options.read_input(() => read_message(true)) : options.body; }
     catch { return write_error("invalid_arguments"); }
-  } else if (options.kind === "config" || options.kind === "model-config") {
-    url.pathname = options.path;
-    if ("body" in options) body = options.body;
-  } else if (options.kind === "exchange-config") {
-    url.pathname = options.path;
-    if ("scope" in options && options.scope) url.searchParams.set("scope", options.scope);
-    body = "body" in options ? options.body : undefined;
-  } else if (options.kind === "telegram-config") {
-    url.pathname = options.path;
-    if ("body" in options) body = options.body;
-  } else if (options.kind === "preferences") {
-    url.pathname = options.path;
-    body = options.body;
   } else if (options.kind !== "health") {
     url.searchParams.set("scope", options.scope);
     if (options.telegram_user) url.searchParams.set("telegram_user_id", options.telegram_user);
@@ -401,16 +391,11 @@ export async function run_api_command(command: ApiCommand, args: string[], write
         : session_history_page.extend({ session_ref: z.literal(options.ref) }))
       : options.kind === "facts" ? session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(options.id) })
       : options.kind === "account-read" ? read_grant_view.extend({ schema_version: z.literal(1), account_ref: z.literal(options.id) })
-      : options.kind === "model-status" ? model_status_response
-      : options.kind === "credential" || options.kind === "model-config" || options.kind === "exchange-config" || options.kind === "telegram-config"
-        ? options.schema.extend({ schema_version: z.literal(1) })
-      : options.kind === "preferences" || options.kind === "config" ? z.discriminatedUnion("kind", [
-        preference_receipt.extend({ schema_version: z.literal(1) }), preference_state.extend({ schema_version: z.literal(1) }),
-        preference_preview.extend({ schema_version: z.literal(1) }),
-        config_status.extend({ schema_version: z.literal(1) }),
-      ]).refine(({ kind, scope }) => kind === (options.kind === "config" ? "config_status" : options.preview ? "preference_preview" : options.body ? "applied" : "preferences")
-        && scope.kind === options.scope.kind
-        && (options.scope.kind === "global" || (scope.kind === "session" && scope.session_ref === options.scope.session_ref)))
+      : options.kind === "research-skill" ? options.schema.safeExtend({ schema_version: z.literal(1) })
+      : options.kind === "preferences" || options.kind === "config" ? options.schema.extend({ schema_version: z.literal(1),
+        scope: preference_scope.refine(scope => scope.kind === options.scope.kind
+          && (options.scope.kind === "global" || (scope.kind === "session" && scope.session_ref === options.scope.session_ref))) })
+      : "management" in options ? options.schema.extend({ schema_version: z.literal(1) })
       : options.kind === "health" ? health : options.kind === "health-pin" ? applied_pin
       : options.kind === "result" ? general_result : receipt;
     const parsed = schema.safeParse(await read_response(response));

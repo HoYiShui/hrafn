@@ -259,9 +259,30 @@ export function get_current_fact_attribution_receipt(db: DatabaseSync, session_r
   return receipt;
 }
 
-// Core records the attribution and its successful tool receipt in the same transaction.
+export function list_attribution_facts(db: DatabaseSync, input: Pick<SessionInput, "session_ref" | "now">) {
+  const binding = get_attribution_binding(db, input.session_ref);
+  if (!binding) return [];
+  return db.prepare(`SELECT id,'order' kind,recorded_at FROM orders WHERE account_id=?
+    UNION ALL SELECT id,'fill',recorded_at FROM fills WHERE account_id=? ORDER BY recorded_at DESC LIMIT 24`)
+    .all(binding.account_ref, binding.account_ref).flatMap(row => {
+      const ref = fact_attribution_args.shape.fact.safeParse(row.kind === "fill"
+        ? { kind: "fill", fill_ref: row.id } : { kind: "order", order_ref: row.id });
+      if (!ref.success) return [];
+      const fact = get_attribution_fact(db, input, binding, ref.data);
+      return fact ? [{ fact: ref.data, expected_revision: fact.revision, market: fact.market, quantity: fact.quantity,
+        price: fact.price, occurred_at_ms: fact.occurred_at, episode_ref: fact.episode_id, binding_ref: binding.binding_ref,
+        ...(binding.read_grant_revision !== undefined && { read_grant_revision: binding.read_grant_revision }) }] : [];
+    });
+}
+
 export function record_fact_attribution(db: DatabaseSync, input: SessionInput, request: AttributionTool) {
-  if (!has_attribution_intent(db, input, request)) return null;
+  if (input.channel !== "http" || !has_attribution_intent(db, input, request)) return null;
+  return apply_fact_attribution(db, input, request);
+}
+
+// The Telegram callback binds the exact draft to its original tool call before applying it.
+export function apply_fact_attribution(db: DatabaseSync, input: SessionInput,
+  request: { args: FactAttributionArgs; host: { tool_call_ref: string } }) {
   const { session_ref, scope_ref, input_ref, system_ref, now } = input;
   const { fact: ref, target, expected_revision, basis } = request.args;
   const binding = get_attribution_binding(db, session_ref);

@@ -5,12 +5,11 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { create_model_for_tests } from "./model-fixtures.js";
+import { open_schema_database_for_tests } from "./schema-fixture.js";
 
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
 function create_database_for_tests(t: TestContext): DatabaseSync {
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
-  db.exec(schema);
+  const db = open_schema_database_for_tests(t);
   create_run_for_tests(db, "session");
   return db;
 }
@@ -47,9 +46,7 @@ function finish_input_for_tests(db: DatabaseSync, id: string): void {
 }
 
 test("distinct boundary, model and tool steps persist in three normal transactions", t => {
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
-  db.exec(schema);
+  const db = open_schema_database_for_tests(t);
   db.exec(`
     INSERT INTO trading_systems VALUES ('system','Test','draft',0,0);
     INSERT INTO trading_sessions (id,system_id,status,route_json,schema_version,created_at)
@@ -160,9 +157,7 @@ test("persisted blocking clarification allows advancing active input but cannot 
 
 for (const scope of ["session", "general"] as const) {
   test(`${scope} no-active model permits reading but cannot manufacture completion or approval from history`, t => {
-    const db = new DatabaseSync(":memory:");
-    t.after(() => db.close());
-    db.exec(schema);
+    const db = open_schema_database_for_tests(t);
     create_run_for_tests(db, scope);
     create_input_for_tests(db, "old", 1);
     finish_input_for_tests(db, "old");

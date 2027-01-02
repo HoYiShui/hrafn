@@ -187,11 +187,13 @@ test("core can run without optional integrations and only enables authenticated 
   const disabled = parse_role_config("core", { API_AUTH_TOKEN: "", HRAFN_CONFIG_DIR: core_env.HRAFN_CONFIG_DIR });
   assert.deepEqual(disabled, { kind: "ok", value: {
     kind: "core", HRAFN_CONFIG_DIR: core_env.HRAFN_CONFIG_DIR, api: { kind: "disabled" }, DISPLAY_TZ: "Asia/Shanghai",
-    TELEGRAM_PINNED_STATUS: true, HYPERLIQUID_NETWORK: "TESTNET",
+    TELEGRAM_PINNED_STATUS: true, HYPERLIQUID_NETWORK: "TESTNET", HRAFN_SESSION_MESSAGES_STREAM: false,
   } });
-  const enabled = parse_role_config("core", { API_AUTH_TOKEN: core_env.API_AUTH_TOKEN });
+  const enabled = parse_role_config("core", { API_AUTH_TOKEN: core_env.API_AUTH_TOKEN, HRAFN_SESSION_MESSAGES_STREAM: "true" });
   assert.equal(enabled.kind, "ok");
   assert.equal(enabled.value.kind, "core");
+  assert.equal(enabled.value.HRAFN_SESSION_MESSAGES_STREAM, true);
+  assert.equal(parse_role_config("core", { HRAFN_SESSION_MESSAGES_STREAM: "invalid" }).kind, "error");
   assert.deepEqual(enabled.value.api, {
     kind: "enabled", host: "127.0.0.1", port: 8000, auth_token: core_env.API_AUTH_TOKEN,
   });
@@ -371,7 +373,8 @@ function create_assembled_project_for_tests(
     const file = `src/adapters/${adapter}.ts`;
     cpSync(fileURLToPath(new URL(`../../${file}`, import.meta.url)), join(project, file));
   }
-  for (const contract of ["ingress-authority", "hl-testnet", "strict-json"]) {
+  for (const contract of ["facts", "hl-testnet", "ingress-authority", "market", "parsers", "personal", "session-dialogue", "strict-json",
+    "watch", "workspace-action"]) {
     cpSync(fileURLToPath(new URL(`../../src/contracts/${contract}.ts`, import.meta.url)),
       join(project, `src/contracts/${contract}.ts`));
   }

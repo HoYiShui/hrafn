@@ -1,3 +1,4 @@
+import { read_utf8_bounded } from "../read-utf8.js";
 import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
 import { parse_json_with_unique_keys } from "../../contracts/strict-json.js";
@@ -13,20 +14,14 @@ const get_updates_timeout_s = 20;
 const telegram_response_max_bytes = 2 * 1024 * 1024;
 const telegram_integer_fields = new Set(["id", "update_id", "message_id", "message_thread_id", "date"]);
 
-type TelegramMethod = "sendMessage" | "getChat" | "pinChatMessage" | "unpinChatMessage" | "editMessageText" | "getMe";
+type TelegramMethod = "answerCallbackQuery" | "sendChatAction" | "sendMessage" | "getChat" | "pinChatMessage" | "unpinChatMessage" | "editMessageText" | "getMe";
 export type TelegramResult = { kind: "ok"; value: unknown }
   | { kind: "rejected"; retry_after_ms: number | null } | { kind: "unknown" } | { kind: "credential_unavailable" };
 
 async function read_telegram_json(body: AsyncIterable<Uint8Array> | null): Promise<unknown> {
   if (!body) return;
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for await (const chunk of body) {
-    size += chunk.length;
-    if (size > telegram_response_max_bytes) return;
-    chunks.push(chunk);
-  }
-  const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size));
+  const text = await read_utf8_bounded(body, telegram_response_max_bytes);
+  if (text === undefined) return;
   return parse_json_with_unique_keys(text, (key, value, context) => {
     if (typeof value === "number" && telegram_integer_fields.has(key)
         && (!context || !/^-?[0-9]+$/.test(context.source))) return NaN;

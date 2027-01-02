@@ -31,7 +31,8 @@ export const execution_notification_query = {
   account_scoped: true,
   columns: `m.id message_ref,i.id item_ref,a.id attempt_ref,m.created_at created_at_ms,
     CASE WHEN a.id IS NOT NULL THEN ${suffix} ELSE substr(m.dedupe_key,${item_prefix.length + 38}) END notice,
-    CASE WHEN ac.network='TESTNET' THEN m.content_json END testnet_notice,
+    CASE WHEN ac.exchange='hyperliquid' AND ac.network IN ('MAINNET','TESTNET') THEN m.content_json END testnet_notice,
+    ac.network,
     CASE WHEN m.delivery_result_json->>'kind'='api_available' THEN 'available' ELSE m.status END delivery,
     CASE WHEN typeof(m.content_json->>'text')='text' AND length(m.content_json->>'text')<=512
       THEN m.content_json->>'text' ELSE '' END text,
@@ -49,7 +50,7 @@ export const execution_notification_query = {
     JOIN accounts ac ON ac.id=i.account_id
     WHERE c.session_id=?1 AND c.kind='session' AND m.operation='send' AND m.view_id IS NULL AND m.health_revision IS NULL
       AND s.route_json=m.target_snapshot_json AND (
-        (ac.exchange='hyperliquid' AND ac.network='TESTNET' AND ac.id=a.account_id AND (${testnet_notice_attempt})
+        (ac.exchange='hyperliquid' AND ac.network IN ('MAINNET','TESTNET') AND ac.id=a.account_id AND (${testnet_notice_attempt})
           AND s.status='active' AND EXISTS (SELECT 1 FROM trading_systems t WHERE t.id=s.system_id AND t.status<>'archived')
           AND EXISTS (SELECT 1 FROM account_bindings b JOIN json_each(?2) grant ON grant.key=b.account_id
             WHERE b.id=a.binding_id AND b.account_id=a.account_id AND b.session_id=s.id AND b.closed_at IS NULL
@@ -66,7 +67,7 @@ export const execution_notification_query = {
     const { notice, accepted, protection_failed, text, ...refs } = notice_row.parse(row);
     if (typeof row.testnet_notice === "string") {
       const notice = testnet_notice_content.parse(JSON.parse(row.testnet_notice));
-      return execution_notification.parse({ ...refs, kind: notice.kind, network: "TESTNET", delivery: row.delivery,
+      return execution_notification.parse({ ...refs, kind: notice.kind, network: row.network, delivery: row.delivery,
         acceptance: "unknown", order_status: notice.kind === "account_anomaly" ? "cancelled" : null,
         filled_quantity: null, remaining_quantity: null, protection: notice.kind === "protection_failed" ? "failed" : null,
         text: notice.text });

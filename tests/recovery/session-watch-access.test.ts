@@ -32,16 +32,16 @@ async function setup_watch_for_tests(t: TestContext, channel: "http" | "telegram
   t.after(() => { shutdown.abort(); db.close(); directory.remove(); });
   await initialize_connection(db, 1000);
   const telegram = { source: "telegram:123", users: ["42"], chats: ["-321"] };
-  const topic = { channel: "telegram", source: telegram.source, user_id: "42", raw: "/session review",
+  const topic = { channel: "telegram", source: telegram.source, user_id: "42", raw: "开始定期复查",
     target: { channel: "telegram", chat_id: "-321", topic: { kind: "topic", topic_id: "7" } } };
-  const core = { api_enabled: true, telegram, core_instance: start_core_instance(path, shutdown.signal) };
+  const core = { api_enabled: true, telegram, core_instance: start_core_instance(path, shutdown.signal).id };
   async function restart() {
     shutdown.abort();
     db.close();
     db = new DatabaseSync(path);
     await initialize_connection(db, 1000);
     shutdown = new AbortController();
-    core.core_instance = start_core_instance(path, shutdown.signal);
+    core.core_instance = start_core_instance(path, shutdown.signal).id;
   }
   function execute<R>(operation: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args?: unknown) {
     return run_transaction(db, operation.mode, 1, undefined, () => operation.run(db, args));
@@ -288,6 +288,28 @@ for (const status of ["running", "response_lost"]) {
     assert.deepEqual(app.results(), []);
   });
 }
+
+test("A fixed notification only offers silent completion and keeps its one queued notice", async t => {
+  const done = { type: "tool_use", id: "fixed-done", name: "record_input_processing", input: {
+    kind: "done", basis: "Core queued the reminder", outcome: { kind: "no_reply", reason: "already_addressed", explanation: "Fixed review" },
+  } };
+  const { app, claim, calls, complete } = await prepare_watch_batch_for_tests(t, [done], "http");
+  const request = JSON.parse(String(app.db.prepare("SELECT request_json FROM model_calls").get()?.request_json));
+  assert.deepEqual(request.tools.map((tool: { name: string }) => tool.name), ["record_input_processing"]);
+  assert.match(request.system, /already queued the fixed notification/);
+  assert.doesNotMatch(request.system, /market event|draw_chart|build_session_context|get_account_facts|record_order_confirmation/);
+  const { input_schema } = request.tools[0];
+  assert.equal(input_schema.properties.kind.const, "done");
+  assert.equal(input_schema.properties.outcome.properties.kind.const, "no_reply");
+  assert.equal(input_schema.properties.outcome.properties.reason.const, "already_addressed");
+  assert.doesNotMatch(JSON.stringify(input_schema), /blocking_clarification|memory_failure_acknowledged|no_action_required|"reply"/);
+  app.execute(operations.register_session_tool, calls[0]);
+  const result = app.execute(operations.commit_session_tool, calls[0]);
+  assert.deepEqual(result.outcome, { kind: "accepted", value: { kind: "done", input_ref: app.input_ref, message_refs: [] } });
+  assert.equal(complete(claim), "completed");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key='follow:'||?").get(app.input_ref)?.n, 1);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key='http:reply:'||?").get(app.input_ref)?.n, 0);
+});
 
 test("A missing context source remains a business rejection on a current Watch", async t => {
   const { app, access, prepare, claim, calls, complete } = await prepare_watch_batch_for_tests(t,

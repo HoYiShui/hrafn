@@ -26,12 +26,6 @@ export function are_ordinary_reminders_enabled(db: DatabaseSync, scope_ref: stri
     .get(scope_ref)?.enabled === 1;
 }
 
-export function build_reminder_delivery(is_muted: boolean, http: boolean, now: number) {
-  if (is_muted) return { status: "cancelled", finished_at: now, result: muted_reminder_receipt };
-  if (http) return { status: "sent", finished_at: now, result: '{"kind":"api_available"}' };
-  return { status: "queued", finished_at: null, result: null };
-}
-
 export function cancel_muted_ordinary_reminders(db: DatabaseSync, scope: PreferenceScope, now: number): void {
   // A claimed message may already have started its network request. Keep its lease
   // to record a real receipt, but disallow dispatch or requeue of a muted claim.

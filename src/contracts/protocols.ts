@@ -1,7 +1,10 @@
 /** Protocol sketch: Architecture 0.7.3 / DomainModel 0.2 / PRD 0.16.
  * Declarations only; not runtime validation, an ORM, or a table-field mirror.
  */
+import type { DecisionPlan } from "./decision-plan.js";
 import type { MarketArgsByName, MarketResultByName } from "./market.js";
+import type { MemoryCorrection } from "./personal-memory.js";
+import type { WorkspaceAction } from "./workspace-action.js";
 
 declare const brand: unique symbol;
 type Branded<T, Name extends string> = T & { readonly [brand]: Name };
@@ -130,7 +133,7 @@ export type OrderIntent =
   | Readonly<{ action: "place"; account_ref: AccountRef; binding_ref: BindingRef;
       system_version_ref: SystemVersionRef; market: string; side: "buy" | "sell";
       position_effect: "increase" | "reduce"; quantity: Quantity; method: OrderMethod;
-      protections: readonly Protection[]; account_impact: string }>
+      protections: readonly Protection[]; account_impact: string; decision_plan?: DecisionPlan | undefined }>
   | Readonly<{ action: "cancel"; account_ref: AccountRef; binding_ref: BindingRef;
       order_ref: OrderRef; reason: string }>;
 export type SystemVersionIntent = Readonly<{
@@ -222,7 +225,7 @@ export type NoReplyDisposition = Readonly<{
 }>;
 export type InputProcessingArgs =
   | Readonly<{ kind: "done"; basis: string;
-      outcome: Readonly<{ kind: "reply"; reply: MessageDraft }> | NoReplyDisposition
+      outcome: Readonly<{ kind: "reply"; reply: MessageDraft; workflow?: Readonly<{ workspace_action: WorkspaceAction }> }> | NoReplyDisposition
         | Readonly<{ kind: "business_effect"; effect: InputCompletionEffect }> }>
   | Readonly<{ kind: "blocking_clarification"; targets: NonEmpty<BlockingTarget>;
       question: MessageDraft }>;
@@ -263,7 +266,7 @@ export type EvidenceContent = Readonly<{
     | Readonly<{ kind: "not_applicable"; reason: string }>;
   verification: Readonly<{ kind: "unverified"; limitations: string }>
     | Readonly<{ kind: "checked"; method: string; checked_claim: string; limitations: string }>;
-  assessments: readonly Readonly<{ relation: "supports" | "contradicts"; target: EvidenceTarget }>[];
+  assessments: readonly Readonly<{ relation: "supports" | "contradicts"; target: EvidenceTarget; reason?: string }>[];
   dependents: readonly EvidenceTarget[];
 }>;
 export type EvidenceArgs = Readonly<{ kind: "evidence"; content: EvidenceContent }>
@@ -275,9 +278,15 @@ export type EvidenceReceipt = Readonly<{ record_ref: ContextRecordRef; revision:
     notification: Readonly<{ kind: "queued"; message_ref: MessageRef }>
       | Readonly<{ kind: "not_required"; reason: string }> }>[] }>;
 
-export type MemoryArgs = Readonly<{
-  target: ContextTarget; sources: NonEmpty<SourceVersion>; content: string;
+type QuotedMemory = Readonly<{ sources: readonly [Readonly<{ kind: "current_input" }>]; quote: string }>;
+type MemoryRevisionTarget<Kind extends "replace" | "close"> = Readonly<{
+  kind: Kind; record_ref: ContextRecordRef; expected_revision: Revision;
 }>;
+export type MemoryArgs = Readonly<{ target: ContextTarget; sources: NonEmpty<SourceVersion>; content: string }>
+  | (QuotedMemory & Readonly<{ target: Readonly<{ kind: "create" }>; content: string;
+    watch_feedback?: Readonly<{ watch_ref: WatchRef; expected_revision: Revision; quote: string }> }>)
+  | (QuotedMemory & Readonly<{ target: MemoryRevisionTarget<"replace">; content: string }>)
+  | (QuotedMemory & Readonly<{ target: MemoryRevisionTarget<"close"> }>);
 export type ObservationWatchDraft = Readonly<{
   kind: "observation"; system_version_ref: SystemVersionRef;
   scope: ArrangementIntent["scope"]; condition: string; purpose: string;
@@ -437,7 +446,8 @@ export interface GeneralToolArgsByName extends MarketArgsByName {
   get_health_status: Readonly<Record<string, never>>;
   enqueue_message: MessageDraft;
   record_general_input_processing: Readonly<{ basis: string;
-    outcome: Readonly<{ kind: "reply"; reply: MessageDraft }> | NoReplyDisposition }>;
+    outcome: Readonly<{ kind: "reply"; reply: MessageDraft }> | NoReplyDisposition
+      | Readonly<{ kind: "personal_memory_edit"; edit: MemoryCorrection; quote: string; reply: MessageDraft }> }>;
 }
 export type GeneralToolRequest = { [N in keyof GeneralToolArgsByName]: Readonly<{
   kind: "general_tool"; tool_name: N; args: GeneralToolArgsByName[N];

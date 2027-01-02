@@ -36,9 +36,9 @@ function sample(as_of_ms: number, outside: string) {
 
 test("one Topic retains both as-of views, reopens A9 without a client and accepts U10 and U11 only afterwards", async t => {
   const { tg, f, core, db, message, session_ref, path, post, version_ref } = await watch_topic_for_tests(t);
-  message(2, `/watch ${JSON.stringify({ kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
+  message(2, "复核止盈", { kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
     system_version_ref: version_ref, scope: { kind: "session", session_ref }, purpose: "复核止盈",
-    trigger: { kind: "mark_replay", signal: "btc_hour_reclaim_previous_utc_day_low" } } } })}`);
+    trigger: { kind: "mark_replay", signal: "btc_hour_reclaim_previous_utc_day_low" } } } });
   await wait_for_for_tests(() => db.prepare("SELECT status FROM watches").get()?.status === "active");
   await wait_for_for_tests(() => [...tg.messages.values()].some(row => String(row.text).includes("BTC Mark 小时线下破并收回前一 UTC 日低点")));
   const scope = { kind: "session", session_ref };
@@ -80,7 +80,8 @@ test("one Topic retains both as-of views, reopens A9 without a client and accept
   core.child.kill("SIGKILL");
   await core.finished;
   await f.start(tg.env_for_database(f.db));
-  message(3, `/discuss ${input} Binance 现货整数位与大单来自用户补充，发生和发布时间未知，不能证明市场动机。`);
+  const supplement = "Binance 现货整数位与大单来自用户补充，发生和发布时间未知，不能证明市场动机。";
+  message(3, supplement, { kind: "discuss", follow_up_ref: input, text: supplement });
   await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(input)?.semantic_status === "processed");
   const discussion = await post({ kind: "discuss", text: "三币考虑减半，仅讨论", branches: [
     "反弹走强后观察新区间，放量缺成交量来源", "再破 59917.3 讨论延续，EMA 周期和参数未知"] });
@@ -93,9 +94,10 @@ test("one Topic retains both as-of views, reopens A9 without a client and accept
   assert.match(JSON.stringify(trace.context), /EMA/);
   assert.equal(received().length, 1);
   assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='session_driver' AND status='queued'").get()?.n, 0);
-  message(4, `/watch ${JSON.stringify({ kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
-    system_version_ref: version_ref, scope, purpose: "取消歧义", condition: "只观察 ETH", trigger: { kind: "mark_replay" } } } })}`);
-  await wait_for_for_tests(() => [...tg.messages.values()].some(m => String(m.text).includes("btc_hour_reclaim_previous_utc_day_low")), 2000);
+  message(4, "只观察 ETH", { kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
+    system_version_ref: version_ref, scope, purpose: "取消歧义", condition: "只观察 ETH", trigger: { kind: "mark_replay" } } } });
+  await wait_for_for_tests(() => [...tg.messages.values()].some(m => m.message_thread_id === topic_id
+    && /未登记.*观察的条件或复查时间/u.test(String(m.text))), 2000);
   assert.equal(db.prepare("SELECT count(*) n FROM watches").get()?.n, 3);
   assert.equal(db.prepare("SELECT count(*) n FROM proposal_items WHERE kind='order'").get()?.n, 0);
   t.diagnostic(JSON.stringify({ first: u9, second: a9, notice, memories: 2 }));

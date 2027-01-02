@@ -6,6 +6,7 @@ import { z } from "zod";
 import { advance_run } from "../../src/agent/loop.js";
 import { preference_preview, preference_state } from "../../src/contracts/preferences.js";
 import { session_confirmation } from "../../src/contracts/session.js";
+import { session_navigation_listing } from "../../src/contracts/session-dialogue.js";
 import { open_database } from "../../src/store/db.js";
 import { create_stepper_for_tests, reply } from "../recovery/run-fixtures.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
@@ -343,9 +344,22 @@ test("withdrawal cannot resolve an incorporated blocking clarification", async t
 test("new versions need completed episode evidence and leave old content intact", async t => {
   const f = await setup_for_tests(t);
   const id = await f.create("versioned");
+  const awaiting_confirmation = async () => {
+    const response = await f.api(`${root}?navigation=1`);
+    assert.equal(response.status, 200);
+    const { sessions } = z.object({ sessions: z.array(session_navigation_listing) }).parse(await response.json());
+    return sessions.find(session => session.session_ref === id)?.activity.awaiting_confirmation;
+  };
   const stale = await f.post(id, system);
+  assert.equal(await awaiting_confirmation(), true);
+  const arrangement = await f.post(id, { kind: "arrangement", arrangement: { judgment: "回撤", capital: "试验", risk: "中止" } });
   const v1 = await f.approve(id, await f.post(id, system));
+  assert.equal(v1.state, "confirmed");
+  assert.equal(await awaiting_confirmation(), true, "the separate arrangement can still be approved");
+  assert.equal((await f.approve(id, arrangement)).state, "confirmed");
+  assert.equal(await awaiting_confirmation(), false, "the remaining version proposal is already stale");
   assert.equal((await f.approve(id, stale)).reason, "version_changed");
+  assert.equal(await awaiting_confirmation(), false);
   assert.equal((await f.post(id, system)).reason, "invalid_basis");
   const episode = randomUUID();
   const upgrade = { ...system, completed_episode_refs: [episode], content: { ...content, position_management: "调整" } };

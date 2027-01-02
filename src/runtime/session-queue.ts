@@ -18,12 +18,21 @@ export const failed_session_input_match = `f.run_id=e.run_id AND ${failed_sessio
 
 export const failed_session_input = `EXISTS (SELECT 1 FROM checkpoints f WHERE ${failed_session_input_match})`;
 
+// Stop retires the input from model scheduling under the existing Inbox constraints.
+// Its text still needs an explicit disposition before it can stop blocking confirmation.
+export const unresolved_stopped_text = `(e.processing_json->>'$.kind' IS 'generation_stopped'
+  AND json_type(e.processing_json,'$.resolution') IS NULL)`;
+
+export const unresolved_session_text = `(e.semantic_status IN ('pending','needs_clarification') OR ${unresolved_stopped_text})`;
+
 export function list_session_candidates(db: DatabaseSync, scope_ref: string, run_ref: string, previous: string | null,
   bound_inputs_only = false) {
   // While the active input is pending, earlier text that regains access must stay outside this Run.
   // Exclude it before LIMIT so later feedback still fits.
   const pending = db.prepare(`SELECT id,kind,seq,run_id FROM inbox_events WHERE scope_id=:scope_ref AND semantic_status='pending'
-    AND (run_id=:run_ref OR (:bound_inputs_only=0 AND run_id IS NULL AND seq>coalesce((
+    AND (run_id=:run_ref OR (:bound_inputs_only=0 AND run_id IS NULL
+      AND EXISTS (SELECT 1 FROM study_analyses WHERE event_ref=inbox_events.id) =
+        (SELECT research FROM agent_runs WHERE id=:run_ref) AND seq>coalesce((
       SELECT seq FROM inbox_events WHERE id=:previous AND run_id=:run_ref AND semantic_status='pending'
     ),0))) ORDER BY run_id IS NULL, kind='watch', seq LIMIT :batch_limit`)
     .all({ scope_ref, run_ref, previous, bound_inputs_only: Number(bound_inputs_only), batch_limit: session_batch_limit })
