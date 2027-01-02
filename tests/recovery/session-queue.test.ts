@@ -13,10 +13,29 @@ const request = z.object({ messages: z.tuple([z.object({ content: z.string() })]
 const inbox_ref = z.object({ event_ref: z.uuid(), scope_ref: z.uuid() });
 const response_fields = z.looseObject({});
 
-function answer_for_tests(res: ServerResponse, text: string) {
+function answer_for_tests(res: ServerResponse, reply: string | { name: string; input: object }, truncated = false) {
+  const block = typeof reply === "string" ? { type: "text", text: reply } : { type: "tool_use", id: randomUUID(), ...reply };
   res.setHeader("content-type", "application/json");
-  res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(), stop_reason: "end_turn",
-    usage: { input_tokens: 42, output_tokens: 12 }, content: [{ type: "text", text }] }));
+  res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(),
+    stop_reason: truncated ? "max_tokens" : block.type === "text" ? "end_turn" : "tool_use",
+    usage: { input_tokens: 42, output_tokens: 12 }, content: [block] }));
+}
+
+// Each pair spends two continuations. A real read separates pairs and clears the partial answer.
+const warmup = Array.from({ length: 5 }, () => ["promise", "length", "read"]).flat().slice(0, -1);
+const exhausted_at = warmup.length + 100;
+function advance_turn_for_tests(res: ServerResponse, index: number, save_evidence = false) {
+  if (warmup[index] === "promise") return answer_for_tests(res, "我来核对提醒。");
+  if (warmup[index] === "length") return answer_for_tests(res, "当前提醒的", true);
+  if (save_evidence && index === exhausted_at - 1) {
+    const unknown = { kind: "unknown", reason: "未提供" };
+    return answer_for_tests(res, { name: "record_evidence", input: { kind: "evidence", content: {
+      claim: "确认前需要核对", sources: [{ kind: "current_input" }], event_time: unknown, published_time: unknown,
+      acquired_time: unknown, market: { kind: "not_applicable", reason: "无报价" },
+      verification: { kind: "unverified", limitations: "只有当前陈述" }, assessments: [], dependents: [],
+    } } });
+  }
+  answer_for_tests(res, { name: "tool_search", input: { query: "queue-budget" } });
 }
 
 async function setup_queue_for_tests(t: TestContext, on_request: (res: ServerResponse, index: number) => void) {
@@ -34,7 +53,9 @@ async function setup_queue_for_tests(t: TestContext, on_request: (res: ServerRes
     core.child.kill("SIGTERM");
     const result = await core.finished;
     assert.equal(result.status, 0, result.stderr);
-    core = await app.start(tools);
+    core = app.launch(tools);
+    await wait_for_for_tests(() => core.stdout.includes('"kind":"core_ready"') || core.child.exitCode !== null, 30_000);
+    assert.ok(core.stdout.includes('"kind":"core_ready"'));
   }
   const db = new DatabaseSync(app.db, { timeout: 1000 });
   t.after(() => db.close());
@@ -46,13 +67,18 @@ async function setup_queue_for_tests(t: TestContext, on_request: (res: ServerRes
   assert.equal(new_session.status, 200);
   const session = z.object({ session_ref: z.uuid() }).parse(await new_session.json()).session_ref;
   const scope = `?scope=session:${session}`;
-  async function post(body: object) {
-    const res = await app.api(`/v1/sessions/${session}`, { method: "POST", id: randomUUID(), body });
+  async function history() {
+    const res = await app.api(`/v1/sessions/${session}/messages?limit=50`);
+    assert.equal(res.status, 200);
+    return z.object({ messages: z.array(z.object({ event_ref: z.uuid(), text: z.string(), result: response_fields })) }).parse(await res.json()).messages;
+  }
+  async function post(body: object, id: string = randomUUID()) {
+    const res = await app.api(`/v1/sessions/${session}`, { method: "POST", id, body });
     assert.equal(res.status, 200);
     return response_fields.parse(await res.json());
   }
-  async function send(id: string, text: string) {
-    const res = await app.api(`/v1/messages${scope}`, { method: "POST", id, body: { text } });
+  async function send(id: string, text: string, steer_event_ref?: string) {
+    const res = await app.api(`/v1/messages${scope}`, { method: "POST", id, body: { text, steer_event_ref } });
     assert.equal(res.status, 201);
     return inbox_ref.parse(await res.json()).event_ref;
   }
@@ -70,7 +96,9 @@ async function setup_queue_for_tests(t: TestContext, on_request: (res: ServerRes
   const visible = () => requests.map(body => z.object({ inputs: z.array(input) })
     .parse(JSON.parse(request.parse(body).messages[0].content)).inputs);
   const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session)?.id);
-  return { db, post, send, result, stop, restart_core, scope_ref, state, start_agent, visible };
+  const recoveries = () => db.prepare(`SELECT state_json FROM checkpoints WHERE state_json->>'$.kind'='turn_recovered'`)
+    .all().map(row => JSON.parse(String(row.state_json)));
+  return { db, history, post, send, result, stop, restart_core, scope_ref, state, start_agent, visible, recoveries };
 }
 
 test("Session shows queued conflicting text together and admits late text at the next model boundary", async t => {
@@ -108,8 +136,8 @@ test("Session shows queued conflicting text together and admits late text at the
 test("Session resumes incorporated follow-ups after explicit recovery of the failed active input", async t => {
   const app = await setup_queue_for_tests(t, (res, index) => {
     if (index >= 1) return answer_for_tests(res, "follow-up reply");
-    res.writeHead(503, { "content-type": "application/json" });
-    res.end('{"type":"error","error":{"type":"overloaded_error","message":"synthetic failure"}}');
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end('{"type":"error","error":{"type":"invalid_request_error","message":"synthetic failure"}}');
   });
   const approve = response_fields.parse((await app.post({ kind: "account_bind", account_ref: "demo-empty" })).approve);
   const first = await app.send("failed-active", "确认前需要核对");
@@ -136,14 +164,20 @@ test("Session resumes incorporated follow-ups after explicit recovery of the fai
   assert.deepEqual(app.visible().map(batch => batch.map(row => row.input_ref)), [[first, second], [second]]);
   assert.equal(app.db.prepare("SELECT count(*) n FROM account_bindings").get()?.n, 0);
   assert.equal((await app.post(approve)).state, "active");
+  assert.deepEqual(app.recoveries(), []);
 });
 
-test("a late stop leaves a step-limited input failed and its queued follower bound to the same Run", async t => {
+for (const kind of ["withdraw_text", "finish_text"] as const) {
+  test(`late stop preserves exhaustion and ${kind} resumes the bound follower once in the same Run`, async t => {
+    await verify_queue_recovery_for_tests(t, kind);
+  });
+}
+
+async function verify_queue_recovery_for_tests(t: TestContext, kind: "withdraw_text" | "finish_text") {
+  const finish = kind === "finish_text";
   const app = await setup_queue_for_tests(t, (res, index) => {
-    if (index >= 12) return answer_for_tests(res, "follow-up reply");
-    res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(), stop_reason: "tool_use",
-      usage: { input_tokens: 42, output_tokens: 12 }, content: [{ type: "tool_use", id: `watch-${index}`, name: "list_watches", input: {} }] }));
+    if (index >= exhausted_at) return answer_for_tests(res, "follow-up reply");
+    advance_turn_for_tests(res, index, finish);
   });
   const binding = response_fields.parse((await app.post({ kind: "account_bind", account_ref: "demo-empty" })).approve);
   const first = await app.send("step-limited", "确认前需要核对");
@@ -152,18 +186,33 @@ test("a late stop leaves a step-limited input failed and its queued follower bou
   const failure_checkpoint = app.db.prepare(`SELECT f.id,r.status AS run_status,s.status AS step_status,
     f.state_json->>'$.reason' AS reason FROM checkpoints f JOIN agent_runs r ON r.id=f.run_id JOIN agent_steps s ON s.id=f.step_id
     WHERE f.state_json->>'$.kind'='session_input_failed' AND f.state_json->>'$.input_ref'=?`);
-  await wait_for_for_tests(() => !!failure_checkpoint.get(first));
+  await wait_for_for_tests(() => !!failure_checkpoint.get(first), 180_000);
   const checkpoint = failure_checkpoint.get(first);
   assert.partialDeepStrictEqual(checkpoint, { run_status: "queued", step_status: "succeeded", reason: "step_limit" });
-  assert.equal(app.visible().length, 12);
+  assert.equal(app.visible().length, exhausted_at);
+  const continues = app.db.prepare(`SELECT sequence,state_json->>'$.reason' reason FROM checkpoints
+    WHERE state_json->>'$.kind'='auto_continue' ORDER BY sequence`).all();
+  assert.deepEqual(continues.map(row => row.reason), Array.from({ length: 5 }, () => ["promise", "length"]).flat());
+  const tools = app.db.prepare(`SELECT count(*) n FROM tool_calls t JOIN model_calls m ON m.id=t.model_call_id
+    JOIN checkpoints c ON c.id=m.input_checkpoint_id WHERE c.sequence>? AND t.input_id=? AND t.status='succeeded'
+    AND t.tool_name IN ('tool_search','record_evidence')`).get(continues.at(-1)!.sequence!, first);
+  assert.equal(tools?.n, 100);
   const member = app.db.prepare("SELECT run_id,incorporated_checkpoint_id FROM inbox_events WHERE id=?");
   const follower = member.get(second);
   assert.ok(follower?.run_id);
   assert.deepEqual(follower, member.get(first));
+  const original = app.db.prepare(`SELECT state_json FROM checkpoints WHERE id=? AND run_id=?`)
+    .get(follower.incorporated_checkpoint_id!, follower.run_id);
+  assert.partialDeepStrictEqual(JSON.parse(String(original?.state_json)),
+    { kind: "run_input", active_input_ref: first, visible_input_refs: [first, second] });
+  const before = await app.history();
+  assert.deepEqual(before.map(row => [row.event_ref, row.result.state]), [[first, "failed"], [second, "pending"]]);
 
   const failed = await app.result("step-limited", true);
   assert.equal(failed.state, "failed");
-  assert.match(String(failed.notice), /withdraw_text/);
+  assert.ok(String(failed.notice).includes(kind));
+  assert.partialDeepStrictEqual(failed.progress, { turn_ref: follower.run_id, reply_ref: first });
+  assert.partialDeepStrictEqual((await app.result("already-bound", true)).progress, { turn_ref: follower.run_id, reply_ref: second });
   assert.equal(response_fields.parse(failed.progress).can_stop, undefined);
   const stop = await app.stop("step-limited", first);
   assert.equal(stop.state, "inactive");
@@ -176,13 +225,81 @@ test("a late stop leaves a step-limited input failed and its queued follower bou
   await app.restart_core();
   assert.deepEqual(await app.stop("step-limited", first), stop);
   assert.deepEqual(await app.result("step-limited", true), failed);
+  assert.deepEqual(await app.history(), before);
   assert.deepEqual(member.get(second), follower);
   assert.equal((await app.post(binding)).reason, "pending_text");
-  assert.equal((await app.post({ kind: "withdraw_text", input_ref: first })).state, "withdrawn");
-  await wait_for_for_tests(() => app.state(second) === "processed");
+  assert.deepEqual(app.recoveries(), []);
+  const close = { kind, input_ref: first };
+  const closed = await app.post(close, "close-first");
+  assert.equal(closed.state, finish ? "finished" : "withdrawn");
+  assert.deepEqual(await app.post(close, "close-first"), closed);
+  const run = app.db.prepare("SELECT status FROM agent_runs WHERE id=?");
+  await wait_for_for_tests(() => app.state(second) === "processed" && run.get(follower.run_id!)?.status === "succeeded");
   assert.equal((await app.result("already-bound")).text, "follow-up reply");
+  assert.partialDeepStrictEqual((await app.result("already-bound", true)).progress,
+    { turn_ref: follower.run_id, reply_ref: second, stage: "completed" });
   assert.deepEqual(member.get(second), follower);
-  assert.deepEqual(app.visible().at(-1)?.map(row => row.input_ref), [second]);
+  const seen = app.visible();
+  assert.equal(seen.length, exhausted_at + 1);
+  assert.deepEqual(seen.at(-1)?.map(row => row.input_ref), [second]);
+  assert.equal((await app.post(close)).state, "refused");
+  assert.deepEqual(app.recoveries(), [{ version: 1, kind: "turn_recovered", input_ref: second, previous: first }]);
+  const history = await app.history();
+  assert.deepEqual(history.map(row => row.event_ref), [first, second]);
+  assert.partialDeepStrictEqual(history[0], { text: "确认前需要核对", result: { state: "no_reply" } });
+  assert.partialDeepStrictEqual(history[1], { text: "仍需回复这条问题", result: { state: "reply", text: "follow-up reply" } });
+  if (finish) {
+    const record = app.db.prepare(`SELECT id FROM context_records WHERE kind='evidence' AND content_json->>'$.input_ref'=?`).get(first);
+    assert.ok(record?.id);
+    assert.deepEqual(closed.retained_refs, [record.id]);
+  }
+}
+
+test("steering at the last model step cannot grant another Turn", async t => {
+  let held: ServerResponse | undefined;
+  const app = await setup_queue_for_tests(t, (res, index) => {
+    if (index === exhausted_at - 1) held = res;
+    else if (index < exhausted_at) advance_turn_for_tests(res, index);
+    else answer_for_tests(res, "unexpected fresh budget");
+  });
+  const first = await app.send("original", "核对提醒");
+  await app.start_agent();
+  await wait_for_for_tests(() => !!held, 180_000);
+  assert.ok(held);
+  const next = await app.send("steer", "改为讨论风险", first);
+  answer_for_tests(held, "旧方向的回答");
+  const run = app.db.prepare(`SELECT r.id,r.status,r.error_json->>'$.kind' reason FROM agent_runs r
+    JOIN inbox_events e ON e.run_id=r.id WHERE e.id=?`);
+  const original = run.get(first);
+  assert.ok(original?.id);
+  assert.equal(run.get(next)?.id, original.id);
+  const failures = app.db.prepare(`SELECT count(*) n FROM checkpoints WHERE run_id=? AND state_json->>'$.input_ref'=?
+    AND state_json->>'$.kind'='session_input_failed' AND state_json->>'$.reason'='step_limit'`);
+  const count = (ref: string) => Number(failures.get(original.id!, ref)?.n);
+  await wait_for_for_tests(() => run.get(next)?.status === "failed" || count(next) > 0 || count(first) > 1 || app.state(next) === "processed");
+  const result = await app.result("steer", true);
+  t.diagnostic(JSON.stringify({ run: run.get(next)?.status, old_failures: count(first), steering_failures: count(next),
+    steering_result: result.state, requests: app.visible().length, recoveries: app.recoveries().length }));
+  assert.deepEqual(app.recoveries(), []);
+  assert.equal(app.visible().length, exhausted_at);
+  assert.equal(app.state(next), "pending");
+  assert.equal(count(first), 0, "the exhausted Run failed the already processed steering source");
+  assert.equal(app.state(first), "processed");
+  assert.equal((await app.result("original")).state, "no_reply");
+  assert.partialDeepStrictEqual(run.get(next), { status: "failed", reason: "step_limit" });
+  assert.equal(result.state, "failed");
+  assert.match(String(result.notice), /withdraw_text/);
+  assert.partialDeepStrictEqual(result.progress, { turn_ref: original.id, reply_ref: next });
+  assert.deepEqual((await app.history()).map(row => [row.event_ref, row.result.state]), [[first, "no_reply"], [next, "failed"]]);
+  const close = { kind: "withdraw_text", input_ref: next };
+  const closed = await app.post(close, "close-steer");
+  assert.equal(closed.state, "withdrawn");
+  assert.deepEqual(await app.post(close, "close-steer"), closed);
+  assert.equal(app.state(next), "processed");
+  assert.deepEqual((await app.history()).map(row => [row.event_ref, row.result.state]), [[first, "no_reply"], [next, "no_reply"]]);
+  assert.equal(count(first), 0);
+  assert.deepEqual(app.recoveries(), []);
+  assert.equal(app.visible().length, exhausted_at);
 });
 
 test("Session bounds model visibility and excludes unverified user and Watch sources", async t => {

@@ -9,17 +9,17 @@ import { market_studies_result, parse_session_reply, session_account_facts_resul
 import { episode_evidence_source } from "../contracts/session-history.js";
 import type { SessionHistoryQuery } from "../contracts/session-search.js";
 import { market_watch_source, watch_control_receipt } from "../contracts/watch.js";
-import { build_watch_sampling_status_sql, current_follow_up, current_watch_input, list_input_watch_controls } from "../watch/lifecycle.js";
+import { build_watch_sampling_status_sql, current_watch_input, list_input_watch_controls } from "../watch/lifecycle.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { list_attribution_facts } from "../trading/fact-attribution.js";
 import { source_version } from "../contracts/facts.js";
 import { is_session_account_read_current, is_simulated_order_proposal_basis_current } from "./facts.js";
 import { read_episode_recap } from "./active-recap.js";
 import { dialogue_parent, type PersonalBinding } from "../contracts/personal.js";
-import { can_read_paired_session_history } from "./paired-dialogue.js";
+import { can_read_paired_session_history, create_session_automatic_source_reader } from "./paired-dialogue.js";
 import { personal_memory } from "../contracts/personal-memory.js";
 import { get_session_personal_memory, is_session_personal_memory_current } from "./personal-memory.js";
-import { chart_context, is_same_chart_market } from "../contracts/session-dialogue.js";
+import { chart_context, is_same_chart_identity } from "../contracts/session-dialogue.js";
 import { chart_context_result, chart_drawing, type ChartDrawing } from "../contracts/chart.js";
 import { get_owned_chart_drawing, has_original_chart_reply, list_input_chart_drawings } from "./chart-drawings.js";
 import { are_model_facts_current, build_episode_context, get_episode_evidence_content, get_episode_history_grants, get_recap_content,
@@ -32,11 +32,14 @@ import { get_input_attribution_summary, list_input_watch_cancellations } from ".
 import { discussion_memory_copy, get_history_recall, get_recent_history, get_session_history_result,
   is_session_history_snapshot_current, list_input_watch_registrations, type HistoryReader, type WatchCancellationBatch } from "./session-search.js";
 import { get_reported_watch_layer } from "./watch-layer.js";
-import { get_previous_watch_chart } from "./watch-charts.js";
-import { create_delivered_watch_close_reader, get_watch_request_contexts, type LegacyWatchBatch, type WatchReadReceipt } from "./watch-closes.js";
+import { are_topic_reminder_quotes_readable, get_delivered_topic_reminder, get_previous_watch_chart } from "./watch-charts.js";
+import { reminders } from "../agent/turn.js";
+import { create_delivered_watch_close_reader, get_verified_watch_read, get_watch_request_contexts, type LegacyWatchBatch,
+  type MatchFeedback, type WatchReadReceipt, type WatchReplay } from "./watch-closes.js";
 import { build_watch_feedback_context, is_watch_feedback_context_current, type WatchFeedbackReader } from "./watch-feedback.js";
 import { list_watch_streak_closes } from "../watch/streak-receipts.js";
 import { is_study_analysis_read_current } from "../research/analysis-recall.js";
+import { get_fill_replay_input, is_fill_replay_context_current, read_fill_replay_request } from "./fill-replay.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
   OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;
@@ -73,9 +76,11 @@ type ContextValidation = {
   personal?: PersonalBinding | undefined;
   recovery?: "committed_order" | "legacy_memory_failure" | undefined;
   recall_only?: true;
+  automatic_records?: true;
 };
 type SessionContextReader = {
   get_watch_closes: ReturnType<typeof create_delivered_watch_close_reader>;
+  can_include_source: ReturnType<typeof create_session_automatic_source_reader>;
   checking_memories: Set<string>;
   memory_dependencies?: MemoryDependencies | undefined;
   validation: ContextValidation;
@@ -254,6 +259,8 @@ function is_model_record_readable(db: DatabaseSync, session: string, reader: Ses
       || row.verified_sources !== 1 || row.known !== 1
       || (typeof row.successor === "string" && !memory_successors?.has(row.successor)
         && (row.binding_scoped === 1 || (row.record_ref !== record_ref && row.historical_target !== 1)))) return false;
+    if (validation.automatic_records && active && typeof row.input_ref === "string"
+      && !reader.can_include_source(active, row.input_ref)) return false;
     const ref = z.uuid().parse(row.record_ref);
     if (validation.recall_only && (row.binding_scoped === 1 || row.source === "position_review" || row.kind === "recap")) return false;
     if (row.source === "position_review" && !can_reference_position_review(db, session, ref)) return false;
@@ -298,18 +305,31 @@ function get_session_record(db: DatabaseSync, session: string, reader: SessionCo
 }
 
 export function get_readable_record(db: DatabaseSync, session: string, source: RecordSource, active?: string,
-  batch?: WatchCancellationBatch) {
-  return get_session_record(db, session, create_session_context_reader(db, session), source, active, batch);
+  batch?: WatchCancellationBatch, personal?: PersonalBinding) {
+  const reader = create_session_context_reader(db, session, { memory_statuses: new Map(), personal });
+  return get_session_record(db, session, reader, source, active, batch);
 }
 
-export function can_reference_current_record(db: DatabaseSync, session: string, source: RecordSource, active: string) {
-  const record = get_readable_record(db, session, source, active);
+export function create_historical_session_record_reader(db: DatabaseSync, session: string, active: string) {
+  const reader = create_session_context_reader(db, session);
+  return (source: RecordSource, through_ms: number) => !!get_session_record(db, session, reader, source, active, undefined, undefined, through_ms);
+}
+
+export function can_reference_current_record(db: DatabaseSync, session: string, source: RecordSource, active: string, personal?: PersonalBinding) {
+  const record = get_readable_record(db, session, source, active, undefined, personal);
   return record?.successor_ref === null && (record.kind !== "memory" || !db.prepare(`SELECT 1 FROM context_records
     WHERE id=? AND content_json->>'$.target.kind'='close'`).get(source.record_ref));
 }
 
-export function is_input_memory_current(db: DatabaseSync, input_ref: string, tool_call_ref: string, batch?: WatchCancellationBatch,
-  reader?: SessionContextReader, validation?: ContextValidation, { historical = false }: { historical?: boolean } = {}) {
+type InputMemoryRead = {
+  batch?: WatchCancellationBatch | undefined;
+  reader?: SessionContextReader | undefined;
+  validation?: ContextValidation | undefined;
+  personal?: PersonalBinding | undefined;
+};
+
+export function is_input_memory_current(db: DatabaseSync, input_ref: string, tool_call_ref: string,
+  { batch, reader, validation, personal, historical = false }: InputMemoryRead & { historical?: boolean } = {}) {
   const row = db.prepare(`SELECT r.session_id,r.id record_ref,r.revision,r.supersedes_id,saved.args_json->>'$.target.kind' action
     FROM tool_calls t JOIN tool_calls saved ON saved.id=coalesce(t.canonical_call_id,t.id)
       AND saved.tool_name=t.tool_name AND saved.input_id=t.input_id AND saved.args_json=t.args_json
@@ -328,15 +348,16 @@ export function is_input_memory_current(db: DatabaseSync, input_ref: string, too
   const session = z.uuid().parse(row.session_id);
   if ((row.action === "replace" || row.action === "close")
     && (typeof row.supersedes_id !== "string" || !has_recorded_memory_successor(db, row.supersedes_id, source.record_ref))) return false;
-  const record = get_session_record(db, session, reader ?? create_session_context_reader(db, session), source, input_ref, batch, validation);
+  reader ??= create_session_context_reader(db, session, { memory_statuses: new Map(), personal });
+  const record = get_session_record(db, session, reader, source, input_ref, batch, validation);
   return record?.successor_ref === null || (historical && typeof record?.successor_ref === "string"
     && has_recorded_memory_successor(db, source.record_ref, record.successor_ref));
 }
 
 const memory_failure_state = z.object({ saved: z.int().nonnegative(), failed: z.int().nonnegative(), unavailable: z.int().nonnegative() });
 
-export function get_input_memory_failure(db: DatabaseSync, input_ref: string, batch?: WatchCancellationBatch,
-  reader?: SessionContextReader, validation?: ContextValidation) {
+export function get_input_memory_failure(db: DatabaseSync, input_ref: string,
+  { batch, reader, validation, personal }: InputMemoryRead = {}) {
   // Expected revisions fence the write. Recovery groups attempts by the same intent and frozen system version.
   const attempts = db.prepare(`SELECT t.id,t.status,c.session_id,
     json_array((m.request_json->>'$.messages[0].content')->>'$.basis.version_ref',
@@ -358,8 +379,8 @@ export function get_input_memory_failure(db: DatabaseSync, input_ref: string, ba
       failed++;
       continue;
     }
-    reader ??= create_session_context_reader(db, z.uuid().parse(attempt.session_id));
-    if (is_input_memory_current(db, input_ref, z.uuid().parse(attempt.id), batch, reader, validation, { historical: true })) saved++;
+    reader ??= create_session_context_reader(db, z.uuid().parse(attempt.session_id), { memory_statuses: new Map(), personal });
+    if (is_input_memory_current(db, input_ref, z.uuid().parse(attempt.id), { batch, reader, validation, historical: true })) saved++;
     else unavailable++;
   }
   if (failed || unavailable) return { saved, failed, unavailable };
@@ -383,8 +404,12 @@ function create_history_reader(db: DatabaseSync, session: string, reader: Sessio
 }
 
 export function read_session_history(db: DatabaseSync, session: string, active: string, query: SessionHistoryQuery, personal?: PersonalBinding) {
-  const reader = create_session_context_reader(db, session, { memory_statuses: new Map(), personal });
-  return get_session_history_result(db, session, active, query, create_history_reader(db, session, reader));
+  const search = query.tool_name === "search_context";
+  const reader = create_session_context_reader(db, session, { memory_statuses: new Map(), personal,
+    ...(search && { automatic_records: true }) });
+  const history_reader = create_history_reader(db, session, reader);
+  if (search) history_reader.can_include_source = ref => reader.can_include_source(active, ref);
+  return get_session_history_result(db, session, active, query, history_reader);
 }
 
 const protected_record_snapshot = record_version.extend({ content_json: z.string() });
@@ -417,7 +442,8 @@ export function is_recap_context_current(db: DatabaseSync, session: string, snap
   });
 }
 
-const model_snapshot = z.object({ context: z.unknown() });
+const model_snapshot = z.object({ context: z.unknown(), inputs: z.array(z.unknown()).optional() });
+const inactive_model_source = z.object({ active: z.literal(false), input_ref: z.uuid() });
 const tool_context = z.object({ context_json: z.string() });
 const model_messages = z.object({ messages: z.array(z.object({ role: z.string().optional(),
   content: z.union([z.string(), z.array(z.unknown())]) })) });
@@ -503,6 +529,13 @@ function get_model_contexts(request_json: string): unknown[] {
   if (typeof first !== "string" || !first.startsWith("{")) return [];
   const input = model_snapshot.safeParse(JSON.parse(first));
   const contexts = input.success ? [input.data.context] : [];
+  const inactive_sources = input.data?.inputs?.flatMap(value => {
+    const source = inactive_model_source.safeParse(value);
+    return source.success ? [source.data.input_ref] : [];
+  });
+  if (inactive_sources?.length) contexts.push({ inactive_sources });
+  const topic_reminders = input.data?.inputs?.filter(value => value && typeof value === "object" && "reminder" in value);
+  if (topic_reminders?.length) contexts.push({ topic_reminders });
   const registrations: unknown[] = [];
   for (const [index, message] of request.data.messages.entries()) {
     if (typeof message.content === "string") continue;
@@ -510,11 +543,14 @@ function get_model_contexts(request_json: string): unknown[] {
     const registration_ids = new Set<string>();
     if (message.role === "user" && previous?.role === "assistant" && Array.isArray(previous.content)) {
       for (const block of previous.content) {
+        if (!block || typeof block !== "object" || !("type" in block) || block.type !== "tool_use"
+          || !("name" in block) || block.name !== "register_watch") continue;
         const use = register_watch_use.safeParse(block);
         if (use.success) registration_ids.add(use.data.id);
       }
     }
     for (const block of message.content) {
+      if (!block || typeof block !== "object" || !("type" in block) || block.type !== "tool_result") continue;
       const result = tool_result.safeParse(block);
       if (!result.success) continue;
       const { content, tool_use_id, is_error } = result.data;
@@ -553,7 +589,7 @@ export function get_reply_request(db: DatabaseSync, input_ref: string) {
 function is_reply_memory_current(db: DatabaseSync, input_ref: string, row: z.output<typeof reply_request>, reader: SessionContextReader,
   batch?: WatchCancellationBatch, validation = reader.validation) {
   if (row.revoked === 1) return false;
-  const memory = get_input_memory_failure(db, input_ref, batch, reader, validation);
+  const memory = get_input_memory_failure(db, input_ref, { batch, reader, validation });
   if (isDeepStrictEqual(row.memory_failure, memory)) return true;
   // Recovery can report omitted failed writes if all saved Memories are still readable.
   if (!validation.recovery || row.memory_failure_absent !== 1 || !memory?.failed || memory.unavailable) return false;
@@ -561,8 +597,19 @@ function is_reply_memory_current(db: DatabaseSync, input_ref: string, row: z.out
   return true;
 }
 
-function get_watch_model_snapshot(request_json: string) {
-  const { messages: [first, ...messages] } = model_messages.parse(JSON.parse(request_json));
+// Keep the original JSON objects for exact pair comparison without copying
+// the block arrays of previously validated pairs on each replay.
+function is_watch_message(value: unknown): value is { role?: string; content: string | unknown[] } {
+  return !!value && typeof value === "object" && (!("role" in value) || typeof value.role === "string")
+    && "content" in value && (typeof value.content === "string" || Array.isArray(value.content));
+}
+
+function get_watch_model_snapshot(request_json: string, allow_reminder = false) {
+  const request: unknown = JSON.parse(request_json);
+  if (!request || typeof request !== "object" || !("messages" in request) || !Array.isArray(request.messages)
+    || !request.messages.every(is_watch_message)) return;
+  const [first, ...messages] = request.messages;
+  if (allow_reminder && isDeepStrictEqual(messages.at(-1), { role: "user", content: reminders.tool_calls })) messages.pop();
   if (first?.role !== "user" || typeof first.content !== "string" || messages.length % 2 !== 0) return;
   const { context } = model_snapshot.parse(JSON.parse(first.content));
   if (session_context_snapshot.safeParse(context).success) return { context, messages };
@@ -596,16 +643,36 @@ function get_watch_batch_content(response_json: string, reads: readonly WatchRea
   }
 }
 
-function get_watch_model_contexts(request_json: string, reads: readonly WatchReadReceipt[]) {
-  const request = get_watch_model_snapshot(request_json);
+function get_watch_model_contexts(pairs: Map<WatchReadReceipt, unknown[]>, request_json: string, reads: readonly WatchReadReceipt[],
+  feedback?: MatchFeedback) {
+  const request = get_watch_model_snapshot(request_json, !!feedback);
   if (!request) return;
   const { context, messages } = request;
   const contexts = [context];
   let read_index = 0;
+  let sequence = 0;
   for (let index = 0; index < messages.length; index += 2) {
     const assistant = messages[index];
     const user = messages[index + 1];
     if (assistant?.role !== "assistant" || user?.role !== "user") return;
+    const pair = [assistant, user];
+    const next = reads[read_index];
+    if (typeof user.content === "string") {
+      if (!Array.isArray(assistant.content) || assistant.content.some(block =>
+        typeof block !== "object" || !block || !("type" in block) || block.type === "tool_use")) return;
+      const matched = feedback?.(pair, sequence, next?.boundary_sequence ?? Infinity);
+      if (!matched) return;
+      sequence = matched;
+      continue;
+    }
+    if (!next || next.boundary_sequence <= sequence) return;
+    sequence = next.completed_sequence;
+    const saved = pairs.get(next);
+    if (saved) {
+      if (!isDeepStrictEqual(saved, pair)) return;
+      read_index += user.content.length;
+      continue;
+    }
     const content = session_assistant_content.parse(assistant.content);
     const results = z.array(tool_result).parse(user.content);
     const batch = reads.slice(read_index, read_index + results.length);
@@ -623,6 +690,7 @@ function get_watch_model_contexts(request_json: string, reads: readonly WatchRea
     }
     read_index += batch.length;
     if (reads[read_index]?.model_call_ref === model_call_ref) return;
+    pairs.set(first_read, pair);
   }
   if (read_index === reads.length) return contexts;
 }
@@ -759,6 +827,7 @@ function create_session_context_reader(db: DatabaseSync, session: string, valida
     memory_views: new Map(),
     reply_statuses: new Map(),
     chart_reply_drawings: new Map(),
+    can_include_source: create_session_automatic_source_reader(db),
     get_watch_closes: create_delivered_watch_close_reader(db, session, read => memoize_watch_read(() => reader, read),
       (input_ref, model_call_ref) => is_watch_request_current(db, session, reader, input_ref, model_call_ref),
       (active, source) => !!get_session_record(db, session, reader, source, active)),
@@ -774,7 +843,10 @@ function get_original_chart_reply_drawings(db: DatabaseSync, reader: SessionCont
   return saved.get(input_ref);
 }
 
-function get_reply_contexts(db: DatabaseSync, reader: SessionContextReader, input_ref: string, request_json: string) {
+function get_reply_contexts(db: DatabaseSync, reader: SessionContextReader, session: string, input_ref: string, request_json: string) {
+  if (get_fill_replay_input(db, session, input_ref)) {
+    return [read_fill_replay_request(request_json) ?? { kind: "fill_replay" }];
+  }
   const contexts = get_model_contexts(request_json);
   const revisions = get_original_chart_reply_drawings(db, reader, input_ref)?.filter(drawing => drawing.revision > 1);
   if (revisions?.length) contexts.push({ chart_drawings: revisions });
@@ -809,6 +881,10 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
   const pending = contexts.map(snapshot => ({ active, snapshot, model_call_ref, historical, historical_account_at, account_purpose } as const));
   const checked_replies = new Set<string>();
   for (const { active, snapshot, model_call_ref, historical, historical_account_at, account_purpose } of pending) {
+    if (snapshot && typeof snapshot === "object" && "kind" in snapshot && snapshot.kind === "fill_replay") {
+      if (!is_fill_replay_context_current(db, session, active, snapshot, ref => is_readable_session_reply_current(db, ref, reader))) return false;
+      continue;
+    }
     if (!can_read_paired_session_history(db, active, snapshot, validation.personal)) return false;
     let memory_successors: ReadonlySet<string> | undefined;
     if (model_call_ref && has_memory_revisions(db, session, reader)) {
@@ -819,8 +895,12 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
         memory_views.set(view_key, memory_successors);
       }
     }
+    const can_include_source = (ref: string) => reader.can_include_source(active, ref);
+    const automatic_records: ContextValidation = { ...validation, automatic_records: true };
     const read_record = (db: DatabaseSync, session: string, source: RecordSource, active: string, history_at?: number) =>
       get_session_record(db, session, reader, source, active, batch, validation, history_at, memory_successors);
+    const read_automatic_record: typeof read_record = (db, session, source, active, history_at) =>
+      get_session_record(db, session, reader, source, active, batch, automatic_records, history_at, memory_successors);
     const quoted = new Set<string>();
     function has_chart_source(ref: string) {
       if (ref === active) return true;
@@ -829,6 +909,10 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       return true;
     }
     if (typeof snapshot === "object" && snapshot !== null) {
+      if ("inactive_sources" in snapshot && Array.isArray(snapshot.inactive_sources)
+        && !snapshot.inactive_sources.every(can_include_source)) return false;
+      if ("topic_reminders" in snapshot && !are_topic_reminder_quotes_readable(db, session, snapshot.topic_reminders,
+        ref => is_watch_reply_readable(db, ref, reader))) return false;
       if ("personal_memory" in snapshot) {
         const saved = personal_memory.safeParse(snapshot.personal_memory);
         if (!saved.success || !is_session_personal_memory_current(db, session, active, saved.data)) return false;
@@ -857,6 +941,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       if ("session_data" in snapshot && !is_session_data_current(db, session, snapshot.session_data, historical_account_at,
         account_purpose)) return false;
       let drawings: ChartDrawing[] | undefined;
+      const is_chart_context = "kind" in snapshot && snapshot.kind === "chart_context";
       if ("verified_adjustments" in snapshot) {
         const saved = z.array(z.object({ original: chart_drawing })).safeParse(snapshot.verified_adjustments);
         if (!saved.success) return false;
@@ -865,7 +950,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
             ref => ref !== active && has_chart_source(ref)))) return false;
         }
       }
-      if ("kind" in snapshot && snapshot.kind === "chart_context") {
+      if (is_chart_context) {
         const saved = chart_context_result.safeParse(snapshot);
         if (!saved.success) return false;
         drawings = saved.data.drawings;
@@ -875,14 +960,20 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
         drawings = saved.data;
       }
       if (drawings?.some(drawing => !isDeepStrictEqual(drawing,
-        get_owned_chart_drawing(db, active, drawing.drawing_ref, has_chart_source, drawing.revision)))) return false;
+        get_owned_chart_drawing(db, active, drawing.drawing_ref,
+          ref => (!is_chart_context || can_include_source(ref)) && has_chart_source(ref),
+          drawing.revision)))) return false;
     }
     function is_history_current(value: unknown) {
       if (typeof value !== "object" || value === null || !("history_query" in value)) return value === snapshot;
       if (!("input_ref" in value) || value.input_ref !== active) return false;
       const origin = !model_call_ref ? undefined : historical ? { kind: "reply" as const } : { kind: "model" as const, model_call_ref };
+      const query = value.history_query;
+      const search = typeof query === "object" && query !== null && "tool_name" in query && query.tool_name === "search_context";
       return is_session_history_snapshot_current(db, session, value, {
-        read_record, is_reply_current: ref => { quoted.add(ref); return true; },
+        read_record: search ? read_automatic_record : read_record,
+        can_include_source: search ? can_include_source : undefined,
+        is_reply_current: ref => { quoted.add(ref); return true; },
       }, batch, memory_successors, origin);
     }
     if (!is_history_current(snapshot)) return false;
@@ -927,7 +1018,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
     for (const entry of records) {
       const saved = model_record_snapshot.safeParse(entry);
       if (!saved.success) continue;
-      const current = read_record(db, session, saved.data, active);
+      const current = (context?.records ? read_automatic_record : read_record)(db, session, saved.data, active);
       if (current?.content_json !== saved.data.content_json || current.successor_ref !== (saved.data.successor_ref ?? null)) return false;
     }
     if (!context) continue;
@@ -940,7 +1031,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       ? new Map(get_recent_history(db, session, active, () => true, history.map(turn => turn.input_ref)).turns.map(turn => [turn.input_ref, turn]))
       : undefined;
     for (const { input_ref, reply, discussion, chart_drawings, text, discussion_only, attachment } of history) {
-      if (!isDeepStrictEqual(attachment, recent?.get(input_ref)?.attachment)) return false;
+      if (!can_include_source(input_ref) || !isDeepStrictEqual(attachment, recent?.get(input_ref)?.attachment)) return false;
       if (recent) {
         const current = recent.get(input_ref);
         if (!current || discussion_only !== current.discussion_only || (text !== current.text && !(discussion_only && text === null))
@@ -956,7 +1047,8 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       if (reply !== null || chart_drawings !== undefined) quoted.add(input_ref);
     }
     for (const { clarification_ref, clarification_json } of context.clarifications ?? []) {
-      if (!readable_discussion.get(session, active, clarification_ref, "needs_clarification", "resolved")) return false;
+      if (!can_include_source(clarification_ref)
+        || !readable_discussion.get(session, active, clarification_ref, "needs_clarification", "resolved")) return false;
       if (clarification_question.safeParse(JSON.parse(clarification_json)).success) quoted.add(clarification_ref);
     }
     // Text quotes and chart sources share one dependency traversal. Cancellation receipts stay bound to the outer batch.
@@ -968,7 +1060,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       const previous = get_reply_request(db, input_ref);
       if (previous?.session_id !== session || !is_reply_memory_current(db, input_ref, previous, reader, batch, validation)) return false;
       if (!is_reply_disposition_current(db, session, input_ref, previous)) return false;
-      pending.push(...get_reply_contexts(db, reader, input_ref, previous.request_json)
+      pending.push(...get_reply_contexts(db, reader, session, input_ref, previous.request_json)
         .map(snapshot => ({ active: input_ref, snapshot, model_call_ref: previous.model_call_ref, historical: true,
           historical_account_at: previous.historical_account_at ?? undefined,
           account_purpose: get_account_read_purpose(previous.tool_name) } as const)));
@@ -984,13 +1076,27 @@ export function is_session_context_result_current(db: DatabaseSync, session: str
   return are_session_contexts_current(db, session, reader, active, get_tool_context(result), undefined, undefined, model_call_ref);
 }
 
+// Only share successful checks within one synchronous request build for this input, before any writes.
+export function create_watch_request_validator(db: DatabaseSync, session: string, active: string, personal?: PersonalBinding) {
+  const replay: WatchReplay = { receipts: new Map(), authorized: new Set() };
+  const reader = create_session_context_reader(db, session, { memory_statuses: new Map(), personal });
+  return (ref: string) => is_watch_request_current(db, session, reader, active, ref, undefined, replay);
+}
+
 function is_watch_request_current(db: DatabaseSync, session: string, reader: SessionContextReader, active: string, model_call_ref: string,
-  watch_reader?: WatchFeedbackReader) {
+  watch_reader?: WatchFeedbackReader, replay: WatchReplay = { receipts: new Map(), authorized: new Set() }) {
   try {
-    const contexts = get_watch_request_contexts(db, session, active, model_call_ref, get_watch_model_contexts,
+    // Publish a pair only after its snapshots and all transitive dependencies pass.
+    const pairs = new Map(replay.pairs);
+    const result = get_watch_request_contexts(db, session, active, model_call_ref, replay, get_watch_model_contexts.bind(null, pairs),
       (request, reads, batches, boundary_at, boundary_sequence) =>
         select_legacy_watch_reads(db, session, request, reads, batches, boundary_at, boundary_sequence));
-    return !!contexts && are_session_contexts_current(db, session, reader, active, contexts, undefined, undefined, undefined, { watch_reader });
+    if (!result) return false;
+    const unique = new Map(result.contexts.map(snapshot => [JSON.stringify(snapshot), snapshot]));
+    if (!are_session_contexts_current(db, session, reader, active, [...unique.values()], undefined, undefined, undefined, { watch_reader })) return false;
+    replay.pairs = pairs;
+    for (const ref of result.pending) replay.authorized.add(ref);
+    return true;
   } catch (error) {
     if (error instanceof SyntaxError || error instanceof z.ZodError) return false;
     throw error;
@@ -999,6 +1105,10 @@ function is_watch_request_current(db: DatabaseSync, session: string, reader: Ses
 
 export function is_model_session_context_current(db: DatabaseSync, session: string, active: string, request_json: string,
   call?: { model_call_ref: string; include_watch_cancellations?: boolean; personal?: PersonalBinding | undefined }) {
+  if (get_fill_replay_input(db, session, active)) {
+    const snapshot = read_fill_replay_request(request_json);
+    return !!snapshot && is_fill_replay_context_current(db, session, active, snapshot, create_session_reply_reader(db, session, call?.personal));
+  }
   const reader = create_session_context_reader(db, session, { memory_statuses: new Map(), personal: call?.personal });
   if (call && db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND kind='watch' AND source=?").get(active, market_watch_source)) {
     return is_watch_request_current(db, session, reader, active, call.model_call_ref);
@@ -1025,7 +1135,7 @@ function is_readable_session_reply_current(db: DatabaseSync, input_ref: string, 
   reader ??= create_session_context_reader(db, row.session_id, { memory_statuses: new Map(), personal });
   const current = is_reply_memory_current(db, input_ref, row, reader)
     && (row.market_watch ? is_watch_request_current(db, row.session_id, reader, input_ref, row.model_call_ref)
-      : are_session_contexts_current(db, row.session_id, reader, input_ref, get_reply_contexts(db, reader, input_ref, row.request_json),
+      : are_session_contexts_current(db, row.session_id, reader, input_ref, get_reply_contexts(db, reader, row.session_id, input_ref, row.request_json),
         undefined, undefined, row.model_call_ref, { historical: true, historical_account_at: row.historical_account_at ?? undefined,
           account_purpose: get_account_read_purpose(row.tool_name) }))
     && is_reply_disposition_current(db, row.session_id, input_ref, row);
@@ -1036,7 +1146,7 @@ function is_readable_session_reply_current(db: DatabaseSync, input_ref: string, 
 export function get_committed_order_context(db: DatabaseSync, session: string, active: string, request_json: string, tool_name: string) {
   const reader = create_session_context_reader(db, session);
   const validation: ContextValidation = { memory_statuses: new Map(), recovery: "committed_order" };
-  const memory = get_input_memory_failure(db, active, undefined, reader, validation);
+  const memory = get_input_memory_failure(db, active, { reader, validation });
   const current = are_session_contexts_current(db, session, reader, active, get_model_contexts(request_json), undefined,
     validation, undefined, { account_purpose: get_account_read_purpose(tool_name) });
   const status = get_context_status(current, validation);
@@ -1077,6 +1187,14 @@ export function is_session_reply_current(db: DatabaseSync, input_ref: string, pe
   return is_readable_session_reply_current(db, input_ref, undefined, { personal });
 }
 
+function is_watch_reply_readable(db: DatabaseSync, input_ref: string, reader?: SessionContextReader) {
+  return get_verified_watch_read(() => is_readable_session_reply_current(db, input_ref, reader, { require_request: true })) === true;
+}
+
+export function get_readable_topic_reminder(db: DatabaseSync, args: Parameters<typeof get_delivered_topic_reminder>[1]) {
+  return get_delivered_topic_reminder(db, args, ref => is_watch_reply_readable(db, ref));
+}
+
 export function create_session_reply_reader(db: DatabaseSync, session_ref: string, personal?: PersonalBinding) {
   let reader: SessionContextReader | undefined;
   return (input_ref: string) => is_readable_session_reply_current(db, input_ref,
@@ -1095,7 +1213,7 @@ export function get_session_basis(db: DatabaseSync, session: string, active: str
       AND t.status='succeeded' AND json_extract(t.result_json,'$.record_ref')=r.id)
     ORDER BY r.rowid DESC`);
   const batch = call?.include_watch_cancellations ? { input_ref: active, model_call_ref: call.model_call_ref } : undefined;
-  const reader = create_session_context_reader(db, session);
+  const reader = create_session_context_reader(db, session, { memory_statuses: new Map(), automatic_records: true });
   for (const row of candidates.iterate(session, call?.model_call_ref ?? null)) {
     const ref = z.uuid().parse(row.record_ref);
     if (is_model_record_readable(db, session, reader, ref, active, batch)) return { ...version, evidence_ref: ref };
@@ -1117,6 +1235,8 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
   const grants = get_episode_history_grants(db, session);
   // Projection, Memory provenance, and quoted replies share the reads for this operation.
   const reader = create_session_context_reader(db, session, { memory_statuses: new Map(), personal });
+  const can_include_source = (ref: string) => reader.can_include_source(active, ref);
+  const automatic_records: ContextValidation = { ...reader.validation, automatic_records: true };
   const records = ["'evidence','correction'", "'memory','summary','receipt'", "'observation'"].flatMap(kinds => {
     const rows = db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.kind IN (${kinds})
       AND NOT (${discussion_memory_copy})
@@ -1124,7 +1244,7 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
       AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id) ORDER BY r.rowid DESC`);
     const visible = [];
     for (const row of rows.iterate(session)) {
-      const record = project_model_record(db, session, reader, row, grants, active);
+      const record = project_model_record(db, session, reader, row, grants, active, undefined, automatic_records);
       if (!record) continue;
       visible.push(record);
       if (visible.length === 5) break;
@@ -1155,17 +1275,21 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     e.clarification_json,json_remove(e.clarification_json,'$.question') current_targets,
     e.clarification_message_id question_message_ref FROM inbox_events a JOIN inbox_events e ON ${prior_user_discussion}
     WHERE a.id=? AND a.scope_id=? AND e.needs_clarification=1 ORDER BY e.seq`)
-    .all(active, scope).map(({ current_targets, ...row }) => is_readable_session_reply_current(db, z.uuid().parse(row.clarification_ref), reader)
+    .all(active, scope).filter(row => can_include_source(z.uuid().parse(row.clarification_ref)))
+    .map(({ current_targets, ...row }) => is_readable_session_reply_current(db, z.uuid().parse(row.clarification_ref), reader)
       ? row : { ...row, clarification_json: current_targets });
-  const recent = get_recent_history(db, session, active, ref => is_readable_session_reply_current(db, ref, reader, { require_request: true }));
+  const recent = get_recent_history(db, session, active, ref => is_readable_session_reply_current(db, ref, reader, { require_request: true }),
+    undefined, can_include_source);
   const history = recent.turns.map(({ input_ref, seq, received_at_ms, text, reply, discussion, discussion_only, attachment }) => {
     const drawings = reply !== null ? get_original_chart_reply_drawings(db, reader, input_ref) : undefined;
     return { input_ref, seq, received_at_ms, text: discussion_only ? null : text, reply, ...(discussion && { discussion }),
       ...(discussion_only && { discussion_only }), ...(attachment && { attachment }), ...(drawings?.length && { chart_drawings: drawings }) };
   });
   // Binding-scoped history stays available through the explicit read tool, where a revoked citation has its own receipt.
-  const recall_reader = create_history_reader(db, session, create_session_context_reader(db, session, { memory_statuses: new Map(), recall_only: true }));
-  const history_recall = get_history_recall(db, session, active, recall_reader, new Set(history.map(turn => turn.input_ref)),
+  const recall_reader = create_history_reader(db, session, create_session_context_reader(db, session, {
+    memory_statuses: new Map(), recall_only: true, automatic_records: true,
+  }));
+  const history_recall = get_history_recall(db, session, active, { ...recall_reader, can_include_source }, new Set(history.map(turn => turn.input_ref)),
     new Set(records.map(record => z.uuid().parse(record.record_ref))));
   const order_views = db.prepare(`SELECT v.id view_ref,v.proposal_id proposal_ref,v.revision,v.display_json,
     v.calculation_basis_json->>'$.input_ref' input_ref,
@@ -1178,7 +1302,10 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
       typeof input_ref === "string" && !is_readable_session_reply_current(db, input_ref, reader) ? { ...view, display_json: null } : view);
   const order_binding = db.prepare(`SELECT id binding_ref,account_id account_ref,binding_generation generation
     FROM account_bindings WHERE session_id=? AND status='active'`).get(session);
-  const delivered_watch_closes = reader.get_watch_closes(active);
+  // A direct reply already names its source. The latest brief cannot supply a close for that quote.
+  const has_topic_reply = db.prepare(`SELECT 1 FROM inbox_events WHERE id=? AND source GLOB 'telegram:*'
+    AND json_type(payload_json,'$.reply_to')='text'`).get(active);
+  const delivered_watch_closes = has_topic_reply ? undefined : reader.get_watch_closes(active);
   const can_read_watch_reply = (ref: string) => is_readable_session_reply_current(db, ref, reader);
   const previous_watch_chart = get_previous_watch_chart(db, session, active, can_read_watch_reply);
   const reported_watch_layer = get_reported_watch_layer(db, session, active, can_read_watch_reply);
@@ -1196,10 +1323,11 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
 
 const input_row = z.object({ seq: z.int(), received_at_ms: z.int(), source: z.string(), payload_json: z.string() });
 const session_input = z.discriminatedUnion("kind", [input_row.extend({ kind: z.literal("watch") }),
-  input_row.extend({ kind: z.literal("user_message"), actor: z.string(), channel: z.enum(["http", "telegram"]) })]);
+  input_row.extend({ kind: z.literal("user_message"), actor: z.string(), user_id: z.string().nullable(), channel: z.enum(["http", "telegram"]) })]);
 
 export function get_session_input(db: DatabaseSync, scope: string, input_ref: string) {
-  const row = session_input.parse(db.prepare(`SELECT seq,kind,source,received_at received_at_ms,payload_json,${speaker_fields} FROM inbox_events e
+  const row = session_input.parse(db.prepare(`SELECT seq,kind,source,received_at received_at_ms,payload_json,
+    e.principal_json->>'$.id' user_id,${speaker_fields} FROM inbox_events e
     WHERE id=? AND scope_id=? AND semantic_status='pending' AND (kind<>'watch' OR ${current_watch_input})`)
     .get(input_ref, scope, Date.now()));
   const { seq, kind, received_at_ms } = row;
@@ -1213,19 +1341,16 @@ export function get_session_input(db: DatabaseSync, scope: string, input_ref: st
     chart_context: z.unknown().optional(), target: z.object({ channel: z.literal("telegram"), chat_id: z.string(), topic: z.object({
       kind: z.literal("topic"), topic_id: z.string(),
     }) }).optional() }).parse(JSON.parse(row.payload_json));
-  const delivered = reply_to && target && get_delivered_topic_proposal(db, { scope_ref: scope, source: row.source,
-    target_json: JSON.stringify(target), remote_id: reply_to });
+  const reply = reply_to && target && { source: row.source, target_json: JSON.stringify(target), remote_id: reply_to };
+  const delivered = reply && get_delivered_topic_proposal(db, { scope_ref: scope, ...reply });
   const proposal_reply = delivered && delivered.kind === "original" ? { view_ref: delivered.view_ref, message_ref: delivered.message_ref,
     original: JSON.parse(delivered.display_json) } : undefined;
-  const reminder = reply_to && db.prepare(`SELECT e.id input_ref,e.payload_json,m.id message_ref,
-      json_extract(m.content_json,'$.text') text,(${current_follow_up}) applicable
-    FROM inbox_events a JOIN inbox_events e ON e.scope_id=a.scope_id AND e.seq<a.seq AND e.source='core:follow'
-    JOIN outbox_messages m ON m.scope_id=e.scope_id AND m.dedupe_key='follow:'||e.id
-      AND m.status='sent' AND m.result_remote_message_id=? AND m.target_snapshot_json=json_extract(a.payload_json,'$.target')
-    WHERE a.id=? AND a.scope_id=?`).get(Date.now(), reply_to, input_ref, scope);
+  const reminder = reply && row.channel === "telegram" && row.user_id
+    ? get_readable_topic_reminder(db, { scope_id: scope, user_id: row.user_id, ...reply, before_seq: seq, received_at: received_at_ms })
+    : undefined;
   const hint = row.channel === "http" ? chart_context.safeParse(viewport).data : undefined;
   const discussion = hint && restore_user_message(text).discussion;
   return { ...origin, kind, actor: row.actor, channel: row.channel, text, reminder, proposal_reply,
     ...(parent && { reply_to: parent }),
-    ...(hint && (!discussion || is_same_chart_market(hint, discussion)) && { chart_context: hint }) };
+    ...(hint && (!discussion || is_same_chart_identity(hint, discussion)) && { chart_context: hint }) };
 }

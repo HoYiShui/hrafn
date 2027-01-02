@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { session_navigation_request } from "../contracts/session-dialogue.js";
 import { effective_ordinary_reminders } from "../delivery/ordinary-reminders.js";
 import { current_follow_up } from "../watch/lifecycle.js";
-import { project_desktop_follow_up } from "./desktop-history.js";
+import { project_desktop_episode, project_desktop_follow_up } from "./desktop-history.js";
 import { analysis_operations } from "../research/analysis-store.js";
 import { list_personal_studies, study_operations } from "../research/tasks.js";
 import { study_source } from "../contracts/study.js";
@@ -10,7 +10,7 @@ import { z } from "zod";
 import { define_operation } from "../store/db-operation.js";
 import { get_episode_history_grants } from "./episode-history.js";
 import { execution_notification_query } from "./execution-notifications.js";
-import { list_operator_observations } from "./personal-watch.js";
+import { list_historical_watch_items, list_operator_observations, watch_sample_source, type WatchSampleSource } from "./personal-watch.js";
 import { list_session_navigation, session_dialogue_operations, type SessionApproval } from "./session-dialogue.js";
 
 export type TodayItem = {
@@ -24,9 +24,21 @@ export type TodayItem = {
 
 type WatchConclusion = { subject: string; conclusion: string };
 
+function format_recap_excerpt(text: string) {
+  // Prefer the execution section in the standard format. Preserve the original words in legacy recaps.
+  const execution = "\n执行事实\n";
+  const start = text.indexOf(execution);
+  const body = start < 0 ? text : text.slice(start + execution.length);
+  const excerpt = body.slice(0, 240).toWellFormed();
+  return start >= 0 || excerpt.length < text.length
+    ? `复盘节选 · ${excerpt}${body.length > excerpt.length ? "…（已截断）" : ""}` : `复盘摘要 · ${excerpt}`;
+}
+
 export const get_today_with_study_sources = define_operation("read", z.strictObject({ mode: session_navigation_request,
-  sources: z.array(study_source).max(6400) }), (db, { mode, sources }) => ({
+  sources: z.array(study_source).max(6400), watch_sources: z.array(watch_sample_source).max(6400).optional() }),
+(db, { mode, sources, watch_sources }) => ({
   ...get_today.run(db, mode),
+  historical_watches: watch_sources?.length ? list_historical_watch_items(db, watch_sources) : [],
   readable_studies: sources.filter(({ session_ref, task_ref, revision, run_ref }) => run_ref
     ? !!analysis_operations.read_study_analysis.run(db, { session_ref, task_ref, revision, run_ref })
     : !!study_operations.read_market_study.run(db, { session_ref, task_ref, revision })),
@@ -62,9 +74,11 @@ export const get_today = define_operation("read", session_navigation_request, (d
   }
   // Use the same immutable, currently authorized HTTP receipts as Desktop history.
   const follow_ups = db.prepare(`SELECT c.session_id, e.payload_json, m.id message_ref, m.created_at,
-      ${effective_ordinary_reminders} enabled
+      ${effective_ordinary_reminders} enabled, r.content_json->>'$.correction.kind' correction_kind
     FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
     JOIN outbox_messages m ON m.scope_id=e.scope_id AND m.dedupe_key='follow:'||e.id
+    LEFT JOIN context_records r ON r.id=e.payload_json->>'record_ref' AND r.revision=e.payload_json->>'revision'
+      AND r.kind='correction' AND r.session_id=c.session_id
     WHERE e.source='core:follow' AND e.kind='watch' AND (${current_follow_up})
       AND m.created_at BETWEEN ? AND ? AND m.status='sent' AND m.target_snapshot_json='{"channel":"http"}'
     ORDER BY m.created_at DESC,m.rowid DESC`).iterate(now, now - 7 * 86400000, now);
@@ -74,7 +88,8 @@ export const get_today = define_operation("read", session_navigation_request, (d
     const event = project_desktop_follow_up(db, session_ref, row, String(row.payload_json));
     if (!event) continue;
     const kind = event.kind;
-    const label = kind === "evidence" ? "证据变化 · 请复核相关观察"
+    const change = row.correction_kind === "replace" ? "证据已更正" : row.correction_kind === "counterevidence" ? "新增独立反证" : "请复核相关观察";
+    const label = kind === "evidence" ? `证据变化 · ${change}`
       : kind === "discussion_timer" ? "复议到期 · 仍需原会话确认" : "观察提醒";
     const message_ref = String(row.message_ref);
     add({ kind, session_ref, message_ref, title: `${names.get(session_ref)} · ${label}`,
@@ -121,7 +136,8 @@ export const get_today = define_operation("read", session_navigation_request, (d
       incomplete: risk.status !== "current" || partial },
     JSON.stringify(["account", grant.id, grant.revision, risk.status, partial, positions.map(p => `${p.market}:${p.side}`).sort()]));
   }
-  const watch = list_operator_observations(db);
+  const watch_samples = new Map<string, WatchSampleSource>();
+  const watch = list_operator_observations(db, undefined, watch_samples);
   const source = db.prepare(`SELECT w.session_id, w.pinned_version_id, w.intent_json, w.intent_json->>'purpose' purpose,
     ${effective_ordinary_reminders} enabled, w.registration_json->>'paused' paused, w.registration_json->>'resumed_at_ms' resumed_at_ms
     FROM watches w JOIN conversation_scopes c ON c.session_id=w.session_id AND c.kind='session' WHERE w.id=?`);
@@ -185,16 +201,49 @@ export const get_today = define_operation("read", session_navigation_request, (d
       detail: job.question.slice(0, 160).toWellFormed() },
     job.status === "completed" || job.status === "failed" ? `analysis:${job.run_ref}:${job.status}` : undefined);
   }
-  const ended = db.prepare(`SELECT e.id, e.session_id, e.finished_at FROM trading_episodes e
-    JOIN trading_sessions s ON e.session_id=s.id JOIN trading_systems t ON t.id=s.system_id
+  const ended = db.prepare(`SELECT e.id episode_ref,e.session_id,e.pinned_version_id pinned_version_ref,e.status,
+      e.started_at started_at_ms,e.finished_at finished_at_ms,a.id attribution_record_ref,c.id closure_record_ref,
+      j.status recap_status,s.route_json->>'channel' channel,m.target_snapshot_json->>'channel' recap_channel,
+      m.id IS NOT NULL has_delivery
+    FROM trading_episodes e JOIN trading_sessions s ON e.session_id=s.id JOIN trading_systems t ON t.id=s.system_id
+    JOIN conversation_scopes scope ON scope.session_id=e.session_id AND scope.kind='session'
+    LEFT JOIN jobs j ON j.scope_id=scope.id AND j.kind='recap' AND j.dedupe_key='recap:'||e.id
+    LEFT JOIN outbox_messages m ON m.scope_id=scope.id AND m.dedupe_key=j.dedupe_key
+    LEFT JOIN context_records a ON a.id=e.attribution_record_id AND a.session_id=e.session_id AND a.account_id IS NULL
+    LEFT JOIN context_records c ON c.id=e.closure_record_id AND c.session_id=e.session_id AND c.account_id IS NULL
     WHERE e.status='ended' AND e.finished_at BETWEEN ? AND ? AND s.status='active' AND t.status<>'archived'
     AND e.session_id IN (SELECT value FROM json_each(?)) ORDER BY e.finished_at DESC,e.id LIMIT 21`)
     .all(now - 7 * 86400000, now, JSON.stringify([...names.keys()]));
+  const resolved_review_events: string[] = [];
   for (const row of ended.slice(0, 20)) {
-    const session_ref = String(row.session_id);
-    add({ kind: "review", session_ref, title: `${names.get(session_ref)} · 轮次已结束`,
-      detail: `${new Date(Number(row.finished_at)).toISOString()} · 回看原计划与实际执行` }, `review:${row.id}`);
+    const { session_id, episode_ref, recap_status, channel, recap_channel } = row;
+    const session_ref = String(session_id);
+    const name = names.get(session_ref);
+    const item = { kind: "review", session_ref, title: `${name} · 轮次已结束` };
+    const time = new Date(Number(row.finished_at_ms)).toISOString();
+    if (channel !== "http" || (row.has_delivery === 1 && recap_channel !== "http")) {
+      add({ ...item, detail: `${time} · 回看原计划与实际执行` }, `review:${episode_ref}`);
+      continue;
+    }
+    const origin = `${time} · 轮次 ${episode_ref}`;
+    if (recap_status === null || recap_status === "queued" || recap_status === "running") {
+      add({ ...item, detail: `${origin} · ${recap_status === null ? "暂无自动复盘" : "自动复盘尚未完成"}` });
+      continue;
+    }
+    const recap = project_desktop_episode(db, session_ref, get_episode_history_grants(db, session_ref), row)?.recap;
+    const unverified_event = `review:${episode_ref}:unverified`;
+    if (recap?.state === "recap_available") {
+      resolved_review_events.push(createHash("sha256").update(unverified_event).digest("hex"));
+      // An older Today check may already have seen this episode's closure event.
+      add({ ...item, record_ref: recap.record_ref,
+        detail: `${time} · 复盘已就绪。${format_recap_excerpt(recap.text)}\n原会话轮次 ${episode_ref}` }, `review:${episode_ref}:ready`);
+    } else if (recap?.state === "recap_unavailable") {
+      const reason = recap_status === "succeeded" ? "复盘依据当前不可核验，可能涉及依据更正或读取权限变化"
+        : "自动复盘未生成可核验结果";
+      add({ ...item, important: true, incomplete: true, title: `${name} · 复盘待核实`,
+        detail: `${origin} · ${reason}，请回原会话核对。` }, unverified_event);
+    }
   }
   return { items: items.slice(0, 100), more: items.length > 100 || ended.length > 20 || watch.more || research.more.length > 0,
-    updates: updates.slice(0, 100), watch_conclusions: watch_conclusions.slice(0, 100) };
+    resolved_review_events, updates: updates.slice(0, 100), watch_conclusions: watch_conclusions.slice(0, 100), watch_samples: Object.fromEntries(watch_samples) };
 });

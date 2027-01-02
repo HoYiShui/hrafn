@@ -84,7 +84,7 @@ export const current_follow_up = `EXISTS (SELECT 1 FROM watches w JOIN conversat
     SELECT 1 FROM json_each(e.payload_json,'$.dependents') d JOIN watches w ON w.id=d.value
     JOIN conversation_scopes c ON c.session_id=w.session_id WHERE c.id=e.scope_id AND w.status IN ('active','pending') AND ${applicable}))`;
 
-const market_watch_event = `(e.source='${market_watch_source}' AND e.kind='watch' AND e.principal_json IS NULL
+export const market_watch_event = `(e.source='${market_watch_source}' AND e.kind='watch' AND e.principal_json IS NULL
   AND json_extract(e.payload_json,'$.kind')='market_observation')`;
 const market_watch_checks = `json_each(e.payload_json,'$.checks') check_entry`;
 const applicable_market_watch_check = `EXISTS (

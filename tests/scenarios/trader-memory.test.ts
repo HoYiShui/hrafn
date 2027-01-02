@@ -368,7 +368,9 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   const general_completion = db.prepare(`SELECT t.status, m.request_json FROM tool_calls t
     JOIN model_calls m ON m.id=t.model_call_id WHERE t.input_id=? AND t.tool_name='record_general_input_processing'`).get(after_general);
   assert.equal(general_completion?.status, "succeeded");
-  assert.deepEqual(sent_request.parse(JSON.parse(String(general_completion.request_json))), general_request);
+  const saved_general = sent_request.parse(JSON.parse(String(general_completion.request_json)));
+  assert.equal(saved_general.stream, false);
+  assert.deepEqual({ ...saved_general, stream: true }, general_request);
   for (const output of [JSON.stringify(requests_for_tests(revoked)), JSON.stringify(requests_for_tests(compound)), JSON.stringify(general_request),
     JSON.stringify(recall_after_revoke), JSON.stringify(literal_recall)]) {
     assert.doesNotMatch(output, stale_texts);

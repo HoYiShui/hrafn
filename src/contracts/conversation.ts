@@ -233,12 +233,25 @@ export function is_order_write_tool(name: string) {
   return name === "create_proposal" || name === "replace_proposal_items" || name === "record_order_confirmation";
 }
 
+export function is_watch_write_tool(name: string) {
+  return name === "register_watch" || name === "cancel_watch" || name === "pause_watch" || name === "resume_watch";
+}
+
+// Complete calls in this set can be paired with a Core rejection even when
+// omitted from the model catalog. Core must always check the original catalog.
+export function requires_session_tool_offer(name: string) {
+  return is_order_write_tool(name) || is_watch_write_tool(name);
+}
+
 export function is_discussion_only_tool(name: string) {
   return is_session_read_tool(name) || name === "record_input_processing";
 }
 
 export const session_work = general_work.extend({ scope: z.strictObject({ kind: z.literal("session"),
   scope_ref: z.uuid(), session_ref: z.uuid() }) });
+// Core revalidates the entire chain of Watch sources on access and tool commit.
+// This allowance covers local replay only, separate from external read deadlines.
+export const session_replay_timeout_ms = 6000;
 export const session_access_request = session_work.extend({ bound_inputs_only: general_access_request.shape.bound_inputs_only });
 const host = session_work.extend({ tool_call_ref: z.uuid(), model_call_ref: z.uuid(), input_ref: z.uuid(), core_instance: z.uuid() });
 const envelope = z.strictObject({ kind: z.literal("session_tool"), host });

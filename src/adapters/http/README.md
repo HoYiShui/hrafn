@@ -35,6 +35,12 @@
 
 `GET /v1/personal/today` 返回简报收件箱和当前授权来源。`source_indices` 是同一响应中 `items` 的下标。普通进展的反馈绑定原通知首条来源，来源不可复核时 `feedback_available` 为 `false`，提交新反馈返回 `409 BRIEFING_CHANGED`。
 
+轮次结束后，Core 核实成交和结束依据并自动整理复盘。原 HTTP 会话用 `GET /v1/sessions/<session_ref>?limit=100&desktop=1` 按 `next_cursor` 翻页，在 `episodes[].recap` 读全文。Today 的 `review` 来源给出节选、结束时间、轮次编号和 `record_ref`，请用会话和记录编号核对同一份复盘。依据更正或读取权限变化时，原轮次显示待核实，Today 撤下旧正文和记录引用。打开主动提醒后，重要事项单列，仍遵守重要提醒静默设置。
+
+普通通知合并后，按本次响应的 `source_indices` 逐条回查，界面来源编号从 1 开始。新采样后，仍可核验的原始触发标为「历史观察」，`watch_sample` 对应该次采样时间和价格，`record_ref` 对应触发回执。请勿将历史项计作当前进展。取消或失去权限后不再提供该来源。旧文件缺少原始采样引用时无法补推。含新采样引用的状态文件不能由 `3f0b32a8` 直接读取，降级前保留匹配版本的状态备份。
+
+要调整时刻，先读 Today，再提交 `action=configure`、当前 `revision` 和修改后的完整 `settings`。只想减少同类普通提醒时，对当前首来源选择「不相关」，首次降频 24 小时，近期反复选择最长七天。选择「有用」恢复。两种设置均保留 Watch 原条件和触发规则。
+
 `POST /v1/personal/today` 接受 `{"action":"feedback","id":12,"feedback":"irrelevant"}` 或 `"useful"`。新选择以 `feedback_revision` 标识，重试同一选择沿用原版本。已保存反馈同时带有 `feedback` 和 `feedback_revision` 时，可提交以下请求撤销，即使当时的来源已不可复核。
 
 ```json
@@ -172,6 +178,10 @@ mise exec -- node --import tsx --test --test-concurrency=1 --test-name-pattern='
 
 独立 Core 与 Agent 进程先读 L1，追问时按 L521 的 `next_line` 取 L522。结果与历史均回查到 `DGS10.csv L521–L522「2024-12-30,4.55」「2024-12-31,4.58」，上升 3 bp。` 另一会话用相同引用读取失败。轮换隔离 Core 令牌后，旧令牌查历史、查结果、发追问均返回 401。恢复测试另验证已读回执在关闭 HTTP 访问后不能重用。令牌轮换不会删除本地历史。
 
+### 图表工作区同步
+
+[工作区协议与隔离联调](../../../docs/CLIENT_SYNC.md)列出 `/v1/sessions/<session_ref>/workspace` 的快照、增量、按 `op_id` 提交与查回、版本冲突和关联观察。工作区只同步已经完成的标注编辑。发送讨论、确认 Watch 和交易审批各自沿用原入口。
+
 ### 图表讨论附件
 
 `POST /v1/messages?scope=session:<session_ref>` 的 `discussion` 与消息历史返回相同结构。Hyperliquid MAINNET 的 BTC、ETH 和 SOL 永续都支持 `15m`、`1h`、`4h`、`1d`。`annotations` 按附加顺序保存 1 至 8 个图形，共用同一标的、周期和 `as_of_ms`。时间用 UTC 正整数毫秒。价格用正十进制字符串，保留整数兼容性。不能使用科学计数法或多余的前导零。去掉末尾的小数零后，非整数价格最多 5 位有效数字，BTC、ETH、SOL 分别最多 1、2、4 位小数。比如 SOL 允许 `"9.1234"` 和 `"61.354"`，不允许 `"61.3542"`。
@@ -185,6 +195,37 @@ mise exec -- node --import tsx --test --test-concurrency=1 --test-name-pattern='
 双端点图形的开始时间早于结束时间。发送附件只供讨论。后续无附件的消息仍按普通 Session 规则处理。最近可读上下文包含原始标注，后续回复不需要从先前自然语言回复猜测价格。详见[图表与行情计划](../../../docs/CHART_MARKET_PLAN.md)。
 
 `discussion.adjustments` 可指明从哪笔已发布的 Agent 水平线开始修改。每项包括从 0 起算的 `annotation_index`、`drawing_ref` 和 `revision`。一个下标至多一个来源，最多 8 项。只提交修改后的图形和来源引用，由 Core 核对同一会话、可读状态、市场、周期和版本。无法核实时不把原价或归属作为事实提供给模型。讨论本身不改写已登记观察。
+
+#### 引用 Topic 原话并附图讨论
+
+对私有交易会话使用 `POST /v1/messages?scope=session:<uuid>` 和一个 `Idempotency-Key`。下面的示例引用已送达的原答，同时提交一条由用户改到 3450.5 的线。联调时把示例 ID 换成当前会话可读的值。`reply_to.event_ref` 取自已配对 Topic 的历史行，`part` 可取 `question` 或 `reply`。`drawing_ref` 和 `revision` 独立取自原图的 `result.chart_drawings[]`，原图可以来自另一轮。
+
+```json
+{
+  "text": "复核本次改线对原判断的影响",
+  "reply_to": { "event_ref": "a634b99b-51d8-4a37-b0c0-920346369980", "part": "reply" },
+  "chart_context": {
+    "instrument": "ETH", "interval": "1h", "as_of_ms": 1770003600000,
+    "visible_from_ms": 1770000000000, "visible_to_ms": 1770003600000
+  },
+  "discussion": {
+    "venue": "hyperliquid", "network": "MAINNET", "instrument_type": "perpetual",
+    "instrument": "ETH", "interval": "1h", "as_of_ms": 1770003600000,
+    "annotations": [{ "kind": "horizontal_line", "start_ms": 1770001800000, "price": "3450.5" }],
+    "adjustments": [{ "annotation_index": 0, "drawing_ref": "04d2cc72-89c4-4337-99ef-ca0a3364f3f7", "revision": 1 }]
+  }
+}
+```
+
+`chart_context` 可省略。附 `watch_layer` 时需同时附视口。组合只供本机讨论，不允许带 `audience`、`attachment` 或 `discussion_only`。General 不支持该组合。私有父消息、未送达的原轮次、其他 Topic 或当前无权引用的对象返回 `404 NOT_FOUND`。验证失败时保留整份草稿。
+
+成功时 `201` 只返回一个新事件的回执。用原请求 ID 和原 scope 读 `/v1/results/<id>?scope=session:<uuid>&progress=1`，按回执的 `event_ref` 在 `/v1/sessions/<uuid>/messages?limit=50` 定位同一行的 `reply_to`、`discussion`、视口和结果。引用的父事件与新事件分开定位。重连先查询已有结果。相同请求重放沿用原事件，同键改动引用或标注返回 `409 IDEMPOTENCY_CONFLICT`。撤销配对授权后历史保留本机提交内容，隐藏受限引用和依赖它的回复正文。
+
+如果在收件后、处理前失去原话的读取权限，结果和进度均为 `failed`，原回执仍可查。恢复权限后重放同键仍指向该失败事件。用户可以核对完整草稿后重新提交。该私有组合可读 Watch、查看和修订图形，不能操作共享 Watch 或通过证据评估触发关联提醒。
+
+沿用 `schema_version: 1`，旧版 Core（含 `7092dab3`）会拒绝该组合并返回 `400 INVALID_MESSAGE`。客户端不能仅凭版本号推断支持，也不能自动删字段、改投论坛或拆分发送。
+
+#### 观察与图层
 
 登记 `price_cross` 的原始桌面消息有唯一同标的、同价格水平线时，`desktop=1` 的观察记录附 `chart_line`。客户端按 `origin` 找到原始消息，复核 `instrument`、`interval`、`as_of_ms`、`annotation_index`、`start_ms` 和 `price` 后再打开快照。
 
@@ -261,9 +302,12 @@ Telegram 提案按钮已记录决定时，结果可带 `reply_to`，其中 `even
 ```
 
 - `progress.stage` 为 `received`、`processing`、`failed`、`completed`、`withdrawn` 或 `stopped`。`state` 为 `pending`、`failed`、`no_reply`、`reply` 或 `stopped`。最终回复使用 `text` 和 `delivery`，失败可带 `notice`。`stopped` 也会出现在普通结果和会话消息历史中。
+- 归入 Run 后，`progress.turn_ref` 对应该 Run，`reply_ref` 对应本次输入的 `event_ref`。`events` 返回累计快照，按 `(reply_ref, seq)` 去重，按回复内的 `seq` 排序。`at_ms` 用于显示时间。快工具即使已完成，仍保留 `tool_started` 和 `tool_finished`。自动接续和重试沿用回复身份。
+- 普通发送排队。显式插话在原 Session 的消息 POST 中加 `steer_event_ref`，指向当前 `can_stop: true` 的输入，另用新的幂等键。旧回复的 `steered` 事件带 `next_reply_ref`，新回复沿用 Turn。已启动工具保留结果，未启动的每项各有一条 `tool_skipped`。旧回复可先返回 `no_reply`，若 `events_pending: true`，继续读取旧回复直到收到不再带此标志的快照，合并最后一批事件。目标失效返回 `409 STEERING_INACTIVE`，回读原结果。
 - `tools` 是完整快照，按开始时间和调用身份排序。同一次调用按 `tool_call_ref` 更新。列表来自 [Session 业务工具白名单](../../runtime/session-progress.ts)，包含行情、会话记录、提案、观察等工具。`label` 是可直接展示的固定名称，`status` 为 `running`、`succeeded`、`failed` 或 `response_lost`。运行中的 `finished_at_ms` 是 `null`。内部收尾 `record_input_processing` 不在列表中。
-- 在支持 Messages SSE 的隔离 Core 开发实例设置 `HRAFN_SESSION_MESSAGES_STREAM=true`。默认关闭。普通 `POST /v1/messages?scope=session:<session_ref>` 文本即可触发，无需附件。Core 使用 Session 选定的供应方，并在同一次上游调用中接受完整 JSON 或 Messages SSE。只有上游 `text_delta` 产生增量预览。若模型用 `record_input_processing` 提交回复，该正文随正式结果返回。
-- `preview` 是可选字段。`attempt` 是本次生成的不透明身份，`revision` 从 1 开始并随正文更新递增。`text` 是本次可展示正文的完整临时快照。新尝试替换旧尝试，字段缺失时清除旧预览。失败、撤回、授权变化、工具批次或 Core 重启均可能清除预览。只有结果 `state: "reply"` 的顶层 `text` 是权威正文。Core 中断后，已提交的结果仍可查询。若流式派发已登记但完整回复未提交，恢复时会报告失败并保留原输入和调用身份。
+- `status` 表示工具执行状态。公开研究工具执行完成且回执明确报告数据源不可用时，授权范围内的 `tools` 条目和相应 `tool_finished` 事件保留 `status: "succeeded"`，同时给出 `result_code: "source_unavailable"`，界面显示「数据源不可用」。正常空结果不附此码。执行失败使用 `status: "failed"`。进度不返回原始回执或错误详情。
+- Core 默认对有权预览的 HTTP General 和 Session 输入请求 Messages SSE。只接受非流式请求的供应方可显式设置 `HRAFN_SESSION_MESSAGES_STREAM=false`。Telegram、Watch、探测和成交复盘沿用原路径。普通 `POST /v1/messages?scope=session:<session_ref>` 文本即可触发，无需附件。Core 使用 Session 选定的供应方，并在同一次上游调用中接受完整 JSON 或 Messages SSE。只有上游 `text_delta` 产生增量预览。若模型用 `record_input_processing` 提交回复，该正文随正式结果返回。
+- `preview` 是可选字段。`attempt` 是本次生成的不透明身份，`revision` 从 1 开始并随正文更新递增。`text` 是本次可展示正文的完整临时快照。新尝试替换旧尝试，字段缺失时清除旧预览。纯文本正常收尾时，Core 在最后增量和正式回复提交之间保留同一次尝试的快照。因 `max_tokens` 接续时，只有同一 Run 和同一输入、执行权和上下文仍有效，且新请求中的前缀与已认可的正文相同时，才在新尝试首个增量前展示该前缀。失败、撤回、授权变化、工具批次或 Core 重启均可能清除预览。只有结果 `state: "reply"` 的顶层 `text` 是权威正文。Core 中断后，已提交的结果仍可查询。若流式派发已登记但完整回复未提交，恢复时会报告失败并保留原输入和调用身份。
 - 在途可每 80–100 毫秒查一次，同一输入保持至多一个待完成查询。取消跟随后忽略先前查询的回包；同一 `attempt` 忽略较小的 `revision`。重连只查询原 ID 和 scope，无需重新发送。到达终态后用同一授权结果核对最终正文。
 
 ### 停止生成
@@ -280,7 +324,7 @@ Telegram 提案按钮已记录决定时，结果可带 `reply_to`，其中 `even
 
 ## 内部工具通道
 
-Session 用 `POST /v1/session/access` 核验当前工作，经 `POST /v1/tools` 提交 `kind: session_tool`。两个接口都使用独立的回环工具端口和工具令牌。
+Session 用 `POST /v1/session/access` 核验当前工作，经 `POST /v1/tools` 提交 `kind: session_tool`。两个接口都使用独立的回环工具端口和工具令牌。通过身份验证且解析为有效 Session 请求后，Core 在原 3 秒基础上为本地来源复验另留 6 秒。Agent 对普通输入的基础等待时间为 4 秒。已有 `watch_request` 的 Run 接管时，首次授权租期包含这 6 秒，授权通过后才续租。Agent 按获准的输入和作用域查询类型，仅为 Watch 在模型派发、工具调用和续租时保留这 6 秒。公开数据源和账户读取仍沿用各自的外部读取时限。代次、授权和来源均须重新核验。
 
 `POST /v1/general/access` 和 `POST /v1/tools` 仅在独立的回环端口上接受 `TOOL_RUNTIME_TOKEN`。外部 API 令牌不能调用[内部工具](../../tool_runtime/README.md)。前者只接受 `scope`、`run_ref` 和 `claim_generation`。core 查出当前输入，按实时渠道权限返回 `input_ref`、`allowed` 和本次启动的随机 `core_instance`。该 UUID 只标识授权来源。回包不含渠道白名单或凭据。缺失或无法核实实例时，agent 暂停派发并重新申请授权。授权后，`receipts` 包含尚未收尾批次中已成功的原工具回执。无权时该数组为空。后者按模型已保存的调用映射登记和提交工具。
 

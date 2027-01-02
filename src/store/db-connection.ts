@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout } from "node:timers/promises";
+import { install_session_progress_triggers } from "../runtime/session-progress-events.js";
 import { cancelled, DatabaseError, is_database_busy } from "./db-protocol.js";
 import { identify_schema, read_schema_sql, schema_version } from "./schema-catalog.js";
 
@@ -86,6 +87,7 @@ export async function initialize_connection(db: DatabaseSync, busy_timeout_ms: n
     }
     run_transaction(db, "write", 1, undefined, () => initialize_schema(db, schema));
     await enable_wal(db);
+    install_session_progress_triggers(db);
   } catch (error) {
     db.close();
     throw error;

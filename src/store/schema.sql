@@ -1215,6 +1215,19 @@ CREATE TRIGGER models_bind_input_checkpoint BEFORE INSERT ON model_calls BEGIN
         WHERE e.id=json_extract(c.state_json,'$.active_input_ref') AND e.run_id=c.run_id AND e.semantic_status='pending'
           AND (e.kind NOT IN ('user_message','user_callback') OR NOT EXISTS (
             SELECT 1 FROM inbox_events prior WHERE prior.run_id=e.run_id AND prior.seq<e.seq
+              -- Begin Session steering
+              AND NOT EXISTS (
+                SELECT 1 FROM inbox_events target JOIN conversation_scopes scope ON scope.id=e.scope_id
+                JOIN checkpoints steering ON steering.id=e.incorporated_checkpoint_id AND steering.run_id=e.run_id
+                JOIN model_calls m ON m.step_id=steering.step_id AND m.id=target.processing_json->>'$.model_call_ref'
+                JOIN checkpoints original ON original.id=m.input_checkpoint_id AND original.run_id=e.run_id
+                WHERE scope.kind='session' AND e.kind='user_message' AND target.run_id=e.run_id
+                  AND target.id=e.payload_json->>'$.steer_event_ref' AND target.semantic_status='processed'
+                  AND target.processing_json->>'$.kind'='steered' AND target.processing_json->>'$.next_reply_ref'=e.id
+                  AND original.state_json->>'$.active_input_ref'=target.id
+                  AND steering.state_json->>'$.kind'='steered' AND steering.state_json->>'$.model_call_ref'=m.id
+                  AND steering.state_json->>'$.event_ref'=target.id AND steering.state_json->>'$.next_reply_ref'=e.id)
+              -- End Session steering
               AND prior.kind IN ('user_message','user_callback') AND prior.semantic_status='pending'))))
     THEN RAISE(ABORT,'active input must be pending and respect user input order') END;
     SELECT CASE WHEN EXISTS (SELECT 1 FROM agent_steps s JOIN agent_steps prior ON prior.run_id=s.run_id
@@ -1651,6 +1664,26 @@ CREATE TRIGGER side_chats_no_update BEFORE UPDATE ON side_chats
 BEGIN SELECT RAISE(ABORT,'immutable side chat source'); END;
 CREATE TRIGGER side_chats_no_delete BEFORE DELETE ON side_chats
 BEGIN SELECT RAISE(ABORT,'preserve side chat source'); END;
+
+-- Client workspace migration
+CREATE TABLE workspace_operations (
+    session_id TEXT NOT NULL REFERENCES trading_sessions(id),
+    principal_id TEXT NOT NULL CHECK (length(principal_id) > 0),
+    cursor INTEGER NOT NULL CHECK (cursor BETWEEN 1 AND 9007199254740991),
+    op_id TEXT NOT NULL CHECK (length(op_id) = 36),
+    annotation_ref TEXT NOT NULL CHECK (length(annotation_ref) = 36),
+    revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991),
+    deleted INTEGER NOT NULL CHECK (deleted IN (0,1)),
+    value_json TEXT NOT NULL CHECK (json_type(value_json) = 'object'),
+    request_digest TEXT NOT NULL CHECK (length(request_digest) = 64),
+    PRIMARY KEY (session_id, principal_id, cursor),
+    UNIQUE (session_id, principal_id, op_id),
+    UNIQUE (session_id, principal_id, annotation_ref, revision)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER workspace_operations_no_update BEFORE UPDATE ON workspace_operations
+BEGIN SELECT RAISE(ABORT,'immutable workspace operation'); END;
+CREATE TRIGGER workspace_operations_no_delete BEFORE DELETE ON workspace_operations
+BEGIN SELECT RAISE(ABORT,'preserve workspace operation'); END;
 
 PRAGMA user_version = 1;
 COMMIT;

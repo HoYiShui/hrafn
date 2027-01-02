@@ -19,7 +19,7 @@
 
 ### 1.2 表数是软目标，关系不能假装成正文
 
-持久化目录包含 50 张表。Core 在数据库旁的 `.briefings.json` 文件中另存本人简报的时段、游标及去重摘要，恢复时同时保留该文件。简报正文由当前授权范围内的事实重新生成。`market_watch_state` 保存行情 Watch 的内部采样状态。配置管理使用 `preferences` 保存作用域显式值及版本，`preference_requests` 保存写入去重回执，`preference_changes` 保存实际提交的偏好变更。`model_config_changes` 保留历史记录，Core 同步提交 `model_config_updates` 中的全局选择和 `session_model_config_changes` 中的 Session 覆盖或清除，`run_model_bindings` 保存 Run 的固定配置及调用参数。已登记引用和非敏感连接元数据进入 SQLite，密钥留在 Core 私有 JSON 文件。新增 conversation_scopes 与专用 health_settings，分别承载 General 运行归属和持久健康选择。没有为达到 24 张而合并 `proposal_view_items`、`proposal_decisions`、`proposal_decision_items` 和 `context_links`。它们分别保护展示成员、独立确认事实、具体选择范围与可查询来源依赖。JSON 触发器也可校验选择集合，但要同时证明类型、成员、重复、修改与删除的行为；保留关系表及复合外键更直接。
+持久化目录包含 51 张表。`workspace_operations` 按 Session 和操作员追加已完成的标注修订，历史讨论和生效条件保留各自的原始记录。Core 在数据库旁的 `.briefings.json` 文件中另存本人简报的时段、游标及去重摘要，恢复时同时保留该文件。简报正文由当前授权范围内的事实重新生成。`market_watch_state` 保存行情 Watch 的内部采样状态。配置管理使用 `preferences` 保存作用域显式值及版本，`preference_requests` 保存写入去重回执，`preference_changes` 保存实际提交的偏好变更。`model_config_changes` 保留历史记录，Core 同步提交 `model_config_updates` 中的全局选择和 `session_model_config_changes` 中的 Session 覆盖或清除，`run_model_bindings` 保存 Run 的固定配置及调用参数。已登记引用和非敏感连接元数据进入 SQLite，密钥留在 Core 私有 JSON 文件。新增 conversation_scopes 与专用 health_settings，分别承载 General 运行归属和持久健康选择。没有为达到 24 张而合并 `proposal_view_items`、`proposal_decisions`、`proposal_decision_items` 和 `context_links`。它们分别保护展示成员、独立确认事实、具体选择范围与可查询来源依赖。JSON 触发器也可校验选择集合，但要同时证明类型、成员、重复、修改与删除的行为；保留关系表及复合外键更直接。
 
 比较过两种完整候选：紧凑候选合并步骤、checkpoint、模型调用，并合并提案与展示；关系优先候选另拆授权、版本适用、归属、投递尝试和工具效果。前者丢掉本轮明确希望保留的运行边界，后者超过首版必要规模。本稿保留运行骨架，采用紧凑候选的低频内容合并和工具结果自引用，保留关系候选的展示成员及确认事实。独立复核推荐增加确认选择关系表，已采纳；还据此补明稳定提交子步骤键、禁止工具结果别名链，以及成交可以独立于原订单归入后续轮次。
 
@@ -122,6 +122,7 @@ Outbox 的 response_lost 表示未知送达，清除领取但不当作完成，�
 | conversation_scopes | General 对话各有独立身份，真实 Session 至多有一个 scope，运行归属不可变 | RW | R | R |
 | personal_main_conversation | 当前 Personal 主会话的 General scope 指针 | RW | R | · |
 | side_chats | 原会话、独立旁聊 scope 和原文序号上界的绑定 | RW | R | · |
+| workspace_operations | Session 与操作员内按 op_id 去重，工作区位置和每个标注的修订分别唯一，删除保留版本 | RW | — | — |
 | health_settings | 单例健康期望选择、revision、用户依据与受管 send 引用；实际投递在 Outbox | RW | R | — |
 | preferences | 全局或 Session 的显式偏好及写入版本；NULL 表示继承 | RW | R（首个模型请求） | — |
 | preference_requests | 全库唯一请求 ID、操作摘要与原回执版本 | RW | — | — |

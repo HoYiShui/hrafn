@@ -13,7 +13,7 @@ import { z } from "zod";
 import { build_role_env } from "../../src/bootstrap/config.js";
 import { parse_general_reply } from "../../src/contracts/general.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
-import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
+import { register_http_cleanup_for_tests, start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests } from "../scenarios/telegram-fixture.js";
 
 // Keep the transform cache private to this suite and available to replacement Core processes.
@@ -31,7 +31,7 @@ const text = { type: "text", text: answer };
 const private_marker = "synthetic-private-";
 const thinking = { type: "thinking", thinking: `${private_marker}block`, signature: ` ${private_marker}signature+/==\n` };
 const redacted = { type: "redacted_thinking", data: `${private_marker}data+/==` };
-const request = z.object({ model: z.literal(model), max_tokens: z.int().positive().exactOptional(),
+const request = z.object({ model: z.literal(model), max_tokens: z.int().positive().exactOptional(), stream: z.boolean(),
   messages: z.array(z.object({ role: z.string(), content: z.unknown() })), tools: z.array(z.object({ name: z.string() })) });
 const tool_request = z.object({ host: z.object({ tool_call_ref: z.string(), input_ref: z.string(), claim_generation: z.int() }).passthrough(),
   tool_name: z.string(), args: z.object({}).passthrough() }).passthrough();
@@ -92,12 +92,7 @@ async function serve_for_tests(t: TestContext, reply: (body: string, path: strin
   await once(server, "listening");
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  t.after(async () => {
-    const stopped = new Promise<void>(resolve => server.close(() => resolve()));
-    server.closeAllConnections();
-    await stopped;
-    assert.deepEqual(errors, []);
-  });
+  register_http_cleanup_for_tests(t, server, errors);
   return String(address.port);
 }
 
@@ -118,8 +113,16 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
   const requests: z.infer<typeof request>[] = [];
   const port = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
     assert.equal(path, "/v1/messages");
-    const stored = sql().prepare("SELECT request_json FROM model_calls WHERE status='running' ORDER BY rowid DESC LIMIT 1").get();
-    assert.deepEqual(JSON.parse(String(stored?.request_json)), JSON.parse(body));
+    const stored = sql().prepare(`SELECT m.request_json, (SELECT count(*) FROM checkpoints c
+      WHERE c.run_id=s.run_id AND c.step_id=m.step_id AND c.state_json->>'$.model_call_ref'=m.id
+        AND c.state_json->>'$.kind'='model_stream_dispatch' AND c.sequence>coalesce((SELECT max(r.sequence)
+          FROM checkpoints r WHERE r.run_id=s.run_id AND r.step_id=m.step_id AND r.state_json->>'$.model_call_ref'=m.id
+            AND r.state_json->>'$.kind'='model_retry_dispatch'),0)) AS streamed
+      FROM model_calls m JOIN agent_steps s ON s.id=m.step_id WHERE m.status='running' ORDER BY m.rowid DESC LIMIT 1`).get();
+    const saved = JSON.parse(String(stored?.request_json));
+    assert.equal(saved.stream, false);
+    assert.ok(stored?.streamed === 0 || stored?.streamed === 1);
+    assert.deepEqual({ ...saved, stream: stored.streamed === 1 }, JSON.parse(body));
     for (const secret of [env.TOOL_RUNTIME_TOKEN, env.TEST_MODEL_KEY, core.token]) assert.ok(!body.includes(secret));
     const parsed = request.parse(JSON.parse(body));
     assert.deepEqual(parsed.tools.map(tool => tool.name).sort(),
@@ -240,6 +243,7 @@ test("General uses the original tool IDs, saves usage and publishes only the req
   const db = app.sql();
   await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get());
   assert.equal(app.requests.length, 2);
+  assert.deepEqual(app.requests.map(request => request.stream), [true, true]);
   assert.ok(JSON.stringify(app.requests[0]).includes("question mine"));
   assert.ok(JSON.stringify(app.requests[0]).includes(ref));
   assert.deepEqual(app.requests[1]?.messages.at(-2), { role: "assistant", content: reads });
@@ -323,15 +327,21 @@ test("General rejects metadata-only replies without registering tools or publish
   const ref = await app.send("metadata");
   const db = app.sql();
   await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM agent_runs WHERE status='failed'").get());
-  assert.equal(app.requests.length, 1);
+  assert.equal(app.requests.length, 3);
+  assert.deepEqual(app.requests.slice(1), [app.requests[0], app.requests[0]]);
+  assert.deepEqual(db.prepare(`SELECT state_json->>'$.attempt' attempt, state_json->>'$.retry_at_ms' IS NULL stopped
+    FROM checkpoints WHERE state_json->>'$.kind'='model_retry' AND state_json->>'$.layer'='empty_stream'
+    ORDER BY sequence`).all().map(row => [row.attempt, row.stopped]), [[1, 0], [2, 0], [3, 1]]);
   assert.ok(!JSON.stringify(app.requests).includes(private_marker));
   assert.equal(db.prepare("SELECT count(*) AS n FROM tool_calls").get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 0);
   assert.equal(db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(ref)?.semantic_status, "pending");
   const result = await app.cli(["result", "--request-id", "metadata"]);
   assert.equal(result.status, 0);
-  assert.deepEqual(JSON.parse(result.stdout), { schema_version: 1, kind: "result", state: "failed", event_ref: ref });
-  assert.ok(!result.stderr.includes(private_marker));
+  const { notice, ...failed } = JSON.parse(result.stdout);
+  assert.deepEqual(failed, { schema_version: 1, kind: "result", state: "failed", event_ref: ref });
+  assert.match(notice, /模型分析已暂停.*重新发送问题/u);
+  assert.ok(!(result.stdout + result.stderr).includes(private_marker));
   assert_private_blocks_confined_for_tests(db);
 });
 
@@ -355,19 +365,59 @@ test("General rejects unusable content and invalid batches even alongside signed
   }
 });
 
-test("max_tokens stops a truncated batch without executing its prefix or retrying", async t => {
+test("max_tokens continues plain text and publishes only the complete answer", async t => {
+  const prefix = { type: "text", text: "账户和行情" };
   const app = await create_general_for_tests(t, (n, res) => {
-    if (n > 1) return [text];
+    if (n > 1) return [{ type: "text", text: "尚未接入。" }];
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ id: "msg_cut", role: "assistant", type: "message", usage, stop_reason: "max_tokens",
-      content: [thinking, redacted, { ...completion, caller: { type: "direct" } }, { ...reads[0], input: null }] }));
+      content: [prefix] }));
+  });
+  await app.start("core,agent");
+  const ref = await app.send("partial");
+  const db = app.sql();
+  await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND semantic_status='processed'").get(ref));
+  assert.equal(app.requests.length, 2);
+  const messages = app.requests[1]!.messages;
+  assert.deepEqual(messages.slice(0, -2), app.requests[0]?.messages);
+  assert.deepEqual(messages.at(-2), { role: "assistant", content: [prefix] });
+  assert.equal(messages.at(-1)?.role, "user");
+  assert.match(z.string().parse(messages.at(-1)?.content), /continue.*remaining text/i);
+  assert.deepEqual(db.prepare("SELECT tool_name FROM tool_calls").all().map(row => row.tool_name), [completion.name]);
+  assert.deepEqual(db.prepare("SELECT content_json FROM outbox_messages").all().map(row => JSON.parse(String(row.content_json))),
+    [{ text: answer }]);
+});
+
+test("max_tokens gives feedback twice without executing any part of a truncated batch", async t => {
+  const batch = [{ ...completion, caller: { type: "direct" } }, { ...reads[0], input: null }];
+  const app = await create_general_for_tests(t, (n, res) => {
+    if (n > 3) return [text];
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ id: `msg_cut_${n}`, role: "assistant", type: "message", usage, stop_reason: "max_tokens",
+      content: [thinking, redacted, ...batch] }));
   });
   await app.start("core,agent");
   const first = await app.send("truncated");
   const next = await app.send("after-truncation");
   const db = app.sql();
   await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND semantic_status='processed'").get(next));
-  assert.equal(app.requests.length, 2);
+  assert.equal(app.requests.length, 4);
+  for (const index of [1, 2]) {
+    const messages = app.requests[index]!.messages;
+    assert.deepEqual(messages.slice(0, -2), app.requests[index - 1]?.messages);
+    const feedback = messages.at(-2)!;
+    assert.equal(feedback.role, "assistant");
+    const blocks = z.array(z.unknown()).parse(feedback.content);
+    assert.deepEqual(blocks.slice(0, 2), [thinking, redacted]);
+    const fragments = z.array(z.strictObject({ type: z.literal("text"), text: z.string() })).parse(blocks.slice(2));
+    assert.deepEqual(fragments.map(block => JSON.parse(block.text)), batch);
+    assert.equal(messages.at(-1)?.role, "user");
+    const instruction = z.string().parse(messages.at(-1)?.content);
+    assert.match(instruction, /truncated.*No tools ran/i);
+    assert.ok(!instruction.includes(private_marker));
+  }
+  assert.ok(JSON.stringify(app.requests[3]).includes(next));
+  assert.ok(!JSON.stringify(app.requests[3]).includes(private_marker));
   assert.equal(db.prepare("SELECT count(*) AS n FROM tool_calls WHERE input_id=?").get(first)?.n, 0);
   assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
   assert.deepEqual(await (await app.api("/v1/results/truncated")).json(), {
@@ -451,9 +501,10 @@ for (const restart of ["core", "agent"]) {
     assert.equal(db.prepare("SELECT run_id FROM inbox_events WHERE id=?").get(later)?.run_id, null);
     assert.equal(app.requests.length, 1);
     release = true;
-    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get(), 9000);
+    await wait_for_for_tests(() => !!db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
+      WHERE e.id=? AND r.status='succeeded'`).get(later), 9000);
     assert.equal(app.requests.length, 2);
-    assert.equal(db.prepare("SELECT count(*) AS n FROM agent_runs").get()?.n, 1);
+    assert.deepEqual(db.prepare("SELECT status FROM agent_runs").all().map(row => row.status), ["succeeded", "succeeded"]);
     const rows = db.prepare("SELECT * FROM tool_calls WHERE input_id=? ORDER BY rowid").all(ref);
     assert.equal(rows.length, 2);
     assert.deepEqual(app.recovered.at(-1), saved);
@@ -464,15 +515,18 @@ for (const restart of ["core", "agent"]) {
     assert.equal(rows[1]?.claim_generation, first.host.claim_generation + Number(restart === "agent"));
     assert.equal(rows[1]?.idempotency_key, null);
     assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 2);
-    const states = db.prepare("SELECT state_json FROM checkpoints ORDER BY sequence").all()
-      .map(row => JSON.parse(String(row.state_json)));
-    assert.deepEqual(states.map(row => row.kind), [
-      "run_input", "preference_adoption", "model_result", "tool_result", "run_input", "model_result", "tool_result",
-    ]);
-    assert.equal(states[0].active_input_ref, ref);
-    assert.deepEqual(states[1], { version: 1, kind: "preference_adoption", applied_version: { scope_version: 0, global_version: 0 } });
-    assert.equal(states[4].active_input_ref, later);
-    assert.deepEqual(states[3].completed_tool_result, [
+    const checkpoints = db.prepare(`SELECT c.state_json FROM checkpoints c JOIN inbox_events e ON e.run_id=c.run_id
+      WHERE e.id=? ORDER BY c.sequence`);
+    const [original] = [ref, later].map(input => {
+      const states = checkpoints.all(input).map(row => JSON.parse(String(row.state_json)));
+      const tool = ["tool_started", "tool_finished"];
+      assert.deepEqual(states.map(row => row.kind), ["run_input", "preference_adoption", "model_stream_dispatch", "model_result",
+        ...tool, ...(input === ref ? tool : []), "tool_result"]);
+      assert.equal(states[0].active_input_ref, input);
+      assert.deepEqual(states[1], { version: 1, kind: "preference_adoption", applied_version: { scope_version: 0, global_version: 0 } });
+      return states.at(-1).completed_tool_result;
+    });
+    assert.deepEqual(original, [
       { tool_call_ref: first.host.tool_call_ref, tool_use_id: "done", status: "succeeded" },
       { tool_call_ref: rows[1]?.id, tool_use_id: "second", status: "succeeded" },
     ]);
@@ -568,9 +622,9 @@ test("two 3450ms receipts fit separate leases and leave a single batch checkpoin
   assert.deepEqual(calls, rows.map(row => row.id));
   assert.deepEqual(rows.map(row => [row.claim_generation, row.status]), [[1, "succeeded"], [1, "succeeded"]]);
   assert.equal(db.prepare("SELECT max(claim_generation) AS generation FROM agent_runs").get()?.generation, 1);
-  const saved = db.prepare(`SELECT json_array_length(state_json,'$.completed_tool_result') AS size FROM checkpoints
-    WHERE json_extract(state_json,'$.kind')='tool_result' ORDER BY sequence`).all();
-  assert.deepEqual(saved.map(row => row.size), [2, 1]);
+  const saved = db.prepare(`SELECT e.id,json_array_length(c.state_json,'$.completed_tool_result') AS size FROM checkpoints c
+    JOIN inbox_events e ON e.run_id=c.run_id WHERE c.state_json->>'$.kind'='tool_result' ORDER BY c.rowid`).all();
+  assert.deepEqual(saved.map(row => [row.id, row.size]), [[first, 2], [later, 1]]);
   assert.equal(app.requests.length, 2);
   assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 2);
 });
@@ -612,7 +666,9 @@ for (const cut of ["registered", "committed"]) {
     if (cut === "registered") db.exec("DROP TRIGGER interrupt_completion");
     db.exec("UPDATE agent_runs SET lease_expires_at=started_at+1 WHERE status='running'");
     await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
-    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get());
+    await wait_for_for_tests(() => !!db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
+      WHERE e.id=? AND r.status='succeeded'`).get(later));
+    assert.equal(db.prepare("SELECT count(*) AS n FROM agent_runs WHERE status='succeeded'").get()?.n, 2);
     assert.deepEqual(calls, cut === "registered" ? [rows[0]?.id, rows[1]?.id, rows[1]?.id] : rows.map(row => row.id));
     const results = db.prepare("SELECT id,claim_generation FROM tool_calls WHERE input_id=? AND status='succeeded' ORDER BY rowid").all(first);
     assert.deepEqual(results.map(row => row.id), rows.map(row => row.id));
@@ -696,7 +752,7 @@ test("Core diagnoses nonstreamed model failures without logging inputs or replie
     res.end(JSON.stringify({ id: provider_id, type: "message", role: "assistant", usage, stop_reason: "end_turn",
       content: [{ type: "text", text: app.env.TEST_MODEL_KEY }] }));
   });
-  const core = await app.start("core");
+  const core = await app.start("core", { HRAFN_SESSION_MESSAGES_STREAM: "false" });
   await app.start("agent");
   const query = app.sql().prepare(`SELECT m.id AS model_call_ref, m.status, m.error_json, r.status AS run_status
     FROM model_calls m JOIN agent_steps s ON m.step_id=s.id JOIN agent_runs r ON r.id=s.run_id
@@ -733,15 +789,17 @@ test("Core diagnoses nonstreamed model failures without logging inputs or replie
 
 for (const [mode, error_kind, reason, upstream_status] of [
   ["HTTP 400", "failed", "upstream_http_status", 400], ["HTTP 429", "unavailable", "upstream_http_status", 429],
+  ["HTTP 503", "unavailable", "upstream_http_status", 503],
   ["timeout", "response_lost", "timeout", undefined], ["disconnect", "response_lost", "transport_error", undefined],
   ["redirect", "response_lost", "transport_error", undefined],
 ] as const) {
-  test(`a downstream model ${mode} ends the Run and leaves retry to the user`, async t => {
+  const permanent = mode === "HTTP 400";
+  const failures = permanent ? 1 : mode === "HTTP 429" ? 3 : 2;
+  test(`a downstream model ${mode} ${permanent ? "leaves retry to the user" : "recovers on the same request"}`, async t => {
     const app = await create_general_for_tests(t, (index, response) => {
-      if (index > 1) return [text];
+      if (index > failures) return [text];
       if (mode === "disconnect") response.destroy();
-      if (mode === "HTTP 400") response.writeHead(400).end("{}");
-      if (mode === "HTTP 429") response.writeHead(429).end("{}");
+      if (upstream_status !== undefined) response.writeHead(upstream_status).end("{}");
       if (mode === "redirect") response.writeHead(307, { location: "/forbidden" }).end();
     });
     const child = await app.start("core,agent", { TEST_MODEL_TIMEOUT: "300" });
@@ -751,14 +809,29 @@ for (const [mode, error_kind, reason, upstream_status] of [
       m.error_json->>'$.kind' AS error_kind
       FROM inbox_events e JOIN agent_runs r ON e.run_id=r.id JOIN jobs j ON j.run_id=r.id
       JOIN agent_steps s ON s.run_id=r.id JOIN model_calls m ON m.step_id=s.id WHERE e.id=?`);
-    await wait_for_for_tests(() => outcome.get(original)?.run === "failed");
-    assert.deepEqual({ ...outcome.get(original) }, { semantic_status: "pending", run: "failed", step: "failed", job: "dead_letter",
-      model: error_kind === "response_lost" ? "response_lost" : "failed", error_kind });
-    const model_call_ref = db.prepare("SELECT id FROM model_calls").get()?.id;
+    await wait_for_for_tests(() => outcome.get(original)?.run === (permanent ? "failed" : "succeeded"));
+    const calls = db.prepare("SELECT id FROM model_calls").all();
+    assert.equal(calls.length, 1);
+    const model_call_ref = calls[0]!.id;
     const lines = () => child.stderr.split("\n").filter(line => line.startsWith('{"kind":"model_invocation_error",'));
     await wait_for_for_tests(() => lines().length > 0);
-    assert.deepEqual(lines().map(line => JSON.parse(line)), [{ kind: "model_invocation_error", model_call_ref, scope: "general",
-      reason, outcome: error_kind, ...(upstream_status === undefined ? {} : { upstream_status }) }]);
+    assert.deepEqual(lines().map(line => JSON.parse(line)), Array(failures).fill({ kind: "model_invocation_error", model_call_ref,
+      scope: "general", reason, outcome: error_kind, ...(upstream_status === undefined ? {} : { upstream_status }) }));
+    const retries = db.prepare(`SELECT state_json->>'$.layer' layer, state_json->>'$.attempt' attempt FROM checkpoints
+      WHERE state_json->>'$.kind'='model_retry' ORDER BY sequence`).all().map(row => [row.layer, row.attempt]);
+    assert.deepEqual(retries, permanent ? [] : [["request", 1], ["request", 2], ...(failures === 3 ? [["turn", 1]] : [])]);
+    if (!permanent) {
+      assert.deepEqual(app.requests, Array(failures + 1).fill(app.requests[0]));
+      assert.partialDeepStrictEqual(outcome.get(original), { semantic_status: "processed", run: "succeeded", step: "succeeded",
+        model: "succeeded", error_kind: null });
+      assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
+      const result = await app.api("/v1/results/failure");
+      assert.equal(result.status, 200);
+      assert.partialDeepStrictEqual(await result.json(), { state: "reply", event_ref: original, text: answer });
+      return;
+    }
+    assert.deepEqual({ ...outcome.get(original) }, { semantic_status: "pending", run: "failed", step: "failed", job: "dead_letter",
+      model: "failed", error_kind });
     assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 0);
     assert.equal(app.requests.length, 1);
     const result = await app.api("/v1/results/failure");
@@ -778,9 +851,10 @@ for (const [mode, error_kind, reason, upstream_status] of [
 }
 
 for (const saved_max_tokens of [undefined, 2048]) {
-  test(`an interrupted AgentRun resumes its saved request across a max_tokens change (${saved_max_tokens})`, async t => {
+  test(`an interrupted nonstreamed AgentRun resumes its saved request across a max_tokens change (${saved_max_tokens})`, async t => {
     const app = await create_general_for_tests(t, index => index > 1 ? [text] : undefined);
-    const core = await app.start("core");
+    const nonstreamed = { HRAFN_SESSION_MESSAGES_STREAM: "false" };
+    const core = await app.start("core", nonstreamed);
     const agent = await app.start("agent", { TEST_MODEL_TIMEOUT: "10000", TEST_MODEL_MAX: saved_max_tokens?.toString() });
     const original = await app.send("interrupted");
     const db = app.sql();
@@ -792,7 +866,7 @@ for (const saved_max_tokens of [undefined, 2048]) {
     assert.equal(db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(original)?.semantic_status, "pending");
     assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 0);
     db.exec("UPDATE agent_runs SET lease_expires_at=started_at+1 WHERE status='running'");
-    await app.start("core");
+    await app.start("core", nonstreamed);
     await app.start("agent", { TEST_MODEL_MAX: saved_max_tokens === undefined ? "7351" : undefined });
     const resumed = db.prepare(`SELECT r.status,r.claim_generation,r.error_json,m.status AS model,m.error_json AS model_error
       FROM inbox_events e JOIN agent_runs r ON e.run_id=r.id JOIN agent_steps s ON s.run_id=r.id
@@ -1265,10 +1339,10 @@ for (const kind of ["user_message", "user_callback"]) {
   }
 }
 
-test("a lost third model attempt exhausts the saved budget before dispatch on restart", async t => {
+test("a lost third nonstreamed model attempt exhausts the saved budget before dispatch on restart", async t => {
   const app = await create_general_for_tests(t, () => [text]);
   const proxy = await app.interrupt_model_replies_for_tests();
-  await app.start("core");
+  await app.start("core", { HRAFN_SESSION_MESSAGES_STREAM: "false" });
   const agent = await app.start("agent", { TOOL_RUNTIME_PORT: proxy.port, TEST_MODEL_TIMEOUT: "10000" });
   const original = await app.send("third-attempt");
   const db = app.sql();
@@ -1301,7 +1375,8 @@ test("a lost third model attempt exhausts the saved budget before dispatch on re
 
 test("a queued General model pause from the previous version still reaches Telegram", async t => {
   const tg = await create_telegram_fixture_for_tests(t, 781);
-  const app = await create_general_for_tests(t, (_, res) => { res.writeHead(503).end("{}"); });
+  // Exhaust the empty-stream budget to enter model_unavailable while the legacy notice is queued.
+  const app = await create_general_for_tests(t, (_, res) => { res.end(); });
   await app.start("core", tg.env_for_database(app.db));
   tg.updates.push(telegram_message_for_tests(91, "status"));
   const db = app.sql();
@@ -1325,12 +1400,11 @@ test("a queued General model pause from the previous version still reaches Teleg
     [["-111", undefined, text]]);
 });
 
-for (const mode of ["step limit", "downstream model rejection"]) {
-  test(`${mode} leaves the failed input unprocessed and lets the next input finish`, async t => {
-    const limit = mode === "step limit" ? 12 : 1;
+for (const batches of [0, 12]) {
+  test(`model rejection after ${batches} tool batches leaves the input unprocessed and lets the next input finish`, async t => {
     const app = await create_general_for_tests(t, (n, res) => {
-      if (n > limit) return [text];
-      if (mode === "step limit") return reads;
+      if (n <= batches) return reads;
+      if (n > batches + 1) return [text];
       res.writeHead(400).end("{}");
     });
     const tg = await create_telegram_fixture_for_tests(t, 781);
@@ -1348,7 +1422,9 @@ for (const mode of ["step limit", "downstream model rejection"]) {
     const failed = await app.api("/v1/results/-111:91?telegram_user_id=42");
     assert.equal(failed.status, 200);
     assert.deepEqual(await failed.json(), { schema_version: 1, kind: "result", state: "failed", event_ref: original });
-    assert.equal(app.requests.length, limit + 1);
+    assert.equal(app.requests.length, batches + 2);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM tool_calls WHERE input_id=? AND status='succeeded'").get(original)?.n,
+      batches * reads.length);
   });
 }
 

@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { identify_schema } from "../../src/store/schema-catalog.js";
 import { create_model_for_tests } from "./model-fixtures.js";
+import { build_pre_steering_schema_for_tests } from "./preference-schema-fixture.js";
 import { open_schema_database_for_tests } from "./schema-fixture.js";
 
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
@@ -99,6 +101,44 @@ test("distinct boundary, model and tool steps persist in three normal transactio
   assert.equal(binding?.status, "succeeded");
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
   assert.equal(db.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
+});
+
+test("model checkpoint preserves FIFO for bound inputs before the steering upgrade", () => {
+  using db = new DatabaseSync(":memory:");
+  db.exec(build_pre_steering_schema_for_tests(schema));
+  create_run_for_tests(db, "session");
+  create_input_for_tests(db, "old", 1);
+  create_input_for_tests(db, "queued", 2);
+  create_model_for_tests(db, "run", "old", "original");
+  db.exec(`INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at)
+      VALUES ('steering','run','step-run',3,1,'{"version":1,"kind":"steered","event_ref":"old","reply_ref":"old","next_reply_ref":"next","model_call_ref":"original"}',1);
+    UPDATE inbox_events SET semantic_status='processed',processed_at=1,
+      processing_json='{"kind":"steered","next_reply_ref":"next","model_call_ref":"original","outcome":{"kind":"no_reply"}}' WHERE id='old';
+    INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,payload_json,principal_json,schema_version,received_at,semantic_status)
+      VALUES ('next','scope','http','next','user_message',3,'{"steer_event_ref":"old"}','{}',1,1,'pending');
+    UPDATE inbox_events SET run_id='run',incorporated_at=1,incorporated_checkpoint_id='steering' WHERE id='next'`);
+  assert.throws(() => create_model_for_tests(db, "run", "next", "blocked"), /respect user input order/);
+  db.exec("SAVEPOINT drift; DROP TRIGGER inbox_identity_immutable");
+  assert.equal(identify_schema(db).kind, "unrecognized");
+  db.exec("ROLLBACK TO drift; RELEASE drift");
+  const upgrade = identify_schema(db);
+  assert.equal(upgrade.kind, "upgradeable");
+  db.exec(`BEGIN IMMEDIATE; ${upgrade.sql} COMMIT;`);
+  assert.equal(identify_schema(db).kind, "current");
+  assert.throws(() => db.exec("UPDATE inbox_events SET incorporated_checkpoint_id='steering' WHERE id='queued'"), /immutable input/);
+  for (const patch of [{ kind: "generation_stopped" }, { next_reply_ref: "queued" }, { model_call_ref: "other" }]) {
+    db.exec("SAVEPOINT mismatch");
+    db.prepare("UPDATE inbox_events SET processing_json=json_patch(processing_json,?) WHERE id='old'").run(JSON.stringify(patch));
+    assert.throws(() => create_model_for_tests(db, "run", "next", "invalid"), /respect user input order/);
+    db.exec("ROLLBACK TO mismatch; RELEASE mismatch");
+  }
+  assert.throws(() => create_model_for_tests(db, "run", "next", "hidden", ["old", "next"]), /include pending incorporated/);
+  create_model_for_tests(db, "run", "next", "steered");
+  assert.throws(() => create_model_for_tests(db, "run", "queued", "early"), /complete or persist clarification/);
+  create_model_for_tests(db, "run", "next", "continuation");
+  db.exec(`UPDATE inbox_events SET semantic_status='processed',processed_at=2,processing_json='{}' WHERE id='next'`);
+  create_model_for_tests(db, "run", "queued", "resumed");
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
 });
 
 test("model checkpoint enforces visible order, current pending input and durable same-Run binding", t => {

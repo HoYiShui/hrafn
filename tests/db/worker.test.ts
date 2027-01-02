@@ -13,10 +13,11 @@ import { get_database_info, initialize_connection, run_transaction } from "../..
 import { describe_failure } from "../../src/store/db-protocol.js";
 import { DatabaseError, open_database } from "../../src/store/db.js";
 import { build_pre_exchange_schema_for_tests, build_pre_provider_schema_for_tests, build_pre_provider_test_schema_for_tests, build_pre_reminder_schema_for_tests,
-  build_pre_session_config_schema_for_tests, build_pre_telegram_config_schema_for_tests } from "./preference-schema-fixture.js";
+  build_pre_session_config_schema_for_tests, build_pre_telegram_config_schema_for_tests, build_pre_workspace_schema_for_tests } from "./preference-schema-fixture.js";
 import { open_fixture_database_for_tests } from "./worker-fixture.js";
 
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
+const pre_workspace_schema = build_pre_workspace_schema_for_tests(schema);
 const pre_provider_test_schema = build_pre_provider_test_schema_for_tests(schema);
 const pre_provider_schema = build_pre_provider_schema_for_tests(pre_provider_test_schema);
 const fingerprint = (change: unknown[]) => createHash("sha256").update(JSON.stringify(change)).digest("hex");
@@ -107,6 +108,7 @@ test("unknown versions and unknown catalogs are rejected without changing the ex
     ["partial-skills", `${schema}\nDROP TRIGGER research_skill_versions_no_update;`],
     ["partial-study", `${schema}\nDROP TRIGGER market_studies_guard;`],
     ["partial-provider-test", `${schema}\nDROP TRIGGER provider_test_requests_finish_once;`],
+    ["partial-workspace", `${schema}\nDROP TRIGGER workspace_operations_no_update;`],
   ] as const) {
     const path = join(dir, `${name}.sqlite`);
     {
@@ -140,23 +142,24 @@ test("independent processes converge on one initialized file and enforce connect
     assert.deepEqual(await proc.exit, [0, null]);
   }
   using db = new DatabaseSync(path);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 50);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 51);
   assert.equal(db.prepare("SELECT count(*) AS n FROM personal_main_conversation").get()?.n, 0);
 });
 
 const pre_config_schema = build_pre_exchange_schema_for_tests(build_pre_telegram_config_schema_for_tests(pre_provider_schema));
 const standalone_provider_schema = build_pre_exchange_schema_for_tests(build_pre_telegram_config_schema_for_tests(pre_provider_test_schema));
-for (const catalog of ["pre-side-chat", "pre-runtime", "pre-skills", "pre-analysis", "pre-study-page", "pre-study", "pre-provider-test", "C2", "C4", "C5", "pre-exchange and Telegram config", "pre-model config", "pre-preferences", "pre-market sampling"]) {
+for (const catalog of ["pre-workspace", "pre-side-chat", "pre-runtime", "pre-skills", "pre-analysis", "pre-study-page", "pre-study", "pre-provider-test", "C2", "C4", "C5", "pre-exchange and Telegram config", "pre-model config", "pre-preferences", "pre-market sampling"]) {
   test(`upgrades the ${catalog} catalog and preserves Sessions`, async () => {
     const path = join(create_directory_for_tests(), "previous.sqlite");
     {
       using db = new DatabaseSync(path);
-      if (catalog === "pre-side-chat") db.exec(schema.replace(/-- Side chat migration[\s\S]+?(?=PRAGMA user_version = 1;)/, ""));
-      else if (catalog === "pre-runtime") db.exec(schema.replace(/-- Research runtime migration[\s\S]+?(?=PRAGMA user_version = 1;)/, ""));
-      else if (catalog === "pre-skills") db.exec(schema + "\nDROP TABLE research_skill_versions;");
-      else if (catalog === "pre-analysis") db.exec(schema + "\nDROP TABLE research_skill_versions; DROP TABLE study_analyses;");
-      else if (catalog === "pre-study") db.exec(schema.replace(/CREATE TABLE market_studies[\s\S]+?(?=PRAGMA user_version = 1;)/, ""));
-      else if (catalog === "pre-study-page") db.exec(schema + "\nDROP TABLE research_skill_versions; DROP TABLE study_analyses; DROP INDEX market_studies_page;");
+      if (catalog === "pre-workspace") db.exec(pre_workspace_schema);
+      else if (catalog === "pre-side-chat") db.exec(pre_workspace_schema.replace(/-- Side chat migration[\s\S]+?(?=PRAGMA user_version = 1;)/, ""));
+      else if (catalog === "pre-runtime") db.exec(pre_workspace_schema.replace(/-- Research runtime migration[\s\S]+?(?=PRAGMA user_version = 1;)/, ""));
+      else if (catalog === "pre-skills") db.exec(pre_workspace_schema + "\nDROP TABLE research_skill_versions;");
+      else if (catalog === "pre-analysis") db.exec(pre_workspace_schema + "\nDROP TABLE research_skill_versions; DROP TABLE study_analyses;");
+      else if (catalog === "pre-study") db.exec(pre_workspace_schema.replace(/CREATE TABLE market_studies[\s\S]+?(?=PRAGMA user_version = 1;)/, ""));
+      else if (catalog === "pre-study-page") db.exec(pre_workspace_schema + "\nDROP TABLE research_skill_versions; DROP TABLE study_analyses; DROP INDEX market_studies_page;");
       else if (catalog === "pre-provider-test") db.exec(pre_provider_test_schema);
       else if (catalog === "C2") db.exec(build_pre_telegram_config_schema_for_tests(pre_provider_schema));
       else if (catalog === "C4") {
@@ -182,7 +185,7 @@ for (const catalog of ["pre-side-chat", "pre-runtime", "pre-skills", "pre-analys
     using read = new DatabaseSync(path, { readOnly: true });
     for (const table of ["preferences", "preference_requests", "preference_changes", "market_watch_state", "model_config_changes",
       "model_config_updates", "run_model_bindings", "exchange_connections", "exchange_connection_accounts", "exchange_connection_changes",
-      "telegram_config_changes", "model_providers", "model_provider_requests", "provider_test_requests", "market_studies", "study_analyses", "research_skill_versions", "side_chats"]) {
+      "telegram_config_changes", "model_providers", "model_provider_requests", "provider_test_requests", "market_studies", "study_analyses", "research_skill_versions", "side_chats", "workspace_operations"]) {
       assert.equal(read.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n, 0);
     }
     assert.equal(read.prepare("SELECT status FROM trading_sessions WHERE id = 'session'").get()?.status, "active");
@@ -275,8 +278,9 @@ test("upgrades 9a707ce and preserves exchange and Telegram receipts", async () =
   }
   using sql = new DatabaseSync(path);
   const objects = sql.prepare(catalog_query).all();
-  assert.equal(fingerprint(objects.filter(({ tbl_name }) => !["model_providers", "model_provider_requests", "provider_test_requests", "market_studies", "study_analyses", "research_skill_versions", "side_chats"].includes(String(tbl_name)))),
-    "9c281d4fc0fe3501b69ea07a23512503648f9cad65e0ce0be55e6ee102325375"); // Personal main replaces the single General index.
+  assert.equal(fingerprint(objects.filter(({ tbl_name }) => !["model_providers", "model_provider_requests", "provider_test_requests",
+    "market_studies", "study_analyses", "research_skill_versions", "side_chats", "workspace_operations"].includes(String(tbl_name)))),
+    "e8178e3307ad79ddb37e85e4dc9cd1b4d6d2d00b74b81506cbb0e007e58b3fa2"); // Includes Personal main and the Session steering trigger.
   assert.equal(sql.prepare("SELECT count(*) AS count FROM personal_main_conversation").get()?.count, 0);
   assert.equal(sql.prepare("SELECT request_id FROM exchange_connection_changes WHERE apply_state='applied'").get()?.request_id, "exchange-receipt");
   assert.equal(sql.prepare("SELECT request_id FROM telegram_config_changes WHERE apply_state='applied'").get()?.request_id, "telegram-receipt");

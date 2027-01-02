@@ -113,8 +113,10 @@ async function deliver_message(
     ? get_message_keyboard(content.data) : undefined;
   const params = { chat_id,
     ...(claim.operation !== "send" && { message_id }),
-    ...(claim.operation === "send" && thread !== undefined && { message_thread_id: thread,
-      ...(claim.reply_to_message_id && { reply_parameters: { message_id: claim.reply_to_message_id, allow_sending_without_reply: true } }) }),
+    ...(claim.operation === "send" && thread !== undefined && { message_thread_id: thread }),
+    ...(claim.operation === "send" && claim.reply_to_message_id !== undefined && {
+      reply_parameters: { message_id: claim.reply_to_message_id, allow_sending_without_reply: true },
+    }),
     ...(content.success && { text: content.data.text }),
     ...(keyboard && { reply_markup: keyboard }),
     ...(claim.operation === "pin" && { disable_notification: true }),

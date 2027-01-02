@@ -91,7 +91,9 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
         AND dedupe_key LIKE '%:reply:%'`).get()?.n === n, 8000);
       const raw = requests[n - 1]!;
       const stored = db.prepare("SELECT request_json FROM model_calls ORDER BY rowid DESC LIMIT 1").get();
-      assert.deepEqual(JSON.parse(raw), JSON.parse(String(stored?.request_json)));
+      const saved = JSON.parse(String(stored?.request_json));
+      assert.equal(saved.stream, false);
+      assert.deepEqual(JSON.parse(raw), { ...saved, stream: n === 3 || n === 4 });
       const messages = JSON.parse(raw).messages;
       return JSON.parse((general ? messages.at(-1) : messages[0]).content);
     }
@@ -177,7 +179,9 @@ for (const general of [true, false]) test(`paired ${general ? "General" : "Topic
     t.diagnostic(JSON.stringify({ snapshot, desktop, forum, sent: [...tg.messages.values()] }));
     assert.deepEqual(before.messages.map(m => m.result.text), ["answer-1", "answer-3\n> forum-marker", "answer-4", "answer-5\n> shared-marker"]);
     assert.deepEqual(tg.messages.get(Number(origin.remote)), { chat_id: String(chat_id), text: "answer-1", ...(!general && { message_thread_id: topic_id }) });
+    assert.notEqual(back.message.message_id, Number(origin.remote));
     assert.deepEqual([...tg.messages.values()].at(-1), { chat_id: String(chat_id), text: "answer-5\n> shared-marker",
+      reply_parameters: { message_id: back.message.message_id, allow_sending_without_reply: true },
       ...(!general && { message_thread_id: topic_id }) });
     assert.deepEqual(before.messages.at(-1)?.reply_to, parent);
     assert.equal(before.messages[2]?.audience, "forum");

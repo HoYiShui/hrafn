@@ -3,7 +3,7 @@ import { resolve_personal_binding } from "../../context/personal.js";
 import type { PublicMarketReader } from "../exchanges/hyperliquid/public-market.js";
 import { is_market_tool, market_tool } from "../../contracts/market.js";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
-import { session_access_request, session_request } from "../../contracts/conversation.js";
+import { session_access_request, session_replay_timeout_ms, session_request } from "../../contracts/conversation.js";
 import { live_account_read_timeout_ms } from "../../contracts/facts.js";
 import { general_access_request, general_request, tool_receipt } from "../../contracts/general.js";
 import { is_public_source_tool, public_source_read_timeout_ms } from "../../contracts/research.js";
@@ -22,6 +22,7 @@ export async function route_tool_request(db: Database, sessions: SessionRuntime,
     if (http.pathname === "/v1/session/access") {
       const work = session_access_request.safeParse(await http.read_json());
       if (!work.success) reject_http(400, "INVALID_WORK");
+      http.extend_response_deadline_by(session_replay_timeout_ms);
       const body = await sessions.get_session_access({ work: work.data, ...channels, personal, core_instance }, http.signal);
       return { status: 200, body: { ...body, core_instance } };
     }
@@ -38,6 +39,7 @@ export async function route_tool_request(db: Database, sessions: SessionRuntime,
     const raw = await http.read_json();
     const session = session_request.safeParse(raw);
     if (session.success) {
+      http.extend_response_deadline_by(session_replay_timeout_ms);
       if (is_public_source_tool(session.data.tool_name)) http.extend_response_deadline_by(public_source_read_timeout_ms);
       if (session.data.tool_name === "get_account_facts") http.extend_response_deadline_by(live_account_read_timeout_ms);
       try {

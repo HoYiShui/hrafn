@@ -153,10 +153,17 @@ test("HTTP limits and cancellation apply before effects and authorization preced
   assert.match(await raw(`${base}x-incomplete: `), /^HTTP\/1.1 408/);
   const slow = createConnection(f.port, "127.0.0.1");
   const timed_out = socket_response(slow);
+  // Leave one tick before Core's 3 s deadline. A delayed write after its FIN can reset the response.
+  const drip_ms = 80;
+  const stop_writing_at = performance.now() + 3000 - drip_ms;
   slow.write(`${with_auth}Idempotency-Key: slow\r\nContent-Length: 100\r\n\r\n`);
-  const drip = setInterval(() => { if (!slow.destroyed) slow.write(" "); }, 80);
+  const drip = setInterval(() => {
+    if (!slow.destroyed && performance.now() < stop_writing_at) slow.write(" ");
+  }, drip_ms);
   try {
-    assert.match(await timed_out, /^HTTP\/1.1 408/);
+    const response = await timed_out;
+    assert.match(response, /^HTTP\/1.1 408/);
+    assert.deepEqual(JSON.parse(response.split("\r\n\r\n")[1]!), { schema_version: 1, error: { code: "REQUEST_TIMEOUT" } });
   } finally {
     clearInterval(drip);
     slow.destroy();

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { linkSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
@@ -145,7 +145,10 @@ const stop = (reason = "end_turn") => event("message_delta", { delta: { stop_rea
   usage: { output_tokens: 12 } }) + event("message_stop");
 const start_text = () => message_start() + block_start(0, { type: "text", text: "" });
 
-async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.ts", study_env: NodeJS.ProcessEnv | ((db: string) => NodeJS.ProcessEnv) = {}, timeout_ms = 6500) {
+async function setup(t: TestContext, stream = true, entry: string | { core: string; agent: string } = "src/bootstrap/main.ts",
+  core_overrides: NodeJS.ProcessEnv | ((db: string) => NodeJS.ProcessEnv) = {}, timeout_ms = 6500) {
+  const core_entry = typeof entry === "string" ? entry : entry.core;
+  const agent_entry = typeof entry === "string" ? entry : entry.agent;
   const app = await create_core_fixture_for_tests(t);
   const key = randomUUID();
   const requests: { response: ServerResponse; request: string; stream: unknown; received_at: number }[] = [];
@@ -172,14 +175,15 @@ async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.
     assert.deepEqual(errors, []);
   });
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const core_env = { ...tools, ...(typeof study_env === "function" ? study_env(app.db) : study_env), HRAFN_SESSION_MESSAGES_STREAM: String(stream) };
-  let core = await app.start(core_env, entry);
+  const core_env = { ...tools, ...(typeof core_overrides === "function" ? core_overrides(app.db) : core_overrides),
+    HRAFN_SESSION_MESSAGES_STREAM: String(stream) };
+  let core = await app.start(core_env, core_entry);
   const db = new DatabaseSync(app.db, { timeout: 1000 });
   t.after(() => db.close());
   const agent_env = { ...tools, HRAFN_DB_PATH: app.db, TEST_MODEL_KEY: key, TEST_MODEL: model,
     TEST_MODEL_URL: `http://127.0.0.1:${address.port}`, TEST_MODEL_TIMEOUT: String(timeout_ms) };
   function start_agent() {
-    const agent = run_entry_for_tests(entry, ["--roles=agent"], agent_env);
+    const agent = run_entry_for_tests(agent_entry, ["--roles=agent"], agent_env);
     t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
     return agent;
   }
@@ -218,7 +222,7 @@ async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.
   async function restart(signal: NodeJS.Signals = "SIGKILL") {
     core.child.kill(signal);
     await core.finished;
-    core = await app.start(core_env, entry);
+    core = await app.start(core_env, core_entry);
   }
   return { app, db, key, create, next, requests, restart, agent, start_agent, server, get core() { return core; } };
 }
@@ -310,10 +314,11 @@ test("Core diagnoses streamed model failures without logging provider data", { t
   ];
   const diagnostics = [];
   const calls = fixture.db.prepare(`SELECT m.id AS model_call_ref, m.status, m.error_json FROM model_calls m
-    JOIN checkpoints c ON c.id=m.input_checkpoint_id WHERE c.state_json->>'$.active_input_ref'=?`);
-  for (const [index, sample] of cases.entries()) {
+    JOIN checkpoints c ON c.id=m.input_checkpoint_id WHERE c.state_json->>'$.active_input_ref'=? ORDER BY c.sequence`);
+  let cursor = 0;
+  for (const sample of cases) {
     const input = await fixture.create("Model diagnostics", `private-input-${sample.name}`);
-    const response = await fixture.next(index);
+    const response = await fixture.next(cursor++);
     begin(response);
     if (sample.hold) {
       response.write(sample.body);
@@ -322,20 +327,28 @@ test("Core diagnoses streamed model failures without logging provider data", { t
     } else {
       response.end(sample.body);
     }
-    const state = sample.reason ? "failed" : "reply";
+    const continuation = sample.reason === "max_tokens";
+    const recoverable = continuation || sample.reason === "stream_interrupted" || sample.reason === "timeout";
+    if (recoverable) {
+      const retry = await fixture.next(cursor++);
+      begin(retry);
+      retry.end(finish("Recovered"));
+    }
+    const state = sample.reason && !recoverable ? "failed" : "reply";
     const result = await wait_for_snapshot(input.read, row => row.state === state);
     const [call, ...extra] = calls.all(input.event_ref);
     assert.ok(call);
-    assert.deepEqual(extra, []);
-    if (sample.reason) {
+    assert.equal(extra.length, Number(continuation));
+    if (continuation) assert.equal(extra[0]?.status, "succeeded");
+    if (sample.reason) diagnostics.push({ kind: "model_invocation_error", model_call_ref: call.model_call_ref, scope: "session",
+      reason: sample.reason, outcome: sample.outcome, upstream_status: 200 });
+    assert.equal(result.progress.preview, undefined);
+    if (state === "failed") {
       assert.equal(result.text, undefined);
-      assert.equal(result.progress.preview, undefined);
       assert.equal(call.status, sample.outcome === "response_lost" ? "response_lost" : "failed");
       assert.equal(call.error_json, JSON.stringify({ kind: sample.outcome }));
-      diagnostics.push({ kind: "model_invocation_error", model_call_ref: call.model_call_ref, scope: "session",
-        reason: sample.reason, outcome: sample.outcome, upstream_status: 200 });
     } else {
-      assert.equal(result.text, valid);
+      assert.equal(result.text, continuation ? private_text + "Recovered" : recoverable ? "Recovered" : valid);
       assert.equal(call.status, "succeeded");
       assert.equal(call.error_json, null);
     }
@@ -594,6 +607,89 @@ test("Session chart tools through SSE persist scoped revisions and project reada
   assert.equal(fixture.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
 });
 
+test("Session BTC 15m chart uses the discussion cutoff with a later viewport", { timeout: 30_000 }, async t => {
+  const bar = 900_000;
+  const cutoff = Date.UTC(2025, 5, 1);
+  const later = cutoff + bar;
+  const market = { instrument: "BTC", interval: "15m" };
+  const candles = [cutoff, later].map(close => ({ s: market.instrument, i: market.interval, t: close - bar, T: close - 1,
+    o: "50000", h: "50500", l: "49500", c: "50200", v: "1" }));
+  const feed = createServer(async (req, res) => {
+    for await (const _ of req) { /* drain local fixture request */ }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(candles));
+  });
+  feed.listen(0, "127.0.0.1");
+  await once(feed, "listening");
+  t.after(async () => {
+    feed.closeAllConnections();
+    await new Promise<void>(resolve => feed.close(() => resolve()));
+  });
+  const address = feed.address();
+  assert.ok(address && typeof address !== "string");
+  const fixture = await setup(t, true, { core: "tests/scenarios/hl-market-core.ts", agent: direct_role_entry }, {
+    HRAFN_MARKET: "hyperliquid", HL_MARKET_FIXTURE_PORT: String(address.port),
+  });
+  const discussion = { venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", ...market, as_of_ms: cutoff,
+    annotations: [{ kind: "rectangle", start_ms: cutoff - bar, end_ms: cutoff, start_price: "49500", end_price: "50500" }] };
+  const viewport = { ...market, as_of_ms: later, visible_from_ms: cutoff - bar, visible_to_ms: later };
+  const matching = { ...viewport, as_of_ms: cutoff };
+  const request = z.object({ messages: z.array(z.object({ content: z.unknown() })) });
+  const model_inputs = z.object({ inputs: z.array(z.object({ active: z.boolean(), input_ref: z.uuid(), chart_context: z.unknown().optional() })) });
+  const tool_result = z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string() });
+  let turn = 0;
+  for (const [id, fields, expected_viewport, as_of_ms, close_times] of [
+    ["later viewport", { discussion, chart_context: viewport }, undefined, cutoff, [cutoff]],
+    ["matching viewport", { discussion, chart_context: matching }, matching, cutoff, [cutoff]],
+    ["viewport only", { chart_context: viewport }, viewport, later, [cutoff, later]],
+  ] as const) {
+    await t.test(id, async () => {
+      const input = await fixture.create(id, randomUUID(), { text: "查看 BTC 15m 图表", ...fields });
+      const first = await fixture.next(turn);
+      const initial = request.parse(JSON.parse(fixture.requests[turn++]!.request));
+      const active = model_inputs.parse(JSON.parse(z.string().parse(initial.messages[0]?.content))).inputs.find(row => row.active);
+      assert.equal(active?.input_ref, input.event_ref);
+      const chart_call = (index: number, id: string, args: object) =>
+        block_start(index, { type: "tool_use", id, name: "get_chart_context", input: {} })
+        + block_delta(index, { type: "input_json_delta", partial_json: JSON.stringify(args) }) + block_stop(index);
+      const explicit = id === "later viewport" ? chart_call(1, "explicit", { as_of_ms: later }) : "";
+      begin(first);
+      first.end(message_start() + chart_call(0, "default", {}) + explicit + stop("tool_use"));
+
+      const second = await fixture.next(turn);
+      const followup = request.parse(JSON.parse(fixture.requests[turn++]!.request));
+      const blocks = followup.messages.flatMap(message => Array.isArray(message.content) ? message.content : []);
+      const results = blocks.map(block => tool_result.safeParse(block).data);
+      function get_chart_for_tests(id: string) {
+        const result = results.find(block => block?.tool_use_id === id);
+        assert.ok(result, `Missing chart result for ${id}`);
+        return chart_context_result.parse(JSON.parse(result.content));
+      }
+      begin(second);
+      second.end(start_text() + text_delta(0, "已核对图表。") + block_stop(0) + stop());
+      await wait_for_snapshot(input.read, result => result.state === "reply");
+
+      function chart_times_for_tests({ chart_context, candles }: ReturnType<typeof get_chart_for_tests>) {
+        const { instrument, interval, as_of_ms } = chart_context;
+        assert.equal(candles.status, "current");
+        return { chart: { instrument, interval, as_of_ms }, candle_cutoff: candles.as_of_ms,
+          close_times: candles.candles.map(candle => candle.close_time_ms) };
+      }
+      if (explicit) {
+        const result = get_chart_for_tests("explicit");
+        assert.deepEqual(result.chart_context, viewport);
+        assert.deepEqual(chart_times_for_tests(result), {
+          chart: { ...market, as_of_ms: later }, candle_cutoff: later, close_times: [cutoff, later],
+        });
+      }
+      const chart = get_chart_for_tests("default");
+      assert.deepEqual({ model_viewport: active.chart_context, ...chart_times_for_tests(chart) }, {
+        model_viewport: expected_viewport, chart: { ...market, as_of_ms }, candle_cutoff: as_of_ms, close_times,
+      });
+      if (expected_viewport) assert.deepEqual(chart.chart_context, expected_viewport);
+    });
+  }
+});
+
 test("Agent chart annotations use exact positive prices, per-market precision and valid geometry", () => {
   const get_args = (annotation: object) => get_session_tool_args_json("draw_chart", {
     context_ref: randomUUID(), drawings: [{ annotation, label: "Example" }],
@@ -660,6 +756,88 @@ test("a superseded attempt cannot change or clear the current preview", () => {
   current.close();
   assert.equal(previews.get(input_ref), undefined);
 });
+
+for (const action of ["commit", "stop"] as const) {
+  test(`length handoff keeps only the authorized prefix until ${action}`, async t => {
+    const { agent, app, create, next, db } = await setup(t, true, direct_role_entry);
+    const id = randomUUID();
+    const input = await create("Continuation handoff", id);
+    const response = await next(0);
+    begin(response);
+    const prefix = action === "commit" ? "已查询 Watch。当前 Session " : "已核对记录。";
+    response.write(start_text() + text_delta(0, prefix));
+    const live = await wait_for_snapshot(input.read, s => s.progress.preview?.text === prefix);
+    assert.ok(agent.child.kill("SIGSTOP"));
+    try {
+      response.end(block_stop(0) + stop("max_tokens"));
+      await delay(200);
+      assert.deepEqual((await input.read()).progress.preview, live.progress.preview);
+    } finally { agent.child.kill("SIGCONT"); }
+    const second = await wait_for_snapshot(input.read, s => {
+      assert.equal(s.state, "pending");
+      assert.equal(s.progress.preview?.text, prefix);
+      return s.progress.preview?.attempt !== live.progress.preview?.attempt;
+    }, 1);
+    const resumed = await next(1);
+    assert.deepEqual((await input.read()).progress.preview, second.progress.preview);
+    assert.equal(db.prepare("SELECT count(*) n FROM checkpoints WHERE state_json->>'$.reason'='length' AND state_json->>'$.kind'='auto_continue'").get()?.n, 1);
+    if (action === "stop") {
+      const result = await app.api(`/v1/sessions/${input.session_ref}/messages/stop`, {
+        method: "POST", body: { request_id: id, event_ref: input.event_ref },
+      });
+      assert.equal(result.status, 200);
+    } else {
+      begin(resumed);
+      resumed.write(start_text() + text_delta(0, "暂无更新。"));
+      const more = await wait_for_snapshot(input.read, s => s.progress.preview?.text === prefix + "暂无更新。");
+      assert.equal(more.progress.preview?.attempt, second.progress.preview?.attempt);
+      resumed.end(block_stop(0) + stop());
+    }
+    const final = await wait_for_snapshot(input.read, s => s.state !== "pending");
+    assert.equal(final.state, action === "commit" ? "reply" : "stopped");
+    assert.equal(final.text, action === "commit" ? prefix + "暂无更新。" : undefined);
+    assert.equal(final.progress.preview, undefined);
+  });
+}
+
+for (const action of ["commit", "stop"] as const) {
+  test(`Session keeps the same preview through a successful text handoff until ${action}`, async t => {
+    const { agent, app, create, next, db } = await setup(t, true, direct_role_entry);
+    const id = randomUUID();
+    const input = await create("Text handoff", id);
+    const response = await next(0);
+    begin(response);
+    response.write(start_text() + text_delta(0, "最后一段。"));
+    const live = await wait_for_snapshot(input.read, s => !!s.progress.preview);
+    // Hold the writer after Core has read the stream but before Agent can persist the reply.
+    assert.ok(agent.child.kill("SIGSTOP"));
+    try {
+      response.end(block_stop(0) + stop());
+      await delay(200);
+      for (let i = 0; i < 2; i++) {
+        const pending = await input.read();
+        assert.equal(pending.state, "pending");
+        assert.deepEqual(pending.progress.preview, live.progress.preview);
+      }
+      if (action === "stop") {
+        const stopped = await app.api(`/v1/sessions/${input.session_ref}/messages/stop`, {
+          method: "POST", body: { request_id: id, event_ref: input.event_ref },
+        });
+        assert.equal(stopped.status, 200);
+        assert.equal((await input.read()).progress.preview, undefined);
+      }
+    } finally { agent.child.kill("SIGCONT"); }
+    const final = await wait_for_snapshot(input.read, s => {
+      if (s.state !== "pending") return true;
+      assert.deepEqual(s.progress.preview, live.progress.preview);
+      return false;
+    }, 1);
+    assert.equal(final.state, action === "commit" ? "reply" : "stopped");
+    assert.equal(final.text, action === "commit" ? live.progress.preview?.text : undefined);
+    assert.equal(final.progress.preview, undefined);
+    assert.equal(db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 1);
+  });
+}
 
 test("ordinary Session text grows before the Messages stop and reconnects to one authorized reply", async t => {
   const { app, create, next, requests, db } = await setup(t);
@@ -1319,9 +1497,13 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   }
   const truncated = { ...start, run_ref: randomUUID(), question: "研究生成失败的归属" };
   assert.equal((await post(truncated)).status, 200);
-  const truncated_model = await next(cursor++);
-  begin(truncated_model);
-  truncated_model.end(start_text() + text_delta(0, "partial code") + block_stop(0) + stop("max_tokens"));
+  for (let attempt = 0; attempt <= 10; attempt++) {
+    const truncated_model = await next(cursor++);
+    assert.equal(status(), "generating");
+    if (attempt) assert.ok(requests[cursor - 1]!.request.includes(`partial code ${attempt - 1}`));
+    begin(truncated_model);
+    truncated_model.end(start_text() + text_delta(0, `partial code ${attempt}`) + block_stop(0) + stop("max_tokens"));
+  }
   await wait_for_for_tests(() => status() === "failed");
   assert.partialDeepStrictEqual(await (await history(truncated.run_ref)).json(), { analysis: { status: "failed", code: null, result: null,
     error: "原会话未能生成分析代码。请重试此研究分析。" } });
@@ -1429,6 +1611,19 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   answer(stale_answer, "过期的研究结果");
   answer(superseded, "```python\n" + code + "```");
   const lookup_url = `/v1/results/${lookup_id}?scope=${session.scope}&progress=1`;
+  // The invalidated answer was refused. Core can still regenerate for this input
+  // from a fresh view. End that request explicitly instead of timing out every retry.
+  const regenerated = await next(cursor++);
+  const fresh = requests[cursor - 1]!.request;
+  const active_inputs = JSON.parse(JSON.parse(fresh).messages[0].content).inputs;
+  assert.deepEqual(active_inputs.filter((i: { active: boolean }) => i.active)
+    .map((i: { input_ref: string }) => i.input_ref), [lookup_ref]);
+  assert.ok(is_model_session_context_current(db, session_ref, lookup_ref, fresh));
+  assert.doesNotMatch(fresh, /过期的研究结果/);
+  assert.equal(fresh.includes(JSON.stringify(lookup_result.content)), false);
+  assert.equal(db.prepare(`SELECT error_json->>'$.reason' reason FROM tool_calls
+    WHERE input_id=? AND tool_name='record_input_processing' AND status='failed'`).get(lookup_ref)?.reason, "item_not_applicable");
+  regenerated.writeHead(401).end();
   const withheld = await wait_for_snapshot(async () => reply.parse(await (await app.api(lookup_url)).json()), s => s.state !== "pending");
   assert.equal(withheld.state, "failed");
   assert.notEqual(withheld.text, "过期的研究结果");
@@ -1593,12 +1788,24 @@ test("Personal HTTP studies follow progress and stop disclosing results after Se
 test("Personal controls live public studies across two Sessions, Core restart and revocation", {
   skip: process.env.HRAFN_TEST_LIVE_STUDY !== "1", timeout: 180000,
 }, async t => {
-  // Gate only the timing of BTC requests. Candles still come from the production HTTPS URL,
-  // through the production adapter, parser and study runner. The model transport is scripted.
+  // Gate market reads and publication independently. The model transport is scripted.
   const gates: { request: { startTime: number; endTime: number }; response: ServerResponse; key: string }[] = [];
   const released = new Set<string>();
-  const gate = createServer((req, response) => {
+  const advance = study_operations.advance_market_study.input;
+  const publications: { progress: z.infer<typeof advance>; completion: z.infer<typeof advance>; response: ServerResponse }[] = [];
+  let hold_publication_for: string | undefined;
+  let gap_in_eth = false;
+  const gate = createServer(async (req, response) => {
     const url = new URL(req.url!, "http://127.0.0.1");
+    if (url.pathname === "/publish") {
+      if (url.searchParams.get("task") !== hold_publication_for) { response.writeHead(204).end(); return; }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const submission = z.object({ progress: advance, completion: advance }).parse(JSON.parse(Buffer.concat(chunks).toString()));
+      publications.push({ ...submission, response });
+      return;
+    }
+    if (url.pathname === "/eth") { response.writeHead(gap_in_eth ? 202 : 204).end(); return; }
     const key = url.search;
     // A genuine transient exchange/network failure may retry the same open window.
     if (released.has(key)) { response.writeHead(204).end(); return; }
@@ -1612,22 +1819,67 @@ test("Personal controls live public studies across two Sessions, Core restart an
   });
   const address = gate.address();
   assert.ok(address && typeof address !== "string");
-  const preload = `const timeout = AbortSignal.timeout;
-  const in_study = () => new Error().stack.split('\\n').some(frame => /at (?:async )?fetch_study_data /.test(frame));
-  AbortSignal.timeout = ms => timeout(ms === 2000 && in_study() ? 90000 : ms);
-  const send = globalThis.fetch; globalThis.fetch = async (url, init) => {
-    if (url === 'https://api.hyperliquid.xyz/info' && typeof init?.body === 'string') {
-      const { type, req } = JSON.parse(init.body);
-      if (type === 'candleSnapshot' && req.coin === 'BTC' && req.interval === '4h' && in_study()) {
-        const gate = await send('http://127.0.0.1:${address.port}/?start=' + req.startTime + '&end=' + req.endTime, { signal: init.signal });
-        if (!gate.ok) throw Error('Study request gate failed');
+  const preload = `
+  import { isMainThread } from 'node:worker_threads';
+  import { pathToFileURL } from 'node:url';
+  if (isMainThread) {
+    const loopback = 'http://127.0.0.1:${address.port}';
+    const timeout = AbortSignal.timeout;
+    const in_study = () => new Error().stack.split('\\n').some(frame => /at (?:async )?fetch_study_data /.test(frame));
+    AbortSignal.timeout = ms => timeout(ms === 2000 && in_study() ? 90000 : ms);
+    const send = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (url === 'https://api.hyperliquid.xyz/info' && typeof init?.body === 'string') {
+        const { type, req } = JSON.parse(init.body);
+        if (type === 'candleSnapshot' && req.interval === '4h' && in_study()) {
+          if (req.coin === 'BTC') {
+            const gate = await send(loopback + '/?start=' + req.startTime + '&end=' + req.endTime, { signal: init.signal });
+            if (!gate.ok) throw Error('Study request gate failed');
+          }
+          if (req.coin === 'ETH') {
+            const gate = await send(loopback + '/eth', { signal: init.signal });
+            if (gate.status === 202) {
+              const response = await send(url, init);
+              if (!response.ok) return response;
+              const candles = await response.json();
+              const index = candles.findIndex(bar => bar.t === req.startTime + 14400000);
+              if (index <= 0 || index >= candles.length - 1) throw Error('Cannot remove one interior candle');
+              const [removed] = candles.splice(index, 1);
+              console.log(JSON.stringify({ kind: 'study_gap_for_tests', open_time_ms: removed.t, remaining: candles.length }));
+              return Response.json(candles);
+            }
+          }
+        }
       }
-    }
-    return send(url, init);
-  };`;
-  const { app, create, next, db, restart } = await setup(t, true, "src/bootstrap/role-process.ts", {
-    HRAFN_MARKET: "hyperliquid", NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}`,
+      return send(url, init);
+    };
+    const root = pathToFileURL(process.cwd() + '/');
+    const { StudyRunner } = await import(new URL('src/research/runner.ts', root));
+    const run = StudyRunner.prototype.run;
+    StudyRunner.prototype.run = function (signal) {
+      const execute = this.db.execute;
+      let progress;
+      this.db.execute = async function (name, args, opts) {
+        if (name !== 'advance_market_study') return execute(name, args, opts);
+        if (args.status === 'running') progress = args;
+        if (args.status !== 'completed') return execute(name, args, opts);
+        // Hold the runner's real payload before the DB client assigns a request ID.
+        // The runner passes the shutdown signal here. HTTP cancellation can still commit.
+        const gate = await send(loopback + '/publish?task=' + args.task_ref, {
+          method: 'POST', body: JSON.stringify({ progress, completion: args }), signal: opts,
+        });
+        const accepted = await execute(name, args, opts);
+        if (gate.status === 202) console.log(JSON.stringify({ kind: 'study_publication_for_tests', task_ref: args.task_ref,
+          revision: args.revision, accepted }));
+        return accepted;
+      };
+      return run.call(this, signal);
+    };
+  }`;
+  const fixture = await setup(t, true, direct_role_entry, {
+    HRAFN_MARKET: "hyperliquid", NODE_OPTIONS: `--import=tsx --import=data:text/javascript,${encodeURIComponent(preload)}`,
   }, 20000);
+  const { app, create, next, db, restart } = fixture;
   const step = 4 * 60 * 60 * 1000;
   const as_of_ms = Math.floor(Date.now() / step) * step - step;
   const end_ms = as_of_ms - step;
@@ -1676,16 +1928,30 @@ test("Personal controls live public studies across two Sessions, Core restart an
     released.add(entry.key);
     entry.response.writeHead(204).end();
   }
+  const read = async (path: string) => {
+    const response = await app.api(path);
+    assert.equal(response.status, 200, path);
+    return response.json();
+  };
   open_gate(await get_gate(0));
   const before_crash = await get_gate(1);
   const latest = db.prepare("SELECT revision,status,completed_pages,artifact_json FROM market_studies WHERE task_ref=? ORDER BY revision DESC LIMIT 1");
-  assert.partialDeepStrictEqual(latest.get(a.event_ref), { revision: 1, status: "running", completed_pages: 1 });
+  const detail = z.looseObject({ study: z.unknown(), selection: z.unknown(), artifact: z.unknown() });
+  const original = detail.parse(await read(a.path));
+  const original_selection = { kind: "rectangle", ...selections.BTC, annotation_index: 0, instrument: "BTC", interval: "4h",
+    start_ms, end_ms, as_of_ms };
+  assert.partialDeepStrictEqual(original, { study: { task_ref: a.event_ref, revision: 1, status: "running", completed_pages: 1 },
+    selection: original_selection, artifact: null });
   released.clear();
   await restart();
   const after_crash = await get_gate(2);
+  const recovered = detail.parse(await read(a.path));
+  assert.partialDeepStrictEqual(recovered, { study: { task_ref: a.event_ref, revision: 1, status: "running", completed_pages: 1 }, artifact: null });
+  assert.deepEqual(recovered.selection, original.selection);
   assert.deepEqual(after_crash.request, before_crash.request);
   assert.notEqual(after_crash.request.endTime, gates[0]!.request.endTime);
-  t.diagnostic(`Core restart resumed BTC at the second genuine Hyperliquid page (cutoff ${after_crash.request.endTime})`);
+  t.diagnostic(`Core SIGKILL recovery ${JSON.stringify({ task_ref: a.event_ref, revision: 1,
+    selection: recovered.selection, resumed_request: after_crash.request, completed_pages: 1 })}`);
   // Release BTC before acquiring the Personal citation. The replacement is held
   // on its own shorter window, where both the abort and the publication fence are observable.
   open_gate(after_crash);
@@ -1705,11 +1971,6 @@ test("Personal controls live public studies across two Sessions, Core restart an
   const personal = { personal_ref, source_ref };
   const query = new URLSearchParams(personal);
   const post = (body: object, path = a.path) => app.api(path, { method: "POST", body: { ...body, personal } });
-  const read = async (path: string) => {
-    const response = await app.api(path);
-    assert.equal(response.status, 200, path);
-    return response.json();
-  };
   assert.partialDeepStrictEqual(await read(`${a.path}?${query}`), { study: { revision: 1, status: "running" }, artifact: null });
   assert.equal((await app.api(`${b.path}?${query}`)).status, 404);
   assert.equal((await post({ action: "cancel", expected_revision: 1 }, b.path)).status, 404);
@@ -1768,12 +2029,16 @@ test("Personal controls live public studies across two Sessions, Core restart an
   await wait_for_for_tests(() => latest.get(a.event_ref)?.status === "completed" && latest.get(b.event_ref)?.status === "completed", 25000);
   for (const revision of [1, 2]) assert.partialDeepStrictEqual(await read(`${a.path}?revision=${revision}&${query}`),
     { study: { revision, status: "cancelled" }, artifact: null });
-  const btc = await read(`${a.path}?${query}`);
+  const btc = detail.parse(await read(`${a.path}?${query}`));
   const eth = await read(b.path);
   assert.partialDeepStrictEqual(btc, { study: { revision: 3, completed_pages: 2, status: "completed" }, selection: { start_ms, end_ms, as_of_ms },
     artifact: { task_ref: a.event_ref, revision: 3, results: [{ data: { pages: [{ venue: "hyperliquid", status: "current", instrument: "BTC" }] } }] } });
   assert.partialDeepStrictEqual(eth, { study: { revision: 1, status: "completed" }, artifact: { task_ref: b.event_ref,
     results: [{ data: { pages: [{ venue: "hyperliquid", status: "current", instrument: "ETH" }] } }] } });
+  const list_path = `/v1/sessions/${a.session_ref}/studies`;
+  const export_path = `${a.path}/export?revision=3`;
+  assert.partialDeepStrictEqual(await read(list_path), { studies: [{ task_ref: a.event_ref, revision: 3, status: "completed" }] });
+  assert.partialDeepStrictEqual(await read(export_path), { evidence: { artifact: btc.artifact, selection: btc.selection } });
   t.diagnostic("HTTP CAS produced 200/409, cancelled revisions 1 and 2 stayed artifact-free, and BTC v3 / ETH v1 published live candle evidence");
   if (desktop) {
     // Chart history shares the live market route's cache. Retry transient upstream reads before opening the snapshot.
@@ -1848,7 +2113,8 @@ test("Personal controls live public studies across two Sessions, Core restart an
   }
   await wait_for_for_tests(() => latest.get(a.event_ref)?.status === "cancelled");
   assert.equal(latest.get(a.event_ref)?.artifact_json, null);
-  for (const path of [a.path, failed_url, `${a.path}?${query}`]) assert.equal((await app.api(path)).status, 404);
+  for (const path of [a.path, failed_url, `${a.path}?${query}`, export_path]) assert.equal((await app.api(path)).status, 404);
+  assert.deepEqual(await read(list_path), { schema_version: 1, studies: [] });
   assert.equal((await post({ action: "retry", expected_revision: 5 })).status, 404);
   assert.ok(!(await (await app.api(personal_messages)).text()).includes(a.event_ref));
   assert.ok(!(await (await app.api(result_url)).text()).includes(private_summary));
@@ -1859,8 +2125,73 @@ test("Personal controls live public studies across two Sessions, Core restart an
   assert.ok(revoked_notice);
   assert.equal(revoked_notice.study_urls, undefined);
   assert.deepEqual(await read(b.path), eth);
-  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
-  t.diagnostic("Failure notice still resolved BTC v4 after replacement and restart. Revocation hid its link and Personal text, fenced BTC v5, and preserved ETH v1.");
+  t.diagnostic("After revocation: detail/export/write 404, list empty, Personal link and text hidden, BTC v5 cancelled and ETH v1 unchanged");
+
+  let gate_index = gates.length;
+  released.clear();
+  const late = await start(5, "BTC", 14);
+  hold_publication_for = late.event_ref;
+  const change_late_study = (body: object) => app.api(late.path, { method: "POST", body });
+  const row = db.prepare("SELECT * FROM market_studies WHERE task_ref=? AND revision=?");
+  const writer = await open_database(app.db);
+  t.after(() => writer.close());
+  for (const action of ["cancel", "extend"] as const) {
+    const revision = action === "cancel" ? 1 : 2;
+    const path = `${late.path}?revision=${revision}`;
+    if (action === "cancel") open_gate(await get_gate(gate_index++));
+    // Retry uses the page saved by the cancelled revision.
+    await wait_for_for_tests(() => publications.length === revision, 25000);
+    const { progress, completion, response } = publications[revision - 1]!;
+    assert.partialDeepStrictEqual(completion, { task_ref: late.event_ref, revision, status: "completed", completed_pages: 2, total_pages: 2 });
+    assert.partialDeepStrictEqual(progress, { task_ref: late.event_ref, revision, status: "running", completed_pages: 2, total_pages: 2 });
+    assert.ok(completion.artifact_json);
+    const report = JSON.parse(completion.artifact_json);
+    assert.partialDeepStrictEqual(report, { task_ref: late.event_ref, revision, selection: original_selection,
+      results: [{ report: { instrument: "BTC", bars: 84, candidates: 38 }, data: { pages: [{ status: "current", missing_count: 0 }] } }] });
+    assert.partialDeepStrictEqual(await read(path), { study: { revision, status: "running" }, artifact: null });
+    const change = { action, expected_revision: revision, ...(action === "extend" && { instruments: ["ETH"], include_volume: true }) };
+    // The replacement will take the same BTC window plus ETH, with one deliberately removed ETH candle.
+    if (action === "extend") { released.clear(); gap_in_eth = true; }
+    const changed = await change_late_study(change);
+    assert.equal(changed.status, 200);
+    assert.partialDeepStrictEqual(await changed.json(), { study: { revision: action === "cancel" ? 1 : 3 } });
+    const terminal = await read(path);
+    const terminal_row = row.get(late.event_ref, revision);
+    assert.partialDeepStrictEqual(terminal, { study: { revision, status: "cancelled", highlights: [] }, artifact: null });
+    assert.equal(await writer.execute("advance_market_study", progress), false);
+    response.writeHead(202).end();
+    const receipt_prefix = '{"kind":"study_publication_for_tests","task_ref":"' + late.event_ref + '","revision":' + revision + ',';
+    const receipt = () => fixture.core.stdout.split("\n").find(line => line.startsWith(receipt_prefix));
+    await wait_for_for_tests(() => !!receipt());
+    assert.equal(JSON.parse(receipt()!).accepted, false);
+    assert.deepEqual(await read(path), terminal);
+    assert.deepEqual(row.get(late.event_ref, revision), terminal_row);
+    const digest = createHash("sha256").update(completion.artifact_json).digest("hex");
+    t.diagnostic(`${action} HTTP 200, old revision ${revision}: real final progress false, original publication false, unchanged terminal row and HTTP detail, artifact SHA-256 ${digest}`);
+    if (action === "cancel") {
+      const retry = await change_late_study({ action: "retry", expected_revision: revision });
+      assert.equal(retry.status, 200);
+    }
+  }
+  open_gate(await get_gate(gate_index));
+  await wait_for_for_tests(() => latest.get(late.event_ref)?.status === "failed", 25000);
+  const gap = detail.parse(await read(late.path));
+  assert.partialDeepStrictEqual(gap, { study: { revision: 3, status: "failed", instruments: ["BTC", "ETH"], include_volume: true, highlights: [] },
+    selection: original_selection, artifact: null });
+  assert.match(study_summary.parse(gap).study.summary, /ETH .*缺少 1 根.*未补齐或换周期/);
+  assert.equal((await app.api(`${late.path}/export?revision=3`)).status, 409);
+  const gap_trace = fixture.core.stdout.split("\n").find(line => line.startsWith('{"kind":"study_gap_for_tests",'));
+  assert.ok(gap_trace);
+  t.diagnostic(`${gap_trace} · HTTP detail ${JSON.stringify(gap.study)} · export HTTP 409, no artifact`);
+  const wrong_session = late.path.replace(late.session_ref, b.session_ref);
+  assert.equal((await app.api(wrong_session)).status, 404);
+  assert.equal((await app.api(`${late.path}?revision=99`)).status, 404);
+  assert.equal((await change_late_study({ action: "retry", expected_revision: 2 })).status, 409);
+  assert.deepEqual(await read(late.path), gap);
+  const effects = db.prepare(`SELECT (SELECT count(*) FROM order_attempts) AS orders,
+    (SELECT count(*) FROM outbox_messages WHERE target_snapshot_json->>'$.channel' IS NOT 'http') AS external_outbox`).get();
+  assert.deepEqual({ ...effects }, { orders: 0, external_outbox: 0 });
+  t.diagnostic("Wrong Session GET 404, absent revision GET 404, stale POST 409, current HTTP detail unchanged, orders and external Outbox both zero");
 });
 
 test("Personal limits readable watches and revokes live text when the source Session is archived", { timeout: 35000 }, async t => {
@@ -1955,6 +2286,31 @@ test("Personal limits readable watches and revokes live text when the source Ses
   assert.equal(requests.length, 3);
 });
 
+test("Session fill replay publishes only terminal text with HTTP previews enabled", async t => {
+  const { create, requests } = await setup(t);
+  const fill_ref = randomUUID();
+  const input = await create("Replay without preview", "fill-replay-terminal", { text: `回放成交 ${fill_ref}` });
+  await wait_for_for_tests(() => requests.length === 1, 10_000);
+  const { response, request, stream } = requests[0]!;
+  assert.equal(stream, false);
+  assert.doesNotMatch(request, new RegExp(fill_ref));
+  assert.deepEqual(JSON.parse(request).tools, []);
+  const text = "本会话没有可核对的成交与批准。";
+  const body = JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model,
+    content: [{ type: "text", text }], stop_reason: "end_turn", usage: { input_tokens: 8, output_tokens: 4 } });
+  response.writeHead(200, { "content-type": "application/json" });
+  response.write(body.slice(0, body.length - 1));
+  const pending = await input.read();
+  assert.equal(pending.state, "pending");
+  assert.equal(pending.progress.preview, undefined);
+  assert.equal(pending.text, undefined);
+  response.end(body.slice(-1));
+  const completed = await wait_for_snapshot(input.read, snapshot => snapshot.state === "reply");
+  assert.equal(completed.text, text);
+  assert.equal(completed.progress.preview, undefined);
+  assert.deepEqual(completed.progress.tools, []);
+});
+
 test("tool input fragments never become preview or visible tool progress for internal completion", async t => {
   const { create, next } = await setup(t);
   const input = await create("Streaming tools", "stream-tools");
@@ -2010,17 +2366,58 @@ test("a cross-fragment credential echo is held back and the complete reply is re
   assert.equal(db.prepare("SELECT count(*) n FROM model_calls WHERE response_json IS NOT NULL").get()?.n, 0);
 });
 
-test("a stream missing message_stop cannot finish the input or retain a preview", async t => {
-  const { create, next, db } = await setup(t);
+test("Core holds the same request during Turn backoff and Stop prevents a later provider dispatch", async t => {
+  const { app, create, next, db, requests } = await setup(t, true, direct_role_entry);
+  const request_id = "retry-stop";
+  const input = await create("Retry Stop", request_id);
+  for (let i = 0; i < 3; i++) (await next(i)).writeHead(503).end();
+  const turn = db.prepare(`SELECT state_json->>'$.retry_at_ms' deadline FROM checkpoints
+    WHERE state_json->>'$.kind'='model_retry' AND state_json->>'$.layer'='turn'`);
+  await wait_for_for_tests(() => !!turn.get());
+  const deadline = Number(turn.get()?.deadline);
+  assert.equal(requests.length, 3);
+  assert.equal(new Set(requests.map(row => row.request)).size, 1);
+  const stopped = await app.api(`/v1/sessions/${input.session_ref}/messages/stop`, {
+    method: "POST", body: { request_id, event_ref: input.event_ref },
+  });
+  assert.equal(stopped.status, 200);
+  assert.equal((await input.read()).state, "stopped");
+  await delay(Math.max(0, deadline - Date.now()) + 500);
+  assert.equal(requests.length, 3);
+  assert.equal(db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 1);
+});
+
+test("a stream missing message_stop cannot finish the input or retain a preview across retries and feedback", async t => {
+  const { create, next, db, requests } = await setup(t, true, direct_role_entry);
   const input = await create("Streaming truncated reply", "stream-truncated");
   const response = await next(0);
   begin(response);
   response.write(start_text() + text_delta(0, "回复仍在生成。"));
-  await wait_for_snapshot(input.read, s => !!s.progress.preview);
+  const first = await wait_for_snapshot(input.read, s => !!s.progress.preview);
   response.end(block_stop(0) + event("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 12 } }));
-  const failed = await wait_for_snapshot(input.read, s => s.state === "failed");
-  assert.deepEqual(failed.progress, { stage: "failed", tools: [] });
+  const retry = await next(1);
+  assert.equal(requests[1]?.request, requests[0]?.request);
+  assert.equal((await input.read()).progress.preview, undefined);
   assert.equal(db.prepare("SELECT count(*) n FROM tool_calls WHERE input_id=?").get(input.event_ref)?.n, 0);
+  begin(retry);
+  retry.write(start_text() + text_delta(0, "第一段。"));
+  const second = await wait_for_snapshot(input.read, s => s.progress.preview?.text === "第一段。");
+  assert.notEqual(second.progress.preview?.attempt, first.progress.preview?.attempt);
+  retry.end(block_stop(0) + stop("max_tokens"));
+  const continuation = await next(2);
+  begin(continuation);
+  continuation.write(start_text() + text_delta(0, "第二段。"));
+  const third = await wait_for_snapshot(input.read, s => s.progress.preview?.text === "第一段。第二段。");
+  continuation.end();
+  const resumed = await next(3);
+  assert.equal(requests[3]?.request, requests[2]?.request);
+  begin(resumed);
+  resumed.write(start_text() + text_delta(0, "第一段。第二段。"));
+  const last = await wait_for_snapshot(input.read, s => s.progress.preview?.text === "第一段。第二段。");
+  assert.notEqual(last.progress.preview?.attempt, third.progress.preview?.attempt);
+  resumed.end(block_stop(0) + stop());
+  assert.equal((await wait_for_snapshot(input.read, s => s.state === "reply")).text, "第一段。第二段。");
+  assert.equal(db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 2);
 });
 
 test("a running preview becomes unreadable when Session authorization is removed", async t => {

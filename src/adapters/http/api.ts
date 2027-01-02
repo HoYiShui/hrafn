@@ -21,9 +21,10 @@ import { get_inbound_receipt, record_inbound_event, type IngressAuthorization } 
 import type { SessionPreviews } from "../../runtime/session-preview.js";
 import type { SessionGenerations } from "../../runtime/session-stop.js";
 import { get_pending_text_notice } from "../../runtime/session-text.js";
-import { api_principal, is_discussion_input, post_user_message, request_id, scope_selector } from "./protocol.js";
+import { api_principal, is_discussion_input, post_user_message, request_id, scope_selector, steering_message } from "./protocol.js";
 import { personal_main_change } from "../../store/personal-conversations.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
+import { route_workspace_request } from "./workspace.js";
 
 export function get_request_id(request: ApiRequest): string {
   const parsed = request_id.safeParse(request.get_header("idempotency-key"));
@@ -83,6 +84,8 @@ export async function route_api_request(
   workspace_epoch?: string,
 ): Promise<ApiResponse> {
   const { method, pathname, has_query, search_params, signal } = request;
+  const workspace = await route_workspace_request(db, request);
+  if (workspace) return workspace;
   const personal = resolve_personal_binding(binding, telegram);
   const side_chat = /^\/v1\/(sessions|personal)\/([^/]+)\/side-chat$/.exec(pathname);
   if (side_chat) {
@@ -241,7 +244,10 @@ export async function route_api_request(
     const args = { session_ref: session.data, ...body.data };
     const state = await db.execute("stop_session_input_if_current", args, signal);
     if (!state) reject_http(404, "NOT_FOUND");
-    if (state === "stopped") generations.abort(args.event_ref);
+    if (state === "stopped") {
+      previews?.clear(args.event_ref);
+      generations.abort(args.event_ref);
+    }
     return { status: 200, body: { kind: "stop_generation", ...args, state } };
   }
   const plans = /^\/v1\/sessions\/([^/]+)\/plans$/.exec(pathname);
@@ -384,9 +390,9 @@ export async function route_api_request(
   if (!scope) reject_http(404, "NOT_FOUND");
   const grant: IngressAuthorization = { ...identity, scope_ref: scope.id };
   if (is_send) {
-    const payload = post_user_message.safeParse(await request.read_json());
+    const payload = post_user_message.or(steering_message).safeParse(await request.read_json());
     if (!payload.success) reject_http(400, "INVALID_MESSAGE");
-    if ((is_discussion_input(payload.data.text) || ("chart_context" in payload.data && payload.data.chart_context)) && (scope.kind !== "session"
+    if (("steer_event_ref" in payload.data || is_discussion_input(payload.data.text) || ("chart_context" in payload.data && payload.data.chart_context)) && (scope.kind !== "session"
       || !z.uuid().safeParse(selector.data.slice("session:".length)).success)) reject_http(400, "INVALID_SCOPE");
     if ("dialogue_parent" in payload.data && payload.data.dialogue_parent && (!personal || !await db.execute("can_quote_forum_turn", {
       ...sessions.order_mode, scope_ref: scope.id, personal, parent: payload.data.dialogue_parent,
@@ -396,13 +402,18 @@ export async function route_api_request(
     if (shared && !forum_audience) reject_http(403, "FORUM_UNAVAILABLE");
     const message = forum_audience ? { text: payload.data.text, forum_audience } : payload.data;
     const event = { source_event_id: id, kind: "user_message" as const, payload_json: JSON.stringify(message) };
-    const outcome = scope.kind === "general"
+    const outcome = "steer_event_ref" in message
+      ? await db.execute("steer_session_text", { scope_ref: scope.id, request_id: id, message, workspace_epoch }, signal)
+      : scope.kind === "general"
       ? await db.execute("record_personal_http_text", { authorization: grant, event, received_at: Date.now() }, signal)
       : await record_inbound_event(db, grant, event, { signal,
         ...(workspace_epoch && !shared && !is_discussion_input(message.text) && { workspace_epoch }) });
+    if (outcome.kind === "not_found") reject_http(404, "NOT_FOUND");
+    if (outcome.kind === "inactive") reject_http(409, "STEERING_INACTIVE");
     if (outcome.kind === "archived") reject_http(409, "PERSONAL_MAIN_CHANGED");
     if (outcome.kind === "conflict") reject_http(409, "IDEMPOTENCY_CONFLICT");
     if (outcome.kind !== "accepted") reject_http(400, "INVALID_MESSAGE");
+    if ("steer_event_ref" in message) previews?.clear(message.steer_event_ref);
     return { status: 201, body: { ...outcome, scope_ref: scope.id,
       ...(scope.kind === "session" && { notice: get_pending_text_notice("http", outcome.event_ref) }) } };
   }
@@ -413,11 +424,17 @@ export async function route_api_request(
   if (is_result) {
     const args = { event_ref: outcome.event_ref, scope_ref: scope.id, ...sessions.order_mode, personal };
     if (progress === "1") {
-      const active = previews?.get(outcome.event_ref);
-      const snapshot = await db.execute("get_session_progress", { ...args, preview_binding: active?.binding,
+      const read = (active: ReturnType<SessionPreviews["get"]>) => db.execute("get_session_progress", { ...args, preview_binding: active?.binding,
         ...(scope.kind === "general" ? { general: true } : { workspace_epoch }),
         telegram: active && telegram ? { source: telegram.source, users: [...telegram.users], chats: [...telegram.chats] } : null,
       }, signal);
+      let active = previews?.get(outcome.event_ref);
+      let snapshot = await read(active);
+      // The first read can straddle a continuation dispatch. Authorize the new binding independently.
+      if (active && previews?.get(outcome.event_ref) !== active) {
+        active = previews?.get(outcome.event_ref);
+        snapshot = await read(active);
+      }
       if (active && !snapshot?.preview_allowed) previews?.remove(outcome.event_ref, active);
       if (!snapshot) reject_http(404, "NOT_FOUND");
       const preview = snapshot.preview_allowed && active && previews?.get(outcome.event_ref) === active ? active.preview : undefined;

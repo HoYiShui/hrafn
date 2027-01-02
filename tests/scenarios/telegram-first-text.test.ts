@@ -9,6 +9,7 @@ import { telegram_config_path, type TelegramChange } from "../../src/contracts/t
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
   topic_id, user_id } from "./telegram-fixture.js";
+import { start_model_for_tests } from "./watch-model-fixture.js";
 
 const topic = (id: number, text: string, thread = topic_id) => telegram_message_for_tests(id, text, { thread });
 function reply_for_tests(update: ReturnType<typeof topic>, parent: object) {
@@ -107,7 +108,13 @@ test("managed Telegram delivers the first Topic input once to Agent and accepts 
   tg.updates.push(other);
   await wait_for_for_tests(() => tg.messages.size >= 4);
   assert.deepEqual(inputs, [first.message.text, next.message.text, self.message.text, other.message.text]);
+  const sends = tg.calls.filter(call => call.method === "sendMessage");
   assert.deepEqual([...tg.messages.values()].map(m => m.message_thread_id), [topic_id, topic_id, topic_id, topic_id + 1]);
+  assert.deepEqual(sends.map(call => call.args.reply_parameters), [undefined,
+    { message_id: next.message.message_id, allow_sending_without_reply: true },
+    { message_id: self.message.message_id, allow_sending_without_reply: true }, undefined]);
+  t.diagnostic(JSON.stringify({ source: "telegram:781", inputs: [first, next, self, other].map(({ update_id, message }) =>
+    ({ update_id, message_id: message.message_id })), parent_message_ids: [topic_id, remote, first.message.message_id, null], sends }));
   const rows = db.prepare(`SELECT e.seq,e.scope_id,e.payload_json->>'$.text' text,e.principal_json->>'$.id' principal,
     s.id,t.name FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id JOIN trading_sessions s ON s.id=c.session_id
     JOIN trading_systems t ON t.id=s.system_id WHERE e.source='telegram:781' ORDER BY e.source_event_id`).all();
@@ -160,6 +167,66 @@ test("managed Telegram delivers the first Topic input once to Agent and accepts 
   assert.equal(db.prepare("SELECT count(*) n FROM trading_sessions").get()?.n, 2);
   assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE source='telegram:781'").get()?.n, 4);
   assert.equal(tg.messages.size, 4);
+});
+
+test("Telegram final sends require both a verified ordinary reference and a current native message ID", { timeout: 30_000 }, async t => {
+  const app = await create_core_fixture_for_tests(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  const model = await start_model_for_tests(t);
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  await app.start({ ...tg.env_for_database(app.db), ...tools });
+  app.launch({ ...tools, ...model.env }, undefined, "agent");
+  using db = new DatabaseSync(app.db, { readOnly: true, timeout: 2000 });
+  const inbound = db.prepare(`SELECT e.id event_ref, e.payload_json->'dialogue_parent' dialogue_parent,
+      e.payload_json->>'message_id' native_id, m.result_remote_message_id remote FROM inbox_events e
+    LEFT JOIN outbox_messages m ON m.scope_id=e.scope_id AND m.dedupe_key='telegram:reply:'||e.id
+    WHERE e.source='telegram:781' AND e.source_event_id=?`);
+  let model_index = 0;
+  async function finish_turn_for_tests(update: { update_id: number; message: unknown }, text: string, thread?: number) {
+    tg.updates.push(update);
+    (await model.next(model_index++)).send([{ type: "text", text }], "end_turn");
+    const key = String(update.update_id);
+    await wait_for_for_tests(() => typeof inbound.get(key)?.remote === "string");
+    const row = inbound.get(key)!;
+    const sends = tg.calls.filter(call => call.method === "sendMessage" && call.args.text === text);
+    assert.deepEqual(sends, [{ method: "sendMessage", args: { chat_id: String(chat_id), text,
+      ...(thread === undefined ? {} : { message_thread_id: thread }) } }]);
+    t.diagnostic(JSON.stringify({ source: "telegram:781", update_id: update.update_id, inbound: row, sends }));
+    return row;
+  }
+  for (const thread of [undefined, topic_id]) {
+    const route = thread === undefined ? {} : { thread };
+    const base = thread === undefined ? 401 : 405;
+    const original = telegram_message_for_tests(base, "ordinary parent", route);
+    const parent_turn = await finish_turn_for_tests(original, `ordinary answer ${base}`, thread);
+    assert.equal(parent_turn.dialogue_parent, null);
+    const parent = { ...original.message, message_id: Number(parent_turn.remote), from: { id: 781, is_bot: true } };
+    const missing_id = reply_for_tests(telegram_message_for_tests(base + 1, "quoted without native ID", route), parent);
+    const quoted = await finish_turn_for_tests({ ...missing_id, message: { ...missing_id.message, message_id: undefined } },
+      `answer to quote without native ID ${base}`, thread);
+    assert.equal(quoted.native_id, null);
+    assert.deepEqual(JSON.parse(z.string().parse(quoted.dialogue_parent)), { event_ref: parent_turn.event_ref, part: "reply" });
+
+    const wrong_audience = reply_for_tests(telegram_message_for_tests(base + 2, "another user's quote", { ...route, user: 43 }), parent);
+    const unmatched = reply_for_tests(telegram_message_for_tests(base + 3, "unmatched quote", route), { ...parent, message_id: 9999 });
+    if (thread === undefined) {
+      for (const update of [wrong_audience, unmatched]) {
+        const independent = await finish_turn_for_tests(update, `independent answer ${update.update_id}`);
+        assert.equal(independent.dialogue_parent, null);
+        assert.equal(independent.native_id, String(update.message.message_id));
+      }
+    } else {
+      const prior_calls = tg.calls.length;
+      tg.updates.push(wrong_audience, unmatched);
+      await wait_for_for_tests(() => tg.calls.slice(prior_calls).some(call => call.method === "getUpdates" && call.args.offset === base + 4));
+      for (const update of [wrong_audience, unmatched]) assert.equal(inbound.get(String(update.update_id)), undefined);
+      const sends = tg.calls.slice(prior_calls).filter(call => call.method === "sendMessage");
+      assert.deepEqual(sends, []);
+      assert.equal(model.requests.length, model_index);
+      t.diagnostic(JSON.stringify({ source: "telegram:781", rejected_updates: [wrong_audience.update_id, unmatched.update_id],
+        message_thread_id: thread, sends }));
+    }
+  }
 });
 
 test("personal Telegram pages only the bound sender's Topic with Desktop HTTP and revokes on restart", async t => {
