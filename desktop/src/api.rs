@@ -1,31 +1,81 @@
 use std::{env, time::Duration};
 
+use crate::annotation::Instrument;
 use ely_finance::Candle;
 use jiff::Timestamp;
 use serde::{Deserialize, de::DeserializeOwned};
 use ureq::http::{HeaderValue, Response, StatusCode, header};
 use uuid::Uuid;
 
-const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
-const MAX_MESSAGE_BYTES: usize = 32 * 1024;
+mod candles;
+pub(crate) mod companions;
+pub(crate) mod decision_review;
+mod dialogue;
+pub(crate) mod fills;
+mod generation_stop;
+pub(crate) mod memory;
+pub(crate) mod order_proposals;
+pub(crate) mod overview;
+pub(crate) mod plans;
+mod progress;
+pub(crate) mod research_skills;
+mod session_creation;
+pub(crate) mod studies;
+mod text_recovery;
+pub(crate) mod today;
+pub(crate) mod watch;
+pub(crate) mod web_sources;
+pub(crate) mod workspace_action;
+pub use candles::{CandleHistory, Interval};
+pub(crate) use candles::{
+    CandlePage, CandleWarmup, ChartKey, LiveCandle, LiveCandleStatus, WarmupPages, WarmupRead,
+};
+pub(crate) use dialogue::{
+    AttachmentInfo, ChartContext, ChartDrawing, DialogueAudience, DialogueEvidence, DialoguePart,
+    DialogueReference, DialogueSource, MAX_MESSAGE_BYTES, MessageOrigin, read_chart_context,
+};
+pub use dialogue::{
+    DialogueMessage, Discussion, MessageResult, MessageState, Receipt, SendOutcome,
+    SessionActivity, SessionListing, SessionPage, SessionReadError,
+};
+pub use progress::{
+    ProgressStage, ReplyPreview, ResultProtocol, ResultRead, SessionProgress, ToolProgress,
+    ToolStatus,
+};
+pub(crate) use session_creation::SessionCreationError;
+pub(crate) use text_recovery::{TextRecovery, TextRecoveryKind, TextRecoveryOffer};
+
+const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const CANDLE_COUNT: usize = 100;
-const CANDLE_INTERVAL_MS: i64 = 3_600_000;
 const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 
 #[derive(Clone)]
 pub struct Client {
+    pub(crate) personal: bool,
+    pub(crate) personal_conversations: bool,
     agent: ureq::Agent,
     base: String,
+    pub port: u16,
     authorization: HeaderValue,
 }
 
+pub enum SessionSource {
+    Configured(Vec<Uuid>),
+    Discover,
+}
+
 impl Client {
-    pub fn from_env() -> Result<Option<(Self, Vec<Uuid>)>, String> {
-        let Some(sessions) = read_env("HRAFN_DESKTOP_SESSIONS")? else {
-            return Ok(None);
+    pub fn from_env() -> Result<Option<(Self, SessionSource)>, String> {
+        let sessions = read_env("HRAFN_DESKTOP_SESSIONS")?
+            .map(|refs| parse_session_refs(&refs))
+            .transpose()?;
+        let Some(token) = read_env("API_AUTH_TOKEN")? else {
+            return if sessions.is_some() {
+                Err("API_AUTH_TOKEN is required".into())
+            } else {
+                Ok(None)
+            };
         };
-        let sessions = parse_session_refs(&sessions)?;
-        let token = read_env("API_AUTH_TOKEN")?.ok_or("API_AUTH_TOKEN is required")?;
         if token.is_empty() || token.len() > 4096 || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("Invalid API_AUTH_TOKEN".into());
         }
@@ -43,38 +93,38 @@ impl Client {
                 .proxy(None)
                 .max_redirects(0)
                 .http_status_as_error(false)
+                // Core advertises a one-second keep-alive. A forwarded socket can
+                // still look open locally while its upstream is closing.
+                .max_idle_age(Duration::from_millis(800))
                 .timeout_connect(Some(Duration::from_secs(1)))
                 .timeout_global(Some(Duration::from_millis(4500)))
                 .build(),
         );
         Ok(Some((
             Self {
+                personal: false,
+                personal_conversations: false,
                 agent,
                 base: format!("http://127.0.0.1:{port}"),
+                port,
                 authorization,
             },
-            sessions,
+            sessions.map_or(SessionSource::Discover, SessionSource::Configured),
         )))
     }
 
-    pub fn name(&self, session: Uuid) -> Result<String, String> {
-        let page: SessionPage = read_json(
-            self.get(&format!("/v1/sessions/{session}?limit=1"))?,
-            StatusCode::OK,
-        )?;
-        if page.schema_version != 1
-            || page.kind != "session_history_page"
-            || page.session_ref != session
-            || page.name.trim().is_empty()
-        {
-            return Err("Invalid Hrafn Session response".into());
-        }
-        Ok(page.name)
-    }
-
-    pub fn candles(&self, as_of_ms: Option<i64>) -> Result<(Vec<Candle>, i64), String> {
-        let mut path =
-            format!("/v1/market/candles?instrument=BTC&interval=1h&limit={CANDLE_COUNT}");
+    fn candle_page(
+        &self,
+        key: ChartKey,
+        as_of_ms: Option<i64>,
+        limit: usize,
+    ) -> Result<(Vec<Candle>, i64), String> {
+        debug_assert!((1..=CANDLE_COUNT).contains(&limit));
+        let mut path = format!(
+            "/v1/market/candles?instrument={}&interval={}&limit={limit}",
+            key.instrument.label(),
+            key.interval.label()
+        );
         if let Some(cutoff) = as_of_ms {
             if !is_timestamp_ms(cutoff) {
                 return Err("Invalid candle cutoff".into());
@@ -82,56 +132,7 @@ impl Client {
             path.push_str(&format!("&as_of_ms={cutoff}"));
         }
         let result: CandlesResult = read_json(self.get(&path)?, StatusCode::OK)?;
-        result.into_closed_candles(as_of_ms)
-    }
-
-    /// Use a fresh request UUID for each new message. A reused UUID must keep the same JSON body.
-    pub fn send(&self, session: Uuid, request: Uuid, body: &str) -> Result<(), String> {
-        if body.len() > MAX_MESSAGE_BYTES {
-            return Err("Session message exceeds the request limit".into());
-        }
-        let scope = format!("scope=session:{session}");
-        let response = self
-            .agent
-            .post(format!("{}/v1/messages?{scope}", self.base))
-            .header(header::AUTHORIZATION, self.authorization.clone())
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("Idempotency-Key", request.to_string())
-            .send(body.as_bytes());
-        let initial_error = match response {
-            Ok(response) if response.status() == StatusCode::CREATED => {
-                match read_receipt(response, StatusCode::CREATED) {
-                    Ok(()) => return Ok(()),
-                    Err(error) => error,
-                }
-            }
-            Ok(response) => {
-                let status = response.status();
-                let error = status_error(status);
-                if !status.is_server_error() && status != StatusCode::REQUEST_TIMEOUT {
-                    return Err(error);
-                }
-                error
-            }
-            Err(error) => request_error(error),
-        };
-
-        // Core may have accepted the message before the response was lost.
-        self.get(&format!("/v1/receipts/{request}?{scope}"))
-            .and_then(|response| read_receipt(response, StatusCode::OK))
-            .map_err(|error| format!("Session message outcome unknown ({initial_error}). Receipt lookup failed ({error})."))
-    }
-
-    pub fn result(&self, session: Uuid, request: Uuid) -> Result<Option<String>, String> {
-        let response = self.get(&format!("/v1/results/{request}?scope=session:{session}"))?;
-        // A durable receipt can exist before Core has a result for it.
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let result: MessageResult = read_json(response, StatusCode::OK)?;
-        result
-            .into_reply()
-            .map_err(|error| format!("{error}\n请求 {request}"))
+        result.into_closed_candles(key, as_of_ms, limit)
     }
 
     fn get(&self, path: &str) -> Result<Response<ureq::Body>, String> {
@@ -190,86 +191,21 @@ fn read_json<T: DeserializeOwned>(
 }
 
 fn status_error(status: StatusCode) -> String {
-    format!("Hrafn API returned HTTP {}", status.as_u16())
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "当前无权访问".into(),
+        StatusCode::NOT_FOUND => "未找到记录".into(),
+        _ => format!("服务返回 HTTP {}", status.as_u16()),
+    }
 }
 
 fn request_error(error: ureq::Error) -> String {
     match error {
-        ureq::Error::Timeout(_) => "Hrafn API request timed out",
-        ureq::Error::BodyExceedsLimit(_) => "Hrafn API response exceeds the size limit",
-        ureq::Error::TooManyRedirects => "Hrafn API redirected the request",
-        _ => "Hrafn API request failed",
+        ureq::Error::Timeout(_) => "连接超时",
+        ureq::Error::BodyExceedsLimit(_) => "服务返回的内容过大",
+        ureq::Error::TooManyRedirects => "服务地址发生重定向",
+        _ => "暂时无法连接到 Hrafn",
     }
     .into()
-}
-
-#[derive(Deserialize)]
-struct SessionPage {
-    schema_version: u64,
-    kind: String,
-    session_ref: Uuid,
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct Receipt {
-    schema_version: u64,
-    kind: String,
-    #[serde(rename = "event_ref")]
-    _event_ref: Uuid,
-    scope_ref: String,
-    seq: i64,
-}
-
-fn read_receipt(response: Response<ureq::Body>, expected: StatusCode) -> Result<(), String> {
-    let receipt: Receipt = read_json(response, expected)?;
-    if receipt.schema_version != 1
-        || receipt.kind != "accepted"
-        || receipt.scope_ref.is_empty()
-        || receipt.scope_ref.encode_utf16().count() > 256
-        || !(1..=MAX_SAFE_INTEGER).contains(&receipt.seq)
-    {
-        return Err("Invalid Hrafn message receipt".into());
-    }
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct MessageResult {
-    schema_version: u64,
-    kind: String,
-    #[serde(rename = "event_ref")]
-    _event_ref: Uuid,
-    #[serde(flatten)]
-    state: MessageState,
-}
-
-impl MessageResult {
-    fn into_reply(self) -> Result<Option<String>, String> {
-        if self.schema_version != 1 || self.kind != "result" {
-            return Err("Invalid Hrafn message result".into());
-        }
-        match self.state {
-            MessageState::Pending => Ok(None),
-            MessageState::Reply { text } if !text.is_empty() && !text.contains('\0') => {
-                Ok(Some(text))
-            }
-            MessageState::Reply { .. } => Err("Invalid Hrafn reply text".into()),
-            MessageState::Failed { notice } => Err(notice
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Session 消息处理失败".into())),
-            MessageState::NoReply => Err("Session message was processed without a reply".into()),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-enum MessageState {
-    Pending,
-    Reply { text: String },
-    Failed { notice: Option<String> },
-    NoReply,
 }
 
 #[derive(Deserialize)]
@@ -326,17 +262,23 @@ struct MarketCandle {
 }
 
 impl CandlesResult {
-    fn into_closed_candles(self, cutoff: Option<i64>) -> Result<(Vec<Candle>, i64), String> {
+    fn into_closed_candles(
+        self,
+        key: ChartKey,
+        cutoff: Option<i64>,
+        limit: usize,
+    ) -> Result<(Vec<Candle>, i64), String> {
         if self.kind != "candles"
             || self.venue != "hyperliquid"
             || self.network != "MAINNET"
-            || self.instrument != "BTC"
+            || self.instrument != key.instrument.label()
             || self.instrument_type != "perpetual"
             || self.basis != "perpetual_trade_ohlcv"
-            || self.interval != "1h"
-            || self.requested_count != CANDLE_COUNT
+            || self.interval != key.interval.label()
+            || self.requested_count != limit
             || !is_timestamp_ms(self.as_of_ms)
             || !is_timestamp_ms(self.observed_at_ms)
+            || self.as_of_ms > self.observed_at_ms
             || cutoff.is_some_and(|cutoff| cutoff != self.as_of_ms)
         {
             return Err("Mismatched Hrafn candle response".into());
@@ -344,24 +286,29 @@ impl CandlesResult {
         let (window, current) = match self.status {
             CandleStatus::Current(window) => (window, true),
             CandleStatus::Stale(window) => (window, false),
-            CandleStatus::Missing => return Err("No closed BTC candles at this cutoff".into()),
+            CandleStatus::Missing => return Ok((Vec::new(), self.as_of_ms)),
             CandleStatus::Unavailable { reason } => {
                 return Err(match reason {
-                    CandleUnavailableReason::Disabled => "BTC market data is disabled",
-                    CandleUnavailableReason::FutureCutoff => "Candle cutoff is in the future",
-                    CandleUnavailableReason::RequestFailed => "BTC market data request failed",
-                    CandleUnavailableReason::InvalidResponse => {
-                        "BTC market data response is invalid"
+                    CandleUnavailableReason::Disabled => {
+                        format!("{} market data is disabled", key.instrument.label())
                     }
-                }
-                .into());
+                    CandleUnavailableReason::FutureCutoff => {
+                        "Candle cutoff is in the future".into()
+                    }
+                    CandleUnavailableReason::RequestFailed => {
+                        format!("{} market data request failed", key.instrument.label())
+                    }
+                    CandleUnavailableReason::InvalidResponse => {
+                        format!("{} market data response is invalid", key.instrument.label())
+                    }
+                });
             }
         };
-        let end = self.as_of_ms - self.as_of_ms % CANDLE_INTERVAL_MS;
-        let start = (end - CANDLE_INTERVAL_MS * CANDLE_COUNT as i64).max(0);
-        if self.as_of_ms > self.observed_at_ms
-            || window.forming_excluded != (self.as_of_ms != end)
-            || CANDLE_COUNT.checked_sub(window.candles.len()) != Some(window.missing_count)
+        let duration = key.interval.ms();
+        let end = self.as_of_ms - self.as_of_ms % duration;
+        let start = (end - duration * limit as i64).max(0);
+        if window.forming_excluded != (self.as_of_ms != end)
+            || limit.checked_sub(window.candles.len()) != Some(window.missing_count)
             || window.candles.last().map(|bar| bar.close_time_ms) != Some(window.source_time_ms)
             || current != (window.source_time_ms == end)
         {
@@ -371,8 +318,8 @@ impl CandlesResult {
         let mut candles = Vec::with_capacity(window.candles.len());
         for bar in window.candles {
             if bar.open_time_ms < previous_close
-                || bar.open_time_ms % CANDLE_INTERVAL_MS != 0
-                || bar.open_time_ms.checked_add(CANDLE_INTERVAL_MS) != Some(bar.close_time_ms)
+                || bar.open_time_ms % duration != 0
+                || bar.open_time_ms.checked_add(duration) != Some(bar.close_time_ms)
                 || bar.close_time_ms > end
             {
                 return Err(
@@ -441,27 +388,6 @@ mod tests {
         assert!(parse_port("8000/path").is_err());
     }
 
-    #[test]
-    fn only_reply_returns_text() {
-        let result_for_tests = |state| {
-            serde_json::from_value::<MessageResult>(json!({
-                "schema_version": 1, "kind": "result", "event_ref": Uuid::nil(),
-                "state": state, "text": "Reply text", "notice": "请先核对，勿重复提交。"
-            }))
-            .map_err(|_| "Invalid result state".to_owned())
-            .and_then(MessageResult::into_reply)
-        };
-        assert_eq!(result_for_tests("pending"), Ok(None));
-        assert_eq!(result_for_tests("reply"), Ok(Some("Reply text".into())));
-        assert_eq!(
-            result_for_tests("failed"),
-            Err("请先核对，勿重复提交。".into())
-        );
-        for terminal in ["no_reply", "unknown"] {
-            assert!(result_for_tests(terminal).is_err());
-        }
-    }
-
     fn candle_result_for_tests() -> serde_json::Value {
         json!({
             "kind": "candles", "venue": "hyperliquid", "network": "MAINNET",
@@ -481,7 +407,7 @@ mod tests {
         let parse_for_tests = |value| {
             serde_json::from_value::<CandlesResult>(value)
                 .unwrap()
-                .into_closed_candles(Some(7_200_123))
+                .into_closed_candles(ChartKey::default(), Some(7_200_123), CANDLE_COUNT)
         };
         let (bars, cutoff) = parse_for_tests(value.clone()).unwrap();
         assert_eq!(cutoff, 7_200_123);
@@ -518,6 +444,6 @@ mod tests {
         missing["candles"] = json!([]);
         missing["source_time_ms"] = json!(null);
         missing["missing_count"] = json!(100);
-        assert!(parse_for_tests(missing).is_err());
+        assert!(parse_for_tests(missing).unwrap().0.is_empty());
     }
 }

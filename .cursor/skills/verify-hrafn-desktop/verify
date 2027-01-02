@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+
+P = pathlib.Path
+HERE = P(__file__).resolve().parent
+TREE = HERE.parents[2]
+SPEC = json.loads((HERE/'cases.json').read_text())
+APPS = [P('/Applications/Alma.app/Contents/MacOS/Alma'), TREE.parent/'night28/Hrafn Preview.app/Contents/MacOS/Hrafn']
+
+
+def sha(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def run(*cmd):
+    return subprocess.check_output(cmd, text=True).strip()
+
+
+def doctor(driver, side, pid, wid):
+    app = APPS[side]
+    release = TREE/'desktop/target/release/hrafn-desktop'
+    expected = sha(release) if side else SPEC['reference_sha256']
+    live = run('lsof', '-a', '-p', str(pid), '-d', 'txt', '-Fni').splitlines()
+    if (f'i{app.stat().st_ino}', 'n'+str(app)) not in zip(live,live[1:]):
+        raise ValueError(f'PID {pid} does not map the current file at {app}')
+    commanded = [driver, str(pid), str(wid), app, expected]
+    info = json.loads(run(*commanded))
+    if side == 0 and SPEC['reference_version'] != info['version']:
+        raise ValueError('reference version mismatch')
+    if side == 1:
+        run('codesign','--verify','--strict',str(app.parents[2]))
+    if side == 0:
+        info['revision'] = next(s.split('vcs.revision=')[1] for s in run('go','version','-m',app).splitlines() if 'vcs.revision=' in s)
+    print(json.dumps(info,ensure_ascii=False), flush=True)
+    return commanded, info
+
+
+def center(rect, move=(0,0)):
+    x,y,w,h = rect
+    return [x+w/2+move[0],y+h/2+move[1]]
+
+
+def build_plan(case, side):
+    rect = case['anchors'][side]
+    if not rect:
+        return None
+    if case['expected']=='drag':
+        rest = [124,70]
+        steps = [{'name':'before','point':rest,'ms':480},
+                 {'name':'press','event':'leftMouseDown','point':rest,'ms':200},
+                 {'name':'drag','event':'leftMouseDragged','point':center(rect),'ms':920},
+                 {'name':'return','event':'leftMouseDragged','point':rest,'ms':450},
+                 {'name':'release','event':'leftMouseUp','point':rest,'ms':450}]
+        return dict(anchor=rect,roi=case['roi'],label=case['label'],steps=steps)
+    steps = [{'name':'before','point':[100,557],'ms':480},
+             {'name':'enter','point':center(rect,case.get('move',(0,0))),'ms':920}]
+    if 'next' in case:
+        new = SPEC['cases'][case['next']]['anchors'][side]
+        steps.append({'name':'switch','point':center(new),'ms':540})
+    steps.append({'name':'leave','point':[100,557],'ms':450})
+    return dict(anchor=rect,roi=case['roi'],label=case['label'],steps=steps)
+
+
+def capture(options):
+    out = options.out.resolve()
+    out.mkdir(mode=0o700,parents=True,exist_ok=False)
+    pairs = [(0,options.alma),(1,options.preview)]
+    if not any(pair for _,pair in pairs):
+        raise ValueError('supply --alma PID WINDOW and/or --preview PID WINDOW')
+    jobs = []
+    for side, pair in pairs:
+        if not pair:
+            continue
+        cmd, info = doctor(options.driver.resolve(),side,*pair)
+        if options.action == 'doctor':
+            (out/('preview.json' if side else 'alma.json')).write_text(json.dumps(info,indent=2))
+        if info['scale'] != SPEC['scale'] or (not options.survey and info['bounds'][2:] != SPEC['window_pt']):
+            raise ValueError('wrong window dimensions or backing scale')
+        if options.survey:
+            (out/'SURVEY').touch()
+        if options.action == 'doctor':
+            continue
+        jobs.append((side,cmd))
+    failures = []
+    for name in options.cases.split(','):
+        case = SPEC['cases'][name]
+        for i in range(options.repeat):
+            for side,cmd in jobs:
+                plan = build_plan(case,side)
+                if plan is None:
+                    continue
+                key = f'{name}-{i}-' + ('preview' if side else 'alma')
+                plan['survey'] = options.survey
+                src = out/(key+'.json')
+                src.write_text(json.dumps(plan,ensure_ascii=False,indent=2))
+                result = subprocess.run([*cmd,src,out/key],text=True,capture_output=True)
+                if result.returncode:
+                    failures.append([key,result.stderr.strip()]); print('BLOCKED',failures[-1],flush=True)
+                else:
+                    trace = json.loads(result.stdout)
+                    print(key,trace['frames'],'frames',trace['stable_window'],'stable window',flush=True)
+    if failures:
+        (out/'blocked.json').write_text(json.dumps(failures,ensure_ascii=False,indent=2))
+        return 2
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action',choices=['doctor','capture','launch'])
+    parser.add_argument('--out',required=True,type=P)
+    parser.add_argument('--driver',type=P,default=P('./capture'))
+    parser.add_argument('--alma',nargs=2,type=int,metavar=('PID','WINDOW'))
+    parser.add_argument('--preview',nargs=2,type=int,metavar=('PID','WINDOW'))
+    parser.add_argument('--cases',default=','.join(k for k,v in SPEC['cases'].items() if v['expected'] in ('present','absent','transition')))
+    parser.add_argument('--fit',action='store_true',help='Position only the child started by this invocation on the test display')
+    parser.add_argument('--survey',action='store_true',help='Diagnostic evidence on another window size, never eligible for parity')
+    parser.add_argument('--repeat',type=int,default=1,choices=range(1,21))
+    options = parser.parse_args()
+    if options.action != 'launch':
+        return capture(options)
+    app = APPS[1]
+    if sha(app) != sha(TREE/'desktop/target/release/hrafn-desktop'):
+        raise ValueError('Preview does not match release')
+    run('codesign','--verify','--strict',str(app.parents[2]))
+    folder = options.out.resolve()
+    folder.mkdir(mode=0o700,parents=True,exist_ok=False)
+    with tempfile.TemporaryDirectory(prefix='state-',dir=folder) as directory:
+        (P(directory)/'appearance.json').write_text('"dark"')
+        env = {k:os.environ[k] for k in ('HOME','PATH','USER','LANG','TMPDIR') if k in os.environ}
+        env.update(HRAFN_DESKTOP_BACKGROUND='1',HRAFN_DESKTOP_STATE_DIR=directory)
+        proc = subprocess.Popen([app],env=env)
+        (folder/'launch.json').write_text(json.dumps(dict(pid=proc.pid,launcher=os.getpid(),sha256=sha(app))))
+        print(f'Preview PID {proc.pid}. Confirm the AX window with Computer Use. Stop this launcher with Ctrl-C.',flush=True)
+        try:
+            if options.fit:
+                for _ in range(20):
+                    if proc.poll() is not None:
+                        raise ValueError('Preview closed before the toolbar appeared')
+                    ready = subprocess.run([options.driver.resolve(),'fit-isolated',str(proc.pid)],capture_output=True,text=True)
+                    if ready.returncode==0:
+                        print('Sidebar toggle found in the matched window.',flush=True)
+                        break
+                    time.sleep(0.25)
+                else:
+                    raise ValueError(ready.stderr)
+            return proc.wait()
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError,ValueError,KeyError,StopIteration,subprocess.SubprocessError) as error:
+        print('BLOCKED',error,file=sys.stderr)
+        sys.exit(2)
