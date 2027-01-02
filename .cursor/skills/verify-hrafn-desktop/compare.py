@@ -38,30 +38,48 @@ def avatar_slice(meta):
     x,y,w,h = SPEC['moving_avatar_px']
     x -= meta['roi'][0]
     y -= meta['roi'][1]
-    return np.s_[y:y+h,x:x+w]
+    return np.s_[max(y,0):max(y+h,0),max(x,0):max(x+w,0)]
 
 
 def read_recording(folder, case, side, expected=None):
     meta = json.loads((folder/'trace.json').read_text())
-    check(meta['bundle'] == ['com.yetone.alma','app.hrafn.desktop.preview28'][side], 'wrong application')
+    check(meta['bundle'] == ['com.yetone.alma','app.hrafn.desktop.tooltip'][side], 'wrong application')
     if side == 0:
         check((meta['sha256'],meta['version']) == (SPEC['reference_sha256'],SPEC['reference_version']), 'wrong reference build')
     else:
         check(meta['sha256'] == (expected or SPEC['original_sha256']), 'wrong Preview build')
-    check(not meta.get('survey') and not (folder.parent/'SURVEY').exists(), 'diagnostic survey cannot establish parity')
+    check(meta.get('survey') is False and not (folder.parent/'SURVEY').exists() and '/diagnostic/' not in meta['path'], 'diagnostic survey cannot establish parity')
     check(meta['scale'] == SPEC['scale'] and meta['bounds'][2:] == SPEC['window_pt'], 'window or scale changed')
-    check(meta['stable_window'] and meta['anchor'] == case['anchors'][side] and meta['roi'] == case['roi'] and meta['label'] == case['label'], 'window, label or anchor changed')
-    check(case['zone']==[0,case['zone'][1],*case['roi'][2:]],'unhandled zone')
-    meta['zone'] = case['zone']
+    check(meta['stable_window'] and meta['roi'] == case['roi'] and meta['label'] == case['label'], 'window, label or ROI changed')
+    selector = case.get('selectors',[None,None])[side]
+    check(meta.get('selector') == selector, 'wrong AX selector')
+    if not selector:
+        check(meta['anchor'] == case['anchors'][side], 'anchor changed')
+    if 'zone' in case:
+        check(case['zone']==[0,case['zone'][1],*case['roi'][2:]],'unhandled zone')
+        meta['zone'] = case['zone']
     events = meta['events']
     x,y,w,h = meta['anchor']
     dx,dy = case.get('move',[0,0])
     target = [x+w/2+dx,y+h/2+dy]
-    rest = [100,557]
+    if selector:
+        check(w>0 and h>0 and meta.get('ax_center',target)==target, 'invalid AX center')
+        if 'ax_center' in meta:
+            target = [int(v*meta['scale']+0.5)/meta['scale'] for v in target]
+        left,top,width,height=meta['roi']
+        check(x<=target[0]<x+w and y<=target[1]<y+h and left<=target[0]*meta['scale']<left+width and top<=target[1]*meta['scale']<top+height, 'missed control or ROI')
+    rest = case.get('rest',[100,557])
     plan = [('before','mouseMoved',rest,480),('enter','mouseMoved',target,920)]
     if 'next' in case:
-        u,v,s,t = SPEC['cases'][case['next']]['anchors'][side]
-        plan.append(('switch','mouseMoved',[u+s/2,v+t/2],540))
+        next_case = SPEC['cases'][case['next']]
+        check(meta.get('next_selector')==next_case['selectors'][side], 'missing second AX selector')
+        u,v,s,t = meta['next_anchor']
+        point = [int(value*meta['scale']+0.5)/meta['scale'] for value in (u+s/2,v+t/2)]
+        left,top,width,height = meta['roi']
+        check(u<=point[0]<u+s and v<=point[1]<v+t and point!=target and
+              left<=point[0]*meta['scale']<left+width and top<=point[1]*meta['scale']<top+height,
+              'missed second AX control')
+        plan.append(('switch','mouseMoved',point,540))
     plan.append(('leave','mouseMoved',rest,450))
     if case['expected']=='drag':
         start = [124,70]
@@ -72,6 +90,13 @@ def read_recording(folder, case, side, expected=None):
     for i,(event,(name,kind,point,_)) in enumerate(zip(events,plan)):
         check(event['index']==i and event['name']==name and event['event']==kind and event['point']==point and event['active']==meta['active'], 'input or focus mismatch')
         check(i==0 or event['ms']>events[i-1]['ms'], 'event order changed')
+        if case['expected'] != 'drag':
+            check(meta.get('input')=='foreground-move' and meta['active'], 'not an active foreground hover')
+            check(event.get('cursor')==point and event.get('buttons')==0, 'cursor off target or button down')
+            check(event.get('button_or_scroll_events')==0, 'button or scroll interference, or missing event monitor')
+        else:
+            check(meta['input']=='pid','unexpected gesture route')
+        check(all(event.get(k) is True for k in ('received','exposed','exposed_after')), 'delivery or visibility not witnessed')
     groups = [[] for _ in plan]
     times = [[] for _ in plan]
     last,phase,profile = 0,0,None
@@ -198,10 +223,24 @@ def compare(ref,sample,positive,out=None,calibration=frozenset()):
     a,base,held,area,sa = observe(ref,ref,known)
     b,other,shown,change,sb = observe(sample,ref,known)
     guards,defects,limits = [],[],[]
-    for key in ('scale','display_id','profile','icc','os','reduce_motion','active'):
+    for key in ('scale','display_id','profile','icc','os','reduce_motion','active','bounds'):
         if ref.meta[key] != sample.meta[key]:
             guards.append(key)
+    endpoints = {name:int(delta(left,right).sum()) for name,left,right in (
+        ('before',ref.before,sample.before),('shown',ref.held,sample.held),
+        ('after',ref.leave[-1],sample.leave[-1]))}
+    if any(endpoints.values()):
+        limits.append('raw endpoint frames differ, inspect original pixels')
+    if endpoints['before'] and not endpoints['shown'] and not endpoints['after']:
+        guards.append('initial frames differ despite identical held and restored frames')
     if ref.meta['bundle'] != sample.meta['bundle']:
+        stuck = (positive and not endpoints['before'] and not endpoints['shown'] and
+                 not a['raw_residual'] and b['raw_residual'] and
+                 all(np.array_equal(frame,sample.held) for frame in sample.leave[-3:]))
+        if stuck:
+            defects.append('not restored')
+        elif a['raw_residual'] or b['raw_residual']:
+            guards.append('unresolved raw restoration difference')
         events = ref.meta['events'] + sample.meta['events']
         if not all(event.get('exposed') and event.get('exposed_after') for event in events):
             guards.append('covered point or missing independent AX hit evidence')
@@ -267,10 +306,14 @@ def compare(ref,sample,positive,out=None,calibration=frozenset()):
         pixels[raw] = (255,40,100,255)
         Image.fromarray(pixels).save(out/'diff.png')
         Image.fromarray(delta(ref.held,sample.held).astype('uint8')*255).save(out/'full-diff.png')
-    states = {'status':'BLOCKED' if guards else 'FAIL' if defects else 'UNVERIFIED' if limits else 'PASS',
+    observations = sorted(set(defects)) if guards else []
+    if observations:
+        limits.append('blocked comparison, differences cannot be attributed to the tooltip')
+    states = {'raw_endpoint_diff_px':endpoints,'unconfirmed_signals':observations,
+              'status':'BLOCKED' if guards else 'FAIL' if defects else 'UNVERIFIED' if limits else 'PASS',
               'reference':a,'target':b,'diff_pixels':int(raw.sum()),'different_base_pixels':int(idle.sum()),
-              'blocks':guards,'failures':sorted(set(defects)),'uncertainty':limits}
-    states['stable_visual'] = 'BLOCKED' if guards else 'FAIL' if raw.any() or idle.any() or a['relative']!=b['relative'] else 'PASS'
+              'blocks':guards,'failures':[] if guards else sorted(set(defects)),'uncertainty':limits}
+    states['stable_visual'] = 'BLOCKED' if guards else 'FAIL' if raw.any() or idle.any() or a['relative']!=b['relative'] else 'UNVERIFIED' if any(endpoints.values()) else 'PASS'
     return states
 
 
@@ -299,16 +342,28 @@ def main():
                 row = compare(ref,sample,case['expected']=='present',options.out/key)
                 if not case['label']:
                     row['blocks'].append('anchor lacks an independent AX match')
-                    row['status']='BLOCKED'
-                if case['expected']=='absent' and rows.get('search-'+str(i),{}).get('status')!='PASS' and row['status']=='PASS':
-                    row['status']='UNVERIFIED';row['uncertainty'].append('no paired successful positive control')
+                    row['status']=row['stable_visual']='BLOCKED'
+                elif case['expected']=='absent' and row['status']=='PASS':
+                    for side,(folder,trace) in enumerate(((options.reference,ref),(options.candidate,sample))):
+                        suffix = 'preview' if side else 'alma'
+                        center = read_trace(folder/f'search-{i}-{suffix}',SPEC['cases']['search'],side,sha)
+                        check(all(center.meta[k]==trace.meta[k] for k in ('pid','window','profile','display_id','bounds','icc','os','reduce_motion')),
+                              'unrelated center control')
+                        check(np.array_equal(center.before,trace.before),'different initial scenes')
+                    if rows.get('search-'+str(i),{}).get('status')!='PASS':
+                        row['status']=row['stable_visual']='UNVERIFIED'
+                        row['uncertainty'].append('no paired successful positive control')
                 rows[key] = row
+            except FileNotFoundError as exc:
+                missing = Path(exc.filename)
+                status = 'UNVERIFIED' if missing.name=='trace.json' and not missing.parent.exists() else 'BLOCKED'
+                rows[key] = dict(status=status,reason=str(exc))
             except (OSError,ValueError,KeyError,IndexError,TypeError) as exc:
                 rows[key]={'status':'BLOCKED','reason':str(exc)}
     (options.out/'report.json').write_text(json.dumps(rows,indent=2,ensure_ascii=False))
     counts = Counter(r['status'] for r in rows.values())
     print(dict(counts))
-    return 2 if counts['BLOCKED'] else 1 if counts['FAIL'] else 3 if counts['UNVERIFIED'] else 0
+    return 1 if counts['FAIL'] else 2 if counts['BLOCKED'] else 3 if counts['UNVERIFIED'] else 0
 
 
 if __name__=='__main__':

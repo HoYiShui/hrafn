@@ -25,7 +25,6 @@ pub(in crate::desktop) struct PromptStash {
 
 struct StashMenu {
     session: usize,
-    revision: u64,
     selected: usize,
     scroll: ScrollHandle,
 }
@@ -118,13 +117,6 @@ impl PromptStash {
 
     pub(in crate::desktop) fn close_if_edited(&mut self, session: usize, revision: u64) {
         if self
-            .menu
-            .as_ref()
-            .is_some_and(|menu| menu.session == session && menu.revision != revision)
-        {
-            self.menu = None;
-        }
-        if self
             .notice
             .as_ref()
             .is_some_and(|(owner, shown, _)| *owner == session && *shown != revision)
@@ -165,10 +157,16 @@ impl Desktop {
             return false;
         }
         if !event.is_held {
+            self.toggle_prompt_stash(window, cx);
+        }
+        true
+    }
+
+    fn toggle_prompt_stash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_use_prompt_stash(cx) {
             let result = self.stash_prompt_or_restore(window, cx);
             self.report_stash_result(result, cx);
         }
-        true
     }
 
     fn open_stash_store() -> io::Result<StashStore> {
@@ -204,12 +202,15 @@ impl Desktop {
             self.persist_stash_draft(index, String::new(), cx)?;
         } else {
             match store.entries.len() {
-                0 => return Err(io::Error::other("没有暂存草稿。有草稿时按 ⌘S 暂存。")),
+                0 => {
+                    self.prompt_stash.menu = None;
+                    return Ok(());
+                }
                 1 => {
                     let id = store.entries[0].id;
                     self.restore_stashed_prompt(store, id, cx)?;
                 }
-                _ => self.toggle_stash_menu(cx),
+                _ => self.toggle_stash_menu(),
             }
         }
         self.focus_composer(window, cx);
@@ -247,14 +248,13 @@ impl Desktop {
         cx.notify();
     }
 
-    fn toggle_stash_menu(&mut self, cx: &App) {
+    fn toggle_stash_menu(&mut self) {
         let index = self.current;
         self.prompt_stash.menu = if self.stash_menu().is_some() {
             None
         } else {
             Some(StashMenu {
                 session: index,
-                revision: self.sessions[index].field.read(cx).edits().0,
                 selected: 0,
                 scroll: ScrollHandle::new(),
             })
@@ -274,9 +274,7 @@ impl Desktop {
         }
         let rows = self.prompt_stash.entries.len();
         let list = if self.stash_menu().is_some() {
-            30. + (27. * rows as f32).min((viewport_height * 0.25).clamp(66., 180.))
-        } else if rows > 0 {
-            29.
+            6. + (27. * rows as f32).min((viewport_height * 0.25).clamp(66., 180.))
         } else {
             0.
         };
@@ -346,33 +344,11 @@ impl Desktop {
             .notice
             .as_ref()
             .filter(|(owner, _, _)| *owner == self.current);
-        if !self.can_edit_visible_composer() || (entries.is_empty() && notice.is_none()) {
+        if !self.can_edit_visible_composer() || (self.stash_menu().is_none() && notice.is_none()) {
             return None;
         }
         let menu = self.stash_menu();
         let index = self.current;
-        let label = format!("暂存 {}", entries.len());
-        let toggle = || {
-            button(p, "stash-toggle", false)
-                .h(px(24.))
-                .text_size(px(12.))
-                .aria_expanded(menu.is_some())
-                .tooltip(Tooltip::with_meta("暂存草稿", "⌘S"))
-                .child(glyph(
-                    include_bytes!("../../../../assets/composer-stash.svg"),
-                    13.,
-                    p.muted,
-                ))
-                .child(label.clone())
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    if app.current == index && app.can_use_prompt_stash(cx) {
-                        app.toggle_stash_menu(cx);
-                        app.focus_composer(window, cx);
-                        cx.notify();
-                    }
-                }))
-        };
         let panel = menu.map(|menu| {
             div()
                 .w_full()
@@ -380,13 +356,6 @@ impl Desktop {
                 .border_1()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.surface))
-                .child(
-                    row()
-                        .px(px(4.))
-                        .border_b_1()
-                        .border_color(rgb(p.border))
-                        .child(toggle()),
-                )
                 .child(
                     div()
                         .id("stash-list")
@@ -431,9 +400,6 @@ impl Desktop {
             div()
                 .w_full()
                 .pb(px(4.))
-                .when(menu.is_none() && !entries.is_empty(), |bar| {
-                    bar.child(row().justify_end().child(toggle()))
-                })
                 .children(panel)
                 .children(notice.map(|(_, _, text)| {
                     div()

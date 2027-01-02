@@ -362,10 +362,10 @@ impl Chart {
 
     pub(super) fn overlay_top(&self) -> f32 {
         match (self.settings.ohlc, self.show_ema) {
-            (true, true) => 64.,
-            (true, false) => 43.,
-            (false, true) => 46.,
-            (false, false) => 25.,
+            (true, true) => 44.,
+            (true, false) => 23.,
+            (false, true) => 26.,
+            (false, false) => 5.,
         }
     }
 

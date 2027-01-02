@@ -82,7 +82,7 @@ impl Desktop {
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(rgb(p.muted))
-            .child("已停止生成");
+            .child(div().text_color(rgb(p.text)).child("已停止生成"));
         if ui
             .pending
             .as_ref()
@@ -98,7 +98,11 @@ impl Desktop {
             _ => {}
         }
         if notice.is_some() || text_recovery.is_some() {
-            panel = panel.child("这条消息仍待处理，交易确认暂缓。");
+            panel = panel.child(if target.is_some() {
+                "原消息待你处理，交易确认暂缓。"
+            } else {
+                "原消息待发送者处理，交易确认暂缓。"
+            });
         }
         let Some(target) = target else {
             return if notice.is_some() || text_recovery.is_some() {
@@ -132,6 +136,7 @@ impl Desktop {
                     .gap(px(4.))
                     .child(
                         button(p, format!("cancel-text-recovery-{event}"), false)
+                            .aria_label("返回")
                             .child("返回")
                             .on_click(move |_, _, cx| {
                                 cancel.update(cx, |app, cx| {
@@ -144,6 +149,7 @@ impl Desktop {
                     )
                     .child(
                         button(p, format!("confirm-text-recovery-{event}"), true)
+                            .aria_label(confirm_label)
                             .child(confirm_label)
                             .on_click(move |_, _, cx| {
                                 desktop.update(cx, |app, cx| {
@@ -156,6 +162,7 @@ impl Desktop {
             panel = panel.child(
                 div().flex().child(
                     button(p, format!("text-recovery-{event}"), false)
+                        .aria_label(label)
                         .child(label)
                         .on_click(move |_, _, cx| {
                             desktop.update(cx, |app, cx| {

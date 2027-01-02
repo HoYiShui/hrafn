@@ -11,6 +11,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 const root = await mkdtemp(resolve('target/browser-replay-'));
 const article = '市场公告 · 仅用于研究。';
 const draft = '比较这两次声明';
+const hidden = process.argv.includes('--hidden');
 const widths = [];
 let loads = 0;
 const longText = '📉'.repeat(2500) + '不应出现在截短后的尾部';
@@ -27,7 +28,9 @@ const server = createServer((req, res) => {
     res.end(`<!doctype html><title>公告</title><main>${article}${loads > 1 ? longText : ''}</main>
       <script>let last; function measure() {
         if (last !== innerWidth) fetch('/width?w=' + (last = innerWidth));
-      } measure(); addEventListener('resize', measure);</script>`);
+      } measure(); addEventListener('resize', measure);
+      // A hidden WebKit window can defer resize events across an overlay.
+      ${hidden ? 'setInterval(measure, 150);' : ''}</script>`);
   } else res.writeHead(404).end();
 });
 server.listen(0, '127.0.0.1');
@@ -35,7 +38,7 @@ await once(server, 'listening');
 const live = process.argv.includes('--fed');
 const url = live ? 'https://www.federalreserve.gov/newsevents/pressreleases/monetary20261209a.htm'
   : `http://127.0.0.1:${server.address().port}/article`;
-const child = spawn('target/debug/examples/window', ['--gpu', resolve(root, 'frames'), '--stdin'], {
+const child = spawn('target/debug/examples/window', ['--gpu', ...(hidden ? ['--hidden'] : []), resolve(root, 'frames'), '--stdin'], {
   env: { ...process.env, HRAFN_DESKTOP_BACKGROUND: '1', HRAFN_DESKTOP_STATE_DIR: resolve(root, 'state') },
   stdio: ['pipe', 'pipe', 'inherit'], timeout: 65000,
 });
@@ -60,14 +63,25 @@ async function assertWidth(zoom) {
 }
 try {
   console.log(root);
-  await inspect('resize,1184,784', 'key,cmd-l', `commit,${draft}`, 'button,dock-browser', 'wait,440',
-    'no-button,browser-zoom-in', 'button,browser-address', `commit,${url}`, 'button,browser-go');
+  const closed = await inspect('resize,1184,784', 'key,cmd-l', `commit,${draft}`,
+    'stroke,cmd-shift-j', 'wait,440', 'button,browser-address',
+    'stroke,cmd-shift-j', 'wait,440', 'no-button,browser-address');
+  assert.equal(closed.draft, draft);
+  await inspect('button,sidebar-more', 'wait,250', 'stroke,cmd-shift-j', 'wait,440',
+    'no-button,browser-address', 'stroke,escape', 'wait,250');
+  await inspect('stroke,cmd-shift-j', 'wait,440', 'no-button,browser-zoom-in',
+    'button,browser-address', `commit,${url}`, 'button,browser-go');
   await assertWidth(1);
   const start = Date.now();
   while (!(await inspect('wait,200')).browser_ready) assert(Date.now() - start < 35000, 'page not ready');
   await inspect('button,browser-zoom-in', 'move,310,320', 'wait,520', 'shot,large');
   await assertWidth(1.25);
-  await inspect('button,dock-chart', 'wait,400', 'button,dock-browser', 'wait,480', 'button,browser-zoom-in');
+  await inspect('select-web-page', 'stroke,cmd-k', 'wait,300', 'nav,focus,search',
+    'no-button,browser-address', 'assert-web-hidden', 'shot,search-over-web',
+    'stroke,escape', 'wait,300', 'assert-web-visible', 'shot,web-after-search');
+  await inspect('button,dock-chart', 'wait,400', 'assert-web-hidden', 'shot,chart-after-search',
+    'button,dock-browser', 'wait,480', 'assert-web-visible', 'shot,before-zoom',
+    'button,browser-zoom-in', 'wait,360', 'shot,after-zoom');
   await assertWidth(1.5);
   await inspect('button,browser-zoom-reset', 'wait,250');
   await assertWidth(1);
@@ -98,12 +112,20 @@ try {
     assert(expected.includes('📉') && expected.includes('引用已截短'));
     assert(!expected.includes('不应出现在截短后的尾部') && !expected.includes('\uFFFD'));
     assert(expected.isWellFormed() && expected.length <= 4096);
-    await inspect('resize,1184,784', 'wait,420');
+    await inspect('select-web-page', 'stroke,cmd-shift-j', 'wait,440', 'no-button,browser-address',
+      'assert-web-hidden', 'nav,focus,composer', 'stroke,cmd-shift-j', 'wait,440', 'assert-web-visible',
+      // Opening a single pane preserves the closed split preference when widening.
+      'resize,1184,784', 'wait,420', 'no-button,browser-address', 'assert-web-hidden',
+      'stroke,cmd-shift-j', 'wait,440', 'assert-web-visible');
     const full = await inspect('select-web-page', 'button,browser-quote-selection', 'wait,420', 'shot,full');
     assert.equal(full.draft, expected, 'the full draft must not be overwritten');
     console.log('PASS reload, empty selection, narrow view and UTF-16 budget', expected.length);
   }
-  const other = await inspect('button,session-open-1', 'wait,460', 'shot,other');
+  await inspect('select-web-page', 'stroke,cmd-k', 'wait,300', 'nav,focus,search',
+    'no-button,browser-address', 'assert-web-hidden', 'stroke,escape', 'wait,300', 'assert-web-visible',
+    'select-web-page', 'stroke,cmd-,', 'wait,300', 'no-button,browser-address', 'assert-web-hidden',
+    'stroke,escape', 'wait,300', 'assert-web-visible');
+  const other = await inspect('button,session-open-1', 'wait,460', 'assert-web-hidden', 'shot,other');
   assert.equal(other.index, 1);
   assert.equal(other.draft, '');
   const back = await inspect('button,session-open-0', 'wait,460', 'shot,returned');

@@ -1,3 +1,4 @@
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use std::{
     collections::{HashMap, HashSet},
     time::{Duration, Instant},
@@ -45,6 +46,7 @@ pub(super) struct WatchPanel {
     read: ReadState,
     last: Option<(Timestamp, WatchSnapshot)>,
     drawings: Vec<SourcedDrawing>,
+    drawing_adoption_pending: bool,
     reading: bool,
     generation: u64,
     next_read: Option<Instant>,
@@ -95,6 +97,7 @@ impl Default for WatchPanel {
             read: ReadState::Idle,
             last: None,
             drawings: Vec::new(),
+            drawing_adoption_pending: false,
             reading: false,
             generation: 0,
             next_read: None,
@@ -131,9 +134,7 @@ impl WatchPanel {
     pub(super) fn remove_dialogue_sources(&mut self, removed: &HashSet<Uuid>) {
         // Discard a read started under the previous grant without dropping
         // unrelated Watch records or their last-sync status.
-        self.generation += 1;
-        self.reading = false;
-        self.next_read = None;
+        self.invalidate_read();
         if let Some((_, snapshot)) = &mut self.last {
             for watch in &mut snapshot.watches {
                 if watch
@@ -150,10 +151,19 @@ impl WatchPanel {
                     self.controls.stale_target = None;
                 }
             }
+            let mut drawings_changed = false;
             for item in &mut snapshot.follow_ups {
+                let count = item.event.sources.len();
                 item.event
                     .sources
                     .retain(|source| !removed.contains(&source.event_ref));
+                if item.event.sources.len() != count && !item.chart_drawings.is_empty() {
+                    item.chart_drawings.clear();
+                    drawings_changed = true;
+                }
+            }
+            if drawings_changed {
+                self.drawings = build_watch_drawings(snapshot);
             }
             self.scroll.remeasure_items(0..self.scroll.item_count());
         }
@@ -166,10 +176,14 @@ impl WatchPanel {
         self.read = ReadState::Failed(WatchReadError::Inaccessible("访问权限已变更".into()));
     }
 
-    pub(super) fn activate(&mut self) {
+    fn invalidate_read(&mut self) {
         self.generation += 1;
         self.reading = false;
         self.next_read = None;
+    }
+
+    pub(super) fn activate(&mut self) {
+        self.invalidate_read();
         self.failures = 0;
         self.read = ReadState::Idle;
     }
@@ -184,6 +198,19 @@ impl WatchPanel {
 
     pub(super) fn chart_drawings(&self) -> impl Iterator<Item = &SourcedDrawing> + Clone {
         self.drawings.iter()
+    }
+
+    pub(super) fn chart_drawings_are_stale(&self) -> bool {
+        self.failures > 0 && !self.drawings.is_empty()
+    }
+
+    pub(super) fn can_adopt_drawings(&self) -> bool {
+        !self.drawing_adoption_pending
+    }
+
+    fn require_drawing_revalidation(&mut self) {
+        self.drawing_adoption_pending = true;
+        self.invalidate_read();
     }
 
     fn clear_snapshot(&mut self) {
@@ -220,10 +247,44 @@ impl WatchPanel {
         true
     }
 
-    fn apply_read(&mut self, result: Result<WatchSnapshot, WatchReadError>, at: Timestamp) {
+    pub(super) fn read_generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn has_lost_publication(&self, next: &WatchSnapshot) -> bool {
+        let Some((_, previous)) = &self.last else {
+            return false;
+        };
+        let next: HashMap<_, _> = next
+            .follow_ups
+            .iter()
+            .filter(|item| item.is_published_market_reply())
+            .map(|item| (item.message_ref, item))
+            .collect();
+        previous
+            .follow_ups
+            .iter()
+            .filter(|item| item.is_published_market_reply())
+            .any(|item| {
+                next.get(&item.message_ref).is_none_or(|next| {
+                    item.chart_drawings
+                        .iter()
+                        .filter(|draw| !draw.removed)
+                        .any(|draw| !next.chart_drawings.contains(draw))
+                })
+            })
+    }
+
+    fn apply_read(&mut self, result: Result<WatchSnapshot, WatchReadError>, at: Timestamp) -> bool {
         let delay;
+        let mut lost_publication = false;
         self.read = match result {
             Ok(snapshot) => {
+                lost_publication = self.has_lost_publication(&snapshot);
+                let revalidated = std::mem::take(&mut self.drawing_adoption_pending);
+                if lost_publication || revalidated {
+                    self.invalidate_read();
+                }
                 self.failures = 0;
                 delay = if snapshot.paginated { 30 } else { 8 };
                 self.update_snapshot(snapshot, at);
@@ -266,6 +327,7 @@ impl WatchPanel {
             }
         };
         self.next_read = Some(Instant::now() + Duration::from_secs(delay));
+        lost_publication
     }
 
     window_replay_fixture!(
@@ -285,11 +347,9 @@ impl WatchPanel {
         &mut self,
         snapshot: WatchSnapshot,
         target: crate::api::workspace_action::WatchTarget,
-    ) -> bool {
+    ) -> Option<bool> {
         let id = RecordId::Watch(target.watch_ref);
-        let Some(item_ix) = record_ids(&snapshot).position(|record| record == id) else {
-            return false;
-        };
+        let item_ix = record_ids(&snapshot).position(|record| record == id)?;
         if !snapshot.watches.iter().any(|watch| {
             watch.watch_ref == target.watch_ref && watch.revision == target.expected_revision
         }) || self.last.as_ref().is_some_and(|(_, last)| {
@@ -297,18 +357,18 @@ impl WatchPanel {
                 watch.watch_ref == target.watch_ref && watch.revision > target.expected_revision
             })
         }) {
-            return false;
+            return None;
         }
         self.activate();
         self.today_source = None;
-        self.apply_read(Ok(snapshot), Timestamp::now());
+        let lost_publication = self.apply_read(Ok(snapshot), Timestamp::now());
         self.expanded.insert(id);
         self.scroll.remeasure_items(item_ix..item_ix + 1);
         self.scroll.scroll_to(ListOffset {
             item_ix,
             offset_in_item: px(0.),
         });
-        true
+        Some(lost_publication)
     }
 
     pub(super) fn open_today_source(
@@ -316,7 +376,7 @@ impl WatchPanel {
         snapshot: WatchSnapshot,
         watch_ref: Uuid,
         sample: Option<WatchSample>,
-    ) {
+    ) -> bool {
         let item_ix = record_ids(&snapshot).position(|id| id == RecordId::Watch(watch_ref));
         self.today_source = snapshot
             .watches
@@ -328,13 +388,14 @@ impl WatchPanel {
                 sample,
             });
         self.open = true;
-        self.apply_read(Ok(snapshot), Timestamp::now());
+        let lost_publication = self.apply_read(Ok(snapshot), Timestamp::now());
         if let Some(item_ix) = item_ix {
             self.scroll.scroll_to(ListOffset {
                 item_ix,
                 offset_in_item: px(0.),
             });
         }
+        lost_publication
     }
 
     window_replay_fixture!(
@@ -502,6 +563,14 @@ impl Desktop {
         self.read_watch(self.current, true, cx);
     }
 
+    pub(super) fn revalidate_watch_sources(&mut self, index: usize, cx: &mut Context<Self>) {
+        // A read started before the dialogue update can still carry the old grant.
+        self.sessions[index].watch.require_drawing_revalidation();
+        if self.current == index {
+            self.read_watch(index, false, cx);
+        }
+    }
+
     fn read_watch(&mut self, index: usize, manual: bool, cx: &mut Context<Self>) {
         let foreground = index == self.current;
         let session = &mut self.sessions[index];
@@ -548,6 +617,9 @@ impl Desktop {
                 {
                     return;
                 }
+                if matches!(result, Err(WatchReadError::Unavailable(_))) {
+                    app.reload_history_if_overlapping(index, cx);
+                }
                 let inaccessible = matches!(result, Err(WatchReadError::Inaccessible(_)));
                 if inaccessible {
                     if foreground {
@@ -570,13 +642,17 @@ impl Desktop {
                     }
                     Err(_) => true,
                 };
-                if !foreground && let Ok(snapshot) = result {
+                let lost_publication = if !foreground && let Ok(snapshot) = result {
                     session.watch.record_background_snapshot(snapshot);
+                    false
                 } else {
-                    session.watch.apply_read(result, Timestamp::now());
+                    session.watch.apply_read(result, Timestamp::now())
+                };
+                if lost_publication {
+                    app.revalidate_dialogue_after_watch_loss(index, cx);
                 }
                 if foreground && changed {
-                    app.check_watch_candles_access(cx);
+                    app.refresh_agent_layer(cx);
                 }
                 if inaccessible || (foreground && changed) {
                     app.refresh_follow_up_rows(index, cx);
@@ -656,7 +732,7 @@ impl Desktop {
                 .role(Role::Button)
                 .aria_label("关闭跟进")
                 .aria_keyshortcuts("Escape")
-                .tooltip(ely_core::primitives::Tooltip::text("关闭跟进 · Esc"))
+                .desktop_tip(Tooltip::with_meta("关闭跟进", "Esc"))
                 .child("关闭")
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.close_watch_if_open(cx);
@@ -1658,13 +1734,13 @@ mod tests {
             }
             page
         };
-        assert!(!panel.open_workspace_watch(page(3), target));
+        assert_eq!(panel.open_workspace_watch(page(3), target), None);
         assert!(panel.expanded.is_empty());
-        assert!(panel.open_workspace_watch(page(2), target));
+        assert_eq!(panel.open_workspace_watch(page(2), target), Some(false));
         assert_eq!(panel.expanded, [RecordId::Watch(target.watch_ref)].into());
         assert_eq!(panel.scroll.logical_scroll_top().item_ix, 1);
         panel.apply_read(Ok(page(3)), Timestamp::now());
-        assert!(!panel.open_workspace_watch(page(2), target));
+        assert_eq!(panel.open_workspace_watch(page(2), target), None);
         panel.revoke_access();
         assert!(panel.expanded.is_empty());
     }
@@ -1783,6 +1859,23 @@ mod tests {
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[0].outcomes, [("no_crossing", 2), ("triggered", 1)]);
         assert_eq!(rows[4].sample.price.as_deref(), Some("49174.0"));
+    }
+
+    #[test]
+    fn revalidates_without_accepting_a_late_snapshot_or_clearing_an_outage() {
+        let mut panel = WatchPanel::default();
+        let now = std::time::Instant::now();
+        let at = Timestamp::from_second(100).unwrap();
+        panel.apply_read(Ok(WatchSnapshot::default()), at);
+        panel.apply_read(Err(WatchReadError::Failed("offline".into())), at);
+        let old = panel.begin_read(now, true).unwrap();
+        panel.invalidate_read();
+        let new = panel.begin_read(now, false).unwrap();
+        assert!(!panel.complete_read(old));
+        assert!(panel.reading);
+        assert!(panel.failures > 0);
+        assert!(panel.last.is_some());
+        assert!(panel.complete_read(new));
     }
 
     #[test]
@@ -1990,7 +2083,9 @@ mod tests {
                 "input_ref": Uuid::new_v4(), "message_ref": Uuid::new_v4(), "seq": seq,
                 "received_at_ms": seq, "queued_at_ms": seq, "semantic_status": "processed",
                 "delivery": "sent", "text": "Core 已验收盘（UTC）\n\n模型分析\n**SOL** 收于 61.421。还要看哪里？",
-                "event": {"kind":"market_observation"},
+                "event": {"kind":"market_observation", "sources": [
+                    {"event_ref": Uuid::from_u128(seq as u128), "seq": seq}
+                ]},
                 "chart_drawings": [{"instrument":"SOL", "interval":"15m", "as_of_ms":1798249500000_i64,
                     "drawing_ref":id, "revision":seq, "removed":removed, "label":"收盘价",
                     "annotation":{"kind":"horizontal_line", "start_ms":1798248600000_i64, "price":"61.421"}}]
@@ -2018,15 +2113,203 @@ mod tests {
             Timestamp::now(),
         );
         assert_eq!(panel.chart_drawings().count(), 1);
+        assert!(panel.chart_drawings_are_stale());
+        assert!(panel.can_adopt_drawings());
+        panel.remove_dialogue_sources(&[Uuid::from_u128(2)].into());
+        assert_eq!(
+            panel
+                .chart_drawings()
+                .map(|draw| draw.seq)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        panel.apply_read(Ok(WatchSnapshot::default()), Timestamp::now());
+        assert!(panel.latest_market_reply().is_none());
+        assert_eq!(panel.chart_drawings().count(), 0);
+        assert!(!panel.chart_drawings_are_stale());
+
+        let readable = || WatchSnapshot {
+            follow_ups: vec![entry(2, false)],
+            ..Default::default()
+        };
+        panel.apply_read(Ok(readable()), Timestamp::now());
+        assert_eq!(panel.chart_drawings().count(), 1);
+        assert!(!panel.chart_drawings_are_stale());
+        panel.deactivate();
+        panel.activate();
+        assert!(panel.latest_market_reply().is_none());
+        assert_eq!(panel.chart_drawings().count(), 0);
+        panel.apply_read(Ok(readable()), Timestamp::now());
         panel.revoke_access();
         assert!(panel.latest_market_reply().is_none());
         assert_eq!(panel.chart_drawings().count(), 0);
+
         let snapshot = WatchSnapshot {
             follow_ups: vec![entry(3, true), entry(2, false)],
             ..Default::default()
         };
         panel.apply_read(Ok(snapshot), Timestamp::now());
         assert_eq!(panel.chart_drawings().count(), 0);
+    }
+
+    #[test]
+    fn account_source_loss_revalidates_both_read_orders_without_cross_revoking() {
+        use crate::{
+            annotation::Instrument,
+            api::{ChartContext, ChartKey, Interval, ResultProtocol, ResultRead},
+            desktop::{
+                agent_drawings::build_watch_layer_hint,
+                conversation::{Conversation, Message},
+            },
+        };
+
+        let watch_id = Uuid::from_u128(10);
+        let watch_drawing = Uuid::from_u128(11);
+        let dependent = Uuid::from_u128(12);
+        let independent = Uuid::from_u128(13);
+        let timestamp = 1_798_249_500_000_i64;
+        let now = Timestamp::now();
+        let drawing = |id, price| {
+            json!({
+                "instrument":"ETH", "interval":"15m", "as_of_ms":timestamp,
+                "drawing_ref":id, "revision":1, "removed":false, "label":"来源标线",
+                "annotation":{"kind":"horizontal_line", "start_ms":timestamp-900_000, "price":price}
+            })
+        };
+        let follow_up = || WatchSnapshot {
+            follow_ups: vec![
+                serde_json::from_value(json!({
+                    "input_ref": Uuid::from_u128(9), "message_ref": watch_id, "seq": 4,
+                    "received_at_ms": timestamp, "queued_at_ms": timestamp,
+                    "semantic_status": "processed", "delivery": "sent", "text": "旧行情跟进",
+                    "event": {"kind":"market_observation"},
+                    "chart_drawings":[drawing(watch_drawing, "3465.5")]
+                }))
+                .unwrap(),
+            ],
+            ..Default::default()
+        };
+        let result =
+            |text, drawings| json!({"state":"reply", "text":text, "chart_drawings":drawings});
+        let old_reply = || result("依赖账户原答", json!([drawing(dependent, "3476.5")]));
+        let row = |seq, value, observation| {
+            Message::from_history(
+                serde_json::from_value(json!({
+                    "session_ref":Uuid::nil(), "event_ref":Uuid::from_u128(seq), "seq":seq,
+                    "request_id":format!("request-{seq}"), "text":"用户原问", "result":value
+                }))
+                .unwrap(),
+                observation,
+            )
+        };
+        let viewport = ChartContext::new(
+            ChartKey::new(Instrument::Eth, Interval::M15),
+            timestamp,
+            (timestamp - 900_000, timestamp + 900_000),
+        )
+        .unwrap();
+        let assert_watch = |panel: &WatchPanel, readable| {
+            assert_eq!(
+                panel.shows_published_reply(watch_id, "旧行情跟进"),
+                readable
+            );
+            assert_eq!(panel.get_market_reply_row(watch_id).is_some(), readable);
+            assert_eq!(
+                build_watch_layer_hint(
+                    panel.chart_drawings().filter(|draw| draw.event == watch_id),
+                    &viewport,
+                    None,
+                )
+                .is_some(),
+                readable
+            );
+        };
+
+        for history_first in [true, false] {
+            let mut panel = WatchPanel::default();
+            panel.open = true;
+            assert!(!panel.apply_read(Ok(follow_up()), now));
+            let old_watch = panel.begin_read(super::Instant::now(), true).unwrap();
+            let mut conversation = Conversation::default();
+            conversation.merge(row(5, old_reply(), 1));
+            conversation.merge(row(
+                6,
+                result("独立原答", json!([drawing(independent, "3470.5")])),
+                1,
+            ));
+            let hide_dependent = |conversation: &mut Conversation| {
+                conversation.merge(row(
+                    5,
+                    result("当前无法查看这条回复。请重新查询。", json!([])),
+                    3,
+                ));
+                assert!(conversation.messages[0].has_hidden_reply());
+                assert_eq!(conversation.messages[0].text.as_deref(), Some("用户原问"));
+                assert!(conversation.source_loss_revision > 0);
+                assert!(
+                    !conversation.update_result(
+                        "request-5",
+                        Uuid::from_u128(5),
+                        ResultRead::Found(Box::new(
+                            serde_json::from_value({
+                                let mut late = old_reply();
+                                late["schema_version"] = json!(1);
+                                late["kind"] = json!("result");
+                                late["event_ref"] = json!(Uuid::from_u128(5));
+                                late
+                            })
+                            .unwrap()
+                        )),
+                        ResultProtocol::Progress,
+                        2
+                    )
+                );
+                conversation.merge(row(5, old_reply(), 2));
+                assert!(conversation.messages[0].has_hidden_reply());
+            };
+            if history_first {
+                hide_dependent(&mut conversation);
+                panel.require_drawing_revalidation();
+                assert!(!panel.complete_read(old_watch));
+                assert_watch(&panel, true);
+                assert!(!panel.can_adopt_drawings());
+                let retry = panel.begin_read(super::Instant::now(), false).unwrap();
+                assert!(panel.complete_read(retry));
+                assert!(!panel.apply_read(Err(WatchReadError::Failed("offline".into())), now));
+                assert_watch(&panel, true);
+                assert!(!panel.can_adopt_drawings());
+                let mut refreshed = follow_up();
+                let independent_watch = Uuid::from_u128(14);
+                refreshed.follow_ups[0].message_ref = independent_watch;
+                refreshed.follow_ups[0].chart_drawings[0].drawing_ref = Uuid::from_u128(15);
+                let fresh = panel.begin_read(super::Instant::now(), true).unwrap();
+                assert!(panel.complete_read(fresh));
+                assert!(panel.apply_read(Ok(refreshed), now));
+                assert!(panel.can_adopt_drawings());
+                assert_eq!(
+                    panel.chart_drawings().next().unwrap().event,
+                    independent_watch
+                );
+                assert!(!panel.complete_read(old_watch));
+                assert!(!panel.complete_read(retry));
+            } else {
+                assert!(panel.complete_read(old_watch));
+                assert!(panel.apply_read(Ok(WatchSnapshot::default()), now));
+                assert_watch(&panel, false);
+                assert!(!panel.complete_read(old_watch));
+                assert!(!conversation.messages[0].has_hidden_reply());
+                assert_eq!(conversation.oldest_readable_reply_seq(), Some(5));
+                hide_dependent(&mut conversation);
+            }
+            assert_watch(&panel, false);
+            assert_eq!(
+                conversation
+                    .chart_drawings()
+                    .map(|draw| draw.snapshot.drawing_ref)
+                    .collect::<Vec<_>>(),
+                [independent]
+            );
+        }
     }
 
     #[test]

@@ -2,7 +2,8 @@ use super::{
     layout::{button, row},
     *,
 };
-use ely_core::primitives::{FocusScope, Tooltip};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
+use ely_core::primitives::FocusScope;
 use ely_finance::Candle;
 use gpui::prelude::FluentBuilder;
 use jiff::Timestamp;
@@ -289,7 +290,7 @@ impl Desktop {
         let p = Palette::get(cx);
         button(p, "trade-replay", false)
             .aria_label("逐根回放")
-            .tooltip(Tooltip::text(
+            .desktop_tip(Tooltip::text(
                 "逐根回放 · 从当前视口左侧第一根已收盘 K 线开始",
             ))
             .on_click(cx.listener(|app, _, window, cx| app.start_trade_replay(None, window, cx)))
@@ -332,7 +333,7 @@ impl Desktop {
                 cx.listener(|app, _: &appearance::OpenAppearance, _, cx| app.open_appearance(cx)),
             )
             .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !app.appearance_open {
+                if event.keystroke.key == "escape" && !app.is_settings_open() {
                     app.exit_trade_replay(window, cx);
                     cx.stop_propagation();
                 }
@@ -423,7 +424,7 @@ impl Desktop {
                         )
                         .child(self.render_replay_charts(replay, width, cx))
                         .child(self.fill_review(&replay.chart, true, cx))
-                        .children(self.appearance_dialog(cx)),
+                        .children(self.settings_dialog(cx)),
                 ),
             )
             .into_any_element()
@@ -599,7 +600,7 @@ impl Desktop {
                 .child(
                     button(p, "fill-source", false)
                         .child("来源")
-                        .tooltip(Tooltip::text(source)),
+                        .desktop_tip(Tooltip::text(source)),
                 );
             let start = fill.executed_at_ms;
             if !replay

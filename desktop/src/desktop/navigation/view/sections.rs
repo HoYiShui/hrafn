@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -52,6 +53,7 @@ pub(super) enum RowDepth {
 }
 
 const RECENT_LIMIT: usize = 5;
+pub(super) const GROUP_CHILD_INSET: Pixels = px(19.5);
 
 pub(super) enum NavigationItem<'a> {
     Personal(usize),
@@ -302,20 +304,29 @@ impl Desktop {
                 cx.notify();
             }));
         div()
-            .relative()
             .flex_shrink_0()
-            .pl(px(24.))
+            .pl(GROUP_CHILD_INSET)
             .pb(px(6.))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(16.))
-                    .top_0()
-                    .bottom(px(9.))
-                    .w(px(1.))
-                    .bg(rgb(p.border)),
-            )
             .child(control)
+    }
+
+    fn get_session_index_for_group_drop(
+        &self,
+        drag: &rows::SessionDrag,
+        target: Option<&str>,
+    ) -> Option<usize> {
+        let index = self
+            .sessions
+            .iter()
+            .position(|s| s.navigation_id == drag.id)?;
+        (!self.sessions[index].is_personal()
+            && !self.is_navigation_revoked(index)
+            && !self.is_session_archived(index)
+            && self
+                .navigation_metadata(index)
+                .and_then(|entry| entry.group.as_deref())
+                != target)
+            .then_some(index)
     }
 
     pub(super) fn navigation_section_header(
@@ -363,7 +374,7 @@ impl Desktop {
         .h(px(if pinned { 22. } else { 30. }))
         .pl(px(if pinned { 8. } else { 6.5 }))
         .pr(px(7.))
-        .gap(px(if pinned { 4. } else { 9. }))
+        .gap(px(if pinned { 4. } else { 7. }))
         .justify_start()
         .rounded(px(6.))
         .focus_ring(cx)
@@ -374,33 +385,31 @@ impl Desktop {
                 SectionKind::Group(name) => Some(name.to_owned()),
                 _ => None,
             };
-            let highlight = target.clone();
+            let hover_target = target.clone();
+            let desktop = cx.weak_entity();
             button
-                .drag_over::<rows::SessionDrag>(move |s, drag, _, _| {
-                    if drag.group == highlight {
-                        s
-                    } else {
+                .drag_over::<rows::SessionDrag>(move |s, drag, _, cx| {
+                    if desktop.upgrade().is_some_and(|desktop| {
+                        desktop
+                            .read(cx)
+                            .get_session_index_for_group_drop(drag, hover_target.as_deref())
+                            .is_some()
+                    }) {
+                        drag.over_drop_target.set(true);
                         s.bg(rgb(p.selection)).text_color(rgb(p.text))
+                    } else {
+                        s
                     }
                 })
                 .on_drop(cx.listener(move |app, drag: &rows::SessionDrag, _, cx| {
-                    let Some(index) = app.sessions.iter().position(|s| s.navigation_id == drag.id)
-                    else {
-                        return;
-                    };
-                    if !app.sessions[index].is_personal()
-                        && !app.is_navigation_revoked(index)
-                        && !app.is_session_archived(index)
-                        && app
-                            .navigation_metadata(index)
-                            .and_then(|entry| entry.group.as_ref())
-                            != target.as_ref()
+                    if let Some(index) =
+                        app.get_session_index_for_group_drop(drag, target.as_deref())
                     {
                         app.move_session_to_group(index, target.clone(), cx);
                     }
                 }))
         })
-        .tooltip(Tooltip::text(label))
+        .desktop_tip(Tooltip::text(label))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(cx.listener(move |app, _, _, cx| {
             app.navigation.update(|data| {
@@ -432,40 +441,34 @@ impl Desktop {
             div()
                 .min_w_0()
                 .truncate()
-                .text_size(px(if pinned { 11. } else { 13. }))
-                .line_height(px(if pinned { 15.5 } else { 18.2 }))
-                .font_weight(if pinned {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(rgb(if pinned { p.muted } else { p.text }))
+                .text_size(px(if pinned { 11. } else { 12.5 }))
+                .line_height(px(if pinned { 15.5 } else { 16.25 }))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(if pinned { p.muted } else { p.prose }))
                 .child(name),
         )
-        .when(folded || pinned, |b| {
-            b.child(
-                row()
-                    .id("section-chevron")
-                    .flex_shrink_0()
-                    .when(!pinned, |r| r.ml(px(-4.)))
-                    .when(!folded, |r| {
-                        r.opacity(0.).group_hover(group, |s| s.opacity(1.))
-                    })
-                    .child(
-                        small_icon(
-                            if folded {
-                                IconName::ChevronRight
-                            } else {
-                                IconName::ChevronDown
-                            },
-                            p.muted,
-                        )
-                        .scale(0.75),
-                    ),
-            )
-        })
+        .child(
+            row()
+                .id("section-chevron")
+                .flex_shrink_0()
+                .when(!folded, |r| {
+                    r.opacity(0.).group_hover(group, |s| s.opacity(1.))
+                })
+                .child(
+                    small_icon(
+                        if folded {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        },
+                        p.muted,
+                    )
+                    .scale(0.75),
+                ),
+        )
         .child(div().flex_1())
         .child(status.marks(p, true))
+        .child(auxiliary_text(p.muted).child(count.to_string()))
         .when(!pinned && self.can_create_session(), |row| {
             let hint = self
                 .session_creation_status()
@@ -485,7 +488,7 @@ impl Desktop {
                     .group_hover(new_hover, |s| s.opacity(1.))
                     .focus(|s| s.opacity(1.))
                     .aria_label(hint.clone())
-                    .tooltip(Tooltip::text(hint))
+                    .desktop_tip(Tooltip::text(hint))
                     .on_mouse_down(MouseButton::Left, |_, w, cx| {
                         w.prevent_default();
                         cx.stop_propagation();

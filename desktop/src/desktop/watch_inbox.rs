@@ -127,7 +127,7 @@ impl Desktop {
         }
     }
 
-    pub(super) fn refresh_follow_up_rows(&self, index: usize, cx: &mut Context<Self>) {
+    pub(in crate::desktop) fn refresh_follow_up_rows(&self, index: usize, cx: &mut Context<Self>) {
         let conversation = &self.sessions[index].conversation;
         if !conversation.messages.is_empty() {
             conversation

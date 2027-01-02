@@ -116,6 +116,12 @@ impl ChartContext {
             })
     }
 
+    pub(crate) fn can_include_drawing(&self, drawing: &ChartDrawing) -> bool {
+        self.instrument == drawing.instrument.label()
+            && self.interval == drawing.interval.label()
+            && drawing.as_of_ms <= self.as_of_ms
+    }
+
     pub(crate) fn get_viewport_for_discussion(
         &self,
         discussion: &Discussion,
@@ -404,28 +410,82 @@ fn read_sent_delivery<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D:
     Ok(delivery.get("status").and_then(|s| s.as_str()) == Some("sent"))
 }
 
-fn is_private_submission(body: &str, personal: bool) -> bool {
-    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(body) else {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrivateSubmission {
+    Standard,
+    QuotedDiscussion,
+    Steer,
+}
+
+fn get_private_submission(body: &str, personal: bool) -> Option<PrivateSubmission> {
+    let serde_json::Value::Object(fields) = serde_json::from_str(body).ok()? else {
+        return None;
     };
-    if fields.contains_key("audience") || !fields.get("text").is_some_and(|text| text.is_string()) {
-        return false;
+    let text = fields.get("text")?.as_str()?;
+    if fields.contains_key("audience") {
+        return None;
     }
-    if let Some(parent) = fields.get("reply_to") {
-        if !parent.as_object().is_some_and(|p| p.len() == 2)
-            || DialogueReference::deserialize(parent).is_err()
+    if let Some(event) = fields.get("steer_event_ref") {
+        let target = event.as_str()?.parse::<Uuid>().ok()?;
+        return (!personal && fields.len() == 2 && !target.is_nil() && !text.trim().is_empty())
+            .then_some(PrivateSubmission::Steer);
+    }
+    let Some(parent) = fields.get("reply_to") else {
+        return (!personal || fields.len() == 1).then_some(PrivateSubmission::Standard);
+    };
+    let target = DialogueReference::deserialize(parent).ok()?;
+    if !parent.as_object().is_some_and(|p| p.len() == 2) {
+        return None;
+    }
+    let attachment = fields.contains_key("attachment");
+    let discussion = fields.get("discussion");
+    if !fields.keys().all(|key| match key.as_str() {
+        "text" | "reply_to" => true,
+        "attachment" => !personal && discussion.is_none(),
+        "discussion" | "chart_context" | "watch_layer" => !personal && !attachment,
+        _ => false,
+    }) {
+        return None;
+    }
+    let Some(discussion) = discussion else {
+        return Some(PrivateSubmission::Standard);
+    };
+    let discussion = Discussion::deserialize(discussion).ok()?;
+    let key = discussion.supported_key()?;
+    if target.event_ref.is_nil()
+        || !(1..=8).contains(&discussion.annotations.len())
+        || !discussion
+            .annotations
+            .iter()
+            .all(|mark| mark.is_valid_for(key.instrument))
+    {
+        return None;
+    }
+    let mut adjusted = [false; 8];
+    for item in &discussion.adjustments {
+        if item.annotation_index >= discussion.annotations.len()
+            || item.drawing_ref.is_nil()
+            || !(1..=MAX_SAFE_INTEGER as u64).contains(&item.revision)
+            || std::mem::replace(&mut adjusted[item.annotation_index], true)
         {
-            return false;
+            return None;
         }
-        let attachment = fields.contains_key("attachment");
-        return fields.keys().all(|key| match key.as_str() {
-            "text" | "reply_to" => true,
-            "attachment" => !personal,
-            "chart_context" | "watch_layer" => !personal && !attachment,
-            _ => false,
-        });
     }
-    !personal || fields.len() == 1
+    if let Some(viewport) = fields.get("chart_context") {
+        let viewport = ChartContext::deserialize(viewport).ok()?;
+        if viewport.instrument != discussion.instrument
+            || viewport.interval != discussion.interval
+            || !is_timestamp_ms(viewport.as_of_ms)
+            || !is_timestamp_ms(viewport.visible_from_ms)
+            || !is_timestamp_ms(viewport.visible_to_ms)
+            || viewport.visible_from_ms >= viewport.visible_to_ms
+        {
+            return None;
+        }
+    } else if fields.contains_key("watch_layer") {
+        return None;
+    }
+    Some(PrivateSubmission::QuotedDiscussion)
 }
 
 impl MessageState {
@@ -591,7 +651,7 @@ impl Client {
         mark: Annotation,
         viewport: Option<(i64, i64)>,
     ) -> Result<(CandleHistory, Option<(i64, i64)>), String> {
-        let history = self.get_discussion_candles(discussion, mark)?;
+        let mut history = self.get_discussion_candles(discussion, mark)?;
         let (Some(viewport), Some(key)) = (viewport, discussion.supported_key()) else {
             return Ok((history, None));
         };
@@ -601,33 +661,17 @@ impl Client {
         {
             return Ok((history, None));
         }
-        let cutoff = discussion.as_of_ms;
-        let covers_viewport =
-            |history: &CandleHistory| history.covers_viewport(key.interval, viewport, cutoff);
-        if covers_viewport(&history) {
-            return Ok((history, Some(viewport)));
-        }
-        // If the marker's read window misses the viewport, try one bounded read around its right edge.
-        let duration = key.interval.ms();
-        let viewport_cutoff = ((viewport.1.div_euclid(duration) + 1) * duration).min(cutoff);
-        if viewport.0 < viewport_cutoff
-            && history.as_of_ms != viewport_cutoff
-            && let Ok(window) = self.candle_history(key, Some(viewport_cutoff))
-            && covers_viewport(&window)
-        {
-            return Ok((window, Some(viewport)));
-        }
-        Ok((history, None))
+        let restored =
+            self.restore_snapshot_viewport(key, &mut history, viewport, discussion.as_of_ms);
+        Ok((history, restored))
     }
 
     /// Every new message has its own key. Reusing the key requires the same body.
     pub fn send(&self, session: Uuid, request: Uuid, body: &str) -> SendOutcome {
         // Retries also pass through here, including requests restored from disk.
-        if !is_private_submission(body, self.personal) {
-            return SendOutcome::Rejected(
-                "不支持此发送组合，私下追问仅支持文字和普通会话的文本附件".into(),
-            );
-        }
+        let Some(submission) = get_private_submission(body, self.personal) else {
+            return SendOutcome::Rejected("当前会话或请求内容不支持此发送组合".into());
+        };
         if body.len() > MAX_MESSAGE_BYTES {
             return SendOutcome::Rejected("Session message exceeds the request limit".into());
         }
@@ -651,10 +695,30 @@ impl Client {
             }
             Ok(response) => {
                 let status = response.status();
-                let error = if self.personal_conversations && status == StatusCode::CONFLICT {
-                    "个人主会话状态已变化，请刷新会话后重试".into()
-                } else {
-                    status_error(status)
+                let error = match (submission, status) {
+                    (PrivateSubmission::QuotedDiscussion, StatusCode::BAD_REQUEST) => {
+                        "Core 拒绝了带图标注的私下追问（HTTP 400）。此版本可能尚不支持该组合。"
+                            .into()
+                    }
+                    (PrivateSubmission::QuotedDiscussion, StatusCode::NOT_FOUND) => {
+                        "找不到已送达的配对 Topic 原文，或当前无权引用。".into()
+                    }
+                    (PrivateSubmission::Steer, StatusCode::BAD_REQUEST) => {
+                        "插话请求格式被拒绝（HTTP 400）".into()
+                    }
+                    (PrivateSubmission::Steer, StatusCode::UNAUTHORIZED) => {
+                        "插话鉴权失败（HTTP 401）".into()
+                    }
+                    (PrivateSubmission::Steer, StatusCode::NOT_FOUND) => {
+                        "插话目标不匹配或当前无权访问（HTTP 404）".into()
+                    }
+                    (PrivateSubmission::Steer, StatusCode::CONFLICT) => {
+                        "目标回复已结束或已不可插话（HTTP 409）".into()
+                    }
+                    (_, StatusCode::CONFLICT) if self.personal_conversations => {
+                        "个人主会话状态已变化，请刷新会话后重试".into()
+                    }
+                    _ => status_error(status),
                 };
                 if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
                     return SendOutcome::Rejected(error);
@@ -758,7 +822,7 @@ mod tests {
 
     struct Exchange {
         path: String,
-        submission: Option<(Uuid, String)>,
+        submission: Option<(Option<Uuid>, String)>,
         response: Option<(&'static str, serde_json::Value)>,
     }
 
@@ -871,7 +935,7 @@ mod tests {
             let (client, worker) = serve_for_tests(vec![Exchange {
                 path: format!("/v1/sessions/{session}"),
                 submission: Some((
-                    request,
+                    Some(request),
                     format!(r#"{{"kind":"{wire_kind}","input_ref":"{input}"}}"#),
                 )),
                 response: Some(("200 OK", response)),
@@ -925,9 +989,13 @@ mod tests {
                         .any(|line| line.eq_ignore_ascii_case("authorization: Bearer synthetic"))
                 );
                 if let Some((request, body)) = exchange.submission {
-                    assert!(headers.iter().any(|line| {
-                        line.eq_ignore_ascii_case(&format!("Idempotency-Key: {request}"))
-                    }));
+                    let key = headers.iter().find_map(|line| {
+                        let (header, value) = line.split_once(':')?;
+                        header
+                            .eq_ignore_ascii_case("Idempotency-Key")
+                            .then(|| value.trim())
+                    });
+                    assert_eq!(key, request.map(|request| request.to_string()).as_deref());
                     let len = headers
                         .iter()
                         .find_map(|line| {
@@ -1333,6 +1401,200 @@ mod tests {
     }
 
     #[test]
+    fn reopens_wide_and_panned_snapshot_axes_without_repeating_pages() {
+        let hour = Interval::H1.ms();
+        let cutoff = 1_798_614_000_000;
+        let mark = Annotation::Horizontal {
+            start_ms: cutoff - hour,
+            price: crate::annotation::Price::from_dollars(12),
+        };
+        let discussion = Discussion::btc(cutoff, vec![mark]);
+        for (axis, count, warmup) in [
+            ((1_797_172_200_000, 1_798_439_123_077), 600, 200),
+            (
+                (cutoff - 340 * hour - hour / 2, cutoff - 300 * hour),
+                500,
+                160,
+            ),
+            (
+                (cutoff - 401 * hour - hour / 2, cutoff - 350 * hour),
+                600,
+                199,
+            ),
+            (
+                (cutoff - 1024 * hour - hour / 2, cutoff + 15 * hour),
+                1024,
+                0,
+            ),
+        ] {
+            let first = cutoff - count * hour;
+            let mut pages: Vec<_> = (0..count)
+                .step_by(100)
+                .map(|offset| {
+                    candle_page_for_tests(Interval::H1, cutoff - offset * hour, 100, false)
+                })
+                .collect();
+            if count == 1024 {
+                pages[10].2["candles"].as_array_mut().unwrap().drain(..76);
+                pages[10].2["missing_count"] = json!(76);
+                pages.push(empty_candle_page_for_tests(
+                    Interval::H1,
+                    cutoff - 1100 * hour,
+                ));
+            }
+            let (client, worker) = api_for_tests(pages);
+            let (history, viewport) = client
+                .get_snapshot_candles(&discussion, mark, Some(axis))
+                .unwrap();
+            assert_eq!(viewport, Some(axis));
+            assert!(
+                history
+                    .bars
+                    .iter()
+                    .map(|bar| bar.time.as_millisecond())
+                    .eq((0..count).map(|i| first + i * hour))
+            );
+            let mut chart = crate::chart::Chart::from_candle_history(ChartKey::default(), history);
+            chart.locate_snapshot(mark, viewport);
+            assert_eq!(chart.visible_range_ms(), axis);
+            assert_eq!(chart.visible_warmup_count(), warmup);
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn snapshot_fills_both_sides_of_an_off_grid_marker_window() {
+        let hour = Interval::H1.ms();
+        let cutoff = 1_798_614_000_000;
+        let mark = Annotation::Horizontal {
+            start_ms: 1_797_548_400_000,
+            price: crate::annotation::Price::from_dollars(12),
+        };
+        let discussion = Discussion::btc(cutoff, vec![mark]);
+        let axis = (1_797_172_200_000, 1_798_439_123_077);
+        let pages = [
+            (175, 100),
+            (275, 100),
+            (375, 100),
+            (475, 100),
+            (575, 25),
+            (100, 75),
+            (48, 52),
+        ]
+        .into_iter()
+        .map(|(offset, limit)| {
+            candle_page_for_tests(Interval::H1, cutoff - offset * hour, limit, false)
+        })
+        .collect();
+        let (client, worker) = api_for_tests(pages);
+        let (history, viewport) = client
+            .get_snapshot_candles(&discussion, mark, Some(axis))
+            .unwrap();
+        assert_eq!(viewport, Some(axis));
+        assert!(
+            history
+                .bars
+                .iter()
+                .map(|bar| bar.time.as_millisecond())
+                .eq((49..=600).rev().map(|offset| cutoff - offset * hour))
+        );
+        let mut chart = crate::chart::Chart::from_candle_history(ChartKey::default(), history);
+        chart.locate_snapshot(mark, viewport);
+        assert_eq!(chart.visible_range_ms(), axis);
+        assert_eq!(chart.visible_warmup_count(), 200);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn snapshot_trims_an_older_marker_window_to_the_live_ema_seed() {
+        let interval = Interval::H1;
+        let hour = interval.ms();
+        let cutoff = 1_798_614_000_000;
+        let mark = Annotation::Horizontal {
+            start_ms: cutoff - 450 * hour,
+            price: crate::annotation::Price::from_dollars(12),
+        };
+        let discussion = Discussion::btc(cutoff, vec![mark]);
+        let axis = (cutoff - 450 * hour - hour / 2, cutoff - 300 * hour);
+        let mut pages: Vec<_> = (0..4)
+            .map(|i| candle_page_for_tests(interval, cutoff - (329 + i * 100) * hour, 100, false))
+            .collect();
+        pages.push(candle_page_for_tests(
+            interval,
+            cutoff - 300 * hour,
+            29,
+            false,
+        ));
+        pages.push(candle_page_for_tests(
+            interval,
+            cutoff - 299 * hour,
+            1,
+            false,
+        ));
+        let (client, worker) = api_for_tests(pages);
+        let (history, viewport) = client
+            .get_snapshot_candles(&discussion, mark, Some(axis))
+            .unwrap();
+        assert_eq!(viewport, Some(axis));
+        assert_eq!(history.bars[0].time.as_millisecond(), cutoff - 700 * hour);
+        assert_eq!(history.bars.len(), 401);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn snapshot_pages_keep_gaps_and_fall_back_on_failure_or_no_visible_candles() {
+        let interval = Interval::H1;
+        let hour = interval.ms();
+        let cutoff = 1_798_491_600_000;
+        let mark = Annotation::Horizontal {
+            start_ms: cutoff - hour,
+            price: crate::annotation::Price::from_dollars(12),
+        };
+        let discussion = Discussion::btc(cutoff, vec![mark]);
+        let axis = (cutoff - 600 * hour, cutoff - 380 * hour);
+        for (status, expected) in [("current", Some(axis)), ("missing", None), ("denied", None)] {
+            let mut pages: Vec<_> = (0..6)
+                .map(|page| candle_page_for_tests(interval, cutoff - page * 100 * hour, 100, false))
+                .collect();
+            pages[3] = empty_candle_page_for_tests(interval, cutoff - 300 * hour);
+            pages[4].2["candles"].as_array_mut().unwrap().drain(..76);
+            pages[4].2["missing_count"] = json!(76);
+            match status {
+                "current" => {
+                    pages.push((
+                        candle_page_for_tests(interval, cutoff - 600 * hour, 100, false).0,
+                        "403 Forbidden",
+                        json!({}),
+                    ));
+                }
+                "missing" => {
+                    pages.truncate(4);
+                    pages.push(empty_candle_page_for_tests(interval, cutoff - 400 * hour));
+                }
+                _ => pages[5].1 = "403 Forbidden",
+            }
+            let (client, worker) = api_for_tests(pages);
+            let (history, viewport) = client
+                .get_snapshot_candles(&discussion, mark, Some(axis))
+                .unwrap();
+            assert_eq!(viewport, expected);
+            assert_eq!(
+                history.bars.len(),
+                if expected.is_some() { 424 } else { 300 }
+            );
+            assert_eq!(
+                history.bars[history.bars.len() - 300].time.as_millisecond(),
+                cutoff - 300 * hour
+            );
+            if expected.is_some() {
+                assert_eq!(history.bars[0].time.as_millisecond(), cutoff - 600 * hour);
+                assert_eq!(history.bars[100].time.as_millisecond(), cutoff - 424 * hour);
+            }
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
     fn reopens_the_selected_older_annotation_with_candles_on_both_sides() {
         let interval = Interval::H1;
         let hour = interval.ms();
@@ -1608,18 +1870,137 @@ mod tests {
         let mut body =
             json!({"text":"继续", "reply_to":{"event_ref": Uuid::new_v4(),"part":"reply"}});
         for personal in [true, false] {
-            assert!(is_private_submission(&body.to_string(), personal));
+            assert_eq!(
+                get_private_submission(&body.to_string(), personal),
+                Some(PrivateSubmission::Standard)
+            );
             for field in ["audience", "discussion", "discussion_only"] {
                 let mut invalid = body.clone();
                 invalid[field] = json!("telegram");
-                assert!(!is_private_submission(&invalid.to_string(), personal));
+                assert_eq!(get_private_submission(&invalid.to_string(), personal), None);
             }
         }
         body["attachment"] = json!({"name":"brief.csv","body":"1"});
-        assert!(is_private_submission(&body.to_string(), false));
-        assert!(!is_private_submission(&body.to_string(), true));
+        assert_eq!(
+            get_private_submission(&body.to_string(), false),
+            Some(PrivateSubmission::Standard)
+        );
+        assert_eq!(get_private_submission(&body.to_string(), true), None);
         body["reply_to"]["text"] = json!("fake");
-        assert!(!is_private_submission(&body.to_string(), false));
+        assert_eq!(get_private_submission(&body.to_string(), false), None);
+    }
+
+    fn quoted_discussion_for_tests(part: &str, revised: bool) -> serde_json::Value {
+        // Match the ETH line and viewport in Backend's session-discussion-reply scenario.
+        let as_of_ms = 1_770_003_600_000_i64;
+        let parent = Uuid::new_v4();
+        let drawing = Uuid::new_v4();
+        let mut body = json!({
+            "text": "复核本次标注",
+            "reply_to": {"event_ref": parent, "part": part},
+            "discussion": {
+                "venue": "hyperliquid", "network": "MAINNET", "instrument_type": "perpetual",
+                "instrument": "ETH", "interval": "1h", "as_of_ms": as_of_ms,
+                "annotations": [{"kind": "horizontal_line", "start_ms": as_of_ms - 1_800_000, "price": "3450.5"}]
+            },
+            "chart_context": {
+                "instrument": "ETH", "interval": "1h", "as_of_ms": as_of_ms,
+                "visible_from_ms": as_of_ms - 3_600_000, "visible_to_ms": as_of_ms
+            }
+        });
+        if revised {
+            body["discussion"]["adjustments"] =
+                json!([{"annotation_index": 0, "drawing_ref": drawing, "revision": 1}]);
+            body["watch_layer"] = json!({"message_ref": Uuid::new_v4(), "drawing_refs": [drawing]});
+        }
+        body
+    }
+
+    #[test]
+    fn quoted_discussion_accepts_both_parts_and_rejects_disallowed_combinations() {
+        for part in ["question", "reply"] {
+            for revised in [false, true] {
+                let body = quoted_discussion_for_tests(part, revised).to_string();
+                assert_eq!(
+                    get_private_submission(&body, false),
+                    Some(PrivateSubmission::QuotedDiscussion)
+                );
+                assert_eq!(get_private_submission(&body, true), None);
+            }
+        }
+        let body = quoted_discussion_for_tests("reply", true);
+        for (key, value) in [
+            ("audience", json!("telegram")),
+            (
+                "attachment",
+                json!({"name": "sample.txt", "body": "sample"}),
+            ),
+            ("discussion_only", json!(true)),
+        ] {
+            let mut invalid = body.clone();
+            invalid[key] = value;
+            assert_eq!(get_private_submission(&invalid.to_string(), false), None);
+        }
+        let mut no_viewport = body.clone();
+        no_viewport.as_object_mut().unwrap().remove("chart_context");
+        assert_eq!(
+            get_private_submission(&no_viewport.to_string(), false),
+            None
+        );
+        no_viewport.as_object_mut().unwrap().remove("watch_layer");
+        assert_eq!(
+            get_private_submission(&no_viewport.to_string(), false),
+            Some(PrivateSubmission::QuotedDiscussion)
+        );
+        let mut other_market = body.clone();
+        other_market["chart_context"]["instrument"] = json!("BTC");
+        assert_eq!(
+            get_private_submission(&other_market.to_string(), false),
+            None
+        );
+        let mut wrong_index = body;
+        wrong_index["discussion"]["adjustments"][0]["annotation_index"] = json!(1);
+        assert_eq!(
+            get_private_submission(&wrong_index.to_string(), false),
+            None
+        );
+    }
+
+    #[test]
+    fn quoted_discussion_posts_one_intact_body_and_retries_only_on_request() {
+        let session = Uuid::from_u128(104);
+        let event = Uuid::from_u128(105);
+        let request = Uuid::from_u128(106);
+        let body = quoted_discussion_for_tests("reply", true).to_string();
+        let scope = format!("session:{session}");
+        let receipt = json!({"schema_version":1, "kind":"accepted", "seq":2,
+            "scope_ref":Uuid::new_v4(), "event_ref":event});
+        let exchange = |status, reply| Exchange {
+            path: format!("/v1/messages?scope={scope}"),
+            submission: Some((Some(request), body.clone())),
+            response: Some((status, reply)),
+        };
+        let (client, worker) = serve_for_tests(vec![
+            exchange(
+                "400 Bad Request",
+                json!({"schema_version":1, "error":{"code":"INVALID_MESSAGE"}}),
+            ),
+            Exchange {
+                path: format!("/v1/receipts/{request}?scope={scope}"),
+                submission: None,
+                response: Some(("404 Not Found", json!({}))),
+            },
+            exchange("201 Created", receipt),
+        ]);
+        assert!(
+            matches!(client.send(session, request, &body), SendOutcome::Rejected(error)
+            if error.contains("HTTP 400") && error.contains("可能尚不支持该组合"))
+        );
+        assert!(
+            matches!(client.retry_submission(session, request, &body), SendOutcome::Accepted(r)
+            if r.event_ref == event)
+        );
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1701,7 +2082,7 @@ mod tests {
         let (client, worker) = serve_for_tests(vec![
             Exchange {
                 path: format!("/v1/messages?scope=session:{session}"),
-                submission: Some((request, body.into())),
+                submission: Some((Some(request), body.into())),
                 response: None,
             },
             Exchange {
@@ -1727,13 +2108,143 @@ mod tests {
     }
 
     #[test]
+    fn steer_rejects_personal_and_non_text_submissions() {
+        let body = json!({"text":"请先确认成交量", "steer_event_ref":Uuid::new_v4()});
+        assert_eq!(
+            get_private_submission(&body.to_string(), false),
+            Some(PrivateSubmission::Steer)
+        );
+        assert_eq!(get_private_submission(&body.to_string(), true), None);
+        for field in [
+            "audience",
+            "reply_to",
+            "attachment",
+            "discussion",
+            "chart_context",
+            "watch_layer",
+            "discussion_only",
+        ] {
+            let mut combined = body.clone();
+            combined[field] = json!(null);
+            assert_eq!(get_private_submission(&combined.to_string(), false), None);
+        }
+        for invalid in [json!(null), json!("not-an-event"), json!(Uuid::nil())] {
+            let mut invalid_target = body.clone();
+            invalid_target["steer_event_ref"] = invalid;
+            assert_eq!(
+                get_private_submission(&invalid_target.to_string(), false),
+                None
+            );
+        }
+        let mut blank = body;
+        blank["text"] = json!(" ");
+        assert_eq!(get_private_submission(&blank.to_string(), false), None);
+    }
+
+    #[test]
+    fn steer_posts_a_new_request_without_changing_queue_or_stop() {
+        let session = Uuid::new_v4();
+        let active_event = Uuid::new_v4();
+        let active_request = Uuid::new_v4().to_string();
+        let steer_event = Uuid::new_v4();
+        let queued_event = Uuid::new_v4();
+        let steer_request = Uuid::new_v4();
+        let expired_request = Uuid::new_v4();
+        let queued_request = Uuid::new_v4();
+        let body = json!({"text":"请先确认成交量", "steer_event_ref":active_event}).to_string();
+        let queued_body = r#"{"text":"请先确认成交量"}"#;
+        let message_path = format!("/v1/messages?scope=session:{session}");
+        let post_steer = |request, status, response| Exchange {
+            path: message_path.clone(),
+            submission: Some((Some(request), body.clone())),
+            response: Some((status, response)),
+        };
+        let accepted = |event_ref, seq| {
+            json!({
+                "schema_version":1,"kind":"accepted","scope_ref":"test-scope","event_ref":event_ref,"seq":seq,
+            })
+        };
+        let (client, worker) = serve_for_tests(vec![
+            post_steer(steer_request, "201 Created", accepted(steer_event, 2)),
+            post_steer(expired_request, "409 Conflict", json!({})),
+            Exchange {
+                path: format!("/v1/receipts/{expired_request}?scope=session:{session}"),
+                submission: None,
+                response: Some(("404 Not Found", json!({}))),
+            },
+            post_steer(expired_request, "409 Conflict", json!({})),
+            Exchange {
+                path: message_path,
+                submission: Some((Some(queued_request), queued_body.into())),
+                response: Some(("201 Created", accepted(queued_event, 3))),
+            },
+            Exchange {
+                path: format!("/v1/sessions/{session}/messages/stop"),
+                submission: Some((
+                    None,
+                    json!({"request_id":active_request, "event_ref":active_event}).to_string(),
+                )),
+                response: Some((
+                    "200 OK",
+                    json!({
+                        "schema_version":1,"kind":"stop_generation","session_ref":session,
+                        "request_id":active_request,"event_ref":active_event,"state":"inactive",
+                    }),
+                )),
+            },
+        ]);
+        assert!(matches!(
+            client.send(session, steer_request, &body),
+            SendOutcome::Accepted(receipt) if receipt.event_ref == steer_event
+        ));
+        assert!(matches!(
+            client.send(session, expired_request, &body),
+            SendOutcome::Rejected(error) if error.contains("HTTP 409")
+        ));
+        assert!(matches!(
+            client.retry_submission(session, expired_request, &body),
+            SendOutcome::Rejected(error) if error.contains("HTTP 409")
+        ));
+        assert!(matches!(
+            client.send(session, queued_request, queued_body),
+            SendOutcome::Accepted(receipt) if receipt.event_ref == queued_event
+        ));
+        client
+            .stop_generation(session, &active_request, active_event)
+            .unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn steer_rejections_never_resend_as_queued_messages() {
+        let session = Uuid::new_v4();
+        let body = json!({"text":"请先确认成交量", "steer_event_ref":Uuid::new_v4()}).to_string();
+        for (status, expected) in [
+            ("400 Bad Request", "插话请求格式被拒绝（HTTP 400）"),
+            ("401 Unauthorized", "插话鉴权失败（HTTP 401）"),
+            ("404 Not Found", "插话目标不匹配或当前无权访问（HTTP 404）"),
+            ("409 Conflict", "目标回复已结束或已不可插话（HTTP 409）"),
+        ] {
+            let request = Uuid::new_v4();
+            let (client, worker) = serve_for_tests(vec![Exchange {
+                path: format!("/v1/messages?scope=session:{session}"),
+                submission: Some((Some(request), body.clone())),
+                response: Some((status, json!({}))),
+            }]);
+            assert!(matches!(client.send(session, request, &body),
+                SendOutcome::Rejected(error) if error == expected));
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
     fn explicit_http_rejection_has_a_distinct_outcome() {
         let session = Uuid::new_v4();
         let request = Uuid::new_v4();
         let body = r#"{"text":"原问题 A"}"#;
         let (client, worker) = serve_for_tests(vec![Exchange {
             path: format!("/v1/messages?scope=session:{session}"),
-            submission: Some((request, body.into())),
+            submission: Some((Some(request), body.into())),
             response: Some(("400 Bad Request", json!({"error":"INVALID_MESSAGE"}))),
         }]);
         assert!(
@@ -1747,7 +2258,14 @@ mod tests {
         let session = Uuid::new_v4();
         let request = Uuid::new_v4();
         let event = Uuid::new_v4();
-        let body = r#"{ "text": "原问题" }"#;
+        let body = r#"{
+            "text": "复核原问题",
+            "reply_to": {"event_ref": "00000000-0000-4000-8000-000000000001", "part": "question"},
+            "chart_context": {"instrument": "ETH", "interval": "15m", "as_of_ms": 1770003600000,
+                "visible_from_ms": 1770000000000, "visible_to_ms": 1770003600000},
+            "watch_layer": {"message_ref": "00000000-0000-4000-8000-000000000002",
+                "drawing_refs": ["00000000-0000-4000-8000-000000000003"]}
+        }"#;
         let receipt = |status, response| Exchange {
             path: format!("/v1/receipts/{request}?scope=session:{session}"),
             submission: None,
@@ -1758,7 +2276,7 @@ mod tests {
             receipt("404 Not Found", json!({"error":"NOT_FOUND"})),
             Exchange {
                 path: format!("/v1/messages?scope=session:{session}"),
-                submission: Some((request, body.into())),
+                submission: Some((Some(request), body.into())),
                 response: Some((
                     "201 Created",
                     json!({"schema_version":1,"kind":"accepted",

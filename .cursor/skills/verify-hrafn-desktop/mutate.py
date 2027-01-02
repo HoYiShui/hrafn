@@ -8,6 +8,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageFilter
 from compare import SPEC, check, compare, read_trace
+from entries import inspect_absence
+from motion import measure_rectangle
+from witness import observe_panel
 
 
 def main():
@@ -15,8 +18,20 @@ def main():
     parser.add_argument('source',type=Path)
     parser.add_argument('output',type=Path)
     args = parser.parse_args()
-    t = read_trace(args.source/'search-0-alma',SPEC['cases']['search'],0)
-    negative = read_trace(args.source/'outside-0-alma',SPEC['cases']['outside'],0)
+    args.output.parent.mkdir(parents=True,exist_ok=True)
+    try:
+        t = read_trace(args.source/'search-0-alma',SPEC['cases']['search'],0)
+        negative = read_trace(args.source/'outside-0-alma',SPEC['cases']['outside'],0)
+        check(len(negative.enter)>=8 and len(t.enter)>12,'insufficient samples for timed mutations')
+        check(t.held.shape == (256,640,4),'unexpected reference size')
+        observation = inspect_absence(negative,t)
+        check(not observation['frames_changed'],'negative control changed')
+        check(np.array_equal(t.before,negative.before),'different initial scenes')
+    except (OSError,ValueError,KeyError,IndexError,TypeError) as error:
+        with args.output.open('x') as stream:
+            json.dump(dict(status='BLOCKED',reason=str(error)),stream,indent=2)
+        print('BLOCKED',error)
+        return 2
     results = {}
 
     def exercise(name, mutant, required, positive=True):
@@ -27,9 +42,35 @@ def main():
 
     exercise('original',t,None)
     exercise('negative-control',negative,None,False)
-    check(results['original']['verified'] and results['negative-control']['verified'],'reference controls invalid')
-    check(t.held.shape == (256,640,4),'unexpected reference size')
+    if not all(row['verified'] for row in results.values()):
+        with args.output.open('x') as stream:
+            json.dump(dict(status='BLOCKED',reason='reference controls invalid',controls=results),stream,indent=2)
+        print('BLOCKED reference controls invalid')
+        return 2
     src=t.held
+    # A foreground pixel may change after the continuous background has settled.
+    timing, _, fill = observe_panel(t)
+    rect = timing['bounds']
+    left, top, right, bottom = rect
+    original = measure_rectangle(t, rect)
+    y0, x0 = np.argwhere(~fill[top:bottom, left:right])[0]
+    altered = src.copy()
+    altered[top+y0, left+x0, 0] ^= 1
+    late = replace(t, enter=t.enter[:-4] + [altered, src, src, src])
+    shifted = measure_rectangle(late, rect)
+    results['late-content-with-stable-fill'] = dict(
+        expected='new endpoint after single-pixel change', observed=shifted['settled_ms'],
+        verified=bool(original['settled_ms'] and original['settled_ms'][1] < t.onset[-4][0]
+                      and np.array_equal(src[fill], altered[fill])
+                      and shifted['enter_diff_from_held_px'][-4:] == [1, 0, 0, 0]
+                      and shifted['settled_ms'] == [t.onset[-4][0], t.onset[-3][1]]))
+    residual = t.before.copy()
+    residual[top+y0, left+x0, 3] ^= 1
+    missing = measure_rectangle(replace(t, leave=t.leave[:-3]+[residual, t.before, t.before]), rect)
+    results['insufficient-restored-rectangle'] = dict(
+        expected='no stable exit', observed=missing['gone_ms'],
+        verified=missing['gone_ms'] is None and missing['exit_diff_from_before_px'][-3:] == [1, 0, 0])
+
     def change(name, fn, failure='rgba'):
         frame=src.copy()
         fn(frame)
@@ -100,7 +141,15 @@ def main():
         altered=source.held.copy()
         altered[point[0],point[1],0]^=1
         exercise(name,replace(source,enter=source.enter[:-1]+[altered]),cause,source is t)
-    args.output.parent.mkdir(parents=True,exist_ok=True)
+    restored = replace(t,leave=t.leave[:-3]+[t.before]*3)
+    drift = t.before.copy()
+    drift[0,0,0] ^= 1
+    for name,frame,status,cause in [('cross-stuck',src,'FAIL','not restored'),
+                                    ('cross-unrelated-drift',drift,'BLOCKED','unresolved raw restoration difference')]:
+        candidate = replace(restored,meta={**t.meta,'bundle':'test-cross-branch'},leave=[frame]*len(t.leave))
+        row = compare(restored,candidate,True)
+        results[name] = dict(expected=cause,observed=row['status'],causes=row['failures'],blocks=row['blocks'],
+                             verified=row['status']==status and cause in row['failures']+row['blocks'])
     with args.output.open('x') as f:
         json.dump(results,f,indent=2)
     missed = [name for name,row in results.items() if not row['verified']]

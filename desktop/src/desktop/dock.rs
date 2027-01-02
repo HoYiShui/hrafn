@@ -1,13 +1,14 @@
 use super::{layout::*, *};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use ely_core::{
     overlays::Popover,
-    primitives::{FocusRing, Icon, IconName, Tooltip},
+    primitives::{FocusRing, Icon, IconName},
     theme::IconSize,
 };
 use gpui::prelude::FluentBuilder;
 use std::cell::Cell;
 
-actions!(workspace_dock, [ToggleDockFill]);
+actions!(workspace_dock, [ToggleDockFill, OpenBrowser]);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -136,7 +137,7 @@ fn tool(
         .rounded(px(6.))
         .focus_ring(cx)
         .aria_label(title)
-        .tooltip(Tooltip::text(title))
+        .desktop_tip(Tooltip::text(title))
         .when(selected, |b| b.bg(rgb(p.hover)))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .child(
@@ -265,7 +266,16 @@ impl Desktop {
                             .text_size(px(13.))
                             .text_color(rgb(p.text))
                             .child(Icon::new(icon).size(IconSize::Sm))
+                            .aria_label(title)
                             .child(title)
+                            .when(tab == Tab::Browser, |row| {
+                                row.child(div().flex_1()).child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(p.muted))
+                                        .child("⇧⌘J"),
+                                )
+                            })
                             .when(tab == Tab::Watch && unread > 0, |row| {
                                 row.child(div().flex_1()).child(
                                     div().text_color(rgb(p.accent)).child(unread.to_string()),
@@ -359,19 +369,23 @@ impl Desktop {
             } else {
                 label.to_string()
             };
-            let tab_button = button(p, id, false)
+            let tab_button = focusable_button(p, id)
+                .active(move |s| s.bg(rgb(p.pressed)))
                 .relative()
                 .aria_label(label)
                 .aria_expanded(selected)
+                .aria_selected(selected)
                 .focus_ring(cx)
-                .tooltip(Tooltip::text(tip))
+                .desktop_tip(if tab == Tab::Browser {
+                    Tooltip::with_meta(label, "⇧⌘J")
+                } else {
+                    Tooltip::text(tip)
+                })
                 .rounded(px(6.))
                 .h(px(if open { 22.75 } else { 24. }))
-                .when(selected, |b| b.bg(rgb(p.hover)).text_color(rgb(p.text)))
+                .when(selected, |b| b.bg(rgb(p.subtle)).text_color(rgb(p.text)))
                 .when(!open && self.dock_auto_hide && unread == 0, |b| {
-                    b.opacity(0.)
-                        .group_hover("dock-header", |s| s.opacity(1.))
-                        .focus(|s| s.opacity(1.))
+                    super::chrome::reveal_on_hover(b, "dock-header")
                 })
                 .when(!strip.labels, |b| {
                     b.w(px(if open { 26. } else { 24. })).px_0()
@@ -400,7 +414,23 @@ impl Desktop {
                         app.open_dock(tab, window, cx);
                     }
                 }));
-            bar = bar.child(tab_button);
+            bar = bar.child(super::motion::HoverFade {
+                id,
+                duration: std::time::Duration::from_millis(180),
+                build: move |progress| {
+                    let base = if selected { p.text } else { p.muted };
+                    tab_button
+                        .text_color(rgb(base).blend(rgb(p.text).opacity(progress)))
+                        .when(progress > 0., |b| {
+                            let fill = rgb(p.hover).opacity(progress);
+                            b.bg(if selected {
+                                rgb(p.subtle).blend(fill)
+                            } else {
+                                fill
+                            })
+                        })
+                },
+            });
         }
         if !strip.folded.is_empty() || !open {
             bar = bar.child(self.folded_tabs(strip.folded, analysis, cx));

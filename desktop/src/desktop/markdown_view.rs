@@ -28,7 +28,9 @@ fn is_section_title(block: &Block, text: &str) -> bool {
     }
 }
 
-fn block_spacing(previous: Option<&Block>, block: &Block, text: &str) -> f32 {
+const REPLY_SIZE: f32 = 15.;
+
+fn block_spacing(previous: Option<&Block>, block: &Block, text: &str, reply: bool) -> f32 {
     let Some(previous) = previous else { return 0. };
     if is_section_title(block, text) {
         20.
@@ -36,8 +38,10 @@ fn block_spacing(previous: Option<&Block>, block: &Block, text: &str) -> f32 {
         6.
     } else if block.indent > 0 && previous.indent > 0 && block.quote == previous.quote {
         3.5
+    } else if reply {
+        REPLY_SIZE * 0.85
     } else {
-        10.5
+        6.5
     }
 }
 
@@ -170,16 +174,16 @@ impl RenderOnce for MarkdownText {
             .min_w_0()
             .flex()
             .flex_col()
-            .text_size(px(14.))
-            .line_height(px(22.5))
-            .text_color(rgb(p.prose))
+            .text_size(px(if self.reply { REPLY_SIZE } else { 13. }))
+            .line_height(px(if self.reply { REPLY_SIZE * 1.7 } else { 18.2 }))
+            .text_color(rgb(if self.reply { p.prose } else { p.text }))
             .role(Role::Paragraph)
             .aria_label(self.document.text.clone())
             .cursor(CursorStyle::IBeam)
             .track_focus(&selection.focus)
             .children(self.document.blocks.iter().enumerate().map(|(i, block)| {
                 let previous = i.checked_sub(1).map(|j| &self.document.blocks[j]);
-                let gap = block_spacing(previous, block, &self.document.text);
+                let gap = block_spacing(previous, block, &self.document.text, self.reply);
                 let inner = match &block.kind {
                     BlockKind::Paragraph(line) => renderer.paragraph(line).when(
                         is_section_title(block, &self.document.text),
@@ -916,9 +920,11 @@ mod typography_tests {
             .blocks
             .iter()
             .enumerate()
-            .map(|(i, b)| block_spacing(i.checked_sub(1).map(|j| &doc.blocks[j]), b, &doc.text))
+            .map(|(i, b)| {
+                block_spacing(i.checked_sub(1).map(|j| &doc.blocks[j]), b, &doc.text, true)
+            })
             .collect();
-        assert_eq!(gaps, [0., 20., 6., 10.5, 3.5, 20., 6., 10.5]);
+        assert_eq!(gaps, [0., 20., 6., 12.75, 3.5, 20., 6., 12.75]);
         assert!(doc.text.contains("记录 BTC risk.limit"));
     }
 }

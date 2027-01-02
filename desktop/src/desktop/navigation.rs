@@ -40,6 +40,7 @@ pub(crate) fn bind_navigation_keys(cx: &mut App) {
     )]);
     cx.bind_keys([
         KeyBinding::new("cmd-j", LocateSession, Some("HrafnDesktop")),
+        KeyBinding::new("cmd-shift-j", dock::OpenBrowser, Some("HrafnDesktop")),
         KeyBinding::new("ctrl-tab", SwitchRecentSession, Some("HrafnDesktop")),
         KeyBinding::new("cmd-/", NavigationHelp, Some("HrafnDesktop")),
         KeyBinding::new("cmd-up", FirstResult, Some("SessionSearch > ElyInput")),
@@ -90,6 +91,12 @@ impl Filter {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PersonalMainChange {
+    archive: uuid::Uuid,
+    restore: Option<uuid::Uuid>,
+}
+
 pub(super) struct Navigation {
     filter: Filter,
     creating_group: bool,
@@ -104,6 +111,7 @@ pub(super) struct Navigation {
     observed_query: String,
     rename_field: Entity<TextInput>,
     searching: bool,
+    toolbar_feedback: toolbar::ToolbarFeedback,
     archived: bool,
     notices: archive::ArchiveNotices,
     cursor: Option<usize>,
@@ -137,6 +145,13 @@ impl Navigation {
                     Some("无法读取本机会话设置"),
                 ),
             };
+        cx.observe_window_activation(window, |app, window, cx| {
+            if !window.is_window_active() {
+                app.navigation.toolbar_feedback.suspend();
+                cx.notify();
+            }
+        })
+        .detach();
         let query = cx.new(|cx| {
             TextInput::new(window, cx)
                 .label("搜索会话")
@@ -192,6 +207,7 @@ impl Navigation {
             observed_query: String::new(),
             rename_field,
             searching: false,
+            toolbar_feedback: Default::default(),
             archived: false,
             cursor: None,
             recent: Vec::new(),
@@ -413,6 +429,16 @@ impl Desktop {
         self.navigation.data.get(&self.navigation_key(index))
     }
 
+    pub(super) fn get_title_marks(&self) -> (Option<&str>, bool, bool) {
+        if self.is_navigation_revoked(self.current) {
+            return (None, false, false);
+        }
+        self.navigation_metadata(self.current)
+            .map_or((None, false, false), |entry| {
+                (entry.group.as_deref(), entry.favorite, entry.pinned)
+            })
+    }
+
     pub(super) fn navigation_title(&self, index: usize) -> &str {
         if self.is_navigation_revoked(index) {
             return "会话不可用";
@@ -490,29 +516,100 @@ impl Desktop {
         }
     }
 
-    fn change_personal_main(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some((client, archive)) = self
-            .personal
-            .and_then(|index| self.sessions[index].remote.clone())
-        else {
-            return;
-        };
-        if !client.personal_conversations || self.navigation.personal_change_pending {
-            return;
+    fn get_personal_main_change(&self, index: usize) -> Option<(&Client, PersonalMainChange)> {
+        let main = self.personal?;
+        let (client, archive) = self.sessions[main].remote.as_ref()?;
+        if !client.personal_conversations
+            || self.is_navigation_revoked(main)
+            || self.is_navigation_revoked(index)
+        {
+            return None;
         }
-        let restore = self.sessions[self.current]
-            .remote
-            .as_ref()
-            .map(|(_, id)| *id)
-            .filter(|id| *id != archive);
+        let restore = if index == main {
+            None
+        } else {
+            let (source, restore) = self.sessions[index].remote.as_ref()?;
+            if !source.personal
+                || source.port != client.port
+                || !self.is_shared_personal_archive(index)
+            {
+                return None;
+            }
+            Some(*restore)
+        };
+        Some((
+            client,
+            PersonalMainChange {
+                archive: *archive,
+                restore,
+            },
+        ))
+    }
+
+    fn change_personal_main(
+        &mut self,
+        index: usize,
+        change: PersonalMainChange,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((client, current_change)) = self.get_personal_main_change(index) else {
+            return false;
+        };
+        if self.navigation.personal_change_pending || change != current_change {
+            return false;
+        }
+        let client = client.clone();
+        let PersonalMainChange { archive, restore } = change;
+        let origin = self.current;
+        let session = &self.sessions[index];
+        // An unopened card has no local transcript yet. Ask Core before deciding
+        // that the existing main conversation can be reused.
+        let unused = restore.is_none()
+            && session.conversation.messages.is_empty()
+            && session.navigation_activity.latest_message_seq.is_none()
+            && !session.navigation_activity.running
+            && !session.navigation_activity.awaiting_confirmation
+            && !self
+                .navigation_metadata(index)
+                .is_some_and(|m| m.favorite || m.name.is_some())
+            && self.get_default_navigation_title(index) == "主会话"
+            && session.field.read(cx).committed().trim().is_empty()
+            && matches!(session.attachment, attachment::Attachment::Empty)
+            && session.continuity.draft().is_none_or(|s| {
+                s.data.pending.is_empty()
+                    && s.data.draft.text.trim().is_empty()
+                    && s.data.draft.reply_to.is_none()
+                    && s.data.draft.discussion.is_none()
+            });
         self.navigation.personal_change_pending = true;
         self.navigation.personal_change_error = None;
-        let task =
-            cx.background_spawn(async move { client.change_personal_main(archive, restore) });
+        let task = cx.background_spawn(async move {
+            if unused {
+                let page = client
+                    .get_session_messages(archive, None)
+                    .map_err(|_| "无法确认主对话历史，请稍后重试".to_owned())?;
+                if page.messages.is_empty() && page.next_before.is_none() {
+                    return Ok(());
+                }
+            }
+            client.change_personal_main(archive, restore)
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.navigation.personal_change_pending = false;
+                if result.is_ok()
+                    && app.current == origin
+                    && app
+                        .get_personal_main_change(index)
+                        .is_some_and(|(_, active)| active == change)
+                {
+                    if app.current != index {
+                        app.open_navigation_session(index, window, cx);
+                    }
+                    app.navigation.archived = false;
+                }
                 app.navigation.personal_change_error = result.err();
                 app.refresh_navigation_sessions(window, cx);
                 cx.notify();
@@ -520,6 +617,7 @@ impl Desktop {
         })
         .detach();
         cx.notify();
+        true
     }
 
     pub(super) fn is_navigation_revoked(&self, index: usize) -> bool {
@@ -786,16 +884,24 @@ impl Desktop {
         self.navigation.reveal_current.set(true);
     }
 
+    fn is_recent_session_available(&self, index: usize) -> bool {
+        index != self.current
+            && !self.is_navigation_revoked(index)
+            && !self.is_session_archived(index)
+            && (!self.sessions[index].is_personal() || self.personal == Some(index))
+    }
+
     fn switch_recent_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_navigate_sessions(cx) {
             return;
         }
-        if let Some(&index) = self.navigation.recent.iter().rev().find(|&&i| {
-            i != self.current
-                && !self.is_navigation_revoked(i)
-                && !self.is_session_archived(i)
-                && (!self.sessions[i].is_personal() || self.personal == Some(i))
-        }) {
+        if let Some(&index) = self
+            .navigation
+            .recent
+            .iter()
+            .rev()
+            .find(|&&index| self.is_recent_session_available(index))
+        {
             self.open_navigation_session(index, window, cx);
         }
     }
@@ -1071,7 +1177,7 @@ impl Desktop {
             .or(visible.first().copied())
     }
 
-    fn toggle_favorite(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn toggle_favorite(&mut self, index: usize, cx: &mut Context<Self>) {
         let id = self.navigation_key(index).into_owned();
         self.navigation
             .update_session(&id, |entry| entry.favorite = !entry.favorite);
@@ -1090,7 +1196,7 @@ impl Desktop {
         }
     }
 
-    fn toggle_pin(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn toggle_pin(&mut self, index: usize, cx: &mut Context<Self>) {
         if !self.sessions[index].is_personal() {
             self.navigation
                 .update_session(&self.sessions[index].navigation_id, |entry| {
@@ -1105,7 +1211,6 @@ impl Desktop {
 
     pub(super) fn navigation_actions(&self, root: Div, cx: &Context<Self>) -> Div {
         self.toolbar_actions(root, cx)
-            .key_context("HrafnDesktop")
             .on_action(
                 cx.listener(|app, _: &LocateSession, window, cx| app.locate_session(window, cx)),
             )

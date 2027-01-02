@@ -1,6 +1,10 @@
 use super::chart_state::{ChartWorkspace, deserialize_or_default};
-use crate::api::{ChartContext, DialogueReference, Discussion, read_chart_context};
+use crate::{
+    annotation::Instrument,
+    api::{ChartContext, DialogueReference, Discussion, read_chart_context},
+};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::{
     env,
     fs::{self, DirBuilder, File, OpenOptions},
@@ -52,14 +56,22 @@ pub(super) struct PendingSend {
 #[derive(Deserialize)]
 pub(super) struct SubmittedMessage {
     pub reply_to: Option<DialogueReference>,
+    pub steer_event_ref: Option<Uuid>,
     #[serde(default, deserialize_with = "super::attachment::deserialize_info")]
     pub attachment: Option<crate::api::AttachmentInfo>,
     pub text: String,
     pub discussion: Option<Discussion>,
     #[serde(default, deserialize_with = "read_chart_context")]
     pub chart_context: Option<ChartContext>,
+    pub watch_layer: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub discussion_only: bool,
+}
+
+impl SubmittedMessage {
+    pub fn is_quoted_discussion(&self) -> bool {
+        self.reply_to.is_some() && self.discussion.is_some()
+    }
 }
 
 impl PendingSend {
@@ -72,6 +84,8 @@ impl PendingSend {
     }
 }
 
+pub(super) type UnavailableDrawings = BTreeSet<(Instrument, i64, Uuid, u64)>;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct SessionState {
     schema_version: u8,
@@ -81,6 +95,12 @@ pub(super) struct SessionState {
     pub offline_input_history: Vec<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub read_follow_ups: std::collections::BTreeSet<Uuid>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub unavailable_drawings: UnavailableDrawings,
     #[serde(default, deserialize_with = "deserialize_or_default")]
     pub chart_workspace: ChartWorkspace,
 }
@@ -93,21 +113,34 @@ impl Default for SessionState {
             pending: vec![],
             offline_input_history: Vec::new(),
             read_follow_ups: Default::default(),
+            unavailable_drawings: Default::default(),
             chart_workspace: ChartWorkspace::default(),
         }
     }
 }
 
 impl SessionState {
+    pub fn pending_draft(&self) -> Option<&PendingSend> {
+        self.pending.iter().find(|pending| {
+            pending.draft_revision == Some(self.draft.revision)
+                && !(pending.rejection.is_some() && pending.message().steer_event_ref.is_some())
+        })
+    }
+
     pub fn has_pending_draft(&self) -> bool {
-        self.pending
-            .iter()
-            .any(|pending| pending.draft_revision == Some(self.draft.revision))
+        self.pending_draft().is_some()
     }
 
     pub fn queue_submission(&mut self, body: String) -> Option<PendingSend> {
         if self.has_pending_draft() {
             return None;
+        }
+        // An explicitly sent draft takes ownership from a rejected steer. Its
+        // original request can still be retried without clearing this draft.
+        for pending in &mut self.pending {
+            if pending.draft_revision == Some(self.draft.revision) {
+                pending.draft_revision = None;
+            }
         }
         Some(self.queue_pending(body, Some(self.draft.revision)))
     }
@@ -161,18 +194,85 @@ impl SessionState {
     }
 }
 
-pub(super) fn state_root() -> io::Result<PathBuf> {
-    if let Some(root) = env::var_os("HRAFN_DESKTOP_STATE_DIR") {
-        if root.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "HRAFN_DESKTOP_STATE_DIR is empty",
-            ));
-        }
-        return Ok(root.into());
+const DAILY_STATE: &str = "Library/Application Support/Hrafn/Desktop";
+const PREVIEW_STATE: &str = "Library/Application Support/Hrafn Preview/Desktop";
+
+fn configured_state_dir() -> io::Result<Option<PathBuf>> {
+    let root = env::var_os("HRAFN_DESKTOP_STATE_DIR");
+    if root.as_ref().is_some_and(|value| value.is_empty()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HRAFN_DESKTOP_STATE_DIR is empty",
+        ));
     }
-    let home = env::home_dir().ok_or_else(|| io::Error::other("Home directory unavailable"))?;
-    Ok(home.join("Library/Application Support/Hrafn/Desktop"))
+    Ok(root.map(PathBuf::from))
+}
+
+fn isolated_state_dir(root: &Path, home: &Path) -> io::Result<PathBuf> {
+    // Check the existing prefix before creating anything, including through symlinks.
+    let daily = home.join(DAILY_STATE);
+    let daily = daily.canonicalize().unwrap_or(daily);
+    let path = std::path::absolute(root)?;
+    if path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(io::Error::other("Ambiguous isolated state directory"));
+    }
+    for prefix in path.ancestors() {
+        match prefix.canonicalize() {
+            Ok(existing) => {
+                let resolved = existing.join(path.strip_prefix(prefix).unwrap());
+                if resolved.starts_with(&daily) || daily.starts_with(&resolved) {
+                    return Err(io::Error::other(
+                        "Refusing daily Desktop state for isolated use",
+                    ));
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("Cannot resolve isolated state directory"))
+}
+
+#[cfg(not(test))]
+pub(crate) fn state_root() -> io::Result<PathBuf> {
+    let root = configured_state_dir()?;
+    if !crate::IS_REPLAY && !cfg!(feature = "local-preview") {
+        return root.map_or_else(|| Ok(desktop_home()?.join(DAILY_STATE)), Ok);
+    }
+    let home = desktop_home()?;
+    let root = match root {
+        Some(path) => path,
+        None if crate::IS_REPLAY => {
+            return Err(io::Error::other("Replay requires HRAFN_DESKTOP_STATE_DIR"));
+        }
+        None => home.join(PREVIEW_STATE),
+    };
+    isolated_state_dir(&root, &home)
+}
+
+fn desktop_home() -> io::Result<PathBuf> {
+    env::home_dir().ok_or_else(|| io::Error::other("Home directory unavailable"))
+}
+
+#[cfg(test)]
+pub(crate) fn state_root() -> io::Result<PathBuf> {
+    // Never share offline keys or navigation state between tests or with the application.
+    thread_local! {
+        static ROOT: io::Result<tempfile::TempDir> = (|| {
+            let parent = configured_state_dir()?.unwrap_or_else(env::temp_dir);
+            let parent = isolated_state_dir(&parent, &desktop_home()?)?;
+            DirBuilder::new().recursive(true).mode(0o700).create(&parent)?;
+            tempfile::Builder::new().prefix("hrafn-test-").tempdir_in(parent)
+        })();
+    }
+    ROOT.with(|root| match root {
+        Ok(dir) => Ok(dir.path().to_owned()),
+        Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+    })
 }
 
 #[derive(Clone)]
@@ -262,6 +362,40 @@ mod tests {
         api::ChartKey,
     };
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn tests_save_offline_drafts_in_private_directories() {
+        let root = state_root().unwrap();
+        let parent = configured_state_dir()
+            .unwrap()
+            .unwrap_or_else(env::temp_dir);
+        assert_eq!(root.parent().unwrap(), parent.canonicalize().unwrap());
+        let other = std::thread::spawn(state_root).join().unwrap().unwrap();
+        assert_ne!(root, other);
+        let (store, mut session) = StateStore::open_offline("draft-safety").unwrap();
+        session.draft.replace("isolation probe".into(), None);
+        store.save(1, &session).unwrap();
+        assert!(root.join("offline/draft-safety.json").is_file());
+        drop(store);
+        assert_eq!(
+            StateStore::open_offline("draft-safety").unwrap().1.draft,
+            session.draft
+        );
+    }
+
+    #[test]
+    fn isolation_rejects_daily_state_and_symlink_aliases() {
+        let home = tempfile::tempdir().unwrap();
+        let daily = home.path().join(DAILY_STATE);
+        fs::create_dir_all(&daily).unwrap();
+        let link = home.path().join("alias");
+        std::os::unix::fs::symlink(&daily, &link).unwrap();
+        for root in [&daily, &link, &link.join("new")] {
+            assert!(isolated_state_dir(root, home.path()).is_err());
+        }
+        assert!(!daily.join("new").exists());
+        assert!(isolated_state_dir(&home.path().join(PREVIEW_STATE), home.path()).is_ok());
+    }
 
     struct TestDirectory(PathBuf);
     impl Drop for TestDirectory {
@@ -467,6 +601,46 @@ mod tests {
         assert!(restored.set_rejection(request, None));
         assert!(!restored.reconcile_receipt(request, false).unwrap().1);
         assert_eq!(restored.draft.text, "新草稿 B");
+    }
+
+    #[test]
+    fn expired_steer_keeps_its_draft_and_request_across_restart() {
+        let root = state_root().unwrap();
+        let session = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let text = "请先确认成交量";
+        let body = super::super::build_steer_request(text, target).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"text":text, "steer_event_ref":target})
+        );
+        let (store, mut state) = StateStore::open(&root, 18000, session).unwrap();
+        state.draft.replace(text.into(), None);
+        let steer = state.queue_submission(body.clone()).unwrap();
+        assert!(state.has_pending_draft());
+        let error = "目标回复已结束或已不可插话（HTTP 409）";
+        assert!(state.set_rejection(steer.request_id, Some(error.into())));
+        store.save(1, &state).unwrap();
+        drop(store);
+
+        let (_, mut state) = StateStore::open(&root, 18000, session).unwrap();
+        assert_eq!(state.draft.text, text);
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[0].body, body);
+        assert_eq!(state.pending[0].request_id, steer.request_id);
+        assert_eq!(state.pending[0].message().steer_event_ref, Some(target));
+        assert_eq!(state.pending[0].rejection.as_deref(), Some(error));
+
+        let queued_body = serde_json::json!({"text":text}).to_string();
+        let queued = state.queue_submission(queued_body).unwrap();
+        assert_ne!(queued.request_id, steer.request_id);
+        assert_eq!(queued.message().steer_event_ref, None);
+        let (original, cleared) = state.reconcile_receipt(steer.request_id, false).unwrap();
+        assert_eq!(original.body, body);
+        assert!(!cleared);
+        assert_eq!(state.draft.text, text);
+        assert!(state.reconcile_receipt(queued.request_id, false).unwrap().1);
+        assert!(state.draft.text.is_empty());
     }
 
     #[test]

@@ -309,6 +309,22 @@ impl Session {
         (entity.entity_id() == cached.entity.entity_id()).then_some(key)
     }
 
+    pub(in crate::desktop) fn live_price_warning(&self, chart: &Chart) -> Option<&'static str> {
+        if self.history_chart.is_some() {
+            return None;
+        }
+        let stream = &self.market.charts.get(&chart.market_key()?)?.stream;
+        match stream.status? {
+            LiveCandleStatus::Stale => stream.live_label(chart),
+            LiveCandleStatus::Disabled | LiveCandleStatus::Unavailable
+                if chart.forming_candle().is_some() =>
+            {
+                stream.live_label(chart)
+            }
+            _ => None,
+        }
+    }
+
     pub(in crate::desktop) fn market_chart_labels(
         &self,
         chart: &Chart,

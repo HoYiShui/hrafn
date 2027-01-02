@@ -3,6 +3,7 @@ use super::{
     dialogue_reference::ReferenceNavigation,
     markdown::{Document, DocumentCache},
     progress::MessageProgress,
+    state::UnavailableDrawings,
 };
 use crate::api::{
     ChartDrawing, ChartKey, DialogueAudience, DialogueEvidence, DialogueMessage, DialogueReference,
@@ -240,11 +241,16 @@ impl Message {
         }
     }
 
-    fn take_drawing_snapshot(
+    fn has_readable_reply(&self) -> bool {
+        matches!(self.state, MessageState::Reply { .. }) && !self.has_hidden_reply()
+    }
+
+    fn apply_history_drawings(
         &mut self,
         observation: u64,
-        drawings: Vec<ChartDrawing>,
-    ) -> Option<Vec<ChartDrawing>> {
+        mut drawings: Vec<ChartDrawing>,
+        unavailable: &mut UnavailableDrawings,
+    ) -> Option<(Vec<ChartDrawing>, bool)> {
         if observation < self.observation
             || observation < self.drawing_observation
             || self.state.is_pending()
@@ -252,15 +258,33 @@ impl Message {
             return None;
         }
         self.drawing_observation = observation;
-        // Keep the accepted reply snapshot for comparisons after the live layer
-        // advances to a newer revision. Losing access also drops this snapshot.
-        if matches!(self.state, MessageState::Reply { .. }) {
-            self.history_drawings.clone_from(&drawings);
-            Some(drawings)
-        } else {
-            self.history_drawings.clear();
-            Some(Vec::new())
+        if !self.has_readable_reply() {
+            drawings.clear();
         }
+        let identity = |draw: &ChartDrawing| {
+            (
+                draw.instrument,
+                draw.interval.ms(),
+                draw.drawing_ref,
+                draw.revision,
+            )
+        };
+        let mut lost_source = false;
+        for old in self.history_drawings.iter().filter(|draw| !draw.removed) {
+            let key = identity(old);
+            if !drawings
+                .iter()
+                .any(|draw| !draw.removed && identity(draw) == key)
+            {
+                lost_source |= unavailable.insert(key);
+            }
+        }
+        for draw in drawings.iter().filter(|draw| !draw.removed) {
+            unavailable.remove(&identity(draw));
+        }
+        // Keep an accepted historical revision for comparison after the live layer advances.
+        self.history_drawings.clone_from(&drawings);
+        Some((drawings, lost_source))
     }
 
     fn apply_history_state(&mut self, state: MessageState, observation: u64) -> bool {
@@ -271,8 +295,7 @@ impl Message {
             return false;
         }
         if observation < self.observation
-            || (self.state == MessageState::Withdrawn
-                && matches!(state, MessageState::NoReply | MessageState::Reply { .. }))
+            || self.rejects_late_reply(&state)
             || (!self.state.is_pending()
                 && self.state != MessageState::Unavailable
                 && state.is_pending())
@@ -294,6 +317,13 @@ impl Message {
         true
     }
 
+    fn rejects_late_reply(&self, state: &MessageState) -> bool {
+        matches!(
+            self.state,
+            MessageState::Withdrawn | MessageState::Stopped { .. }
+        ) && matches!(state, MessageState::NoReply | MessageState::Reply { .. })
+    }
+
     fn apply_result(&mut self, result: MessageResult, observation: u64) -> bool {
         if observation <= self.observation
             || (!self.state.is_pending() && result.state.is_pending())
@@ -310,14 +340,11 @@ impl Message {
             }
             _ => {}
         }
-        if self.state == MessageState::Withdrawn
-            && matches!(state, MessageState::NoReply | MessageState::Reply { .. })
-        {
+        if self.rejects_late_reply(&state) {
             return false;
         }
         self.observation = observation;
         let checked_stopped = !self.result_checked && matches!(state, MessageState::Stopped { .. });
-        self.result_checked = !state.is_pending();
         let changed = self.state != state || checked_stopped;
         if self.state != state {
             self.study_links.clear();
@@ -327,6 +354,8 @@ impl Message {
         let progress_changed = self
             .progress
             .apply_snapshot(snapshot, self.state.is_pending());
+        // A steered reply may close while one of its tools is still running.
+        self.result_checked = !self.state.is_pending() && !self.progress.events_pending;
         changed || progress_changed
     }
 }
@@ -345,7 +374,9 @@ pub(super) struct Conversation {
     pub source_jump: Option<super::evidence::SourceJump>,
     pub reference: ReferenceNavigation,
     pub content_revision: u64,
+    pub source_loss_revision: u64,
     drawings: HashMap<(ChartKey, Uuid), DrawingRevision>,
+    pub unavailable_drawings: UnavailableDrawings,
     observation: u64,
 }
 
@@ -362,7 +393,9 @@ impl Default for Conversation {
             reference: ReferenceNavigation::default(),
             memory_source: None,
             content_revision: 0,
+            source_loss_revision: 0,
             drawings: HashMap::new(),
+            unavailable_drawings: UnavailableDrawings::new(),
             observation: 0,
         }
     }
@@ -420,6 +453,29 @@ impl Conversation {
                 .then(|| m.identity.as_ref().map(|id| id.seq))
                 .flatten()
         })
+    }
+
+    pub(super) fn oldest_readable_reply_seq(&self) -> Option<i64> {
+        self.messages.iter().find_map(|message| {
+            message
+                .identity
+                .as_ref()
+                .filter(|_| message.has_readable_reply())
+                .map(|id| id.seq)
+        })
+    }
+
+    pub(super) fn remove_unavailable_adjustments(&self, discussion: &mut Discussion) {
+        if let Some(chart) = discussion.supported_key() {
+            discussion.adjustments.retain(|item| {
+                !self.unavailable_drawings.contains(&(
+                    chart.instrument,
+                    chart.interval.ms(),
+                    item.drawing_ref,
+                    item.revision,
+                ))
+            });
+        }
     }
 
     pub fn remove_unverified_sources(&mut self, observation: u64) -> HashSet<Uuid> {
@@ -536,9 +592,11 @@ impl Conversation {
                 message.study_links = incoming.study_links;
                 message.evidence = incoming.evidence;
             }
+            let was_readable = message.has_readable_reply();
             let has_terminal_snapshot = !incoming.state.is_pending();
             let state_changed =
                 message.apply_history_state(incoming.state, incoming.history_observation);
+            let lost_reply = was_readable && !message.has_readable_reply();
             if message.web_source_open.is_some_and(|selected| {
                 !message
                     .web_sources()
@@ -547,11 +605,19 @@ impl Conversation {
             }) {
                 message.select_web_source(None);
             }
+            let mut lost_source = lost_reply;
             if has_terminal_snapshot
-                && let Some(drawings) =
-                    message.take_drawing_snapshot(incoming.history_observation, drawings)
+                && let Some((drawings, lost_drawing)) = message.apply_history_drawings(
+                    incoming.history_observation,
+                    drawings,
+                    &mut self.unavailable_drawings,
+                )
             {
+                lost_source |= lost_drawing;
                 self.apply_drawing_snapshot(seq, event, drawings);
+            }
+            if lost_source {
+                self.source_loss_revision += 1;
             }
             if state_changed || content_changed {
                 self.content_revision += 1;
@@ -565,11 +631,15 @@ impl Conversation {
                 .as_ref()
                 .is_some_and(|known| known.seq < identity.seq)
         });
-        let snapshot = incoming.take_drawing_snapshot(incoming.history_observation, drawings);
+        let snapshot = incoming.apply_history_drawings(
+            incoming.history_observation,
+            drawings,
+            &mut self.unavailable_drawings,
+        );
         self.messages.insert(row, incoming);
         self.content_revision += 1;
         self.scroll.splice(row..row, 1);
-        if let Some(drawings) = snapshot {
+        if let Some((drawings, _)) = snapshot {
             self.apply_drawing_snapshot(seq, event, drawings);
         }
     }
@@ -584,7 +654,7 @@ impl Conversation {
         self.messages
             .get(row)
             .filter(|message| {
-                matches!(message.state, MessageState::Reply { .. })
+                message.has_readable_reply()
                     && message
                         .identity
                         .as_ref()
@@ -613,6 +683,12 @@ impl Conversation {
         id: Uuid,
         revision: u64,
     ) -> Option<(usize, &ChartDrawing)> {
+        if self
+            .unavailable_drawings
+            .contains(&(key.instrument, key.interval.ms(), id, revision))
+        {
+            return None;
+        }
         let current = self.drawings.get(&(key, id))?.drawing.as_ref()?;
         if current.snapshot.revision == revision {
             return Some((self.source_row(current)?, &current.snapshot));
@@ -620,7 +696,7 @@ impl Conversation {
         self.messages
             .iter()
             .enumerate()
-            .filter(|(_, message)| matches!(message.state, MessageState::Reply { .. }))
+            .filter(|(_, message)| message.has_readable_reply())
             .find_map(|(row, message)| {
                 message
                     .history_drawings
@@ -639,7 +715,15 @@ impl Conversation {
         self.drawings
             .values()
             .filter_map(|entry| entry.drawing.as_ref())
-            .filter(|drawing| self.source_row(drawing).is_some())
+            .filter(|drawing| {
+                let draw = &drawing.snapshot;
+                !self.unavailable_drawings.contains(&(
+                    draw.instrument,
+                    draw.interval.ms(),
+                    draw.drawing_ref,
+                    draw.revision,
+                )) && self.source_row(drawing).is_some()
+            })
     }
 
     fn apply_drawing_snapshot(
@@ -744,9 +828,18 @@ impl Conversation {
         if observation <= message.observation || observation < message.drawing_observation {
             return false;
         }
+        let was_readable = message.has_readable_reply();
         let mut drawings = Vec::new();
         let changed = match read {
-            ResultRead::Found(mut result) if result.event_ref == event_ref => {
+            ResultRead::Found(mut result)
+                if result.event_ref == event_ref
+                    && result.progress.as_ref().is_none_or(|p| {
+                        p.reply_ref.is_none_or(|reply| reply == event_ref)
+                            && p.turn_ref
+                                .zip(message.progress.turn_ref)
+                                .is_none_or(|(turn, previous)| turn == previous)
+                    }) =>
+            {
                 drawings = std::mem::take(&mut result.chart_drawings);
                 message.apply_result(*result, observation)
             }
@@ -769,11 +862,17 @@ impl Conversation {
             _ => false,
         };
         let seq = message.identity.as_ref().unwrap().seq;
-        let snapshot = (message.observation == observation)
-            .then(|| message.take_drawing_snapshot(observation, drawings))
-            .flatten();
-        let draws_changed =
-            snapshot.is_some_and(|drawings| self.apply_drawing_snapshot(seq, event_ref, drawings));
+        let mut lost_source = was_readable && !message.has_readable_reply();
+        let draws_changed = message.observation == observation
+            && message
+                .apply_history_drawings(observation, drawings, &mut self.unavailable_drawings)
+                .is_some_and(|(drawings, lost_drawing)| {
+                    lost_source |= lost_drawing;
+                    self.apply_drawing_snapshot(seq, event_ref, drawings)
+                });
+        if lost_source {
+            self.source_loss_revision += 1;
+        }
         if changed {
             self.content_revision += 1;
             self.scroll.remeasure_items(row..row + 1);
@@ -812,6 +911,7 @@ impl Conversation {
                     .tools
                     .iter()
                     .any(|tool| !tool.is_web_source() || message.state.is_pending())
+                    || !message.progress.events.is_empty()
                     || !message.web_sources().is_empty())
         }) {
             message.progress.expanded = !message.progress.expanded;
@@ -1071,6 +1171,162 @@ mod tests {
             ResultProtocol::Progress,
             observation,
         )
+    }
+
+    #[test]
+    fn terminal_snapshot_keeps_fast_tools_and_separates_replies_within_a_turn() {
+        let mut c = Conversation::default();
+        let turn = Uuid::from_u128(200);
+        let tool = Uuid::from_u128(201);
+        for id in [1, 2] {
+            c.merge(message_for_tests(id, json!({"state":"pending"}), 1));
+        }
+        let update = |c: &mut Conversation, id: u128, observation, progress: serde_json::Value| {
+            c.update_result(
+                &format!("request-{id}"),
+                Uuid::from_u128(id),
+                result_for_tests(
+                    id,
+                    json!({"state":"reply","text":"最终正文","progress":progress}),
+                ),
+                ResultProtocol::Progress,
+                observation,
+            )
+        };
+        let start = json!({"seq":1,"kind":"tool_started","at_ms":8,"tool_call_ref":tool});
+        let end = json!({"seq":2,"kind":"tool_finished","at_ms":9,"tool_call_ref":tool});
+        let mut progress = json!({"turn_ref":turn,"reply_ref":Uuid::from_u128(1),"stage":"completed",
+            "events":[end,start,start],"tools":[{"tool_call_ref":tool,"tool_name":"list_watches",
+            "label":"列出观察","started_at_ms":8,"finished_at_ms":9,"status":"succeeded"}],
+            "preview":{"attempt":Uuid::from_u128(900),"revision":5,"text":"不显示"}});
+        assert!(!update(&mut c, 2, 2, progress.clone()));
+        assert!(update(&mut c, 1, 3, progress.clone()));
+        assert!(!update(&mut c, 1, 4, progress.clone()));
+        assert!(c.messages[0].progress.preview().is_none());
+        assert_eq!(
+            c.messages[0]
+                .progress
+                .events
+                .iter()
+                .map(|item| item.seq)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        progress["reply_ref"] = json!(Uuid::from_u128(2));
+        progress["events"] = json!([{"seq":1,"at_ms":10,"kind":"auto_continue"}]);
+        progress["tools"] = json!([]);
+        assert!(update(&mut c, 2, 5, progress));
+        assert!(c.toggle_activity(Uuid::from_u128(2)));
+        assert_eq!(c.messages[1].progress.events.len(), 1);
+        assert_eq!(c.messages[0].progress.events.len(), 2);
+        assert_eq!(c.messages.len(), 2);
+    }
+
+    #[test]
+    fn steered_reply_follows_pending_events_through_the_last_tool_result() {
+        let mut c = Conversation::default();
+        let (old, next, tool) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        c.merge(message_for_tests(1, json!({"state":"pending"}), 1));
+        let mut progress = json!({"stage":"completed","turn_ref":Uuid::from_u128(4),"reply_ref":old,
+            "events_pending":true,"events":[
+                {"seq":1,"at_ms":1,"kind":"tool_started","tool_call_ref":tool},
+                {"seq":2,"at_ms":2,"kind":"steered","next_reply_ref":next},
+                {"seq":3,"at_ms":2,"kind":"tool_skipped","tool_call_ref":Uuid::from_u128(5),"tool_name":"list_watches"}],
+            "tools":[{"tool_call_ref":tool,"tool_name":"get_candles","label":"查询 K 线","status":"running","started_at_ms":1}]});
+        let update = |c: &mut Conversation, observation, p: &serde_json::Value| {
+            c.update_result(
+                "request-1",
+                old,
+                result_for_tests(1, json!({"state":"no_reply","progress":p})),
+                ResultProtocol::Progress,
+                observation,
+            )
+        };
+        assert!(update(&mut c, 2, &progress));
+        assert!(!c.messages[0].result_checked);
+        assert!(c.messages[0].progress.events_pending);
+        assert!(c.toggle_activity(old));
+        assert!(!update(&mut c, 3, &progress));
+        assert!(!c.messages[0].result_checked);
+        let late = progress.clone();
+        progress.as_object_mut().unwrap().remove("events_pending");
+        progress["events"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"seq":4,"at_ms":5,"kind":"tool_finished","tool_call_ref":tool}));
+        progress["tools"][0]["status"] = json!("succeeded");
+        progress["tools"][0]["finished_at_ms"] = json!(5);
+        assert!(update(&mut c, 5, &progress));
+        assert!(!update(&mut c, 4, &late));
+        assert!(c.messages[0].result_checked);
+        assert!(!c.messages[0].progress.events_pending);
+        assert!(c.messages[0].progress.expanded);
+        assert_eq!(c.messages[0].progress.events.len(), 4);
+        assert_eq!(
+            c.messages[0].progress.tools[0].status,
+            crate::api::ToolStatus::Succeeded
+        );
+    }
+
+    #[test]
+    fn authorized_tail_stays_visible_until_reply_but_missing_progress_retires_it() {
+        for withdraw in [false, true] {
+            let mut c = Conversation::default();
+            c.merge(message_for_tests(1, json!({"state":"pending"}), 1));
+            let preview =
+                json!({"attempt":Uuid::from_u128(10),"revision":250,"text":"四、晚霞  \n夜幕。"});
+            for observation in 2..=4 {
+                let visible = !withdraw || observation == 2;
+                let value = if withdraw && observation == 3 {
+                    json!(null)
+                } else {
+                    preview.clone()
+                };
+                update_progress_for_tests(
+                    &mut c,
+                    1,
+                    observation,
+                    json!({"state":"pending"}),
+                    "processing",
+                    json!([]),
+                    value,
+                );
+                assert_eq!(c.messages[0].progress.preview().is_some(), visible);
+            }
+            if !withdraw {
+                assert!(update_progress_for_tests(
+                    &mut c,
+                    1,
+                    5,
+                    json!({"state":"reply","text":preview["text"]}),
+                    "completed",
+                    json!([]),
+                    json!(null)
+                ));
+                assert_eq!(c.messages.len(), 1);
+                assert!(c.messages[0].progress.preview().is_none());
+                assert!(
+                    matches!(&c.messages[0].state,MessageState::Reply{text,..} if text.as_str()=="四、晚霞  \n夜幕。")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_reply_cannot_be_replaced_by_late_output_or_history() {
+        let mut c = Conversation::default();
+        c.merge(message_for_tests(1, json!({"state":"stopped"}), 1));
+        let late = json!({"state":"reply","text":"迟到的正文"});
+        c.merge(message_for_tests(1, late.clone(), 2));
+        assert!(!c.update_result(
+            "request-1",
+            Uuid::from_u128(1),
+            result_for_tests(1, late),
+            ResultProtocol::Progress,
+            3
+        ));
+        assert!(matches!(c.messages[0].state, MessageState::Stopped { .. }));
+        assert!(c.messages[0].reply_document().is_none());
     }
 
     #[test]
@@ -1425,6 +1681,75 @@ mod tests {
             3,
         ));
         assert!(session.original_annotation(&discussion, 0).is_none());
+    }
+
+    #[test]
+    fn account_source_loss_strips_only_known_new_sources_after_reopening() {
+        use crate::desktop::{build_request, state::StateStore};
+
+        let mut conversation = Conversation::default();
+        let mut independent = drawing_reply_for_tests("1h", 1, false);
+        independent["chart_drawings"][0]["drawing_ref"] = json!(Uuid::from_u128(401));
+        conversation.merge(message_for_tests(
+            1,
+            drawing_reply_for_tests("1h", 1, false),
+            1,
+        ));
+        conversation.merge(message_for_tests(2, independent, 1));
+        let mut discussion = Discussion::btc(1_798_192_805_000, Vec::new());
+        for (index, id) in [400, 401, 402].into_iter().enumerate() {
+            let mark = conversation
+                .chart_drawings()
+                .next()
+                .unwrap()
+                .snapshot
+                .annotation;
+            discussion.annotations.push(mark);
+            discussion.adjustments.push(
+                serde_json::from_value(json!({
+                    "annotation_index": index,
+                    "drawing_ref": Uuid::from_u128(id),
+                    "revision": 1,
+                }))
+                .unwrap(),
+            );
+        }
+        let mut partial = discussion.clone();
+        conversation.remove_unverified_sources(2);
+        conversation.remove_unavailable_adjustments(&mut partial);
+        assert_eq!(partial, discussion);
+
+        let root = tempfile::tempdir().unwrap();
+        let session = Uuid::new_v4();
+        let (store, mut state) = StateStore::open(root.path(), 18000, session).unwrap();
+        state
+            .draft
+            .replace("用户原稿".into(), Some(discussion.clone()));
+        let draft = state.draft.clone();
+        let body = build_request("用户原稿", Some(&discussion), None, None)
+            .unwrap()
+            .to_string();
+        let pending = state.queue_submission(body).unwrap();
+        conversation.merge(message_for_tests(
+            1,
+            json!({"state":"reply","text":"当前无法查看这条回复。请重新查询。"}),
+            2,
+        ));
+        assert!(conversation.original_annotation(&discussion, 0).is_none());
+        assert!(conversation.original_annotation(&discussion, 1).is_some());
+        state.unavailable_drawings = conversation.unavailable_drawings;
+        store.save(1, &state).unwrap();
+        drop(store);
+
+        let (_, loaded) = StateStore::open(root.path(), 18000, session).unwrap();
+        let mut reopened = Conversation::default();
+        reopened.unavailable_drawings = loaded.unavailable_drawings;
+        let mut outbound = loaded.draft.discussion.clone().unwrap();
+        reopened.remove_unavailable_adjustments(&mut outbound);
+        assert_eq!(outbound.annotations, discussion.annotations);
+        assert_eq!(outbound.adjustments, discussion.adjustments[1..]);
+        assert_eq!(loaded.draft, draft);
+        assert_eq!(loaded.pending, [pending]);
     }
 
     #[test]
