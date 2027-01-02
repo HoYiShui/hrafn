@@ -1,7 +1,10 @@
 use super::{
-    layout::{button, row},
+    layout::{button, ghost_icon_button, row},
     *,
 };
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
+use ely_core::primitives::IconName;
+use gpui::prelude::FluentBuilder;
 use std::{path::PathBuf, sync::Arc};
 
 mod extract;
@@ -63,10 +66,7 @@ fn build_full_request(
     draft: &str,
     reply_to: Option<crate::api::DialogueReference>,
 ) -> Result<String, String> {
-    let mut value = build_request(draft.trim(), None, None)?;
-    if let Some(target) = reply_to {
-        value["reply_to"] = json!(target);
-    }
+    let mut value = build_request(draft.trim(), None, None, reply_to)?;
     value["attachment"] = json!({"name": name, "body": body});
     let encoded = value.to_string();
     if encoded.len() > MAX_MESSAGE_BYTES {
@@ -83,12 +83,13 @@ mod tests;
 
 pub(super) const LIMIT: usize = 4096;
 const TRUNCATED: &str = "\n〔摘录已截断〕";
+const PICKER_ERROR: &str = "无法选择文件，请重试";
 
 #[derive(Default)]
 pub(super) enum Attachment {
     #[default]
     Empty,
-    Path(Entity<TextInput>),
+    Picking,
     Reading(Arc<()>),
     Failed(String),
     Preview {
@@ -212,11 +213,9 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let index = self.current;
-        let session = &self.sessions[index];
-        if !session.continuity.can_edit()
-            || self.is_shared_personal_archive(index)
+        if !self.can_edit_composer_draft()
             || !matches!(
-                session.attachment,
+                self.sessions[index].attachment,
                 Attachment::Empty | Attachment::Failed(_)
             )
         {
@@ -237,10 +236,14 @@ impl Desktop {
     }
 
     fn start_attachment(&mut self, index: usize, path: PathBuf, cx: &mut Context<Self>) {
+        let session = &mut self.sessions[index];
+        if session.error.as_deref() == Some(PICKER_ERROR) {
+            session.error = None;
+        }
         let token = Arc::new(());
         let active = Arc::downgrade(&token);
         let worker = active.clone();
-        self.sessions[index].attachment = Attachment::Reading(token);
+        session.attachment = Attachment::Reading(token);
         cx.notify();
         let task = cx.background_spawn(async move {
             let name = path
@@ -272,30 +275,69 @@ impl Desktop {
         .detach();
     }
 
+    fn can_pick_attachment(&self) -> bool {
+        self.can_edit_composer_draft()
+            && matches!(self.sessions[self.current].attachment, Attachment::Empty)
+            && !self
+                .sessions
+                .iter()
+                .any(|session| matches!(session.attachment, Attachment::Picking))
+    }
+
+    fn pick_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index != self.current || !self.can_pick_attachment() {
+            return;
+        }
+        self.sessions[index].attachment = Attachment::Picking;
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("读取附件".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = selection.await;
+            let _ = this.update(cx, |app, cx| {
+                if !matches!(app.sessions[index].attachment, Attachment::Picking) {
+                    return;
+                }
+                app.sessions[index].attachment = Attachment::Empty;
+                cx.notify();
+                if index != app.current || !app.can_edit_composer_draft() {
+                    return;
+                }
+                match result {
+                    Ok(Ok(None)) => (),
+                    Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                        app.start_attachment(index, paths.remove(0), cx);
+                    }
+                    _ => {
+                        app.sessions[index]
+                            .error
+                            .get_or_insert_with(|| PICKER_ERROR.into());
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn attachment_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         let index = self.current;
-        button(
-            Palette::get(cx),
-            "attachment",
-            !matches!(self.sessions[index].attachment, Attachment::Empty),
-        )
-        .aria_label("添加附件")
-        .tooltip(ely_core::primitives::Tooltip::text("添加附件"))
-        .size(px(29.))
-        .px_0()
-        .child(super::layout::icon(
-            Palette::get(cx),
-            include_bytes!("../../assets/paperclip.svg"),
-        ))
-        .on_click(cx.listener(move |app, _, window, cx| {
-            if !matches!(app.sessions[index].attachment, Attachment::Empty) {
-                return;
-            }
-            let field = cx.new(|cx| TextInput::new(window, cx).placeholder("或粘贴文件绝对路径"));
-            window.focus(&field.read(cx).focus().clone(), cx);
-            app.sessions[index].attachment = Attachment::Path(field);
-            cx.notify();
-        }))
+        let enabled = self.can_pick_attachment();
+        let button = ghost_icon_button(cx, "attachment", IconName::Paperclip, enabled)
+            .aria_label("添加附件");
+        if !enabled {
+            return button.when(
+                !matches!(self.sessions[index].attachment, Attachment::Empty),
+                |button| button.bg(rgb(Palette::get(cx).accent_fill)),
+            );
+        }
+        button
+            .desktop_tip(Tooltip::text("添加文件"))
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(move |app, _, _, cx| app.pick_attachment(index, cx)))
     }
 
     pub(super) fn attachment_preview(&self, cx: &Context<Self>) -> Option<Div> {
@@ -311,64 +353,7 @@ impl Desktop {
             .text_color(rgb(p.text));
         let mut controls = row().gap(px(4.)).w_full();
         match &s.attachment {
-            Attachment::Empty => return None,
-            Attachment::Path(field) => {
-                let field_id = field.entity_id();
-                panel = panel.child(
-                    div()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(field.clone()),
-                );
-                controls = controls
-                    .child(
-                        button(p, "attachment-picker", false)
-                            .child("选择文件…")
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                let selection = cx.prompt_for_paths(PathPromptOptions {
-                                    files: true,
-                                    directories: false,
-                                    multiple: false,
-                                    prompt: Some("读取附件".into()),
-                                });
-                                cx.spawn(async move |this, cx| {
-                                    let result = selection.await;
-                                    let _ = this.update(cx, |app, cx| {
-                                    if !matches!(
-                                        &app.sessions[index].attachment,
-                                        Attachment::Path(active) if active.entity_id() == field_id
-                                    ) {
-                                        return;
-                                    }
-                                    match result {
-                                        Ok(Ok(Some(paths))) => {
-                                            if let Some(path) = paths.into_iter().next() {
-                                                app.start_attachment(index, path, cx)
-                                            }
-                                        }
-                                        Ok(Ok(None)) => (),
-                                        _ => {
-                                            app.sessions[index].attachment =
-                                                Attachment::Failed("无法打开文件选择器".into());
-                                            cx.notify();
-                                        }
-                                    }
-                                });
-                                })
-                                .detach();
-                            })),
-                    )
-                    .child(
-                        button(p, "attachment-read", false)
-                            .child("读取路径")
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if let Attachment::Path(field) = &app.sessions[index].attachment {
-                                    let path = PathBuf::from(field.read(cx).committed().trim());
-                                    app.focus_composer(window, cx);
-                                    app.start_attachment(index, path, cx);
-                                }
-                            })),
-                    );
-            }
+            Attachment::Empty | Attachment::Picking => return None,
             Attachment::Reading(_) => controls = controls.child("本地提取中…"),
             Attachment::Failed(error) => {
                 panel = panel.child(div().text_color(rgb(p.negative)).child(error.clone()))
@@ -544,9 +529,11 @@ impl Desktop {
                     button(p, "attachment-remove", false)
                         .child("移除")
                         .on_click(cx.listener(move |app, _, window, cx| {
-                            app.sessions[index].attachment = Attachment::Empty;
-                            app.focus_composer(window, cx);
-                            cx.notify();
+                            if index == app.current {
+                                app.sessions[index].attachment = Attachment::Empty;
+                                app.focus_composer(window, cx);
+                                cx.notify();
+                            }
                         })),
                 ),
             ),

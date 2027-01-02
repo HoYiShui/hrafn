@@ -1,29 +1,90 @@
-use super::sections::RowDepth;
+use super::sections::{GROUP_CHILD_INSET, RowDepth};
 use super::*;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
+use std::{cell::Cell, rc::Rc};
 
 pub(super) struct SessionDrag {
     pub(super) id: String,
-    pub(super) group: Option<String>,
+    pub(super) over_drop_target: Rc<Cell<bool>>,
 }
 
-struct DragLabel(String);
+fn session_title(title: String, current: bool, p: &Palette) -> Div {
+    div()
+        .truncate()
+        .text_size(px(12.5))
+        .line_height(px(16.25))
+        .text_color(rgb(if current { p.text } else { p.prose }))
+        .font_weight(if current {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .child(title)
+}
+
+fn session_grip(p: &Palette) -> Div {
+    div()
+        .flex_shrink_0()
+        .child(small_icon(IconName::GripVertical, p.muted))
+}
+
+fn session_label_row(pinned_shortcut: bool) -> Div {
+    row()
+        .gap(px(5.))
+        .pl(px(if pinned_shortcut { 4. } else { 9. }))
+}
+
+struct DragLabel {
+    title: String,
+    first_move: Point<Pixels>,
+    width: Pixels,
+    current: bool,
+    pinned_shortcut: bool,
+    status: RowStatus,
+    over_drop_target: Rc<Cell<bool>>,
+}
 
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = sidebar_palette(cx);
-        row()
-            .px(px(10.))
-            .h(px(28.))
-            .max_w(px(236.))
-            .rounded(px(6.))
-            .bg(rgb(p.selection))
-            .text_color(rgb(p.text))
-            .text_size(px(12.5))
-            .child(div().min_w_0().truncate().child(self.0.clone()))
+        let label = div().child(
+            session_label_row(self.pinned_shortcut)
+                .relative()
+                .left(self.first_move.x)
+                .top(self.first_move.y)
+                .opacity(0.75)
+                .w(self.width)
+                .h(px(28.))
+                .rounded(px(6.))
+                .when(self.current, |r| r.bg(rgb(p.selection)))
+                .when(!self.pinned_shortcut, |r| r.child(session_grip(p)))
+                .child(div().min_w_0().flex_1().child(session_title(
+                    self.title.clone(),
+                    self.current,
+                    p,
+                )))
+                .child(self.status.marks(p, false)),
+        );
+        // GPUI lays out the drag view before painting the sidebar, then paints it on top.
+        // Read the header's drag-over result in paint, once it is known for this frame.
+        self.over_drop_target.set(false);
+        let over_drop_target = self.over_drop_target.clone();
+        canvas(
+            move |bounds, window, cx| {
+                let mut label = label.into_any_element();
+                label.prepaint_as_root(bounds.origin, AvailableSpace::min_size(), window, cx);
+                label
+            },
+            move |_, mut label, window, cx| {
+                if !over_drop_target.get() {
+                    label.paint(window, cx);
+                }
+            },
+        )
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct RowStatus {
     pub(super) running: bool,
     draft: bool,
@@ -184,8 +245,7 @@ impl Desktop {
         let more_focus = window.use_keyed_state(("session-more-focus", slot), cx, |_, cx| {
             cx.focus_handle().tab_stop(true)
         });
-        let reveal_actions = current
-            || cursor
+        let reveal_actions = cursor
             || row_focus.read(cx).is_focused(window)
             || more_focus.read(cx).is_focused(window);
         let menu = self.session_menu(index, pinned, archived, groups, cx);
@@ -196,7 +256,7 @@ impl Desktop {
             .track_focus(more_focus.read(cx))
             .aria_label(format!("{name}的操作"))
             .focus_ring(cx)
-            .tooltip(Tooltip::text("更多操作"))
+            .desktop_tip(Tooltip::text("更多操作"))
             .when(!reveal_actions, |b| {
                 b.opacity(0.)
                     .group_hover(group.clone(), |s| s.opacity(1.))
@@ -242,7 +302,7 @@ impl Desktop {
             .child(div().absolute().right_0().top_0().child(dots));
         let show_category = category.filter(|_| matches!(depth, RowDepth::Plain));
         let open = window_button_probe!(
-            row(),
+            session_label_row(pin_row),
             if pin_row {
                 format!("pinned-open-{index}")
             } else {
@@ -271,7 +331,7 @@ impl Desktop {
                         .w(px(12.))
                         .h(px(18.))
                         .aria_label("取消置顶")
-                        .tooltip(Tooltip::text("取消置顶"))
+                        .desktop_tip(Tooltip::text("取消置顶"))
                         .on_click(cx.listener(move |app, _, _, cx| app.toggle_pin(index, cx)))
                         .child(small_icon(IconName::Pin, p.muted)),
                 )
@@ -280,9 +340,6 @@ impl Desktop {
                 open.min_w_0()
                     .flex_1()
                     .h_full()
-                    .gap(px(5.))
-                    .px_0()
-                    .pl(px(if pin_row { 4. } else { 9. }))
                     .track_focus(row_focus.read(cx))
                     .rounded(px(6.))
                     .role(Role::ListItem)
@@ -296,7 +353,7 @@ impl Desktop {
                         ])
                     })
                     .cursor_pointer()
-                    .tooltip(Tooltip::text(label))
+                    .desktop_tip(Tooltip::text(label))
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_mouse_down(MouseButton::Right, |_, window, _| window.prevent_default())
                     .on_click(cx.listener(move |app, _, window, cx| {
@@ -305,12 +362,43 @@ impl Desktop {
                     .when(!matches!(depth, RowDepth::Plain) && !archived, |r| {
                         let drag = SessionDrag {
                             id: self.sessions[index].navigation_id.clone(),
-                            group: category.cloned(),
+                            over_drop_target: Rc::default(),
                         };
                         let title = name.clone();
-                        r.on_drag(drag, move |_, _, _, cx| {
-                            cx.new(|_| DragLabel(title.clone()))
+                        // GPUI anchors the drag to the first move past the threshold.
+                        // Preserve the actual grab point even across a row repaint.
+                        let grab = window.use_keyed_state(("session-grab", slot), cx, |_, _| {
+                            Cell::new(Point::<Pixels>::default())
+                        });
+                        let start = grab.clone();
+                        let width = Rc::new(Cell::new(px(0.)));
+                        let measured = width.clone();
+                        r.child(
+                            canvas(
+                                move |bounds, _, _| measured.set(bounds.size.width),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                            start.read(cx).set(event.position);
                         })
+                        .on_drag(drag, move |drag, _, window, cx| {
+                            let first_move = window.mouse_position() - grab.read(cx).get();
+                            cx.new(|_| DragLabel {
+                                title: title.clone(),
+                                first_move,
+                                width: width.get(),
+                                current,
+                                pinned_shortcut: pin_row,
+                                status: state,
+                                over_drop_target: drag.over_drop_target.clone(),
+                            })
+                        })
+                    })
+                    .when(matches!(depth, RowDepth::Child { .. }) && !archived, |r| {
+                        r.child(session_grip(p))
                     })
                     .when(pinned && matches!(depth, RowDepth::Plain), |r| {
                         r.child(small_icon(IconName::Pin, p.muted))
@@ -320,19 +408,9 @@ impl Desktop {
                             .min_w_0()
                             .flex_1()
                             .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .line_height(px(16.25))
-                                    .text_color(rgb(if current { p.text } else { p.prose }))
+                                session_title(name, current, p)
                                     .id(("session-title", slot))
-                                    .group_hover(group, |s| s.text_color(rgb(p.text)))
-                                    .font_weight(if current {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .child(name),
+                                    .group_hover(group, |s| s.text_color(rgb(p.text))),
                             )
                             .when_some(show_category, |d, category| {
                                 d.child(auxiliary_text(p.muted).truncate().child(category.clone()))
@@ -341,31 +419,16 @@ impl Desktop {
                     .child(state.marks(p, false)),
             )
             .child(tail);
+        let section_end = matches!(
+            depth,
+            RowDepth::Pinned { last: true } | RowDepth::Child { last: true }
+        );
         div()
-            .relative()
             .flex_shrink_0()
-            .pb(px(if matches!(depth, RowDepth::Pinned { last: true }) {
-                7.
-            } else {
-                1.
-            }))
-            .when_some(
-                match depth {
-                    RowDepth::Child { last } => Some(last),
-                    _ => None,
-                },
-                |r, last| {
-                    r.pl(px(24.)).when(last, |r| r.pb(px(7.))).child(
-                        div()
-                            .absolute()
-                            .left(px(16.))
-                            .top_0()
-                            .bottom(px(if last { 9. } else { 0. }))
-                            .w(px(1.))
-                            .bg(rgb(p.border)),
-                    )
-                },
-            )
+            .pb(px(if section_end { 7. } else { 1. }))
+            .when(matches!(depth, RowDepth::Child { .. }), |r| {
+                r.pl(GROUP_CHILD_INSET)
+            })
             .child(ContextMenu::new(("session-context", slot), menu).child(body))
     }
 }

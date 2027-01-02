@@ -106,11 +106,13 @@ def get_alma_variant(tokens: list[str], index: int, file: str) -> str | None:
 
 
 def get_hrafn_variant(tokens: list[str], index: int) -> str | None:
+    if tokens[index] == "browser_icon_button" and index and tokens[index - 1] != "fn":
+        return "browser-control"
     if index == 0 or tokens[index - 1] != ".":
         return None
     if tokens[index] == "tooltip_show_delay":
         return "delay-override"
-    if tokens[index] != "tooltip":
+    if tokens[index] not in ("tooltip", "desktop_tip"):
         return None
     argument = index + 2
     prefix = ""

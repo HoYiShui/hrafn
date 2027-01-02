@@ -28,7 +28,7 @@ impl Desktop {
         #[cfg(target_os = "macos")]
         {
             let session = &self.sessions[self.current];
-            if self.appearance_open || self.navigation.has_overlay() || session.watch.open {
+            if self.is_settings_open() || self.navigation.has_overlay() || session.watch.open {
                 return panel;
             }
             panel.child(self.browser_view(window, cx))

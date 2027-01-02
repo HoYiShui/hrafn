@@ -4,7 +4,11 @@ use super::{
     *,
 };
 use crate::api::Interval;
-use ely_core::primitives::Tooltip;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
+use ely_core::{
+    primitives::{Icon, IconName},
+    theme::IconSize,
+};
 use gpui::prelude::FluentBuilder;
 
 // A 24px retry button plus 4px padding on either side. Reserve the same row in both plots.
@@ -85,11 +89,15 @@ impl Session {
 }
 
 impl Desktop {
-    fn toggle_chart_pair(&mut self, cx: &mut Context<Self>) {
-        self.take_over_workspace(cx);
+    pub(super) fn set_chart_pair(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let index = self.current;
-        self.clear_pair_pointer(cx);
-        let session = &mut self.sessions[index];
+        let session = &self.sessions[index];
+        if session.history_chart.is_some()
+            || !session.continuity.can_edit()
+            || session.market.pair.is_some() == enabled
+        {
+            return;
+        }
         let Some(key) = session
             .chart
             .as_ref()
@@ -97,11 +105,10 @@ impl Desktop {
         else {
             return;
         };
-        session.market.pair = if session.market.pair.is_some() {
-            None
-        } else {
-            Some(ChartPair::new(key.interval))
-        };
+        self.take_over_workspace(cx);
+        self.clear_pair_pointer(cx);
+        let session = &mut self.sessions[index];
+        session.market.pair = enabled.then(|| ChartPair::new(key.interval));
         session.market.invalidate_reads();
         self.sync_workspace(cx);
         self.sync_draft(index, cx);
@@ -258,31 +265,20 @@ impl Desktop {
     pub(super) fn pair_location_control(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let (active, _) = self.chart_pair_entities(cx)?;
         let p = Palette::get(cx);
-        Some(if active.read(cx).located_time_ms.is_some() {
-            button(p, "clear-pair-location", false)
-                .px(px(4.))
-                .child("清除定位")
+        active.read(cx).located_time_ms.is_some().then(|| {
+            button(p, "clear-pair-location", true)
+                .w(px(32.))
+                .px_0()
+                .aria_label("清除双图定位")
+                .desktop_tip(Tooltip::text("清除双图定位"))
+                .child(
+                    Icon::new(IconName::X)
+                        .size(IconSize::Sm)
+                        .color(rgb(p.accent)),
+                )
                 .on_click(cx.listener(|app, _, _, cx| app.clear_pair_pointer(cx)))
                 .into_any_element()
-        } else {
-            div()
-                .text_size(px(14.))
-                .text_color(rgb(p.muted))
-                .whitespace_nowrap()
-                .opacity(0.)
-                .group_hover("chart-header", |s| s.opacity(1.))
-                .child("⇧ 点选定位")
-                .into_any_element()
         })
-    }
-
-    pub(super) fn chart_pair_button(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let active = self.sessions[self.current].market.pair.is_some();
-        button(Palette::get(cx), "chart-pair", active)
-            .px(px(4.))
-            .child(if active { "单图" } else { "双图" })
-            .tooltip(Tooltip::text("双图按 UTC 联动，按住 Shift 点选可固定时刻"))
-            .on_click(cx.listener(|app, _, _, cx| app.toggle_chart_pair(cx)))
     }
 
     pub(super) fn render_chart_pair(
@@ -299,9 +295,12 @@ impl Desktop {
         let active_interval = active.read(cx).market_key()?.interval;
         let other = pair.other(active_interval)?;
         let companion = session.companion_chart(cx);
-        let has_warmup_notice = std::iter::once(active)
-            .chain(companion)
-            .any(|entity| entity.read(cx).warmup.is_some());
+        let has_warmup_notice = std::iter::once(active).chain(companion).any(|entity| {
+            let chart = entity.read(cx);
+            chart.warmup_loading
+                || chart.warmup.is_some_and(|warmup| warmup.retry.is_some())
+                || layout::studio::get_visible_ema_warmup(chart).is_some()
+        });
         let p = Palette::get(cx);
         let mut plots = row().size_full().items_stretch().gap(px(4.));
         if width < px(850.) {
@@ -311,18 +310,28 @@ impl Desktop {
             let operating = interval == active_interval;
             let entity = if operating { Some(active) } else { companion };
             let mut head = row().h(px(30.)).px(px(4.)).gap(px(4.)).flex_shrink_0();
-            let select = entity.cloned();
-            head = head.child(
-                button(p, format!("chart-pair-focus-{slot}"), operating)
-                    .h(px(24.))
-                    .px(px(4.))
-                    .child(if operating { "操作中" } else { "激活" })
-                    .when_some(select, |button, entity| {
-                        button.on_click(
-                            cx.listener(move |app, _, _, cx| app.activate_pair_chart(&entity, cx)),
-                        )
-                    }),
-            );
+            let label = if operating {
+                "当前操作图表"
+            } else {
+                "激活此图表"
+            };
+            let focus_chart = button(p, format!("chart-pair-focus-{slot}"), operating)
+                .size(px(24.))
+                .px_0()
+                .aria_label(label)
+                .aria_selected(operating)
+                .desktop_tip(Tooltip::text(label))
+                .child(
+                    Icon::new(IconName::Target)
+                        .size(IconSize::Sm)
+                        .color(rgb(if operating { p.accent } else { p.muted })),
+                );
+            head = head.child(match entity.cloned() {
+                Some(entity) => focus_chart.on_click(
+                    cx.listener(move |app, _, _, cx| app.activate_pair_chart(&entity, cx)),
+                ),
+                None => focus_chart.tab_stop(false).cursor_default(),
+            });
             head = head.child(chart_menus::intervals(
                 Some(slot),
                 interval,

@@ -21,6 +21,8 @@ macro_rules! window_replay_fixture {
 }
 
 const PREDICTION_SOURCE: &str = "desktop_manual";
+#[cfg(not(test))]
+const IS_REPLAY: bool = false;
 
 mod annotation;
 mod api;
@@ -30,5 +32,11 @@ mod launch;
 mod palette;
 
 fn main() {
-    launch::run(|_, _| {});
+    if cfg!(feature = "local-preview")
+        && let Err(error) = desktop::state_root()
+    {
+        eprintln!("Cannot start Preview: {error}");
+        std::process::exit(2);
+    }
+    launch::run(true, |_, _| {});
 }

@@ -156,7 +156,10 @@ fn control(
         .whitespace_nowrap()
         .text_color(rgb(if active { p.accent } else { p.text }))
         .when(active, |b| b.bg(rgb(p.accent_fill)))
-        .when(!enabled, |b| b.opacity(0.42))
+        .when(!enabled, |b| {
+            b.opacity(0.42)
+                .a11y_synthetic_children(|nodes| nodes.parent_node().set_disabled())
+        })
         .when(enabled, |b| {
             b.cursor_pointer()
                 .hover(|s| s.bg(rgb(p.hover)))
@@ -169,8 +172,12 @@ fn control(
 }
 
 impl Chart {
+    pub(crate) fn is_drawing_layers_open(&self) -> bool {
+        self.controls.panel == Some(Panel::Layers)
+    }
+
     pub(crate) fn toggle_drawing_layers(&mut self) {
-        let open = self.controls.panel != Some(Panel::Layers);
+        let open = !self.is_drawing_layers_open();
         self.cancel();
         self.controls.panel = open.then_some(Panel::Layers);
     }

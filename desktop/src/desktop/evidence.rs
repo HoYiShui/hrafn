@@ -19,6 +19,7 @@ impl Desktop {
         &self,
         index: usize,
         message: &Message,
+        actions: Option<Stateful<Div>>,
         desktop: &Entity<Self>,
         p: &'static Palette,
     ) -> Option<Div> {
@@ -26,6 +27,7 @@ impl Desktop {
         let event = identity.event_ref;
         let toggle_target = desktop.clone();
         let open = message.evidence_open;
+        let inline = actions.is_some();
         let label = if message.evidence.memories.is_empty() {
             "消息凭据".to_owned()
         } else {
@@ -34,7 +36,7 @@ impl Desktop {
         let toggle = button(p, format!("dialogue-evidence-{event}"), false)
             .role(Role::Button)
             .aria_expanded(open)
-            .h(px(28.))
+            .h(px(if inline { 24. } else { 28. }))
             .px(px(4.))
             .text_size(px(14.))
             .text_color(rgb(p.accent))
@@ -56,7 +58,14 @@ impl Desktop {
                     }
                 });
             });
-        let control = div().min_w_0().child(row().justify_start().child(toggle));
+        let control = div().min_w_0().child(
+            row()
+                .justify_start()
+                .flex_wrap()
+                .gap(px(4.))
+                .child(toggle)
+                .children(actions),
+        );
         if !open {
             return Some(control);
         }

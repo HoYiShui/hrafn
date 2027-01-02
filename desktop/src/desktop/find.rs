@@ -1,8 +1,6 @@
 use super::layout::{button, glyph, row};
-use ely_core::{
-    forms::{Cancel, Enter, Newline},
-    primitives::Tooltip,
-};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
+use ely_core::forms::{Cancel, Enter, Newline};
 use gpui::prelude::FluentBuilder;
 
 fn list_questions(conversation: &Conversation) -> impl Iterator<Item = &Message> {
@@ -38,7 +36,7 @@ pub(super) struct ConversationFind {
     pub resume_focus: bool,
     panel_focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
-    show_questions: bool,
+    pub(super) show_questions: bool,
     history_selection: Option<Uuid>,
     history_scroll: ScrollHandle,
     question: Option<Uuid>,
@@ -569,7 +567,7 @@ impl Desktop {
                 )
                 .child(
                     find_button(p, "find-prev", "", "上一个匹配")
-                        .tooltip(Tooltip::with_meta("上一个匹配", "⇧↵"))
+                        .desktop_tip(Tooltip::with_meta("上一个匹配", "⇧↵"))
                         .child(
                             glyph(include_bytes!("../../assets/arrow-down.svg"), 15., p.muted)
                                 .with_transformation(Transformation::rotate(gpui::radians(
@@ -583,7 +581,7 @@ impl Desktop {
                 )
                 .child(
                     find_button(p, "find-next", "", "下一个匹配")
-                        .tooltip(Tooltip::with_meta("下一个匹配", "↵"))
+                        .desktop_tip(Tooltip::with_meta("下一个匹配", "↵"))
                         .child(glyph(
                             include_bytes!("../../assets/arrow-down.svg"),
                             15.,
@@ -596,7 +594,7 @@ impl Desktop {
                 )
                 .child(
                     find_button(p, "find-close", "", "关闭查找")
-                        .tooltip(Tooltip::with_meta("关闭查找", "Esc"))
+                        .desktop_tip(Tooltip::with_meta("关闭查找", "Esc"))
                         .child(glyph(include_bytes!("../../assets/x.svg"), 14., p.muted))
                         .on_click(cx.listener(|app, _, window, cx| app.close_find(window, cx))),
                 )
@@ -614,7 +612,7 @@ impl Desktop {
                 )
                 .child(
                     find_button(p, "close-history", "", "关闭历史问题")
-                        .tooltip(Tooltip::with_meta("关闭历史问题", "Esc"))
+                        .desktop_tip(Tooltip::with_meta("关闭历史问题", "Esc"))
                         .child(glyph(include_bytes!("../../assets/x.svg"), 15., p.muted))
                         .on_click(cx.listener(|app, _, window, cx| {
                             app.toggle_question_history(window, cx)
@@ -662,7 +660,7 @@ impl Desktop {
                     .when(find.history_selection == Some(id), |b| {
                         b.bg(rgb(p.selection))
                     })
-                    .tooltip(Tooltip::text(label.chars().take(180).collect::<String>()))
+                    .desktop_tip(Tooltip::text(label.chars().take(180).collect::<String>()))
                     .child(
                         div()
                             .flex_1()

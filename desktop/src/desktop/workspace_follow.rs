@@ -267,13 +267,20 @@ impl Desktop {
                 return self.load_workspace_chart(index, binding, key, window, cx);
             }
             WorkspaceAction::OpenWatch(target) => {
+                let generation = self.sessions[index].watch.read_generation();
                 return self.load_workspace_record(index, binding, cx, move |client, session| {
                     let page = client.get_watch_snapshot(session, true).ok()?;
-                    Some(move |app: &mut Desktop| {
-                        app.sessions[index]
-                            .watch
-                            .open_workspace_watch(page, target)
-                            .then_some(Tab::Watch)
+                    Some(move |app: &mut Desktop, cx: &mut Context<Self>| {
+                        let panel = &mut app.sessions[index].watch;
+                        if panel.read_generation() != generation {
+                            return None;
+                        }
+                        if panel.open_workspace_watch(page, target)? {
+                            app.revalidate_dialogue_after_watch_loss(index, cx);
+                        }
+                        app.refresh_agent_layer(cx);
+                        app.refresh_follow_up_rows(index, cx);
+                        Some(Tab::Watch)
                     })
                 });
             }
@@ -286,7 +293,7 @@ impl Desktop {
                             crate::api::plans::Action::Open(target.view_ref),
                         )
                         .ok()?;
-                    Some(move |app: &mut Desktop| {
+                    Some(move |app: &mut Desktop, _: &mut Context<Self>| {
                         app.open_workspace_plan(session, page).then_some(Tab::Plans)
                     })
                 });
@@ -298,7 +305,7 @@ impl Desktop {
                         episode: Some(target.episode_ref),
                     };
                     let page = client.get_decision_review(session, query).ok()?;
-                    Some(move |app: &mut Desktop| {
+                    Some(move |app: &mut Desktop, _: &mut Context<Self>| {
                         app.open_workspace_review(session, query, page);
                         Some(Tab::Review)
                     })
@@ -355,7 +362,7 @@ impl Desktop {
         cx: &mut Context<Self>,
         read: impl FnOnce(crate::api::Client, Uuid) -> Option<F> + Send + 'static,
     ) where
-        F: FnOnce(&mut Self) -> Option<Tab> + Send + 'static,
+        F: FnOnce(&mut Self, &mut Context<Self>) -> Option<Tab> + Send + 'static,
     {
         let session = &self.sessions[index];
         if session.is_personal() || session.navigation_activity.dialogue_only {
@@ -375,7 +382,7 @@ impl Desktop {
                     if app.consume_workspace_action_if_current(index, &binding, window)
                         && app.sessions[index].result_poll.access_generation == access
                         && !app.sessions[index].navigation_activity.dialogue_only
-                        && let Some(tab) = apply.and_then(|apply| apply(app))
+                        && let Some(tab) = apply.and_then(|apply| apply(app, cx))
                     {
                         app.open_workspace_dock(tab, window, cx);
                     }

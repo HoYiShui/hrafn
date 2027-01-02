@@ -204,6 +204,7 @@ impl Desktop {
                 if disconnected || connection_changed {
                     s.workspace_authority.revoke();
                 }
+                let source_loss = s.conversation.source_loss_revision;
                 let mut workspace_action = None;
                 for (request, event, workspace_read, read) in reads {
                     if matches!(read, ResultRead::Inaccessible) {
@@ -238,7 +239,12 @@ impl Desktop {
                     s.invalidate_history_sources_for_reconnect();
                     cx.notify();
                 }
+                if source_loss != s.conversation.source_loss_revision {
+                    app.revalidate_watch_sources(index, cx);
+                    app.refresh_agent_layer(cx);
+                }
                 if content_changed {
+                    app.save_unavailable_drawings(index, cx);
                     app.mark_timeline_content_changed(index, cx);
                     cx.notify();
                 } else if connection_changed {

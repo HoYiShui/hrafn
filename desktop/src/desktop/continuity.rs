@@ -14,6 +14,12 @@ pub(super) enum Continuity {
 }
 
 impl Continuity {
+    #[cfg(all(test, feature = "replay-gpu"))]
+    pub fn open_online_for_tests(root: &std::path::Path, port: u16, session: Uuid) -> Self {
+        let (store, data) = StateStore::open(root, port, session).unwrap();
+        Self::Ready(Box::new(StoredDraft::new(store, data)))
+    }
+
     pub fn open_offline(key: &str) -> (Self, Option<String>) {
         match StateStore::open_offline(key) {
             Ok((store, data)) => (
@@ -247,6 +253,9 @@ impl Desktop {
                 let s = &mut app.sessions[index];
                 match result {
                     Ok((store, state)) => {
+                        s.conversation
+                            .unavailable_drawings
+                            .extend(state.unavailable_drawings.iter().copied());
                         let text = state.draft.text.clone();
                         s.watch.restore_read_follow_ups(&state.read_follow_ups);
                         s.market.pair = state.chart_workspace.pair.filter(|pair| {
@@ -263,6 +272,7 @@ impl Desktop {
                         if app.current == index {
                             app.restore_workspace(index, cx);
                         }
+                        app.save_unavailable_drawings(index, cx);
                         app.reconcile_history_receipts(index, cx);
                         app.check_pending_receipts(index, cx);
                     }
@@ -404,6 +414,20 @@ impl Desktop {
         }
     }
 
+    pub(super) fn save_unavailable_drawings(&mut self, index: usize, cx: &mut Context<Self>) {
+        let s = &mut self.sessions[index];
+        if let Some(state) = s.continuity.online_mut()
+            && state.data.unavailable_drawings != s.conversation.unavailable_drawings
+        {
+            state
+                .data
+                .unavailable_drawings
+                .clone_from(&s.conversation.unavailable_drawings);
+            state.generation += 1;
+            self.save_draft(index, cx);
+        }
+    }
+
     pub(super) fn save_read_follow_ups(&mut self, index: usize, cx: &mut Context<Self>) {
         let s = &mut self.sessions[index];
         if let Some(state) = s.continuity.online_mut() {
@@ -511,7 +535,13 @@ impl Desktop {
         if self.current != index {
             return;
         }
-        let Some(state) = self.sessions[index].continuity.online_mut() else {
+        let session = &mut self.sessions[index];
+        if session.draft_reference() == target {
+            return;
+        }
+        session.capture_draft(cx);
+        session.capture_live_chart(cx);
+        let Some(state) = session.continuity.online_mut() else {
             return;
         };
         state.data.draft.set_reply_to(target);

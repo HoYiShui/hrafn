@@ -27,6 +27,18 @@ pub(super) enum Layout {
     Split { chart_width: Pixels },
 }
 
+pub(super) const TURN_RAIL_WIDTH: Pixels = px(16.);
+pub(super) const TURN_RAIL_RESERVE: Pixels = px(20.);
+
+pub(super) fn chat_gutters(width: Pixels) -> (Pixels, Pixels) {
+    // The rail occupies the trailing gutter, not an extra column beside it.
+    const MAX_READING_WIDTH: Pixels = px(820.);
+    let available = (width - TURN_RAIL_RESERVE).max(px(0.));
+    let elastic = ((f32::from(available) - 420.) * 0.055).clamp(0., 20.);
+    let margin = px(18. + elastic).max((width - MAX_READING_WIDTH) / 2.);
+    (margin, margin.max(TURN_RAIL_RESERVE + px(4.)))
+}
+
 pub(super) struct Workspace {
     sidebar_width: Pixels,
     sidebar_hidden: bool,
@@ -333,6 +345,36 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_column_reserves_the_rail_and_caps_wide_lines() {
+        assert_eq!(
+            chat_gutters(CHAT_MIN),
+            (px(18.), TURN_RAIL_RESERVE + px(4.)),
+        );
+        let (elastic, _) = chat_gutters(px(720.));
+        assert!(elastic > px(18.));
+        for width in [960., 1040., 1352., 1920.] {
+            let width = px(width);
+            let (left, right) = chat_gutters(width);
+            assert_eq!(width - left - right, px(820.));
+            assert_eq!(left, right);
+        }
+    }
+
+    #[test]
+    fn chat_column_follows_the_visible_sidebar_without_changing_line_width() {
+        let mut workspace = Workspace::default();
+        let width = px(1618.);
+        let column_left = |workspace: &Workspace| {
+            workspace.sidebar_extent() + chat_gutters(workspace.content_width(width)).0
+        };
+        let open = column_left(&workspace);
+        workspace.set_sidebar_width(SIDEBAR + px(48.));
+        assert_eq!(column_left(&workspace), open + px(24.));
+        workspace.toggle_sidebar();
+        assert_eq!(column_left(&workspace), open - SIDEBAR / 2.);
+    }
 
     #[test]
     fn sidebar_tracks_space_without_persisting_an_automatic_collapse() {

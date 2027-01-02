@@ -1,20 +1,77 @@
 use std::{rc::Rc, time::Duration};
 
 use ely_core::{
-    buttons::{Button, ButtonVariant, IconButton},
+    buttons::{Button, ButtonVariant},
     forms::{Input, InputEvent, TextInput},
-    primitives::{IconName, Tooltip},
+    i18n,
+    primitives::{FocusRing, Icon, IconName},
+    theme::{ActiveTheme, ControlSize, IconSize, Radius},
 };
 use gpui::{prelude::FluentBuilder, *};
 use url::Url;
 
 use super::mac::{NativeTab, Page, Profile, Surface, is_web_address};
 use crate::{
-    desktop::layout::{button, row},
+    desktop::{
+        layout::{button, row},
+        motion::HoverFade,
+        tooltip::{Tooltip, TooltipExt},
+    },
     palette::Palette,
 };
 
 const MAX_TABS: usize = 16;
+
+// IconButton's tooltip also supplies its AX name. Keep the browser control's
+// AX and input behavior on the same element that anchors the shared tooltip.
+fn browser_icon_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    disabled: bool,
+    cx: &App,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let theme = cx.theme();
+    let colors = &theme.colors;
+    let button = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(theme.control_height(ControlSize::Md))
+        .rounded(theme.radius(Radius::Md))
+        .bg(transparent_black())
+        .border_1()
+        .border_color(transparent_black())
+        .child(Icon::new(icon).size(IconSize::Sm).color(colors.fg));
+    if disabled {
+        return button
+            .aria_description(i18n::text(cx, "state.unavailable", &[]))
+            .a11y_synthetic_children(|nodes| nodes.parent_node().set_disabled())
+            .opacity(0.45)
+            .cursor_not_allowed()
+            .into_any_element();
+    }
+    let hover_fill = colors.hover;
+    let button = button
+        .desktop_tip(Tooltip::text(label))
+        .cursor_pointer()
+        .tab_index(0)
+        .active(|style| style.bg(colors.active))
+        .focus_ring(cx)
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_click(on_click);
+    HoverFade {
+        id,
+        duration: Duration::from_millis(120),
+        build: move |progress| button.bg(hover_fill.opacity(progress)),
+    }
+    .into_any_element()
+}
 
 struct Tab {
     id: u64,
@@ -225,7 +282,7 @@ impl Browser {
             let target = target.clamp(NativeTab::MIN_ZOOM, NativeTab::MAX_ZOOM);
             button(p, id, false)
                 .aria_label(title)
-                .tooltip(Tooltip::text(title))
+                .desktop_tip(Tooltip::text(title))
                 .h(px(24.))
                 .px_0()
                 .w(px(if id == "browser-zoom-reset" { 44. } else { 24. }))
@@ -387,15 +444,17 @@ impl Render for Browser {
                                     )
                             })),
                     )
-                    .child(
-                        IconButton::new("browser-new-tab", IconName::Plus)
-                            .tooltip("新标签页")
-                            .disabled(self.tabs.len() >= MAX_TABS)
-                            .on_click(cx.listener(|browser, _, window, cx| {
-                                browser.add_tab(window, cx);
-                                browser.focus_address(window, cx);
-                            })),
-                    )
+                    .child(browser_icon_button(
+                        "browser-new-tab",
+                        IconName::Plus,
+                        "新标签页",
+                        self.tabs.len() >= MAX_TABS,
+                        cx,
+                        cx.listener(|browser, _, window, cx| {
+                            browser.add_tab(window, cx);
+                            browser.focus_address(window, cx);
+                        }),
+                    ))
                     .when_some(surface, |bar, native| {
                         bar.child(div().w(px(1.)).h(px(14.)).bg(rgb(p.border)))
                             .child(self.zoom_controls(native, cx))
@@ -410,35 +469,41 @@ impl Render for Browser {
                     .gap_1()
                     .border_b_1()
                     .border_color(rgb(p.border))
-                    .child(
-                        IconButton::new("browser-back", IconName::ArrowLeft)
-                            .tooltip("后退")
-                            .disabled(!tab.page.back)
-                            .on_click(cx.listener(|browser, _, _, cx| {
-                                if let Some(native) = &browser.tabs[browser.active].native {
-                                    native.go_back();
-                                }
-                                browser.update_page(cx);
-                            })),
-                    )
-                    .child(
-                        IconButton::new("browser-forward", IconName::ArrowRight)
-                            .tooltip("前进")
-                            .disabled(!tab.page.forward)
-                            .on_click(cx.listener(|browser, _, _, cx| {
-                                if let Some(native) = &browser.tabs[browser.active].native {
-                                    native.go_forward();
-                                }
-                                browser.update_page(cx);
-                            })),
-                    )
+                    .child(browser_icon_button(
+                        "browser-back",
+                        IconName::ArrowLeft,
+                        "后退",
+                        !tab.page.back,
+                        cx,
+                        cx.listener(|browser, _, _, cx| {
+                            if let Some(native) = &browser.tabs[browser.active].native {
+                                native.go_back();
+                            }
+                            browser.update_page(cx);
+                        }),
+                    ))
+                    .child(browser_icon_button(
+                        "browser-forward",
+                        IconName::ArrowRight,
+                        "前进",
+                        !tab.page.forward,
+                        cx,
+                        cx.listener(|browser, _, _, cx| {
+                            if let Some(native) = &browser.tabs[browser.active].native {
+                                native.go_forward();
+                            }
+                            browser.update_page(cx);
+                        }),
+                    ))
                     .child({
-                        let refresh = IconButton::new("browser-reload", IconName::RefreshCw)
-                            .tooltip("刷新")
-                            .disabled(!reload)
-                            .on_click(
-                                cx.listener(|browser, _, window, cx| browser.reload(window, cx)),
-                            );
+                        let refresh = browser_icon_button(
+                            "browser-reload",
+                            IconName::RefreshCw,
+                            "刷新",
+                            !reload,
+                            cx,
+                            cx.listener(|browser, _, window, cx| browser.reload(window, cx)),
+                        );
                         progress_replay!({
                             window_button_probe!(div().flex_shrink_0(), "browser-reload").child(refresh)
                         } else {

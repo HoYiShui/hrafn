@@ -45,6 +45,12 @@ macro_rules! window_replay_fixture {
                         assert!(focus.is_focused(window), "{detail} focus");
                     }
                     "active" => assert_eq!(self.navigation_title(self.current), detail),
+                    "current-is-personal-main" => {
+                        assert_eq!(self.personal == Some(self.current), detail.parse::<bool>().unwrap());
+                    }
+                    "personal-settings" => {
+                        assert_eq!(self.settings_page == Some(settings::SettingsPage::PersonalHistory), detail.parse::<bool>().unwrap());
+                    }
                     "title" => crate::window_replay::assert_navigation_title_for_tests(detail),
                     "title-at" => {
                         let (index, expected) = detail.split_once(',').unwrap();
@@ -363,12 +369,27 @@ macro_rules! window_replay_fixture {
                         let (mode, range) = arguments.split_once(',').unwrap();
                         let (min, max) = range.split_once(',').unwrap();
                         assert_eq!(session.composer_size.expanded, mode == "expanded");
-                        let field = session.field.read(cx);
-                        let bounds = field.bounds().expect("editor laid out");
+                        let bounds = session.composer_size.viewport();
                         let height = f32::from(bounds.size.height);
                         assert!((min.parse::<f32>().unwrap()..=max.parse::<f32>().unwrap()).contains(&height), "editor height {height} for {command}");
                         assert!(bounds.top() >= px(60.) && bounds.bottom() < window.viewport_size().height - px(26.), "editor outside conversation {bounds:?}");
-                        println!("editor actual height {height}");
+                        println!("editor actual height {height} at {}", f32::from(bounds.top()));
+                    }
+                    "editor-content" => {
+                        let viewport = session.composer_size.viewport();
+                        let field = session.field.read(cx);
+                        let first = field.bounds_for(0).expect("first row laid out");
+                        let last = field.bounds_for(field.text().len()).expect("last row laid out");
+                        let contains = |row: Bounds<Pixels>| {
+                            row.top() >= viewport.top() && row.bottom() <= viewport.bottom()
+                        };
+                        let visible = match arguments {
+                            "head" => contains(first) && last.top() >= viewport.bottom(),
+                            "tail" => contains(last) && first.bottom() <= viewport.top(),
+                            "whole" => contains(first) && contains(last),
+                            _ => panic!("unknown editor content assertion {arguments}"),
+                        };
+                        assert!(visible, "unexpected {arguments} rows {first:?} and {last:?} in {viewport:?}");
                     }
                     "draft" | "hidden-draft" => {
                         let (marked, text) = arguments.split_once(',').unwrap();
@@ -399,7 +420,8 @@ macro_rules! window_replay_fixture {
                             assert_eq!(self.workspace.sidebar_visible(), !focused);
                             assert!(!self.workspace.is_composer_visible());
                             assert_eq!(self.workspace.layout(width), Layout::Single(Pane::Chart));
-                            let plot_left = if focused { px(62.) } else { px(318.) };
+                            let sidebar = if focused { px(0.) } else { self.workspace.sidebar_width() };
+                            let plot_left = sidebar + px(62.);
                             crate::window_replay::assert_plot_bounds(plot_left, width - px(16.));
                         } else {
                             let chart_width = px(arguments.parse::<f32>().unwrap());
@@ -642,6 +664,8 @@ macro_rules! window_replay_fixture {
 }
 
 const PREDICTION_SOURCE: &str = "gpui_replay";
+#[cfg(not(test))]
+const IS_REPLAY: bool = true;
 
 mod annotation;
 mod api;
@@ -702,6 +726,12 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
     }
     let mut args = cmd.split(',');
     let action = args.next().unwrap();
+    let relative = matches!(action, "drag-by" | "up-by");
+    let action = match action {
+        "drag-by" => "drag",
+        "up-by" => "up",
+        action => action,
+    };
     if action == "stroke" {
         let stroke = Keystroke::parse_with_os(args.next().unwrap(), OperatingSystem::Mac).unwrap();
         window.dispatch_event(
@@ -740,7 +770,10 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
         return None;
     }
     let mut value = || args.next().unwrap().parse::<f32>().unwrap();
-    let position = point(px(value()), px(value()));
+    let mut position = point(px(value()), px(value()));
+    if relative {
+        position += window.mouse_position();
+    }
     let button = if action == "right" {
         MouseButton::Right
     } else {
@@ -831,6 +864,10 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
 }
 
 fn main() {
+    if let Err(error) = desktop::state_root() {
+        eprintln!("Cannot start replay: {error}");
+        std::process::exit(2);
+    }
     if std::env::args().nth(1).as_deref() == Some("--discussion-replay") {
         #[cfg(all(feature = "progress-replay", feature = "replay-gpu"))]
         return desktop::replay::run_discussion();
@@ -865,6 +902,8 @@ fn main() {
         online,
         "online replay requires the isolated Core credential"
     );
+    let hidden = args.next_if(|arg| arg == "--hidden").is_some();
+    assert!(!hidden || gpu, "--hidden requires --gpu");
     let output = std::path::PathBuf::from(args.next().expect("new screenshot directory"));
     std::fs::create_dir(&output).unwrap();
     // An external replay can wait for real HTTP events between commands without
@@ -882,7 +921,7 @@ fn main() {
         });
         rx
     });
-    launch::run(move |desktop, cx| {
+    launch::run(!hidden, move |desktop, cx| {
         #[cfg(feature = "progress-replay")]
         cx.set_global(desktop::replay::ReplayClipboard::default());
         let handle: AnyWindowHandle = desktop.into();
@@ -962,7 +1001,7 @@ fn main() {
                     cx.update(|cx| cx.set_reduce_motion(reduced));
                     continue;
                 }
-                if command == "select-web-page" {
+                if matches!(command.as_str(), "select-web-page" | "assert-web-hidden" | "assert-web-visible") {
                     use objc2::rc::Retained;
                     use objc2_app_kit::NSView;
                     use objc2_web_kit::WKWebView;
@@ -970,11 +1009,28 @@ fn main() {
                         let RawWindowHandle::AppKit(raw) = HasWindowHandle::window_handle(window).unwrap().as_raw() else { unreachable!() };
                         // The current GPUI host owns the native subviews on the main thread.
                         let host = unsafe { Retained::<NSView>::retain(raw.ns_view.as_ptr().cast()) }.unwrap();
-                        let pages = host.subviews().iter().filter_map(|view| view.downcast::<WKWebView>().ok())
-                            .filter(|view| !view.isHidden()).collect::<Vec<_>>();
-                        assert_eq!(pages.len(), 1, "expected one visible web page");
-                        pages.into_iter().next().unwrap()
+                        let mut visible = None;
+                        let responder = host.window().unwrap().firstResponder();
+                        for page in host.subviews().iter().filter_map(|view| view.downcast::<WKWebView>().ok()) {
+                            let center = page.frame().mid();
+                            // The live window owns the host hierarchy throughout this main-thread update.
+                            let parent = unsafe { host.superview() };
+                            let hit = host.hitTest(host.convertPoint_toView(center, parent.as_deref()));
+                            assert_eq!(hit.is_some_and(|view| view.isDescendantOf(&page)), !page.isHidden(), "WebKit hit test");
+                            if page.isHidden() {
+                                assert!(!responder.as_ref().and_then(|r| r.downcast_ref::<NSView>())
+                                    .is_some_and(|view| view.isDescendantOf(&page)), "hidden web page retained focus");
+                            } else {
+                                assert!(visible.replace(page).is_none(), "multiple visible web pages");
+                            }
+                        }
+                        assert_eq!(visible.is_some(), command != "assert-web-hidden", "{command}");
+                        visible
                     }).unwrap();
+                    if command != "select-web-page" {
+                        continue;
+                    }
+                    let page = page.unwrap();
                     assert!(page.window().unwrap().makeFirstResponder(Some(&page)));
                     // Send the same AppKit selection action as Command-A to the visible WKWebView.
                     unsafe { let _: () = msg_send![&*page, selectAll: std::ptr::null::<AnyObject>()]; }

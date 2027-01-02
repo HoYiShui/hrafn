@@ -3,10 +3,10 @@ use super::{
     progress::ToolActivityStatus,
     *,
 };
-use crate::api::{MessageState, ToolProgress};
+use crate::api::{MessageState, ProgressEvent, ProgressEventKind, ToolProgress};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 use ely_core::{
     motion::{Spinner, SpinnerStyle},
-    primitives::Tooltip,
     theme::IconSize,
 };
 use gpui::{Transformation, prelude::FluentBuilder};
@@ -29,6 +29,50 @@ struct ActivitySummary {
     waiting: bool,
 }
 
+fn list_activity_calls(message: &Message) -> Vec<ActivityCall<'_>> {
+    let live = message.state.is_pending() || message.progress.events_pending;
+    let sources = message.web_sources();
+    // A steered reply has no final answer or source panel. Its authorized
+    // search events still belong to this reply, even after the last tool ends.
+    let mut calls = message
+        .progress
+        .tools
+        .iter()
+        .filter(|tool| {
+            !tool.is_web_source()
+                || live
+                || sources
+                    .iter()
+                    .any(|source| source.tool.tool_call_ref == tool.tool_call_ref)
+                || message
+                    .progress
+                    .events
+                    .iter()
+                    .any(|event| event.tool_call_ref == Some(tool.tool_call_ref))
+        })
+        .chain(sources.iter().map(|source| &source.tool).filter(|source| {
+            !message
+                .progress
+                .tools
+                .iter()
+                .any(|tool| tool.tool_call_ref == source.tool_call_ref)
+        }))
+        .filter_map(|tool| {
+            Some(ActivityCall {
+                tool,
+                label: tool.label()?,
+                status: ToolActivityStatus::from_tool_progress(
+                    tool,
+                    &message.progress.events,
+                    live,
+                ),
+            })
+        })
+        .collect::<Vec<_>>();
+    calls.sort_by_key(|call| (call.tool.started_at_ms, call.tool.tool_call_ref));
+    calls
+}
+
 pub(super) fn tool_activity(
     index: usize,
     message: &Message,
@@ -42,30 +86,33 @@ pub(super) fn tool_activity(
     ) {
         return None;
     }
-    let pending = message.state.is_pending();
-    let mut calls = message
-        .progress
-        .tools
-        .iter()
-        .filter(|tool| !tool.is_web_source() || pending)
-        .chain(message.web_sources().iter().map(|source| &source.tool))
-        .filter_map(|tool| {
-            Some(ActivityCall {
-                tool,
-                label: tool.label()?,
-                status: ToolActivityStatus::from_tool_status(tool.status, pending),
-            })
-        })
-        .collect::<Vec<_>>();
-    calls.sort_by_key(|call| (call.tool.started_at_ms, call.tool.tool_call_ref));
+    let calls = list_activity_calls(message);
     let waiting =
         matches!(message.state, MessageState::Pending) && message.progress.preview().is_none();
-    let summary = build_activity_summary(&calls, waiting)?;
+    let events = &message.progress.events;
     let expanded = message.progress.expanded;
-    let action = if expanded {
-        "收起工具调用"
+    let summary = if calls.iter().any(|call| {
+        matches!(
+            call.status,
+            ToolActivityStatus::Running
+                | ToolActivityStatus::SourceUnavailable
+                | ToolActivityStatus::Failed
+                | ToolActivityStatus::ResponseLost
+        )
+    }) {
+        build_activity_summary(&calls, waiting)
     } else {
-        "展开工具调用"
+        events
+            .iter()
+            .rev()
+            .find_map(|item| build_event_summary(item, &calls, waiting))
+            .or_else(|| build_activity_summary(&calls, waiting))
+    }?;
+    let action = match (expanded, events.is_empty()) {
+        (true, true) => "收起工具调用",
+        (false, true) => "展开工具调用",
+        (true, false) => "收起执行过程",
+        (false, false) => "展开执行过程",
     };
     let title = summary.text();
     let hint = if summary.counts == title {
@@ -94,7 +141,7 @@ pub(super) fn tool_activity(
         ))
         .aria_expanded(expanded)
         .aria_label(format!("{action}，{hint}"))
-        .tooltip(Tooltip::with_meta(hint, action))
+        .desktop_tip(Tooltip::detail(hint, action))
         .child(glyph(
             include_bytes!("../../assets/activity-tool.svg"),
             13.,
@@ -164,28 +211,87 @@ pub(super) fn tool_activity(
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .children(calls.iter().map(|call| {
-                    let detail = render_activity_call(call, p);
-                    let selected = call.tool.tool_call_ref;
-                    let has_source = message
-                        .web_sources()
-                        .iter()
-                        .any(|source| source.tool.tool_call_ref == selected);
-                    row().min_w_0().flex_wrap().gap(px(4.)).child(detail).when(
-                        has_source,
-                        |entry| {
-                            entry.child(super::evidence::web_source_button(
-                                (index, event),
-                                super::evidence::SourceControl::Toggle(selected),
-                                format!("tool-source-{selected}"),
-                                "来源".into(),
-                                message.web_source_open == Some(selected),
-                                desktop.clone(),
-                                p,
-                            ))
-                        },
+                .children(events.iter().filter_map(|item| {
+                    let summary = build_event_summary(item, &calls, false)?;
+                    let time = jiff::Timestamp::from_millisecond(item.at_ms)
+                        .ok()
+                        .map(|time| format!("{} UTC", time.strftime("%H:%M:%S%.3f")));
+                    let selected = item.tool_call_ref.filter(|id| {
+                        item.kind == ProgressEventKind::ToolFinished
+                            && message
+                                .web_sources()
+                                .iter()
+                                .any(|source| source.tool.tool_call_ref == *id)
+                    });
+                    Some(
+                        row()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap_x(px(7.))
+                            .text_size(px(12.))
+                            .line_height(px(20.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(p.text))
+                                    .child(summary.title),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(activity_status_color(summary.tone, p)))
+                                    .child(summary.status),
+                            )
+                            .when_some(time, |entry, time| {
+                                entry.child(div().text_color(rgb(p.muted)).child(time))
+                            })
+                            .when_some(selected, |entry, id| {
+                                entry.child(super::evidence::web_source_button(
+                                    (index, event),
+                                    super::evidence::SourceControl::Toggle(id),
+                                    format!("tool-source-{id}"),
+                                    "来源".into(),
+                                    message.web_source_open == Some(id),
+                                    desktop.clone(),
+                                    p,
+                                ))
+                            }),
                     )
-                })),
+                }))
+                .children(
+                    calls
+                        .iter()
+                        .filter(|call| {
+                            !events.iter().any(|item| {
+                                item.tool_call_ref == Some(call.tool.tool_call_ref)
+                                    && (item.kind == ProgressEventKind::ToolFinished
+                                        || (item.kind == ProgressEventKind::ToolStarted
+                                            && call.status == ToolActivityStatus::Running))
+                            })
+                        })
+                        .map(|call| {
+                            let detail = render_activity_call(call, p);
+                            let selected = call.tool.tool_call_ref;
+                            let has_source = message
+                                .web_sources()
+                                .iter()
+                                .any(|source| source.tool.tool_call_ref == selected);
+                            row().min_w_0().flex_wrap().gap(px(4.)).child(detail).when(
+                                has_source,
+                                |entry| {
+                                    entry.child(super::evidence::web_source_button(
+                                        (index, event),
+                                        super::evidence::SourceControl::Toggle(selected),
+                                        format!("tool-source-{selected}"),
+                                        "来源".into(),
+                                        message.web_source_open == Some(selected),
+                                        desktop.clone(),
+                                        p,
+                                    ))
+                                },
+                            )
+                        }),
+                ),
         );
     }
     // Reveal the rail once, keeping its header in view even when the rail is taller than the viewport.
@@ -234,11 +340,55 @@ impl ActivitySummary {
     }
 }
 
+fn build_event_summary(
+    item: &ProgressEvent,
+    calls: &[ActivityCall<'_>],
+    waiting: bool,
+) -> Option<ActivitySummary> {
+    use ProgressEventKind::*;
+    use ToolActivityStatus::*;
+    let (title, status, tone) = match item.kind {
+        ToolStarted | ToolFinished => {
+            let call = calls
+                .iter()
+                .find(|call| Some(call.tool.tool_call_ref) == item.tool_call_ref)?;
+            if item.kind == ToolStarted {
+                (
+                    call.label,
+                    "开始执行",
+                    if call.status == Running {
+                        Running
+                    } else {
+                        EndUnconfirmed
+                    },
+                )
+            } else {
+                (call.label, activity_status_label(call.status), call.status)
+            }
+        }
+        AutoContinue => ("自动接续", "继续当前回答", Succeeded),
+        Retry => ("重新尝试", "", EndUnconfirmed),
+        Steered if item.next_reply_ref.is_some() => ("已切换到插话", "", Succeeded),
+        ToolSkipped if item.tool_call_ref.is_some() => {
+            (item.skipped_tool_label()?, "已跳过", EndUnconfirmed)
+        }
+        _ => return None,
+    };
+    Some(ActivitySummary {
+        title: title.into(),
+        status: status.into(),
+        tone,
+        waiting: waiting && tone != Running,
+        counts: format!("{} 次工具调用", calls.len()),
+    })
+}
+
 fn build_activity_summary(calls: &[ActivityCall<'_>], waiting: bool) -> Option<ActivitySummary> {
     use ToolActivityStatus::*;
 
     let last = calls.last()?;
     let mut active = None;
+    let mut unavailable = 0;
     let (mut running, mut succeeded, mut failed, mut lost, mut unconfirmed) = (0, 0, 0, 0, 0);
     for call in calls {
         match call.status {
@@ -247,6 +397,7 @@ fn build_activity_summary(calls: &[ActivityCall<'_>], waiting: bool) -> Option<A
                 running += 1;
             }
             Succeeded => succeeded += 1,
+            SourceUnavailable => unavailable += 1,
             Failed => failed += 1,
             ResponseLost => lost += 1,
             EndUnconfirmed => unconfirmed += 1,
@@ -254,7 +405,7 @@ fn build_activity_summary(calls: &[ActivityCall<'_>], waiting: bool) -> Option<A
     }
     let call_count = format!("{} 次工具调用", calls.len());
     let total = format!("{call_count} · {succeeded} 完成");
-    let anomalies = failed + lost;
+    let anomalies = failed + lost + unavailable;
     let mut counts = total.clone();
     if running > 0 {
         counts.push_str(&format!(" · {running} 进行中"));
@@ -268,7 +419,13 @@ fn build_activity_summary(calls: &[ActivityCall<'_>], waiting: bool) -> Option<A
     if calls.len() == 1 {
         counts = format!("{} · {}", last.label, activity_status_label(last.status));
     }
-    let anomaly_tone = if failed > 0 { Failed } else { ResponseLost };
+    let anomaly_tone = if failed > 0 {
+        Failed
+    } else if lost > 0 {
+        ResponseLost
+    } else {
+        SourceUnavailable
+    };
     let waiting = waiting && active.is_none();
     let (title, status, tone) = if let Some(active) = active {
         let status = if running == 1 {
@@ -277,6 +434,13 @@ fn build_activity_summary(calls: &[ActivityCall<'_>], waiting: bool) -> Option<A
             format!("{running} 项运行中")
         };
         (active.label.into(), status, Running)
+    } else if anomalies == 1 && matches!(anomaly_tone, SourceUnavailable | Failed) {
+        let issue = calls.iter().find(|call| call.status == anomaly_tone)?;
+        (
+            issue.label.into(),
+            activity_status_label(anomaly_tone).into(),
+            anomaly_tone,
+        )
     } else if waiting {
         let (status, tone) = if anomalies > 0 {
             (format!("{anomalies} 异常"), anomaly_tone)
@@ -344,7 +508,7 @@ fn render_activity_call(call: &ActivityCall<'_>, p: &'static Palette) -> Statefu
         .text_size(px(12.))
         .line_height(px(20.))
         .aria_label(hint.clone())
-        .tooltip(Tooltip::text(hint))
+        .desktop_tip(Tooltip::text(hint))
         .child(
             row()
                 .min_w_0()
@@ -378,7 +542,8 @@ fn activity_status_label(status: ToolActivityStatus) -> &'static str {
     match status {
         ToolActivityStatus::Running => "运行中",
         ToolActivityStatus::Succeeded => "已完成",
-        ToolActivityStatus::Failed => "失败",
+        ToolActivityStatus::SourceUnavailable => "数据源不可用",
+        ToolActivityStatus::Failed => "执行失败",
         ToolActivityStatus::ResponseLost => "结果未收到",
         ToolActivityStatus::EndUnconfirmed => "结束待确认",
     }
@@ -387,6 +552,7 @@ fn activity_status_label(status: ToolActivityStatus) -> &'static str {
 fn activity_status_color(status: ToolActivityStatus, p: &Palette) -> u32 {
     match status {
         ToolActivityStatus::Running
+        | ToolActivityStatus::SourceUnavailable
         | ToolActivityStatus::ResponseLost
         | ToolActivityStatus::EndUnconfirmed => p.warning,
         ToolActivityStatus::Failed => p.negative,
@@ -400,6 +566,64 @@ mod tests {
     use crate::api::ToolProgress;
     use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn tool_outcomes_use_only_matching_public_result_codes() {
+        let id = Uuid::from_u128(1);
+        let other = Uuid::from_u128(2);
+        let code = Some("source_unavailable");
+        for (status, tool_code, event_code, event_id, expected) in [
+            ("succeeded", None, None, id, "已完成"),
+            ("succeeded", Some("unknown"), code, other, "已完成"),
+            ("succeeded", code, None, id, "数据源不可用"),
+            ("succeeded", None, code, id, "数据源不可用"),
+            ("succeeded", code, code, id, "数据源不可用"),
+            ("failed", None, None, id, "执行失败"),
+            ("failed", code, code, id, "执行失败"),
+        ] {
+            let progress: crate::api::SessionProgress = serde_json::from_value(json!({
+                "stage":"completed", "tools":[
+                    {"tool_call_ref":id,"tool_name":"get_candles","label":"查询 K 线",
+                     "status":status,"started_at_ms":1,"result_code":tool_code,"items":[]},
+                    {"tool_call_ref":other,"tool_name":"list_watches","label":"列出观察",
+                     "status":"succeeded","started_at_ms":3,"items":[]}
+                ],"events":[
+                    {"seq":1,"at_ms":1,"kind":"tool_started","tool_call_ref":id,"result_code":code},
+                    {"seq":2,"at_ms":2,"kind":"tool_finished","tool_call_ref":event_id,"result_code":event_code}
+                ]
+            })).unwrap();
+            let calls = progress
+                .tools
+                .iter()
+                .map(|tool| ActivityCall {
+                    tool,
+                    label: tool.label().unwrap(),
+                    status: ToolActivityStatus::from_tool_progress(tool, &progress.events, false),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(activity_status_label(calls[0].status), expected);
+            assert_eq!(
+                super::build_event_summary(&progress.events[0], &calls, false)
+                    .unwrap()
+                    .status,
+                "开始执行"
+            );
+            if event_id == id {
+                assert_eq!(
+                    super::build_event_summary(&progress.events[1], &calls, false)
+                        .unwrap()
+                        .status,
+                    expected
+                );
+                if expected != "已完成" {
+                    assert_eq!(
+                        build_activity_summary(&calls, false).unwrap().text(),
+                        format!("查询 K 线 · {expected}")
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn activity_summary_reflects_live_and_terminal_observations() {
@@ -428,7 +652,7 @@ mod tests {
                 .map(|tool| ActivityCall {
                     tool,
                     label: tool.label().unwrap(),
-                    status: ToolActivityStatus::from_tool_status(tool.status, pending),
+                    status: ToolActivityStatus::from_tool_progress(tool, &[], pending),
                 })
                 .collect::<Vec<_>>()
         };

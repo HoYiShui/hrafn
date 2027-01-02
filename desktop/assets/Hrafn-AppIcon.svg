@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 250 250">
+<defs><clipPath id="hrTile"><rect x="0" y="0" width="200" height="200" rx="45"/></clipPath></defs>
+<g transform="translate(25 25)">
+<g clip-path="url(#hrTile)">
+<rect x="0" y="0" width="200" height="200" fill="#f3f2f7"/>
+<path d="M-8 58C11 21 62 22 87 63L97 114Q68 124 68 143C68 166 91 189 107 210H-8Z" fill="#14151d"/>
+<path d="M-8 58C11 21 62 22 87 63C55 37 18 35 -8 80Z" fill="#393d50"/>
+<path d="M-6 171Q19 130 60 165Q72 175 88 209H-6Z" fill="#242636"/>
+<path d="M76 78L139 104Q118 119 77 114Q63 93 76 78Z" fill="#090b12"/>
+<g transform="translate(127 91)">
+<g transform="rotate(-10.313240312354818)">
+<path d="M-36 0H42Q51 0 51 9V68L33 87H-35Q-44 87 -44 78V9Q-44 0 -36 0Z" fill="#a8acb3"/>
+<path d="M-35 0H42Q51 0 51 9V67L33 83H-35Q-44 83 -44 74V9Q-44 0 -35 0Z" fill="#dcdee2"/>
+<path d="M33 87V75Q33 67 41 67H51Z" fill="#fcfcfe"/>
+<rect x="-26" y="33" width="6" height="39" rx="1.2" fill="#14151d"/>
+<rect x="-32.25" y="42" width="18.5" height="21" rx="2.2" fill="#14151d"/>
+<rect x="-29" y="45.25" width="12" height="14.5" rx="0.65" fill="#00884b"/>
+<rect x="0" y="30" width="6" height="32" rx="1.2" fill="#14151d"/>
+<rect x="-6.25" y="38" width="18.5" height="16" rx="2.2" fill="#14151d"/>
+<rect x="-3" y="41.25" width="12" height="9.5" rx="0.65" fill="#d93442"/>
+<rect x="26" y="13" width="6" height="45" rx="1.2" fill="#14151d"/>
+<rect x="19.75" y="23" width="18.5" height="27" rx="2.2" fill="#14151d"/>
+<rect x="23" y="26.25" width="12" height="20.5" rx="0.65" fill="#00884b"/>
+</g>
+</g>
+<path d="M81 56C122 61 146 82 144 109Q144 114 138 110Q116 95 79 94Q89 78 81 56Z" fill="#393d50"/>
+<path d="M81 56C120 61 144 80 144 106C139 83 116 69 83 62Z" fill="#666c82"/>
+<circle cx="54" cy="64" r="8.3" fill="#fffdfa"/>
+<circle cx="57" cy="66" r="5" fill="#14151d"/>
+</g>
+</g>
+</svg>

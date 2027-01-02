@@ -244,6 +244,7 @@ impl Desktop {
             Some((
                 target,
                 session.result_poll.access_generation,
+                session.watch.read_generation(),
                 session.remote.as_ref()?.0.clone(),
             ))
         });
@@ -261,7 +262,7 @@ impl Desktop {
                 Some(change) => client.update_today(change),
                 None => client.get_today(),
             };
-            let jump = destination.and_then(|(target, generation, reader)| {
+            let jump = destination.and_then(|(target, generation, watch_generation, reader)| {
                 let item = source.as_ref()?;
                 let brief = result.as_ref().ok()?;
                 if !brief.items.iter().any(|i| {
@@ -300,7 +301,7 @@ impl Desktop {
                     reader.get_session_messages(item.session_ref, None).ok()?;
                     None
                 };
-                Some((target, generation, watch))
+                Some((target, generation, watch_generation, watch))
             });
             (result, source, jump)
         });
@@ -357,12 +358,16 @@ impl Desktop {
                     today.message = Some(saved);
                 }
                 let Some(item) = source else { return };
-                let Some((target, _, watch)) = jump.filter(|&(i, generation, _)| {
-                    app.overview_source(item.session_ref) == Some(i)
-                        && !app.is_session_archived(i)
-                        && !app.is_navigation_revoked(i)
-                        && app.sessions[i].result_poll.access_generation == generation
-                }) else {
+                let Some((target, _, _, watch)) =
+                    jump.filter(|(i, generation, watch_generation, watch)| {
+                        app.overview_source(item.session_ref) == Some(*i)
+                            && !app.is_session_archived(*i)
+                            && !app.is_navigation_revoked(*i)
+                            && app.sessions[*i].result_poll.access_generation == *generation
+                            && (watch.is_none()
+                                || app.sessions[*i].watch.read_generation() == *watch_generation)
+                    })
+                else {
                     let today = &mut app.sessions[index].today;
                     today.brief = None;
                     today.error = Some(Failure::Unavailable);
@@ -373,7 +378,11 @@ impl Desktop {
                 app.workspace.return_to_chat(window.viewport_size().width);
                 let panel = &mut app.sessions[target].watch;
                 if let Some((snapshot, watch_ref)) = watch {
-                    panel.open_today_source(snapshot, watch_ref, item.watch_sample);
+                    if panel.open_today_source(snapshot, watch_ref, item.watch_sample) {
+                        app.revalidate_dialogue_after_watch_loss(target, cx);
+                    }
+                    app.refresh_agent_layer(cx);
+                    app.refresh_follow_up_rows(target, cx);
                 } else {
                     panel.open = item.kind == "watch";
                 }

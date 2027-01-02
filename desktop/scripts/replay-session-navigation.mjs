@@ -96,12 +96,12 @@ await replay('01-wide', [
   'nav,active,趋势讨论', 'stroke,cmd-shift-backspace', 'nav,rows,BTC 复盘/趋势讨论',
   'nav,draft,趋势草稿保留',
   'button,session-open-0', 'assert,draft,0,committed,BTC 草稿保留',
-  // Cross the bottom of the favorites row on the way to the submenu. A premature
-  // close would make the final click miss the group editor.
+  // Cross the bottom of Favorites inside the aim triangle even after the submenu
+  // finishes sliding into place. A premature close makes the final click miss the editor.
   'nav,focus,composer', 'right,90,159', 'wait,230', 'move,158,309', 'shot,group-enter',
   'wait,250', 'shot,group-open', 'move,135,249', 'wait,400', 'shot,group-away',
   'move,158,309', 'wait,240',
-  'move,282,293', 'move,312,302', 'move,350,309', 'wait,365', 'shot,group-aim',
+  'move,290,293', 'move,312,302', 'move,350,309', 'wait,365', 'shot,group-aim',
   'click,350,309', 'nav,focus,rename', 'key,escape', 'nav,focus,composer',
   'nav,draft,BTC 草稿保留', 'nav,group,BTC 复盘,',
   'move,92,188', 'wait,150', 'shot,hover',

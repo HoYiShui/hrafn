@@ -1,5 +1,8 @@
 use super::*;
 use crate::annotation::{Direction, Instrument, Tool};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
+#[path = "chart_footer.rs"]
+mod chart_footer;
 #[path = "chart_menus.rs"]
 pub(in crate::desktop) mod chart_menus;
 use crate::api::Interval;
@@ -7,7 +10,7 @@ use crate::chart::TimeRange;
 
 impl Desktop {
     pub(in crate::desktop) fn replay_indicators(chart: &Entity<Chart>, cx: &App) -> Popover {
-        chart_menus::indicators(chart, chart.read(cx), true, cx)
+        chart_menus::indicators(chart, chart.read(cx), cx)
     }
 }
 
@@ -35,7 +38,6 @@ const TEXT: &[u8] = symbol!("M5 5h14M12 5v14m-4 0h8");
 const FIBONACCI: &[u8] = symbol!("M3 4h18M3 9h18M3 15h18M3 20h18M5 20 18 4");
 const CHANNEL: &[u8] = symbol!("M3 14 18 3M6 21 21 10");
 const LAYERS: &[u8] = symbol!("m3 8 9-5 9 5-9 5-9-5Zm0 5 9 5 9-5M3 18l9 5 9-5");
-const VOLUME: &[u8] = symbol!("M4 19v-6m5 6V7m6 12V4m5 15V9");
 const INDICATORS: &[u8] = symbol!("M3 11 8 6l4 3 8-6M4 21v-6h4v6m2 0v-5h4v5m2 0V11h4v10M3 21h18");
 
 fn action(
@@ -51,12 +53,11 @@ fn action(
     let b = button(p, name, active)
         .role(Role::Button)
         .aria_label(name)
-        .tooltip(Tooltip::text(name))
+        .desktop_tip(Tooltip::text(name))
         .size(px(34.))
         .rounded(px(5.))
         .px_0()
-        .when(active, |b| b.bg(rgb(p.hover)))
-        .child(glyph(data, 22., p.text));
+        .child(glyph(data, 22., if active { p.accent } else { p.text }));
     if !enabled {
         return b.tab_stop(false).cursor_default().opacity(0.35);
     }
@@ -74,7 +75,7 @@ fn separator(p: &'static Palette) -> Div {
         .w(px(32.))
         .h(px(1.))
         .my(px(3.))
-        .bg(rgb(p.border))
+        .bg(rgb(p.chart.axis))
         .flex_shrink_0()
 }
 
@@ -89,8 +90,9 @@ fn tools(p: &'static Palette, entity: &Entity<Chart>, c: &Chart, narrow: bool) -
         .items_center()
         .gap(px(4.))
         .py(px(4.))
+        .bg(rgb(p.chart.background))
         .border_r_1()
-        .border_color(rgb(p.border))
+        .border_color(rgb(p.chart.axis))
         .overflow_y_scroll();
     for (title, data, tool) in [
         ("十字光标 · 选择与移动", CROSS, None),
@@ -172,7 +174,11 @@ fn tools(p: &'static Palette, entity: &Entity<Chart>, c: &Chart, narrow: bool) -
 }
 
 fn toolbar_divider(p: &Palette) -> Div {
-    div().w(px(1.)).h(px(22.)).flex_shrink_0().bg(rgb(p.border))
+    div()
+        .w(px(1.))
+        .h(px(22.))
+        .flex_shrink_0()
+        .bg(rgb(p.chart.axis))
 }
 
 fn time_ranges(p: &'static Palette, entity: &Entity<Chart>, chart: &Chart) -> Div {
@@ -188,7 +194,7 @@ fn time_ranges(p: &'static Palette, entity: &Entity<Chart>, chart: &Chart) -> Di
                     .text_size(px(13.))
                     .text_color(rgb(p.text))
                     .when(label == "All", |b| {
-                        b.tooltip(Tooltip::text("显示全部已加载 K 线"))
+                        b.desktop_tip(Tooltip::text("显示全部已加载 K 线"))
                     })
                     .child(label)
                     .on_click(move |_, _, cx| {
@@ -214,6 +220,14 @@ fn candle_warning(c: &Chart, close: i64, window_cutoff_ms: i64) -> Option<&'stat
     (c.bars.len() < 100).then_some("历史行情不足")
 }
 
+pub(in crate::desktop) fn get_visible_ema_warmup(chart: &Chart) -> Option<(usize, usize)> {
+    let group = chart.show_ema.then(|| chart.indicators.group());
+    let single = chart.indicators.ema.then(|| chart.indicators.ema_length());
+    let period = group.into_iter().flatten().chain(single).max()?;
+    let count = chart.visible_warmup_count();
+    (count < period).then_some((count, period))
+}
+
 impl Desktop {
     pub(in crate::desktop) fn candle_warmup_notice(
         &self,
@@ -221,12 +235,21 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Option<Div> {
         let chart = entity.read(cx);
-        let warmup = chart.warmup?;
+        let retry = chart.warmup.and_then(|warmup| warmup.retry);
         let p = Palette::get(cx);
         let message = if chart.warmup_loading {
             "正在补载指标预热…".to_owned()
+        } else if let Some((count, period)) = get_visible_ema_warmup(chart) {
+            let reason = if retry.is_some() {
+                " · 历史行情读取失败"
+            } else {
+                ""
+            };
+            format!("EMA 预热不足 · 可视区前连续 {count}/{period} 根{reason}")
+        } else if retry.is_some() {
+            "更早行情读取失败".to_owned()
         } else {
-            warmup.label()
+            return None;
         };
         let mut notice = row()
             .min_h(px(super::super::chart_pair::WARMUP_ROW_HEIGHT))
@@ -238,7 +261,7 @@ impl Desktop {
             .text_size(px(14.))
             .text_color(rgb(p.warning))
             .child(div().min_w_0().flex_1().child(message));
-        if warmup.retry.is_some() && !chart.warmup_loading {
+        if retry.is_some() && !chart.warmup_loading {
             let interval = chart.market_key()?.interval;
             let entity = entity.clone();
             notice = notice.child(
@@ -351,7 +374,7 @@ impl Desktop {
                 .history_chart
                 .as_ref()
                 .map_or(c.as_of_ms, |snapshot| snapshot.window_cutoff_ms);
-            candle_warning(c, close, window_cutoff)
+            candle_warning(c, close, window_cutoff).or_else(|| s.live_price_warning(c))
         } else {
             None
         };
@@ -363,13 +386,12 @@ impl Desktop {
             s.market_error.as_deref()
         };
         let mut head = row()
-            .group("chart-header")
             .h(px(40.))
             .px(px(6.))
             .flex_shrink_0()
             .gap(px(if tight { 2. } else { 5. }))
             .border_b_1()
-            .border_color(rgb(p.border))
+            .border_color(rgb(p.chart.axis))
             .bg(rgb(p.chart.background))
             .whitespace_nowrap();
         if history {
@@ -401,38 +423,20 @@ impl Desktop {
         }
         head = head
             .child(toolbar_divider(p))
-            .child(chart_menus::indicators(entity, c, compact, cx));
+            .child(chart_menus::indicators(entity, c, cx));
         if history {
-            head = head.child(div().flex_1()).child(restore_button(cx));
+            head = head.child(div().flex_1()).child(
+                button(p, "restore", true)
+                    .w(px(34.))
+                    .px_0()
+                    .aria_label("返回当前图表")
+                    .desktop_tip(Tooltip::text("返回当前图表"))
+                    .child(glyph(LATEST, 22., p.accent))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(|app, _, _, cx| app.restore_chart(cx))),
+            );
         } else {
-            let chart = entity.clone();
             head = head
-                .when(width >= px(410.), |head| {
-                    head.child(
-                        button(p, "ema-toggle", c.show_ema)
-                            .px(px(if compact { 4. } else { 8. }))
-                            .child("EMA")
-                            .tooltip(Tooltip::text("指数移动平均线 · 在指标中自定义四线周期"))
-                            .on_click(move |_, _, cx| {
-                                chart.update(cx, |c, cx| {
-                                    cx.emit(crate::chart::ChartActivated);
-                                    c.show_ema = !c.show_ema;
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                })
-                .child(action(
-                    p,
-                    entity,
-                    "成交量",
-                    VOLUME,
-                    c.show_volume,
-                    true,
-                    |c| {
-                        c.show_volume = !c.show_volume;
-                    },
-                ))
                 .when(editable && width >= px(470.), |head| {
                     head.child(toolbar_divider(p))
                         .child(action(
@@ -455,9 +459,8 @@ impl Desktop {
                         ))
                 })
                 .child(div().min_w_0().flex_1())
-                .when(editable && s.chart.is_some(), |head| {
+                .when(editable && paired, |head| {
                     head.children(self.pair_location_control(cx))
-                        .child(self.chart_pair_button(cx))
                 })
                 .when(editable, |head| {
                     head.child(action(
@@ -465,7 +468,7 @@ impl Desktop {
                         entity,
                         "图形管理 · L",
                         LAYERS,
-                        false,
+                        c.is_drawing_layers_open(),
                         true,
                         Chart::toggle_drawing_layers,
                     ))
@@ -479,7 +482,11 @@ impl Desktop {
                     true,
                     Chart::reset,
                 ))
-                .child(chart_settings(entity, cx));
+                .child(chart_settings(
+                    entity,
+                    (editable && s.chart.is_some()).then_some(paired),
+                    cx,
+                ));
         }
         let plot = self.render_chart_pair(entity, width, cx).map_or_else(
             || {
@@ -503,17 +510,24 @@ impl Desktop {
             .min_h(px(34.))
             .bg(rgb(p.chart.background))
             .gap(px(6.))
-            .px(px(8.))
+            .pl(px(8.))
+            // Keep the full auto button clear of AppKit's bottom-right resize corner.
+            .pr(px(18.))
             .flex_shrink_0()
             .border_t_1()
-            .border_color(rgb(p.border))
+            .border_color(rgb(p.chart.axis))
             .text_size(px(14.))
             .text_color(rgb(p.muted));
         let chosen = c.history.or_else(|| c.selected_preview(cx));
         if history {
             foot = foot
                 .child("历史快照")
-                .child(div().flex_1().min_w_0().child(cutoff_label(c.as_of_ms)));
+                .child(div().flex_1().min_w_0().child(cutoff_label(c.as_of_ms)))
+                .child(chart_footer::time_zone_menu(
+                    entity,
+                    p,
+                    cutoff_label(c.as_of_ms),
+                ));
             if let Some(mark) = chosen {
                 if mark.start_ms() < c.bars[0].time.as_millisecond() || mark.end_ms() > close {
                     foot = foot.child("超出 K 线范围");
@@ -572,30 +586,22 @@ impl Desktop {
                     ),
                 );
             }
-            let cutoff = jiff::Timestamp::from_millisecond(c.as_of_ms).unwrap();
             let closed = jiff::Timestamp::from_millisecond(close).unwrap();
             let detail = live.unwrap_or(if online {
                 "已收盘快照"
             } else {
                 "模拟行情"
             });
-            foot = foot.child(
-                div()
-                    .id("snapshot-cutoff")
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_size(px(13.))
-                    .child(if compact && online {
-                        cutoff.strftime("%H:%M UTC").to_string()
-                    } else {
-                        format!("{detail} · {}", cutoff.strftime("%H:%M UTC"))
-                    })
-                    .tooltip(Tooltip::text(format!(
-                        "{source} · {detail} · {} · 收盘 {} UTC",
-                        cutoff_label(c.as_of_ms),
-                        closed.strftime("%Y-%m-%d %H:%M"),
-                    ))),
-            );
+            foot = foot.child(chart_footer::controls(
+                entity,
+                c,
+                p,
+                format!(
+                    "{source} · {detail} · {} · 收盘 {} UTC",
+                    cutoff_label(c.as_of_ms),
+                    closed.strftime("%Y-%m-%d %H:%M"),
+                ),
+            ));
             if let Some(draft) = s.draft_discussion(cx) {
                 let count = draft.annotations.len();
                 let interval = draft.supported_key().map_or("", |key| key.interval.label());
@@ -610,7 +616,7 @@ impl Desktop {
                         } else {
                             format!("回对话 · {count} 个标注")
                         })
-                        .tooltip(Tooltip::text("回到输入框核对草稿，不会自动发送"))
+                        .desktop_tip(Tooltip::text("回到输入框核对草稿，不会自动发送"))
                         .on_click(cx.listener(|app, _, window, cx| app.return_to_chat(window, cx))),
                 );
             }

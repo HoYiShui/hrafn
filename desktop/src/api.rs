@@ -28,7 +28,8 @@ pub(crate) mod web_sources;
 pub(crate) mod workspace_action;
 pub use candles::{CandleHistory, Interval};
 pub(crate) use candles::{
-    CandlePage, CandleWarmup, ChartKey, LiveCandle, LiveCandleStatus, WarmupPages, WarmupRead,
+    CandlePage, CandleWarmup, ChartKey, EMA_WARMUP_BAR_COUNT, LiveCandle, LiveCandleStatus,
+    WarmupPages, WarmupRead,
 };
 pub(crate) use dialogue::{
     AttachmentInfo, ChartContext, ChartDrawing, DialogueAudience, DialogueEvidence, DialoguePart,
@@ -39,8 +40,8 @@ pub use dialogue::{
     SessionActivity, SessionListing, SessionPage, SessionReadError,
 };
 pub use progress::{
-    ProgressStage, ReplyPreview, ResultProtocol, ResultRead, SessionProgress, ToolProgress,
-    ToolStatus,
+    ProgressEvent, ProgressEventKind, ProgressStage, ReplyPreview, ResultProtocol, ResultRead,
+    SessionProgress, ToolProgress, ToolStatus,
 };
 pub(crate) use session_creation::SessionCreationError;
 pub(crate) use text_recovery::{TextRecovery, TextRecoveryKind, TextRecoveryOffer};
@@ -65,6 +66,18 @@ pub enum SessionSource {
 }
 
 impl Client {
+    #[cfg(all(test, feature = "replay-gpu"))]
+    pub(crate) fn loopback_client_for_tests(port: u16) -> Self {
+        Self {
+            personal: false,
+            personal_conversations: false,
+            agent: ureq::Agent::new_with_config(ureq::Agent::config_builder().proxy(None).build()),
+            base: format!("http://127.0.0.1:{port}"),
+            port,
+            authorization: HeaderValue::from_static("Bearer synthetic"),
+        }
+    }
+
     pub fn from_env() -> Result<Option<(Self, SessionSource)>, String> {
         let sessions = read_env("HRAFN_DESKTOP_SESSIONS")?
             .map(|refs| parse_session_refs(&refs))

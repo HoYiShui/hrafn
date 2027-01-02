@@ -110,7 +110,7 @@ pub(crate) fn run_reading() {
 pub(crate) fn run_discussion() {
     let output = PathBuf::from(std::env::args().nth(2).expect("new screenshot directory"));
     std::fs::create_dir(&output).unwrap();
-    crate::launch::run(move |handle, cx| {
+    crate::launch::run(true, move |handle, cx| {
         cx.set_global(Frame::default());
         cx.spawn(async move |cx| {
             replay_discussion(handle, cx, &output).await;

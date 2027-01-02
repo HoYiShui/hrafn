@@ -1,7 +1,13 @@
 //! Shared Desktop color roles. Read `Palette::get(cx)` during render so new
 //! views follow application appearance, including changes while they are open.
 use ely_core::theme::{ActiveTheme, Mode, Palette as ElyPalette, Theme};
-use gpui::{App, WindowAppearance, rgb, rgba};
+use gpui::{App, BoxShadow, WindowAppearance, px, rgb, rgba};
+
+#[derive(Clone, Copy)]
+pub(crate) enum OverlayElevation {
+    Compact,
+    Floating,
+}
 
 pub(crate) struct Palette {
     pub background: u32,
@@ -122,26 +128,27 @@ const LIGHT: Palette = Palette {
 };
 
 const DARK: Palette = Palette {
-    background: 0x19191b,
-    surface: 0x232326,
-    sidebar: 0x1f1f21,
-    subtle: 0x2b2b2e,
-    overlay: 0x262629,
-    border: 0x363639,
-    border_strong: 0x525256,
-    text: 0xeeeeef,
-    prose: 0xd6d7df,
-    inline_code: 0xd3b7fa,
-    inline_fill: 0x393248,
-    muted: 0xababaf,
-    accent: 0xaebcff,
-    accent_fill: 0x2d3858,
-    accent_hover: 0x39466c,
-    on_accent: 0x1a2345,
-    hover: 0x303034,
-    pressed: 0x404045,
-    focus: 0x9bacff,
-    selection: 0x3a5079,
+    // UI roles are sRGB design values. The price plot has its own contrast scale.
+    background: 0x24273a,
+    surface: 0x24273a,
+    sidebar: 0x181926,
+    subtle: 0x363a4f,
+    overlay: 0x1e2030,
+    border: 0x363a4f,
+    border_strong: 0x484e64,
+    text: 0xcad3f5,
+    prose: 0xcad3f5,
+    inline_code: 0xc6a0f6,
+    inline_fill: 0x303344,
+    muted: 0xa5adcb,
+    accent: 0xb9a3ea,
+    accent_fill: 0x393952,
+    accent_hover: 0x484761,
+    on_accent: 0x181926,
+    hover: 0x303344,
+    pressed: 0x494d64,
+    focus: 0x8aadf4,
+    selection: 0x494d64,
     search_match: 0x594828,
     search_active: 0x885c2c,
     positive: 0x65cbb2,
@@ -178,19 +185,13 @@ const DARK: Palette = Palette {
 
 // Keep sidebar contrast independent of chart and document colors.
 const SIDEBAR_DARK: Palette = Palette {
-    // Design values in sRGB, independent of the display's ICC profile.
-    sidebar: 0x181926,
     selection: 0x252534,
     hover: 0x2a2a36,
-    pressed: 0x303344,
-    text: 0xcad3f5,
+    pressed: DARK.hover,
     prose: 0xa1a1a9,
-    muted: 0xa5adcb,
     border: 0x2c2c32,
-    border_strong: 0x484e64,
-    accent: 0xb9a3ea,
-    accent_fill: 0x303344,
-    accent_hover: 0x393952,
+    accent_fill: DARK.hover,
+    accent_hover: DARK.accent_fill,
     ..DARK
 };
 const SIDEBAR_LIGHT: Palette = Palette {
@@ -205,6 +206,60 @@ const SIDEBAR_LIGHT: Palette = Palette {
     border_strong: 0xd7d7dd,
     ..LIGHT
 };
+
+impl Palette {
+    pub(crate) fn muted_fill(cx: &App) -> u32 {
+        Self::get(cx).subtle
+    }
+
+    pub(crate) fn overlay_border(cx: &App) -> u32 {
+        let palette = Self::get(cx);
+        match cx.theme().mode() {
+            Mode::Light => palette.border,
+            Mode::Dark => palette.border_strong,
+        }
+    }
+
+    pub(crate) fn overlay_shadows(
+        cx: &App,
+        elevation: OverlayElevation,
+        scale: f32,
+        opacity: f32,
+    ) -> Vec<BoxShadow> {
+        elevation.build_shadows(cx.theme().mode(), scale, opacity)
+    }
+}
+
+impl OverlayElevation {
+    fn build_shadows(self, mode: Mode, scale: f32, opacity: f32) -> Vec<BoxShadow> {
+        let dark = mode == Mode::Dark;
+        let (drop_y, drop_sigma, spread, contact_sigma, drop_alpha, contact_alpha) =
+            match (self, dark) {
+                (OverlayElevation::Compact, true) => (2., 3., -1., 1., 0.25, 0.18),
+                // In light mode the tooltip border alone separates it from the surface.
+                (OverlayElevation::Compact, false) => return Vec::new(),
+                (OverlayElevation::Floating, true) => (4., 6., -3., 1.5, 0.28, 0.16),
+                (OverlayElevation::Floating, false) => (4., 6., -3., 1.5, 0.12, 0.06),
+            };
+        let tint = rgb(if dark { 0x000000 } else { 0x14161e });
+        // The native reference specifies a CSS blur length, while GPUI takes sigma.
+        vec![
+            BoxShadow::new(
+                px(0.),
+                px(drop_y * scale),
+                tint.alpha(drop_alpha * opacity).into(),
+            )
+            .blur_radius(px(drop_sigma * scale))
+            .spread_radius(px(spread * scale)),
+            BoxShadow::new(
+                px(0.),
+                px(scale),
+                tint.alpha(contact_alpha * opacity).into(),
+            )
+            .blur_radius(px(contact_sigma * scale)),
+        ]
+    }
+}
 
 impl Palette {
     pub(crate) fn sidebar(cx: &App) -> &'static Self {
@@ -256,6 +311,21 @@ impl Palette {
         colors.tooltip_bg = rgb(self.overlay).into();
         colors.tooltip_fg = rgb(self.text).into();
         colors
+    }
+}
+
+#[test]
+fn only_light_compact_overlays_omit_shadows() {
+    use OverlayElevation::{Compact, Floating};
+    for (mode, elevation, count) in [
+        (Mode::Light, Compact, 0),
+        (Mode::Dark, Compact, 2),
+        (Mode::Light, Floating, 2),
+        (Mode::Dark, Floating, 2),
+    ] {
+        for (scale, opacity) in [(1., 1.), (0.96, 0.2)] {
+            assert_eq!(elevation.build_shadows(mode, scale, opacity).len(), count);
+        }
     }
 }
 

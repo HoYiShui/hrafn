@@ -120,7 +120,7 @@ pub(super) fn read_attachment(
         return Err("已移除附件".into());
     }
     if !path.is_absolute() || !path.is_file() {
-        return Err("请选择文件或输入有效的绝对路径".into());
+        return Err("请选择有效的本地文件".into());
     }
     let extension = path
         .extension()

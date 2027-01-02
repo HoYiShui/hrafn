@@ -1,7 +1,7 @@
 use super::{layout::button, *};
 use crate::api::{DialogueAudience, DialoguePart, DialogueReference, MessageState, SessionPage};
+use gpui::prelude::FluentBuilder;
 
-pub(super) const QUOTE_CONFLICT: &str = "私下追问不支持图表标注，请移除标注或取消引用";
 pub(super) const REFERENCE_ACCESS_LOST: &str = "引用所在会话不存在或当前无权访问";
 pub(super) const REFERENCE_READ_FAILED: &str = "暂时无法读取引用，请重试";
 
@@ -110,13 +110,31 @@ impl Session {
         self.continuity.online()?.data.draft.reply_to
     }
 
-    fn get_reference_text(&self, target: DialogueReference) -> Option<&str> {
-        let message = self
-            .conversation
+    fn get_reference_message(&self, target: DialogueReference) -> Option<&Message> {
+        self.conversation
             .messages
             .iter()
-            .find(|m| m.id() == target.event_ref)?;
-        get_quote_text(message, target.part)
+            .find(|m| m.id() == target.event_ref)
+    }
+
+    pub(super) fn get_quoted_discussion_block(
+        &self,
+        target: DialogueReference,
+    ) -> Option<&'static str> {
+        if self.remote.is_none() || self.is_personal() {
+            return Some("只有私有交易会话支持引用和图表标注一起发送");
+        }
+        self.get_unavailable_reference_block(target)
+    }
+
+    pub(super) fn get_unavailable_reference_block(
+        &self,
+        target: DialogueReference,
+    ) -> Option<&'static str> {
+        // Core still verifies a parent on an unloaded page, including after restart.
+        self.get_reference_message(target)
+            .is_some_and(|message| get_quote_text(message, target.part).is_none())
+            .then_some("请选择当前会话已送达的配对 Telegram Topic 原文")
     }
 }
 
@@ -132,9 +150,11 @@ impl Desktop {
             DialoguePart::Question => "原问题",
             DialoguePart::Reply => "原回答",
         };
-        let preview = self.sessions[index]
-            .get_reference_text(target)
-            .unwrap_or("原文未加载，发送时将核验权限");
+        let session = &self.sessions[index];
+        let preview = session
+            .get_reference_message(target)
+            .and_then(|message| get_quote_text(message, target.part))
+            .unwrap_or("原文未加载或当前不可查看，发送时将核验权限");
         div()
             .flex()
             .items_center()
@@ -154,6 +174,16 @@ impl Desktop {
                             .truncate()
                             .text_color(rgb(p.muted))
                             .child(preview.chars().take(100).collect::<String>()),
+                    )
+                    .when(
+                        session.watch.chart_drawings().next().is_some(),
+                        |reference| {
+                            reference.child(
+                                div()
+                                    .text_color(rgb(p.muted))
+                                    .child("本次追问不附带 Watch 图层"),
+                            )
+                        },
                     ),
             )
             .child(

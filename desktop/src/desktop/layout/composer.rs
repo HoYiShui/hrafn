@@ -1,22 +1,30 @@
 use super::*;
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
 mod history;
 mod newline;
 mod size;
 mod stash;
 pub(in crate::desktop) use history::{INPUT_HISTORY_LIMIT, InputHistoryItem};
-pub(in crate::desktop) use size::ComposerSize;
+pub(in crate::desktop) use size::{COMPACT as COMPOSER_ROWS, ComposerSize};
 pub(in crate::desktop) use stash::PromptStash;
 
+const CARD_GAP: f32 = 4.;
+const EDITOR_TOOLBAR_GAP: f32 = 3.;
+const EDITOR_FRAME: f32 = 1. + size::GRIP_HEIGHT;
+
 impl Desktop {
-    fn can_edit_visible_composer(&self) -> bool {
+    pub(in crate::desktop) fn can_edit_visible_composer(&self) -> bool {
+        self.can_edit_composer_draft() && !self.sessions[self.current].find.is_overlay_open()
+    }
+
+    pub(in crate::desktop) fn can_edit_composer_draft(&self) -> bool {
         let index = self.current;
         let s = &self.sessions[index];
         self.workspace.is_composer_visible()
             && !self.is_shared_personal_archive(index)
             && !self.is_navigation_revoked(index)
             && !self.is_session_navigation_open()
-            && !self.appearance_open
-            && !s.find.is_overlay_open()
+            && !self.is_settings_open()
             && s.continuity.can_edit()
     }
 
@@ -71,9 +79,11 @@ impl Desktop {
         let s = &self.sessions[self.current];
         let field = s.field.read(cx);
         let expanded = s.composer_size.expanded;
-        let tall = field
-            .bounds()
-            .is_some_and(|b| b.size.height >= px(3. * size::LINE - 0.5));
+        let tall = s.composer_size.viewport().size.height >= px(66.);
+        // Ely subtracts a snapped caret width before wrapping. Borrow that
+        // space from the card's outer padding and keep the button clear.
+        let caret = window.pixel_snap(cx.theme().caret_width().to_pixels(window.rem_size()));
+        let expand_size = px(21.);
         let mut composer = div()
             .group("composer-card")
             .on_mouse_down(
@@ -83,6 +93,7 @@ impl Desktop {
                         && app.sessions[app.current].continuity.can_edit()
                     {
                         app.focus_composer(window, cx);
+                        window.prevent_default();
                     }
                 }),
             )
@@ -90,22 +101,20 @@ impl Desktop {
             .flex_shrink_0()
             .w_full()
             .border_1()
-            .rounded(px(19.))
+            .rounded(px(18.875))
             .px(px(6.))
-            .pt(px(2.))
-            .pb(px(5.))
+            .pb(px(3.225))
             .bg(rgb(p.surface))
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(px(CARD_GAP))
             .border_color(rgb(if field.focus().is_focused(window) {
                 p.border_strong
             } else {
                 p.border
             }))
             .when(
-                s.continuity.can_edit()
-                    && !self.is_shared_personal_archive(self.current)
+                self.can_edit_visible_composer()
                     && matches!(
                         s.attachment,
                         attachment::Attachment::Empty | attachment::Attachment::Failed(_)
@@ -117,20 +126,21 @@ impl Desktop {
                     .on_drop(cx.listener(Self::drop_attachment))
                 },
             )
+            .when(expanded, |card| {
+                card.child(div().h(px(size::GRIP_HEIGHT)).flex_shrink_0())
+            })
             .when(!expanded, |card| card.child(self.composer_grip(p, cx)));
         let index = self.current;
         let discussion = s.draft_discussion(cx);
         let reference = s.draft_reference();
-        let quote_conflict = reference.is_some() && discussion.is_some();
+        let quoted_discussion_block = reference
+            .filter(|_| discussion.is_some())
+            .and_then(|target| s.get_quoted_discussion_block(target));
         if let Some(target) = reference {
             composer = composer.child(self.render_draft_reference(target, p, cx));
         }
-        if quote_conflict {
-            composer = composer.child(
-                div()
-                    .text_color(rgb(p.negative))
-                    .child(dialogue_reference::QUOTE_CONFLICT),
-            );
+        if let Some(reason) = quoted_discussion_block {
+            composer = composer.child(div().text_color(rgb(p.negative)).child(reason));
         }
         if let Some(discussion) = &discussion {
             let mut strip = row()
@@ -160,17 +170,18 @@ impl Desktop {
                                 .iter()
                                 .any(|a| a.annotation_index == i)
                             {
-                                let original = s
-                                    .chart
-                                    .as_ref()
-                                    .and_then(|chart| {
-                                        let drawings = &chart.read(cx).drawings;
-                                        drawings
-                                            .agent_source(*drawings.attached.get(i)?)
-                                            .map(|source| source.original)
-                                    })
-                                    .or_else(|| s.conversation.original_annotation(discussion, i));
-                                adjustment_label(p, mark, original, true)
+                                // A local copy survives revocation for editing. Only a
+                                // readable reply can supply the original for comparison.
+                                match s.conversation.original_annotation(discussion, i) {
+                                    Some(original) => {
+                                        adjustment_label(p, mark, Some(original), true)
+                                    }
+                                    None => row()
+                                        .flex_wrap()
+                                        .gap(px(4.))
+                                        .child("原版暂不可用 · 我的标注")
+                                        .child(attachment_levels(p, mark)),
+                                }
                             } else {
                                 attachment_levels(p, mark)
                             }
@@ -180,7 +191,7 @@ impl Desktop {
                         )
                         .child(
                             button(p, ("detach", i), false)
-                                .tooltip(Tooltip::text("移除附件，保留图上标注"))
+                                .desktop_tip(Tooltip::text("移除附件，保留图上标注"))
                                 .bg(rgb(p.subtle))
                                 .px(px(4.))
                                 .child(icon(p, include_bytes!("../../../assets/x.svg")))
@@ -232,10 +243,15 @@ impl Desktop {
                     .rejection
                     .as_ref()
                     .or_else(|| state.send_errors.get(&request));
-                let receipt_status = match send_error {
+                let quoted_discussion = submitted.is_quoted_discussion();
+                let steer = submitted.steer_event_ref.is_some();
+                let mut receipt_status = match send_error {
                     Some(error) => format!("{error} · 请求 {request}"),
                     None => format!("请求 {request}"),
                 };
+                if submitted.watch_layer.is_some() {
+                    receipt_status.push_str("\n原发送含 Watch 图层引用，Agent 是否采用尚未核实");
+                }
                 let status = match (
                     submitted.discussion_only && submitted.attachment.is_none(),
                     sending,
@@ -248,7 +264,13 @@ impl Desktop {
                     (false, false, true) => "发送被拒绝",
                     (false, false, false) => "收件待核实",
                 };
-                let status = if submitted.reply_to.is_some() {
+                let status = if steer {
+                    match (sending, pending.rejection.is_some()) {
+                        (true, _) => "正在提交插话".into(),
+                        (false, true) => "插话被拒绝".into(),
+                        (false, false) => "插话收件待核实".into(),
+                    }
+                } else if submitted.reply_to.is_some() {
                     format!("私下追问 · {status}")
                 } else {
                     status.to_owned()
@@ -268,7 +290,7 @@ impl Desktop {
                             },
                         ))
                         .when(!sending && s.ready, |r| {
-                            let retry = button(p, request, false);
+                            let retry = button(p, request, false).aria_label("重试原发送");
                             progress_replay!({
                                 let retry = retry.relative().child(super::replay::paint_probe(
                                     super::replay::PaintedKind::ChatControl,
@@ -277,7 +299,7 @@ impl Desktop {
                             });
                             r.child(
                                 retry
-                                    .tooltip(Tooltip::text(receipt_status))
+                                    .desktop_tip(Tooltip::text(receipt_status))
                                     .child("重试原发送")
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                                         window.prevent_default()
@@ -288,6 +310,15 @@ impl Desktop {
                             )
                         }),
                 );
+                if (quoted_discussion || steer)
+                    && let Some(error) = &pending.rejection
+                {
+                    pending_list = pending_list.child(
+                        div()
+                            .text_color(rgb(p.negative))
+                            .child(format!("{error} 原发送内容已保留。")),
+                    );
+                }
             }
             composer = composer.child(pending_list);
         }
@@ -309,18 +340,26 @@ impl Desktop {
             .is_some_and(|d| d.annotations.len() > MAX_ATTACHED);
         let blocked = if self.is_shared_personal_archive(index) {
             Some("将此会话恢复为主会话后即可发送草稿")
-        } else if quote_conflict {
-            Some("私下引用与图表标注须分开发送")
+        } else if quoted_discussion_block.is_some() {
+            quoted_discussion_block
         } else if over_limit {
             Some(ATTACHMENT_LIMIT)
         } else if !s.ready || !s.continuity.can_edit() {
             Some("会话尚未就绪")
-        } else if state.is_some_and(|state| state.data.has_pending_draft()) {
-            Some("正在核实上一条发送的收件状态")
+        } else if !s.history_recheck.can_send(s.ready) {
+            Some("正在重新核实会话消息")
+        } else if let Some(pending) = state.and_then(|state| state.data.pending_draft()) {
+            if pending.rejection.is_some() && pending.message().is_quoted_discussion() {
+                Some("草稿可继续编辑，也可重试原发送")
+            } else {
+                Some("正在核实上一条发送的收件状态")
+            }
         } else if field.edits().1 {
             Some("请先确认输入法候选文字")
         } else if s.attachment.is_full() && discussion.is_some() {
             Some("全文附件和图表标注须分开发送")
+        } else if matches!(s.attachment, attachment::Attachment::Picking) {
+            Some("正在选择附件")
         } else if !s.attachment.can_send(field.committed()) {
             Some("请完成或移除当前附件")
         } else if discussion.is_none()
@@ -333,15 +372,37 @@ impl Desktop {
         };
         let ready = blocked.is_none();
         let stop = self.generation_stop_button(cx);
+        let steer_target = if ready {
+            self.get_steer_target(cx)
+        } else {
+            None
+        };
+        let steer = steer_target.map(|target| {
+            button(p, "steer", true)
+                .h(px(26.))
+                .rounded_full()
+                .aria_label("插话到当前回复")
+                .desktop_tip(Tooltip::text("插话到当前回复 · 仅发送文字"))
+                .child("插话")
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(cx.listener(move |app, _, _, cx| app.send_steer(index, target, cx)))
+        });
+        let queues = ready && stop.is_some();
+        let send_label = if queues {
+            "排队发送"
+        } else {
+            "发送消息"
+        };
         let show_send = ready || stop.is_none();
         let send_button = base_button("send")
             .role(Role::Button)
-            .aria_label("发送消息")
+            .aria_label(send_label)
             .size(px(26.))
             .px_0()
             .rounded_full()
             .when_some(blocked, |b, reason| {
                 b.aria_label(format!("暂不可发送 · {reason}"))
+                    .a11y_synthetic_children(|nodes| nodes.parent_node().set_disabled())
             })
             .bg(rgb(if ready { p.accent } else { p.subtle }))
             .child(glyph(
@@ -349,6 +410,14 @@ impl Desktop {
                 16.,
                 if ready { p.on_accent } else { p.muted },
             ))
+            .when(queues, |b| {
+                b.w_auto()
+                    .px(px(8.))
+                    .gap(px(4.))
+                    .text_size(px(12.))
+                    .text_color(rgb(p.on_accent))
+                    .child("排队")
+            })
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .when(!ready, |b| b.cursor(CursorStyle::Arrow))
             .when(ready, |b| {
@@ -362,7 +431,14 @@ impl Desktop {
                         }
                     }))
             });
-        let status = if over_limit {
+        let send_button = if ready {
+            window_button_probe!(row().child(send_button), "composer-send-enabled")
+        } else {
+            row().child(send_button)
+        };
+        let status = if self.is_shared_personal_archive(index) {
+            "设为主对话后可发送"
+        } else if over_limit {
             ATTACHMENT_LIMIT
         } else if s.remote.is_none() && !self.workspace.sidebar_visible() {
             "离线示例"
@@ -396,19 +472,43 @@ impl Desktop {
                 div()
                     .relative()
                     .w_full()
-                    .pl(px(5.))
-                    .pr(px(23.))
-                    .py(px(5.))
+                    .pl(px(3.8))
+                    .pr(expand_size - caret)
+                    .mt(px(-CARD_GAP))
+                    .mb(px(EDITOR_TOOLBAR_GAP - CARD_GAP))
                     .text_size(px(12.5))
-                    .line_height(px(size::LINE))
+                    .line_height(px(size::REFERENCE_LINE))
                     .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
                         let s = &app.sessions[app.current];
-                        if event.keystroke.key == "escape"
-                            && event.keystroke.modifiers == Modifiers::default()
-                            && !s.field.read(cx).edits().1
-                            && s.field.read(cx).focus().is_focused(window)
-                            && !s.find.is_overlay_open()
+                        let field = s.field.read(cx);
+                        if field.edits().1
+                            || !field.focus().is_focused(window)
+                            || s.find.is_overlay_open()
                         {
+                            return;
+                        }
+                        let key = &event.keystroke;
+                        if cfg!(target_os = "macos")
+                            && key.modifiers
+                                == (Modifiers {
+                                    platform: true,
+                                    ..Modifiers::default()
+                                })
+                            && app.can_edit_visible_composer()
+                        {
+                            let edge = match key.key.as_str() {
+                                "up" => Some(0),
+                                "down" => Some(field.committed().len()),
+                                _ => None,
+                            };
+                            if let Some(edge) = edge {
+                                s.field.update(cx, |input, cx| input.select(edge..edge, cx));
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                return;
+                            }
+                        }
+                        if key.key == "escape" && key.modifiers == Modifiers::default() {
                             let expanded = s.composer_size.expanded;
                             if event.is_held || app.close_stash_menu(cx) {
                                 cx.stop_propagation();
@@ -416,7 +516,7 @@ impl Desktop {
                                 app.toggle_composer_size(window, cx);
                                 cx.stop_propagation();
                             } else if app.can_edit_visible_composer()
-                                && app.stop_current_generation(cx)
+                                && app.stop_current_generation(window, cx)
                             {
                                 cx.stop_propagation();
                             }
@@ -467,14 +567,14 @@ impl Desktop {
                             app.send(window, cx);
                         }
                     }))
-                    .child(s.field.clone())
+                    .child(s.composer_size.editor_viewport(&s.field))
                     .when(s.continuity.can_edit(), |editor| {
                         editor.child(
                             button(p, "composer-expand", false)
                                 .absolute()
-                                .right_0()
+                                .right(-caret)
                                 .top(px(5.))
-                                .size(px(21.))
+                                .size(expand_size)
                                 .px_0()
                                 .rounded(px(5.))
                                 .aria_expanded(expanded)
@@ -484,9 +584,9 @@ impl Desktop {
                                     "展开输入框"
                                 })
                                 .when(expanded, |b| {
-                                    b.tooltip(Tooltip::with_meta("收起输入框", "Esc"))
+                                    b.desktop_tip(Tooltip::with_meta("收起输入框", "Esc"))
                                 })
-                                .when(!expanded, |b| b.tooltip(Tooltip::text("展开输入框")))
+                                .when(!expanded, |b| b.desktop_tip(Tooltip::text("展开输入框")))
                                 .when(!expanded && !tall, |b| {
                                     b.opacity(0.)
                                         .group_hover("composer-card", |s| s.opacity(1.))
@@ -514,8 +614,11 @@ impl Desktop {
             )
             .child(
                 row()
-                    .gap(px(6.))
-                    .h(px(30.))
+                    // Keep the editor's 6 pt inset, but give the toolbar 3.3 / 4.9 pt.
+                    .ml(px(3.3 - 6.))
+                    .mr(px(4.9 - 6.))
+                    .gap(px(3.2))
+                    .h(px(29.3))
                     .text_size(px(12.))
                     .line_height(px(18.))
                     .text_color(rgb(p.muted))
@@ -528,12 +631,16 @@ impl Desktop {
                             .truncate()
                             .when_some(error, |slot, reason| {
                                 slot.text_color(rgb(p.negative))
-                                    .tooltip(Tooltip::text(reason.clone()))
+                                    .desktop_tip(Tooltip::text(reason.clone()))
                                     .child(reason.clone())
                             }),
                     )
                     .when(expanded && error.is_none(), |bar| {
-                        bar.child(div().min_w_0().truncate().child("⌘↵ 发送"))
+                        bar.child(div().min_w_0().truncate().child(if queues {
+                            "⌘↵ 排队"
+                        } else {
+                            "⌘↵ 发送"
+                        }))
                     })
                     .when(!status.is_empty(), |bar| {
                         bar.child(
@@ -544,6 +651,7 @@ impl Desktop {
                                 .child(status),
                         )
                     })
+                    .children(steer)
                     .children(stop)
                     .when(show_send, |bar| {
                         bar.child(
@@ -554,13 +662,14 @@ impl Desktop {
                                     "send-hint"
                                 })
                                 .map(|b| match blocked {
-                                    Some(reason) => b.tooltip(Tooltip::text(reason)),
+                                    Some(reason) => b.desktop_tip(Tooltip::text(reason)),
                                     None if expanded => {
-                                        b.tooltip(Tooltip::with_meta("发送消息", "⌘↵"))
+                                        b.desktop_tip(Tooltip::with_meta(send_label, "⌘↵"))
                                     }
-                                    None => {
-                                        b.tooltip(Tooltip::with_meta("发送消息 · ⇧↵ 换行", "↵"))
+                                    None if queues => {
+                                        b.desktop_tip(Tooltip::with_meta(send_label, "↵"))
                                     }
+                                    None => b,
                                 })
                                 .child(send_button),
                         )

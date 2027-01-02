@@ -7,17 +7,23 @@ use uuid::Uuid;
 pub(super) enum ToolActivityStatus {
     Running,
     Succeeded,
+    SourceUnavailable,
     Failed,
     ResponseLost,
     EndUnconfirmed,
 }
 
 impl ToolActivityStatus {
-    pub fn from_tool_status(status: ToolStatus, is_pending: bool) -> Self {
-        match status {
+    pub fn from_tool_progress(
+        tool: &ToolProgress,
+        events: &[crate::api::ProgressEvent],
+        is_pending: bool,
+    ) -> Self {
+        match tool.status {
             ToolStatus::Running if is_pending => Self::Running,
             // The turn ended, but this snapshot does not establish the tool's outcome.
             ToolStatus::Running => Self::EndUnconfirmed,
+            ToolStatus::Succeeded if tool.is_source_unavailable(events) => Self::SourceUnavailable,
             ToolStatus::Succeeded => Self::Succeeded,
             ToolStatus::Failed => Self::Failed,
             ToolStatus::ResponseLost => Self::ResponseLost,
@@ -28,6 +34,9 @@ impl ToolActivityStatus {
 #[derive(Default)]
 pub(super) struct MessageProgress {
     pub tools: Vec<ToolProgress>,
+    pub events: Vec<crate::api::ProgressEvent>,
+    pub turn_ref: Option<Uuid>,
+    pub events_pending: bool,
     pub expanded: bool,
     pub reveal_on_expand: bool,
     pub can_stop: bool,
@@ -57,9 +66,28 @@ impl MessageProgress {
     pub fn apply_snapshot(&mut self, snapshot: Option<SessionProgress>, is_pending: bool) -> bool {
         let can_stop = is_pending && snapshot.as_ref().is_some_and(|snapshot| snapshot.can_stop);
         let stop_changed = std::mem::replace(&mut self.can_stop, can_stop) != can_stop;
-        let (mut tools, preview) = snapshot
-            .map(|snapshot| (snapshot.tools, snapshot.preview))
+        let events_pending = snapshot.as_ref().is_some_and(|s| s.events_pending);
+        let (mut tools, preview, mut events, turn) = snapshot
+            .map(|snapshot| {
+                (
+                    snapshot.tools,
+                    snapshot.preview,
+                    snapshot.events,
+                    snapshot.turn_ref,
+                )
+            })
             .unwrap_or_default();
+        self.turn_ref = turn;
+        // Each reply owns a complete log. Replacing it also honors redactions on reconnect.
+        events
+            .retain(|event| event.seq > 0 && event.kind != crate::api::ProgressEventKind::Unknown);
+        events.sort_by_key(|event| event.seq);
+        events.dedup_by_key(|event| event.seq);
+        let events_changed = events != self.events || self.events_pending != events_pending;
+        self.events_pending = events_pending;
+        if events_changed {
+            self.events = events;
+        }
         tools.retain(|tool| tool.label().is_some());
         tools.sort_by_key(|tool| (tool.started_at_ms, tool.tool_call_ref));
         let mut seen = HashSet::new();
@@ -79,11 +107,11 @@ impl MessageProgress {
         if tools_changed {
             self.tools = tools;
         }
-        if self.tools.is_empty() {
+        if self.tools.is_empty() && self.events.is_empty() {
             self.expanded = false;
         }
         let preview_changed = self.apply_preview(preview.filter(|_| is_pending));
-        tools_changed || preview_changed || stop_changed
+        events_changed || tools_changed || preview_changed || stop_changed
     }
 
     fn apply_preview(&mut self, preview: Option<ReplyPreview>) -> bool {

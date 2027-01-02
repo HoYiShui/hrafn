@@ -197,6 +197,12 @@ fn badge_anchor(axes: Axes, mark: Annotation) -> Option<PlotPoint> {
         .max(min_x)
         .midpoint(right.min(max_x))
         .clamp(min_x, max_x);
+    let scale = axes.price.scale;
+    let fraction = if right > left {
+        f64::from((x - left) / (right - left))
+    } else {
+        0.5
+    };
     let price = match mark {
         Annotation::Position(mark) => mark.entry.as_f64(),
         Annotation::Horizontal { price, .. } => price.as_f64(),
@@ -204,13 +210,23 @@ fn badge_anchor(axes: Axes, mark: Annotation) -> Option<PlotPoint> {
             start_price,
             end_price,
             ..
-        } if right > left => {
-            let fraction = f64::from((x - left) / (right - left));
-            start_price.as_f64() + end_price.difference(start_price).as_f64() * fraction
+        } => scale.interpolate(start_price.as_f64(), end_price.as_f64(), fraction),
+        Annotation::Channel(channel) => {
+            let lower = scale.interpolate(
+                channel.lower_start_price.as_f64(),
+                channel.lower_end_price.as_f64(),
+                fraction,
+            );
+            let upper = scale.interpolate(
+                channel.upper_start_price.as_f64(),
+                channel.upper_end_price.as_f64(),
+                fraction,
+            );
+            scale.interpolate(lower, upper, 0.5)
         }
         _ => {
             let (low, high) = mark.price_range();
-            low.as_f64().midpoint(high.as_f64())
+            scale.interpolate(low.as_f64(), high.as_f64(), 0.5)
         }
     };
     let y = axes.price.at(price);
@@ -232,6 +248,7 @@ mod tests {
         };
         let mut marks = [true, false].map(|dialogue| AgentMark {
             dialogue,
+            can_adjust: dialogue,
             annotation: trend(48954.),
             drawing_ref: uuid::Uuid::new_v4(),
             revision: 1,

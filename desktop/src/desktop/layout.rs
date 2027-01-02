@@ -1,16 +1,22 @@
 use super::{workspace::DIVIDER, *};
+use crate::desktop::tooltip::{Tooltip, TooltipExt};
+use ely_core::theme::ActiveTheme;
 mod composer;
+mod ghost_icon;
 #[path = "studio.rs"]
 pub(super) mod studio;
-pub(super) use composer::{ComposerSize, INPUT_HISTORY_LIMIT, InputHistoryItem, PromptStash};
+pub(super) use composer::{
+    COMPOSER_ROWS, ComposerSize, INPUT_HISTORY_LIMIT, InputHistoryItem, PromptStash,
+};
 use ely_core::{
     buttons::{Button, ButtonVariant},
     forms::{Enter, Submit, Switch},
     motion::{Spinner, SpinnerStyle},
     overlays::Popover,
-    primitives::{FocusRing, FocusScope, Tooltip},
+    primitives::{FocusRing, FocusScope},
     theme::IconSize,
 };
+pub(super) use ghost_icon::ghost_icon_button;
 use gpui::prelude::FluentBuilder;
 
 pub(super) fn row() -> Div {
@@ -51,6 +57,10 @@ pub(super) fn icon(p: &'static Palette, data: &'static [u8]) -> Div {
         .child(glyph(data, 18., p.muted))
 }
 
+const UI_SIZE: Pixels = px(13.);
+const UI_LINE: Pixels = px(19.5);
+const CONTROL_RADIUS: Pixels = px(6.5);
+
 fn base_button(id: impl Into<ElementId>) -> Stateful<Div> {
     let id = id.into();
     window_button_probe!(row(), id)
@@ -61,14 +71,14 @@ fn base_button(id: impl Into<ElementId>) -> Stateful<Div> {
         .h(px(32.))
         .px(px(8.))
         .gap(px(4.))
-        .rounded(px(8.))
-        .text_size(px(14.))
-        .line_height(px(20.))
+        .rounded(CONTROL_RADIUS)
+        .text_size(UI_SIZE)
+        .line_height(UI_LINE)
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
 }
 
-pub(super) fn button(p: &'static Palette, id: impl Into<ElementId>, chosen: bool) -> Stateful<Div> {
+pub(super) fn focusable_button(p: &'static Palette, id: impl Into<ElementId>) -> Stateful<Div> {
     base_button(id)
         .role(Role::Button)
         .tab_index(0)
@@ -77,6 +87,10 @@ pub(super) fn button(p: &'static Palette, id: impl Into<ElementId>, chosen: bool
                 BoxShadow::new(px(0.), px(0.), rgb(p.focus).into()).spread_radius(px(1.)),
             ])
         })
+}
+
+pub(super) fn button(p: &'static Palette, id: impl Into<ElementId>, chosen: bool) -> Stateful<Div> {
+    focusable_button(p, id)
         .text_color(rgb(if chosen { p.accent } else { p.muted }))
         .when(chosen, |b| b.bg(rgb(p.accent_fill)))
         .hover(move |s| {
@@ -84,6 +98,22 @@ pub(super) fn button(p: &'static Palette, id: impl Into<ElementId>, chosen: bool
                 .text_color(rgb(if chosen { p.accent } else { p.text }))
         })
         .active(|s| s.bg(rgb(p.pressed)))
+}
+
+pub(super) fn choice_button(
+    p: &'static Palette,
+    id: impl Into<ElementId>,
+    selected: bool,
+) -> Stateful<Div> {
+    button(p, id, selected)
+        .aria_selected(selected)
+        .border_1()
+        .border_color(rgb(if selected { p.focus } else { p.border }))
+        .when(selected, |control| {
+            control.shadow(vec![
+                BoxShadow::new(px(0.), px(1.), rgba(p.shadow).into()).blur_radius(px(1.)),
+            ])
+        })
 }
 
 fn adjustment_label(
@@ -224,8 +254,9 @@ fn restore_button(cx: &Context<Desktop>) -> Stateful<Div> {
         .on_click(cx.listener(|app, _, _, cx| app.restore_chart(cx)))
 }
 
-fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
+fn chart_settings(chart: &Entity<Chart>, paired: Option<bool>, cx: &Context<Desktop>) -> Popover {
     let p = Palette::get(cx);
+    let desktop = cx.weak_entity();
     let trigger = button(p, "chart-settings-trigger", false)
         .w(px(32.))
         .px_0()
@@ -235,7 +266,7 @@ fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
         .aria_label("图表设置")
         .tab_index(0)
         .focus_ring(cx)
-        .tooltip(Tooltip::text("图表设置"))
+        .desktop_tip(Tooltip::text("图表设置"))
         .child(icon(p, include_bytes!("../../assets/gear.svg")));
     let chart = chart.clone();
     let trigger_chart = chart.clone();
@@ -270,6 +301,34 @@ fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
+                .when_some(paired, |menu, paired| {
+                    menu.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .pb(px(8.))
+                            .border_b_1()
+                            .border_color(rgb(p.border))
+                            .child(
+                                Switch::new("chart-pair", paired)
+                                    .label("双图布局")
+                                    .on_change(move |enabled, _, cx| {
+                                        let _ = desktop.update(cx, |app, cx| {
+                                            app.set_chart_pair(enabled, cx);
+                                        });
+                                    }),
+                            )
+                            .when(paired, |group| {
+                                group.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(p.muted))
+                                        .child("按 UTC 联动，Shift + 点击固定时刻"),
+                                )
+                            }),
+                    )
+                })
                 .child(switch(
                     "monochrome",
                     "灰阶蜡烛",
@@ -436,7 +495,7 @@ impl Desktop {
         Some(strip)
     }
 
-    fn chat(&self, cx: &Context<Self>) -> AnyElement {
+    fn chat(&self, gutters: (Pixels, Pixels), cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::get(cx);
         let s = &self.sessions[self.current];
         let mut chat = div()
@@ -551,12 +610,69 @@ impl Desktop {
                 )
                 .into_any_element();
         }
-        chat.child(div().flex_1().min_h_0().min_w_0().child(s.timeline.clone()))
-            .into_any_element()
+        let timeline = &s.timeline;
+        if timeline.read(cx).reading_gutters != gutters {
+            timeline.update(cx, |timeline, cx| {
+                timeline.reading_gutters = gutters;
+                cx.notify();
+            });
+        }
+        // Give the timeline the whole pane so it can place the rail in its own strip.
+        chat.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .ml(-gutters.0)
+                .mr(-gutters.1)
+                .child(timeline.clone()),
+        )
+        .into_any_element()
     }
     pub(super) fn message(&self, index: usize, n: usize, desktop: &Entity<Self>, cx: &App) -> Div {
         let p = Palette::get(cx);
         let m = &self.sessions[index].conversation.messages[n];
+        let watch_before = self.watch_before_history(index, n, desktop, p);
+        let study = self.study_card(index, m, desktop, p);
+        let watch_after = self.watch_after_message(index, n, desktop, p);
+        let reference = self.render_reference_target(
+            index,
+            n,
+            m,
+            crate::api::DialoguePart::Question,
+            desktop,
+            p,
+        );
+        let plain_question = m.http_identity().is_some()
+            && m.text.as_ref().is_some_and(|text| !text.trim().is_empty())
+            && m.reply_to.is_none()
+            && m.audience.is_none()
+            && m.discussion.is_none()
+            && m.attachment.is_none()
+            && !m.discussion_only
+            && !m.attachment_unavailable
+            && m.evidence.memories.is_empty()
+            && reference.is_none();
+        let (result, compact) = self
+            .render_result(
+                index,
+                n,
+                m,
+                plain_question
+                    && watch_before.is_none()
+                    && study.is_none()
+                    && watch_after.is_none(),
+                desktop,
+                cx,
+            )
+            .map_or((None, false), |(result, compact)| (Some(result), compact));
+        let question_actions =
+            self.render_message_actions(index, m, find::Part::Question, desktop, p);
+        let (receipt_actions, question_actions) = if compact {
+            (question_actions, None)
+        } else {
+            (None, question_actions)
+        };
         let author = div()
             .min_w_0()
             .text_size(px(12.))
@@ -575,7 +691,7 @@ impl Desktop {
                 } else {
                     "你".to_owned()
                 })
-                .tooltip(Tooltip::text(format!("请求 {}", id.request_id)))
+                .desktop_tip(Tooltip::text(format!("请求 {}", id.request_id)))
                 .into_any_element(),
             None => author.child("你 · 仅本地").into_any_element(),
         };
@@ -588,9 +704,10 @@ impl Desktop {
             .rounded(px(24.))
             .rounded_tr(px(4.))
             .bg(rgb(p.subtle))
-            .px(px(16.))
-            .py(px(12.))
-            .gap(px(6.))
+            .px(px(13.))
+            .pt(px(9.75))
+            .pb(px(if compact { 6. } else { 9.75 }))
+            .gap(px(if compact { 2. } else { 4.875 }))
             .when(self.is_question_target(index, m.id()), |bubble| {
                 bubble.shadow(vec![
                     BoxShadow::new(px(0.), px(0.), rgb(p.focus).into()).spread_radius(px(1.)),
@@ -608,14 +725,7 @@ impl Desktop {
                 self.personal == Some(index),
                 p,
             ))
-            .children(self.render_reference_target(
-                index,
-                n,
-                m,
-                crate::api::DialoguePart::Question,
-                desktop,
-                p,
-            ));
+            .children(reference);
         if let Some(document) = m.question_document() {
             message = message.child(markdown_view::MarkdownText {
                 id: format!("question-{}", m.id()).into(),
@@ -652,7 +762,7 @@ impl Desktop {
                         .py(px(8.))
                         .px_0()
                         .gap(px(4.))
-                        .tooltip(Tooltip::text("打开历史快照"))
+                        .desktop_tip(Tooltip::text("打开历史快照"))
                         .child(
                             row()
                                 .gap(px(4.))
@@ -701,7 +811,8 @@ impl Desktop {
                 );
             }
         }
-        message = message.children(self.render_dialogue_evidence(index, m, desktop, p));
+        message =
+            message.children(self.render_dialogue_evidence(index, m, receipt_actions, desktop, p));
         if m.attachment_unavailable {
             let notice = if m.discussion.is_some() {
                 "部分标注无法在此图显示"
@@ -719,8 +830,8 @@ impl Desktop {
             .line_height(px(22.))
             .pt(px(8.))
             .pb(px(16.))
-            .gap(px(16.))
-            .children(self.watch_before_history(index, n, desktop, p))
+            .gap(px(if compact { 4. } else { 16. }))
+            .children(watch_before)
             .when(
                 m.text.is_some()
                     || m.discussion.is_some()
@@ -736,27 +847,13 @@ impl Desktop {
                             .gap(px(4.))
                             .group(conversation_actions::QUESTION_HOVER)
                             .child(message)
-                            .children(self.render_message_actions(
-                                index,
-                                m,
-                                find::Part::Question,
-                                desktop,
-                                p,
-                            )),
+                            .children(question_actions),
                     )
                 },
             )
-            .when_some(m.identity.as_ref(), |item, id| {
-                let result = self
-                    .render_result(index, n, m, desktop, cx)
-                    .children(self.watch_result_links(index, n, desktop, p))
-                    .children(self.chart_drawing_links(index, id.event_ref, desktop, p))
-                    .children(self.study_links(index, m, desktop, p))
-                    .children(self.render_message_actions(index, m, find::Part::Reply, desktop, p));
-                item.child(result)
-            })
-            .children(self.study_card(index, m, desktop, p))
-            .children(self.watch_after_message(index, n, desktop, p))
+            .children(result)
+            .children(study)
+            .children(watch_after)
     }
 }
 
@@ -813,7 +910,7 @@ impl Desktop {
             .role(Role::Splitter)
             .aria_label("调整对话与图表宽度")
             .aria_keyshortcuts("ArrowLeft ArrowRight")
-            .tooltip(Tooltip::text("拖动分隔条 · ← / → 调整宽度"))
+            .desktop_tip(Tooltip::text("拖动分隔条 · ← / → 调整宽度"))
             .when(self.workspace.is_resizing(), |s| s.bg(rgb(p.accent_fill)))
             .hover(|s| s.bg(rgb(p.accent_hover)))
             .focus_visible(|s| s.bg(rgb(p.accent_hover)))
@@ -931,7 +1028,7 @@ impl Render for Desktop {
         );
         if self
             .workspace
-            .update_sidebar_transition(now, cx.reduce_motion())
+            .update_sidebar_transition(now, super::motion::is_motion_reduced(cx))
         {
             window.request_animation_frame();
         }
@@ -966,10 +1063,20 @@ impl Render for Desktop {
             return self.render_trade_replay(replay, window.viewport_size().width, cx);
         }
         let content_width = self.workspace.content_width(width);
-        let gutter = match layout {
-            Layout::Single(Pane::Chat) if !docked => ((content_width - px(748.)) / 2.).max(px(24.)),
-            Layout::Single(Pane::Chart) if !self.workspace.is_composer_visible() => px(16.),
-            _ => px(24.),
+        let (left_gutter, right_gutter) = match layout {
+            Layout::Single(Pane::Chat) => workspace::chat_gutters(
+                content_width
+                    - analysis
+                        .as_ref()
+                        .map_or(px(0.), |(_, width)| *width + DIVIDER),
+            ),
+            Layout::Split { chart_width } => {
+                workspace::chat_gutters(content_width - chart_width - DIVIDER)
+            }
+            Layout::Single(Pane::Chart) if !self.workspace.is_composer_visible() => {
+                (px(16.), px(16.))
+            }
+            Layout::Single(Pane::Chart) => (px(24.), px(24.)),
         };
         self.fit_composer(window, cx);
         self.refresh_agent_layer(cx);
@@ -1008,12 +1115,13 @@ impl Render for Desktop {
             None
         };
         let mut panel_view = panel_view;
+        let chart_only = layout == Layout::Single(Pane::Chart) && panel_view.is_none();
         let content = if layout == Layout::Single(Pane::Chart) {
             panel_view
                 .take()
-                .unwrap_or_else(|| self.chart(content_width - gutter * 2., cx))
+                .unwrap_or_else(|| self.chart(content_width, cx))
         } else {
-            self.chat(cx)
+            self.chat((left_gutter, right_gutter), cx)
         };
         let mut body = row().flex_1().min_h_0().child(
             div()
@@ -1023,20 +1131,33 @@ impl Render for Desktop {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .px(gutter)
-                .pb(px(if layout == Layout::Single(Pane::Chart) {
-                    24.
-                } else {
-                    13.
-                }))
+                .when(!chart_only, |pane| {
+                    pane.pl(left_gutter).pr(right_gutter).pb(px(
+                        if layout == Layout::Single(Pane::Chart) {
+                            24.
+                        } else {
+                            13.
+                        },
+                    ))
+                })
                 .child(content)
                 .when(docked || self.workspace.is_composer_visible(), |pane| {
-                    pane.children(
-                        (layout != Layout::Single(Pane::Chart))
-                            .then(|| self.discussion_draft_panel(cx))
-                            .flatten(),
-                    )
-                    .child(self.composer(window, cx))
+                    let draft = (layout != Layout::Single(Pane::Chart))
+                        .then(|| self.discussion_draft_panel(cx))
+                        .flatten();
+                    let composer = self.composer(window, cx);
+                    if chart_only {
+                        pane.child(
+                            div()
+                                .flex_shrink_0()
+                                .pl(left_gutter)
+                                .pr(right_gutter)
+                                .pb(px(24.))
+                                .child(composer),
+                        )
+                    } else {
+                        pane.children(draft).child(composer)
+                    }
                 }),
         );
         if let Some((view, chart_width)) = analysis {
@@ -1066,8 +1187,7 @@ impl Render for Desktop {
                     .w(chart_width)
                     .h_full()
                     .overflow_hidden()
-                    .when(panel_view.is_none(), |p| p.px(px(16.)).pb(px(24.)))
-                    .child(panel_view.unwrap_or_else(|| self.chart(chart_width - px(32.), cx))),
+                    .child(panel_view.unwrap_or_else(|| self.chart(chart_width, cx))),
             );
         } else {
             self.workspace.end_resize();
@@ -1081,9 +1201,9 @@ impl Render for Desktop {
                     "PingFang SC".into(),
                     "Noto Sans CJK SC".into(),
                 ])),
-                ..font("Geist")
+                ..font(cx.theme().font_family.clone())
             })
-            .text_size(px(14.))
+            .text_size(UI_SIZE)
             .text_color(rgb(p.text))
             .child(self.sidebar(window, cx))
             .child(
@@ -1100,8 +1220,28 @@ impl Render for Desktop {
                 r.child(self.sidebar_chrome(window, cx))
             })
             .children(self.navigation_overlay(window, cx))
-            .children(self.appearance_dialog(cx));
+            .children(self.settings_dialog(cx));
         self.navigation_actions(div().size_full(), cx)
+            .when(!ely_core::primitives::lent(window, cx), |root| {
+                root.key_context("HrafnDesktop")
+            })
+            .on_action(cx.listener(move |app, _: &dock::OpenBrowser, window, cx| {
+                if app.is_settings_open()
+                    || app.is_session_navigation_open()
+                    || app.sessions[app.current].find.is_overlay_open()
+                {
+                    return;
+                }
+                if app.sessions[app.current].studies.analysis_open() {
+                    app.close_study_analysis(window, cx);
+                } else if layout != Layout::Single(Pane::Chat)
+                    && app.dock_tab() == dock::Tab::Browser
+                {
+                    app.close_dock(window, cx);
+                    return;
+                }
+                app.open_dock(dock::Tab::Browser, window, cx);
+            }))
             .on_action(cx.listener(|app, _: &dock::ToggleDockFill, window, cx| {
                 app.toggle_dock_fill(window, cx)
             }))
@@ -1109,6 +1249,9 @@ impl Render for Desktop {
                 cx.listener(|app, _: &appearance::OpenAppearance, _, cx| app.open_appearance(cx)),
             )
             .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                if ely_core::primitives::lent(window, cx) {
+                    return;
+                }
                 if app.archive_shortcut(event, window, cx)
                     || app.prompt_stash_shortcut(event, window, cx)
                     || app.redirect_composer_input(event, window, cx)

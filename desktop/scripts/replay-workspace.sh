@@ -19,6 +19,11 @@ if (( $# == 1 )); then
 else
     output=$(mktemp -d "$PWD/target/workspace.XXXXXX")
 fi
+if [[ -z ${HRAFN_DESKTOP_STATE_DIR+x} ]]; then
+    HRAFN_DESKTOP_STATE_DIR=$(mktemp -d "$(cd "$output" && pwd -P)/state.XXXXXX")
+    export HRAFN_DESKTOP_STATE_DIR
+fi
+: "${HRAFN_DESKTOP_STATE_DIR:?workspace replay requires a nonempty state directory}"
 printf 'Workspace samples in %s\n' "$output"
 
 # Use native GPUI pointer events for the divider, chart, and composer.
@@ -26,6 +31,8 @@ horizontal='button,水平线 · 单击标出支撑或阻力'
 long='button,多头风险收益 · 从入场向上拖到目标'
 short='button,空头风险收益 · 从入场向下拖到目标'
 review=核对支撑线与多空计划
+# Focused BTC viewport maps y=697..149.5 to 93014.2142857..98192.0714286.
+# Project the original expected prices onto that axis for both gestures.
 levels=horizontal:96131/long:96333:96888:96056/short:96735:96255:96975
 # Reopening properties after Escape checks that the first Escape closed the
 # editor and kept the drawing selected. Check workspace focus on re-entry.
@@ -33,18 +40,18 @@ levels=horizontal:96131/long:96333:96888:96056/short:96735:96255:96975
     assert,layout,0,480 shot,initial \
     down,700,350 drag,650,350 up,650,350 assert,layout,0,530 \
     click,325,705 commit,"$review" assert,draft,0,committed,"$review" \
-    button,hide-chat assert,layout,0,hidden-chat assert,hidden-draft,0,committed,"$review" shot,hidden-chat \
+    pointer-at,move,hide-chat button,hide-chat assert,layout,0,hidden-chat assert,hidden-draft,0,committed,"$review" shot,hidden-chat \
     unhandled-key,enter assert,counts,0,0,0,0,0 assert,hidden-draft,0,committed,"$review" \
     button,show-chat assert,layout,0,530 assert,draft,0,committed,"$review" \
     button,focus-chart assert,layout,0,focused assert,hidden-draft,0,committed,"$review" shot,focused \
-    "$horizontal" click,885,366.15 assert,counts,0,1,1,0,0 \
-    "$long" down,770,340 drag,852,287.45 up,852,287.45 assert,counts,0,2,2,0,0 \
-    "$short" down,860,303.35 drag,930,353.25 up,930,353.25 \
+    "$horizontal" click,885,367.435 assert,counts,0,1,1,0,0 \
+    "$long" down,770,346.076 drag,852,287.391 up,852,287.391 assert,counts,0,2,2,0,0 \
+    "$short" down,860,303.569 drag,930,354.323 up,930,354.323 \
     assert,counts,0,3,3,0,0 shot,drawn assert,discussion,0,draft,"$levels" \
     key,enter assert,counts,0,3,3,0,0 shot,precise-properties \
     key,escape key,enter key,escape \
-    "$long" down,770,340 drag,852,287.45 up,852,287.45 assert,counts,0,3,3,0,0 \
-    "$short" down,860,303.35 drag,930,353.25 up,930,353.25 \
+    "$long" down,770,346.076 drag,852,287.391 up,852,287.391 assert,counts,0,3,3,0,0 \
+    "$short" down,860,303.569 drag,930,354.323 up,930,354.323 \
     assert,counts,0,3,3,0,0 assert,discussion,0,draft,"$levels" \
     button,restore-layout assert,layout,0,530 assert,draft,0,committed,"$review" shot,restored \
     button,focus-chart assert,layout,0,focused assert,hidden-draft,0,committed,"$review" \
@@ -72,10 +79,13 @@ levels=horizontal:96131/long:96333:96888:96056/short:96735:96255:96975
     shot,ime-after-enter assert,draft,0,marked,zhisun \
     button,toggle-chart assert,draft,0,marked,zhisun button,snapshot-0 assert,snapshot,0,last \
     resize,912,624 wait,380 assert,sidebar,0,false,split assert,draft,0,marked,zhisun shot,auto-split \
+    move,300,350 no-button,title-favorite no-button,title-pin no-button,title-history \
+    button,hide-chat no-button,show-chat assert,draft,0,marked,zhisun \
     button,toggle-sidebar wait,380 assert,sidebar,0,true,chat assert,draft,0,marked,zhisun shot,narrow-chat \
+    no-button,hide-chat has-button,title-favorite has-button,title-pin no-button,title-history \
     button,toggle-sidebar wait,380 assert,sidebar,0,false,split assert,draft,0,marked,zhisun assert,snapshot,0,last shot,narrow-split \
     button,toggle-sidebar wait,380 assert,sidebar,0,true,chat assert,draft,0,marked,zhisun \
-    button,图表 assert,sidebar,0,true,chart assert,draft,0,marked,zhisun shot,narrow-chart \
+    button,dock-chart assert,sidebar,0,true,chart assert,draft,0,marked,zhisun shot,narrow-chart \
     commit,止损继续核对 button,restore assert,snapshot,0,current \
     button,session-open-1 click,320,545 commit,另一会话的草稿 assert,draft,1,committed,另一会话的草稿 \
     button,session-open-0 assert,draft,0,committed,止损继续核对 \
@@ -96,5 +106,5 @@ levels=horizontal:96131/long:96333:96888:96056/short:96735:96255:96975
     button,snapshot-128 assert,sidebar,0,true,split assert,snapshot,0,fixture assert,scroll,0,same \
     resize,912,624 wait,380 assert,sidebar,0,false,split assert,scroll,0,same \
     button,toggle-sidebar wait,380 assert,sidebar,0,true,chat assert,scroll,0,same \
-    button,图表 assert,sidebar,0,true,chart button,对话 assert,sidebar,0,true,chat \
+    button,dock-chart assert,sidebar,0,true,chart button,show-chat assert,sidebar,0,true,chat \
     assert,scroll,0,same resize,1184,784 assert,scroll,0,same scroll,400,260,320 shot,long

@@ -822,6 +822,8 @@ for (const { side, original_offset, execution_offset } of [
   { side: "buy", original_offset: 1, execution_offset: 0 },
 ] as const) {
   test(`Testnet checks a late original trigger after a filled ${side} protection (${original_offset}, ${execution_offset})`, async t => {
+    // Keep the history cursor and both restart reads on the same synthetic timeline.
+    t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
     const f = await create_fixture_for_tests(t, { side, grouped: "both" });
     const trigger_at = f.sent_at + 20;
     const filled_at = f.sent_at + 30;
