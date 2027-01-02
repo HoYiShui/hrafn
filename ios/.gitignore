@@ -1,0 +1,5 @@
+xcuserdata/
+*.xcuserstate
+*.xcodeproj/project.xcworkspace/
+/build/
+/DerivedData/
