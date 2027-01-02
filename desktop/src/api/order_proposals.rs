@@ -49,6 +49,22 @@ pub(crate) struct Item {
     pub status: String,
     kind: String,
     pub intent: Intent,
+    pub execution: Option<Execution>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Execution {
+    pub network: String,
+    pub state: String,
+    #[serde(default)]
+    pub orders: Vec<OrderEvidence>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct OrderEvidence {
+    pub role: String,
+    pub status: String,
+    pub verified_fill_quantity: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -127,6 +143,26 @@ impl View {
 }
 
 impl Client {
+    #[cfg(test)]
+    pub(crate) fn order_client_for_tests(port: u16) -> Self {
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .proxy(None)
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(3)))
+                .build(),
+        );
+        Self {
+            personal: false,
+            personal_conversations: false,
+            agent,
+            base: format!("http://127.0.0.1:{port}"),
+            port,
+            authorization: HeaderValue::from_static("Bearer synthetic"),
+        }
+    }
+
     pub(crate) fn get_order_proposal_view(
         &self,
         session: Uuid,

@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+hrafn-client = { path = "../client" }
 gpui = { package = "gpui-pre", version = "=0.3.15", default-features = false }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["runtime_shaders"] }
 ely-core = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components.git", rev = "fa389be224ac769db763c24557c936ddc38cb555", features = ["runtime_shaders"] }

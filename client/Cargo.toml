@@ -1,0 +1,24 @@
+[package]
+name = "hrafn-client"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+commit-probe = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+jiff = "0.2"
+rusqlite = "0.32.1"
+
+[dev-dependencies]
+tiny-skia = "0.12"
+
+[profile.dev]
+debug = 0

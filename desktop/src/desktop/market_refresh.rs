@@ -274,25 +274,15 @@ impl MarketStream {
 // The forward cursor can reach recent bars even when an earlier bucket is absent.
 // Record its exact window for a retry without replacing the rest of the cache.
 fn missing_windows(page: CandlePage, interval: Interval, bars: &[Candle]) -> Vec<CandlePage> {
-    let mut start_ms = page.start_ms;
-    let mut missing = Vec::new();
-    for bar in bars {
-        let open = bar.time.as_millisecond();
-        if start_ms < open {
-            missing.push(CandlePage {
-                start_ms,
-                end_ms: open,
-            });
-        }
-        start_ms = open + interval.ms();
-    }
-    if start_ms < page.end_ms {
-        missing.push(CandlePage {
-            start_ms,
-            end_ms: page.end_ms,
-        });
-    }
-    missing
+    hrafn_client::market::missing_windows(
+        page.start_ms,
+        page.end_ms,
+        interval.ms(),
+        bars.iter().map(|bar| bar.time.as_millisecond()),
+    )
+    .into_iter()
+    .map(|(start_ms, end_ms)| CandlePage { start_ms, end_ms })
+    .collect()
 }
 
 impl Session {
@@ -342,7 +332,9 @@ impl Session {
             return (None, None);
         };
         let stream = &cached.stream;
-        let history = if matches!(cached.reads.page, Some(MarketPage::Older(_))) {
+        let history = if !stream.repair.is_empty() {
+            Some("行情有缺口 · 将重试")
+        } else if matches!(cached.reads.page, Some(MarketPage::Older(_))) {
             Some("正在补载历史…")
         } else if chart.should_load_older_market() {
             if stream.older_failed {

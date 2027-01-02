@@ -65,6 +65,17 @@ where
 }
 
 impl ChartWorkspace {
+    pub(super) fn clear_draft_attachments(&mut self) -> bool {
+        let mut changed = false;
+        for chart in self.charts.values_mut() {
+            let saved = &mut chart.drawings;
+            changed |= !saved.attached.is_empty();
+            saved.attached.clear();
+            changed |= saved.history.clear_attachments();
+        }
+        changed
+    }
+
     pub(super) fn active_key(&self) -> Option<ChartKey> {
         let interval = Interval::from_ms(self.active_interval_ms?)?;
         Some(ChartKey::new(self.active_instrument, interval))
@@ -155,27 +166,13 @@ impl SavedDrawings {
             .copied()
             .filter(|&i| i < marks.len() && seen.insert(i))
             .collect();
-        let mut attached = Vec::new();
-        if let Some(draft) = discussion {
-            for (position, &mark) in draft.annotations.iter().enumerate() {
-                let preferred = self.attached.get(position).copied();
-                let matches = |i| {
-                    marks.get(i) == Some(&mark)
-                        && !self.presentation.is_text(i)
-                        && !attached.contains(&i)
-                };
-                let index = preferred
-                    .filter(|&i| matches(i))
-                    .or_else(|| (0..marks.len()).find(|&i| matches(i)))
-                    .unwrap_or_else(|| {
-                        marks.push(mark);
-                        marks.len() - 1
-                    });
-                attached.push(index);
-            }
-        }
+        let mut saved = Drawings::default();
+        saved.presentation = self.presentation.clone();
+        let attached = discussion.map_or_else(Vec::new, |draft| {
+            draft.restore_attachments(&mut marks, &self.attached, &saved)
+        });
         drawings.restore_committed(marks, locked, attached, discussion.map(|d| d.as_of_ms));
-        drawings.restore_presentation(self.presentation.clone(), self.history.clone());
+        drawings.restore_presentation(saved.presentation, self.history.clone());
         // A receipt can arrive while the live chart is unavailable. Its old undo
         // snapshots must not put the submitted attachments back into a new draft.
         if discussion.is_none() && !self.attached.is_empty() {

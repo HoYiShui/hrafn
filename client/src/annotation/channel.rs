@@ -13,11 +13,7 @@ pub struct ParallelChannel {
 }
 
 impl ParallelChannel {
-    pub(crate) fn from_trend(
-        trend: Annotation,
-        offset: i128,
-        instrument: Instrument,
-    ) -> Option<Self> {
+    pub fn from_trend(trend: Annotation, offset: i128, instrument: Instrument) -> Option<Self> {
         let Annotation::Trend {
             start_ms,
             end_ms,
@@ -40,12 +36,12 @@ impl ParallelChannel {
         channel.is_valid_for(instrument).then_some(channel)
     }
 
-    pub(crate) fn width(self) -> i128 {
+    pub fn width(self) -> i128 {
         self.upper_start_price
             .difference_units(self.lower_start_price)
     }
 
-    pub(crate) fn is_valid_for(self, instrument: Instrument) -> bool {
+    pub fn is_valid_for(self, instrument: Instrument) -> bool {
         let width = self.width();
         self.start_ms > 0
             && self.start_ms < self.end_ms
@@ -62,7 +58,7 @@ impl ParallelChannel {
             .all(|price| price.is_valid_for(instrument))
     }
 
-    pub(crate) fn rails(self) -> [Annotation; 2] {
+    pub fn rails(self) -> [Annotation; 2] {
         [
             (self.lower_start_price, self.lower_end_price),
             (self.upper_start_price, self.upper_end_price),

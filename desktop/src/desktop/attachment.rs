@@ -172,6 +172,7 @@ impl Attachment {
     pub(super) fn full_request(
         &self,
         draft: &str,
+        quoted_text: &str,
         reply_to: Option<crate::api::DialogueReference>,
     ) -> Result<String, String> {
         if self.can_send(draft)
@@ -182,7 +183,7 @@ impl Attachment {
                 ..
             } = self
         {
-            return build_full_request(name, body, draft, reply_to);
+            return build_full_request(name, body, quoted_text, reply_to);
         }
         Err("请先确认全文和问题".into())
     }

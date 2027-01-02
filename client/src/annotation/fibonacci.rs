@@ -12,7 +12,7 @@ pub struct Fibonacci {
 }
 
 impl Fibonacci {
-    pub(crate) const LEVELS: [(i128, &'static str); 7] = [
+    pub const LEVELS: [(i128, &'static str); 7] = [
         (0, "0%"),
         (236, "23.6%"),
         (382, "38.2%"),
@@ -22,7 +22,7 @@ impl Fibonacci {
         (1000, "100%"),
     ];
 
-    pub(crate) fn is_valid_for(self, instrument: Instrument) -> bool {
+    pub fn is_valid_for(self, instrument: Instrument) -> bool {
         let valid_time = |ms| (1..=9_007_199_254_740_991).contains(&ms);
         valid_time(self.start_ms)
             && valid_time(self.end_ms)
@@ -32,11 +32,11 @@ impl Fibonacci {
             && self.end_price.is_valid_for(instrument)
     }
 
-    pub(crate) fn is_rising(self) -> bool {
+    pub fn is_rising(self) -> bool {
         self.start_price < self.end_price
     }
 
-    pub(crate) fn direction_label(self) -> &'static str {
+    pub fn direction_label(self) -> &'static str {
         if self.is_rising() {
             "低 → 高"
         } else {
@@ -44,7 +44,7 @@ impl Fibonacci {
         }
     }
 
-    pub(crate) fn reversed(self) -> Self {
+    pub fn reversed(self) -> Self {
         Self {
             start_ms: self.end_ms,
             start_price: self.end_price,
@@ -53,7 +53,7 @@ impl Fibonacci {
         }
     }
 
-    pub(crate) fn levels(self) -> impl Iterator<Item = (&'static str, String, f64)> {
+    pub fn levels(self) -> impl Iterator<Item = (&'static str, String, f64)> {
         Self::LEVELS.into_iter().map(move |(ratio, label)| {
             let (units, fraction) = self
                 .end_price

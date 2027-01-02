@@ -9,7 +9,10 @@ macro_rules! window_button_probe {
 
 macro_rules! window_plot_probe {
     ($plot:expr, $bounds:expr, $mark:expr, $located:expr) => {
-        $plot.child(crate::window_replay::plot_probe($bounds, $mark, $located))
+        window_plot_probe!($plot, $bounds, $mark, $located, None)
+    };
+    ($plot:expr, $bounds:expr, $mark:expr, $located:expr, $line:expr) => {
+        $plot.child(crate::window_replay::plot_probe($bounds, $mark, $located, $line))
     };
 }
 
@@ -667,7 +670,7 @@ const PREDICTION_SOURCE: &str = "gpui_replay";
 #[cfg(not(test))]
 const IS_REPLAY: bool = true;
 
-mod annotation;
+use hrafn_client::annotation;
 mod api;
 mod chart;
 mod desktop;
@@ -944,6 +947,14 @@ fn main() {
                 };
                 if let Some(ms) = command.strip_prefix("wait,") {
                     cx.background_executor().timer(std::time::Duration::from_millis(ms.parse().unwrap())).await;
+                    continue;
+                }
+                if let Some(at) = command.strip_prefix("measure-drag,") {
+                    assert!(!hidden, "drag timing requires a visible window");
+                    let (x, y) = at.split_once(',').expect("measure-drag,x,y");
+                    window_replay::measure_line_drag_for_tests(
+                        handle, cx, &output, x.parse().unwrap(), y.parse().unwrap(),
+                    ).await;
                     continue;
                 }
                 if let Some(mode) = command.strip_prefix("bench,") {

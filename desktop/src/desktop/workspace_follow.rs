@@ -1,6 +1,6 @@
 use super::{dock::Tab, *};
 use crate::api::{
-    MessageState, ProgressStage, Receipt, ResultRead,
+    Receipt, ResultRead,
     workspace_action::{WorkspaceAction, WorkspaceIndicator, WorkspaceTab},
 };
 
@@ -25,70 +25,37 @@ impl WorkspaceFollow {
     }
 }
 
-#[derive(Default)]
-pub(super) enum WorkspaceAuthority {
-    #[default]
-    Idle,
-    Submitting {
-        session: Uuid,
-        request: Uuid,
-    },
-    Waiting(WorkspaceBinding),
-    Applying(WorkspaceBinding),
-}
+pub(super) use hrafn_client::conversation::follow::WorkspaceBinding;
+use hrafn_client::conversation::follow::{WorkspaceAuthority as Authority, WorkspaceResult};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct WorkspaceBinding {
-    session: Uuid,
-    request: Uuid,
-    event: Uuid,
-    epoch: String,
+#[derive(Default)]
+pub(super) struct WorkspaceAuthority(Authority);
+
+impl std::ops::Deref for WorkspaceAuthority {
+    type Target = Authority;
+    fn deref(&self) -> &Authority {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for WorkspaceAuthority {
+    fn deref_mut(&mut self) -> &mut Authority {
+        &mut self.0
+    }
 }
 
 impl WorkspaceAuthority {
-    pub(super) fn revoke(&mut self) -> bool {
-        !matches!(std::mem::take(self), Self::Idle)
-    }
-
-    pub(super) fn start_submission(&mut self, session: Uuid, request: Uuid) {
-        *self = Self::Submitting { session, request };
-    }
-
     pub(super) fn bind_receipt_if_current(
         &mut self,
         session: Uuid,
         request: Uuid,
         receipt: &mut Receipt,
     ) {
-        let epoch = receipt.workspace_epoch.take();
-        if matches!(self, Self::Submitting { session: current, request: expected }
-            if *current == session && *expected == request)
-        {
-            *self = match epoch {
-                Some(epoch) => Self::Waiting(WorkspaceBinding {
-                    session,
-                    request,
-                    event: receipt.event_ref,
-                    epoch,
-                }),
-                None => Self::Idle,
-            };
-        }
-    }
-
-    pub(super) fn revoke_submission_if_current(&mut self, request: Uuid) {
-        if matches!(self, Self::Submitting { request: expected, .. } if *expected == request) {
-            self.revoke();
-        }
-    }
-
-    pub(super) fn get_result_target(&self, session: Uuid) -> Option<(String, Uuid)> {
-        match self {
-            Self::Waiting(binding) if binding.session == session => {
-                Some((binding.request.to_string(), binding.event))
-            }
-            _ => None,
-        }
+        self.0.bind_receipt_if_current(
+            session,
+            request,
+            receipt.event_ref,
+            receipt.workspace_epoch.take(),
+        );
     }
 
     pub(super) fn claim_action_if_current(
@@ -98,53 +65,19 @@ impl WorkspaceAuthority {
         event: Uuid,
         read: &ResultRead,
     ) -> Option<(WorkspaceBinding, WorkspaceAction)> {
-        let Self::Waiting(binding) = self else {
-            return None;
+        let result = match read {
+            ResultRead::Found(r) => Some(WorkspaceResult {
+                event_ref: r.event_ref,
+                state: (&r.state).into(),
+                hidden: r.state.is_hidden_reply(),
+                stage: r.progress.as_ref().map(|p| p.stage),
+                workspace_epoch: r.workspace_epoch.as_deref(),
+                workspace_action: r.workspace_action,
+            }),
+            _ => None,
         };
-        if binding.session != session
-            || binding.event != event
-            || binding.request.to_string() != request
-        {
-            return None;
-        }
-        let ResultRead::Found(result) = read else {
-            self.revoke();
-            return None;
-        };
-        if result.event_ref != event {
-            self.revoke();
-            return None;
-        }
-        let stage = result.progress.as_ref().map(|progress| progress.stage);
-        if result.state.is_pending()
-            && matches!(
-                stage,
-                None | Some(ProgressStage::Received | ProgressStage::Processing)
-            )
-        {
-            return None;
-        }
-        let action = result.workspace_action.filter(|_| {
-            stage == Some(ProgressStage::Completed)
-                && matches!(result.state, MessageState::Reply { .. })
-                && !result.state.is_hidden_reply()
-                && result.workspace_epoch.as_ref() == Some(&binding.epoch)
-        });
-        let Some(action) = action else {
-            self.revoke();
-            return None;
-        };
-        let binding = binding.clone();
-        *self = Self::Applying(binding.clone());
-        Some((binding, action))
-    }
-
-    fn is_applying(&self, binding: &WorkspaceBinding) -> bool {
-        matches!(self, Self::Applying(current) if current == binding)
-    }
-
-    fn consume_action_if_current(&mut self, binding: &WorkspaceBinding) -> bool {
-        self.is_applying(binding) && self.revoke()
+        self.0
+            .claim_action_if_current(session, request, event, result)
     }
 }
 

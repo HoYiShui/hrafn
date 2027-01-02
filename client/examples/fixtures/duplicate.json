@@ -1,0 +1,416 @@
+{
+  "steps": [
+    {
+      "event": {
+        "type": "workspace_open",
+        "scope": {
+          "session_ref": "a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3",
+          "device": "ios-17",
+          "subject": "operator"
+        }
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "authorized"
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "connect"
+      }
+    },
+    {
+      "reply_to": 0,
+      "status": 200,
+      "body": {
+        "cursor": 7,
+        "items": [
+          {
+            "op_id": "355158f7-f6f6-47d7-b100-0b157c07bde9",
+            "annotation_ref": "80358a3a-8cf0-4c24-92d4-ac2d8c2ad696",
+            "revision": 7,
+            "cursor": 7,
+            "deleted": false,
+            "value": {
+              "instrument": "ETH",
+              "interval": "1h",
+              "as_of_ms": 1798794000000,
+              "annotation": {
+                "kind": "horizontal_line",
+                "start_ms": 1798765200000,
+                "price": "3470.5"
+              },
+              "submitted": {
+                "event_ref": "475bf27c-046a-4514-af61-55fdf282863c",
+                "annotation_index": 0
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "/result/effect/path": "/v1/sessions/a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3/workspace/changes?after=7"
+      }
+    },
+    {
+      "reply_to": 1,
+      "status": 200,
+      "body": {
+        "changes": [],
+        "cursor": 7,
+        "has_more": false
+      },
+      "expect": {
+        "/result/effect/path": "/v1/sessions/a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3/workspace/watches?event_ref=475bf27c-046a-4514-af61-55fdf282863c&annotation_index=0"
+      }
+    },
+    {
+      "reply_to": 2,
+      "status": 200,
+      "body": {
+        "watches": [
+          {
+            "watch_ref": "7709ed9d-0184-452d-9b5b-d2c5d24bebbb",
+            "revision": 2,
+            "name": "ETH 跌破提醒",
+            "status": "active",
+            "price": "3470.5",
+            "direction": "down"
+          }
+        ]
+      }
+    },
+    {
+      "event": {
+        "type": "candles",
+        "width": 360,
+        "height": 400,
+        "scale": 3,
+        "generation": 1
+      },
+      "page_file": "eth-1h.json",
+      "expect": {
+        "/result/view/watches/80358a3a-8cf0-4c24-92d4-ac2d8c2ad696/0/price": "3470.5",
+        "/result/view/cursor": 7
+      },
+      "draft": {
+        "text": "复盘草稿，核对 ETH 原支撑位。",
+        "discussion": {
+          "venue": "hyperliquid",
+          "network": "MAINNET",
+          "instrument": "ETH",
+          "instrument_type": "perpetual",
+          "interval": "1h",
+          "as_of_ms": 1798794000000,
+          "annotations": [
+            {
+              "kind": "horizontal_line",
+              "start_ms": 1798765200000,
+              "price": "3470.5"
+            },
+            {
+              "kind": "horizontal_line",
+              "start_ms": 1798772400000,
+              "price": "3470.5"
+            }
+          ]
+        },
+        "reply_to": {
+          "event_ref": "475bf27c-046a-4514-af61-55fdf282863c",
+          "part": "question"
+        },
+        "revision": 1
+      }
+    },
+    {
+      "event": {
+        "type": "layout",
+        "width": 360,
+        "height": 400,
+        "low": "3400",
+        "high": "3500"
+      },
+      "expect": {
+        "/overlay/0/y1": 118,
+        "/draft/discussion/annotations/1/price": "3470.5",
+        "/has_reply": true
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "disconnect"
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": {
+          "put": {
+            "op_id": "5fa74159-c01e-4fde-860d-f8a7e6ced0e7",
+            "annotation_ref": "80358a3a-8cf0-4c24-92d4-ac2d8c2ad696",
+            "value": {
+              "instrument": "ETH",
+              "interval": "1h",
+              "as_of_ms": 1798794000000,
+              "annotation": {
+                "kind": "horizontal_line",
+                "start_ms": 1798765200000,
+                "price": "3450.5"
+              },
+              "submitted": {
+                "event_ref": "475bf27c-046a-4514-af61-55fdf282863c",
+                "annotation_index": 0
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "/result/view/undo_count": 1,
+        "/posts": 0
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "connect"
+      }
+    },
+    {
+      "reply_to": 3,
+      "status": 200,
+      "body": {
+        "cursor": 7,
+        "items": [
+          {
+            "op_id": "355158f7-f6f6-47d7-b100-0b157c07bde9",
+            "annotation_ref": "80358a3a-8cf0-4c24-92d4-ac2d8c2ad696",
+            "revision": 7,
+            "cursor": 7,
+            "deleted": false,
+            "value": {
+              "instrument": "ETH",
+              "interval": "1h",
+              "as_of_ms": 1798794000000,
+              "annotation": {
+                "kind": "horizontal_line",
+                "start_ms": 1798765200000,
+                "price": "3470.5"
+              },
+              "submitted": {
+                "event_ref": "475bf27c-046a-4514-af61-55fdf282863c",
+                "annotation_index": 0
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "/result/effect/path": "/v1/sessions/a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3/workspace/changes?after=7"
+      }
+    },
+    {
+      "reply_to": 4,
+      "status": 200,
+      "body": {
+        "changes": [],
+        "cursor": 7,
+        "has_more": false
+      },
+      "expect": {
+        "/result/effect/method": "POST"
+      }
+    },
+    {
+      "reply_to": 5,
+      "status": 200,
+      "body": {
+        "item": {
+          "op_id": "5fa74159-c01e-4fde-860d-f8a7e6ced0e7",
+          "annotation_ref": "80358a3a-8cf0-4c24-92d4-ac2d8c2ad696",
+          "revision": 8,
+          "cursor": 8,
+          "deleted": false,
+          "value": {
+            "instrument": "ETH",
+            "interval": "1h",
+            "as_of_ms": 1798794000000,
+            "annotation": {
+              "kind": "horizontal_line",
+              "start_ms": 1798765200000,
+              "price": "3450.5"
+            },
+            "submitted": {
+              "event_ref": "475bf27c-046a-4514-af61-55fdf282863c",
+              "annotation_index": 0
+            }
+          }
+        }
+      },
+      "expect": {
+        "/result/effect/path": "/v1/sessions/a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3/workspace/changes?after=7"
+      }
+    },
+    {
+      "reply_to": 6,
+      "status": 200,
+      "body": {
+        "changes": [
+          {
+            "op_id": "5fa74159-c01e-4fde-860d-f8a7e6ced0e7",
+            "annotation_ref": "80358a3a-8cf0-4c24-92d4-ac2d8c2ad696",
+            "revision": 8,
+            "cursor": 8,
+            "deleted": false,
+            "value": {
+              "instrument": "ETH",
+              "interval": "1h",
+              "as_of_ms": 1798794000000,
+              "annotation": {
+                "kind": "horizontal_line",
+                "start_ms": 1798765200000,
+                "price": "3450.5"
+              },
+              "submitted": {
+                "event_ref": "475bf27c-046a-4514-af61-55fdf282863c",
+                "annotation_index": 0
+              }
+            }
+          }
+        ],
+        "cursor": 8,
+        "has_more": false
+      },
+      "expect": {
+        "/result/view/cursor": 8,
+        "/result/view/pending": [],
+        "/result/view/undo_count": 1,
+        "/result/view/can_undo": true,
+        "/posts": 1,
+        "/result/view/remote/80358a3a-8cf0-4c24-92d4-ac2d8c2ad696/op_id": "5fa74159-c01e-4fde-860d-f8a7e6ced0e7"
+      }
+    },
+    {
+      "reply_to": 7,
+      "status": 200,
+      "body": {
+        "watches": [
+          {
+            "watch_ref": "7709ed9d-0184-452d-9b5b-d2c5d24bebbb",
+            "revision": 2,
+            "name": "ETH 跌破提醒",
+            "status": "active",
+            "price": "3470.5",
+            "direction": "down"
+          }
+        ]
+      },
+      "expect": {
+        "/result/view/cursor": 8,
+        "/result/view/pending": [],
+        "/result/view/undo_count": 1,
+        "/result/view/can_undo": true,
+        "/posts": 1,
+        "/result/view/remote/80358a3a-8cf0-4c24-92d4-ac2d8c2ad696/op_id": "5fa74159-c01e-4fde-860d-f8a7e6ced0e7"
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "refresh"
+      },
+      "expect": {
+        "/result/effect/path": "/v1/sessions/a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3/workspace/changes?after=8"
+      }
+    },
+    {
+      "reply_to": 8,
+      "status": 200,
+      "body": {
+        "changes": [
+          {
+            "op_id": "5fa74159-c01e-4fde-860d-f8a7e6ced0e7",
+            "annotation_ref": "80358a3a-8cf0-4c24-92d4-ac2d8c2ad696",
+            "revision": 8,
+            "cursor": 8,
+            "deleted": false,
+            "value": {
+              "instrument": "ETH",
+              "interval": "1h",
+              "as_of_ms": 1798794000000,
+              "annotation": {
+                "kind": "horizontal_line",
+                "start_ms": 1798765200000,
+                "price": "3450.5"
+              },
+              "submitted": {
+                "event_ref": "475bf27c-046a-4514-af61-55fdf282863c",
+                "annotation_index": 0
+              }
+            }
+          }
+        ],
+        "cursor": 8,
+        "has_more": false
+      },
+      "expect": {
+        "/result/view/cursor": 8,
+        "/result/view/pending": [],
+        "/result/view/undo_count": 1,
+        "/result/view/can_undo": true,
+        "/posts": 1,
+        "/result/view/remote/80358a3a-8cf0-4c24-92d4-ac2d8c2ad696/op_id": "5fa74159-c01e-4fde-860d-f8a7e6ced0e7"
+      }
+    },
+    {
+      "reply_to": 9,
+      "status": 200,
+      "body": {
+        "watches": [
+          {
+            "watch_ref": "7709ed9d-0184-452d-9b5b-d2c5d24bebbb",
+            "revision": 2,
+            "name": "ETH 跌破提醒",
+            "status": "active",
+            "price": "3470.5",
+            "direction": "down"
+          }
+        ]
+      },
+      "expect": {
+        "/result/view/cursor": 8,
+        "/result/view/pending": [],
+        "/result/view/undo_count": 1,
+        "/result/view/can_undo": true,
+        "/posts": 1,
+        "/result/view/remote/80358a3a-8cf0-4c24-92d4-ac2d8c2ad696/op_id": "5fa74159-c01e-4fde-860d-f8a7e6ced0e7"
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "disconnect"
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": {
+          "undo": {
+            "op_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+          }
+        }
+      },
+      "expect": {
+        "/result/view/undo_count": 0,
+        "/result/view/pending/0/expected_revision": 8,
+        "/result/view/pending/0/value/annotation/price": "3470.5",
+        "/posts": 1
+      }
+    }
+  ]
+}

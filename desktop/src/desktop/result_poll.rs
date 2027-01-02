@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(90);
 const LEGACY_INTERVAL: Duration = Duration::from_secs(2);
 const LEGACY_PROBE_INTERVAL: Duration = Duration::from_secs(12);
-const RESULT_BATCH: usize = 8;
 
 #[derive(Default)]
 pub(super) struct ResultPoll {
@@ -54,6 +53,8 @@ impl ResultPoll {
 
 impl Session {
     pub(super) fn revoke_conversation_access(&mut self) {
+        self.continuity.clear_revoked_references();
+        self.workspace_sync.revoke();
         self.workspace_authority.revoke();
         self.result_poll.cancel();
         self.result_poll.access_generation += 1;
@@ -132,26 +133,20 @@ impl Desktop {
         }
         let messages = &s.conversation.messages;
         let workspace_target = s.workspace_authority.get_result_target(session);
-        let mut requests: Vec<_> = workspace_target.iter().cloned().collect();
-        'batch: for pending in [true, false] {
-            for offset in 0..messages.len() {
-                let row = (poll.from + offset) % messages.len();
-                let message = &messages[row];
-                if message.state.is_pending() == pending
-                    && (pending || !message.result_checked)
-                    && let Some(id) = message.http_identity()
-                    && !workspace_target.as_ref().is_some_and(|(request, event)| {
-                        *request == id.request_id && *event == id.event_ref
-                    })
-                {
-                    requests.push((id.request_id.clone(), id.event_ref));
-                    if requests.len() == RESULT_BATCH {
-                        poll.from = row + 1;
-                        break 'batch;
-                    }
-                }
-            }
-        }
+        let requests = hrafn_client::conversation::list_result_queries(
+            messages,
+            &mut poll.from,
+            workspace_target.as_ref(),
+            |message| {
+                let id = message.http_identity()?;
+                Some((
+                    id.request_id.as_str(),
+                    id.event_ref,
+                    message.state.is_pending(),
+                    message.result_checked,
+                ))
+            },
+        );
         if requests.is_empty() {
             return;
         }

@@ -353,22 +353,23 @@ impl Desktop {
             Part::Question => "你的历史问题",
             Part::Reply => "Hrafn 的历史回答",
         };
-        let chart_citation = message
-            .identity
-            .as_ref()
-            .filter(|_| {
-                !message.is_telegram() && message.discussion.is_some() && !session.is_personal()
-            })
-            .map(|identity| format!("> 原图引用 {}\n", identity.event_ref));
-        let quote = chart_citation
-            .as_ref()
-            .and_then(|citation| {
-                let available = remaining.checked_sub(citation.encode_utf16().count())?;
-                let mut quote = build_quote(&document.text, author, !draft.is_empty(), available)?;
-                quote.insert_str(quote.len() - 1, citation);
-                Some(quote)
-            })
-            .or_else(|| build_quote(&document.text, author, !draft.is_empty(), remaining));
+        if session.remote.is_some() {
+            if !session.ready || shared_archive || message.http_identity().is_none() {
+                return;
+            }
+            let mut quotes = session.http_quotes().to_vec();
+            let target = DialogueReference {
+                event_ref: id,
+                part: part.into(),
+            };
+            if !quotes.contains(&target) {
+                quotes.push(target);
+                self.update_http_quotes(index, quotes, cx);
+            }
+            self.focus_composer(window, cx);
+            return;
+        }
+        let quote = build_quote(&document.text, author, !draft.is_empty(), remaining);
         session.message_actions.notice = quote
             .is_none()
             .then_some("当前草稿接近长度上限，无法加入引用");
@@ -645,6 +646,106 @@ impl Session {
     }
 }
 
+impl Session {
+    pub(super) fn http_quotes(&self) -> &[DialogueReference] {
+        self.continuity
+            .online()
+            .map_or(&[], |s| &s.data.http_quotes)
+    }
+
+    fn get_http_quote(
+        &self,
+        target: DialogueReference,
+    ) -> Option<(&Message, std::rc::Rc<super::markdown::Document>)> {
+        if !self.ready || !self.history_recheck.can_send(self.ready) {
+            return None;
+        }
+        let message = self.conversation.messages.iter().find(|m| {
+            m.http_identity()
+                .is_some_and(|identity| identity.event_ref == target.event_ref)
+        })?;
+        let part = match target.part {
+            DialoguePart::Question => Part::Question,
+            DialoguePart::Reply => Part::Reply,
+        };
+        Some((message, get_message_action_document(message, part)?))
+    }
+
+    pub(super) fn append_http_quotes(&self, text: &mut String) -> Result<(), &'static str> {
+        for &target in self.http_quotes() {
+            let (message, document) = self
+                .get_http_quote(target)
+                .ok_or("引用原文不可用，请重新加载或移除引用")?;
+            let author = match target.part {
+                DialoguePart::Question => "你的历史问题",
+                DialoguePart::Reply => "Hrafn 的历史回答",
+            };
+            let citation = if message.discussion.is_some() && !self.is_personal() {
+                format!("> 原图引用 {}\n", target.event_ref)
+            } else {
+                String::new()
+            };
+            let remaining = 4096usize
+                .saturating_sub(text.encode_utf16().count() + citation.encode_utf16().count());
+            let mut quote = build_quote(&document.text, author, !text.is_empty(), remaining)
+                .ok_or("当前草稿接近长度上限，无法加入引用")?;
+            quote.insert_str(quote.len() - 1, &citation);
+            text.push_str(&quote);
+        }
+        Ok(())
+    }
+}
+
+impl Desktop {
+    pub(super) fn render_http_quote(
+        &self,
+        target: DialogueReference,
+        i: usize,
+        p: &'static Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let index = self.current;
+        let session = &self.sessions[index];
+        let preview = session
+            .get_http_quote(target)
+            .map(|(_, doc)| doc.text.chars().take(100).collect::<String>())
+            .unwrap_or_else(|| "原文未加载或当前不可查看".to_owned());
+        let label = match target.part {
+            DialoguePart::Question => "引用问题",
+            DialoguePart::Reply => "引用回答",
+        };
+        row()
+            .gap(px(8.))
+            .text_size(px(12.))
+            .child(div().text_color(rgb(p.accent)).child(label))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(p.muted))
+                    .child(preview),
+            )
+            .child(
+                button(p, ("remove-http-quote", i), false)
+                    .aria_label("取消引用")
+                    .child("取消引用")
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if app.current != index {
+                            return;
+                        }
+                        let mut quotes = app.sessions[index].http_quotes().to_vec();
+                        if quotes.get(i) != Some(&target) {
+                            return;
+                        }
+                        quotes.remove(i);
+                        app.update_http_quotes(index, quotes, cx);
+                        app.focus_composer(window, cx);
+                    })),
+            )
+    }
+}
+
 fn get_message_action_document(
     message: &Message,
     part: Part,
@@ -883,13 +984,19 @@ mod tests {
 
             desktop.set_draft_reference(0, None, cx);
             desktop.apply_message_action(0, private, Part::Reply, MessageAction::Quote, window, cx);
-            assert!(
-                desktop.sessions[0]
-                    .field
-                    .read(cx)
-                    .committed()
-                    .contains("> 看前低。")
+            let s = &desktop.sessions[0];
+            assert_eq!(s.field.read(cx).committed(), "原草稿");
+            assert_eq!(
+                s.http_quotes(),
+                &[DialogueReference {
+                    event_ref: private,
+                    part: Part::Reply.into()
+                }]
             );
+            let mut outbound = s.field.read(cx).committed().to_owned();
+            s.append_http_quotes(&mut outbound).unwrap();
+            assert!(outbound.contains("> 看前低。"));
+            assert_eq!(s.continuity.online().unwrap().data.draft.text, "原草稿");
             assert!(desktop.sessions[0].draft_reference().is_none());
             assert_eq!(
                 desktop.sessions[1].field.read(cx).committed(),

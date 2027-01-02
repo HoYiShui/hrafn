@@ -79,11 +79,7 @@ struct ErrorCode {
     code: String,
 }
 
-pub(crate) enum SkillSaveError {
-    VersionConflict,
-    Rejected(String),
-    Unconfirmed(String),
-}
+pub(crate) use hrafn_client::conversation::operation::SaveError as SkillSaveError;
 
 impl Client {
     pub(crate) fn apply_research_skill(

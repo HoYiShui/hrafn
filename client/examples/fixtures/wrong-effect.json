@@ -1,0 +1,68 @@
+{
+  "steps": [
+    {
+      "event": {
+        "type": "workspace_open",
+        "scope": {
+          "session_ref": "a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3",
+          "device": "ios-17",
+          "subject": "operator"
+        }
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "authorized"
+      }
+    },
+    {
+      "event": {
+        "type": "workspace",
+        "event": "connect"
+      }
+    },
+    {
+      "reply_to": 0,
+      "status": 200,
+      "body": {
+        "cursor": 8,
+        "items": [
+          {
+            "op_id": "5fa74159-c01e-4fde-860d-f8a7e6ced0e7",
+            "annotation_ref": "80358a3a-8cf0-4c24-92d4-ac2d8c2ad696",
+            "revision": 8,
+            "cursor": 8,
+            "deleted": false,
+            "value": {
+              "instrument": "ETH",
+              "interval": "1h",
+              "as_of_ms": 1798794000000,
+              "annotation": {
+                "kind": "horizontal_line",
+                "start_ms": 1798765200000,
+                "price": "3450.5"
+              },
+              "submitted": {
+                "event_ref": "475bf27c-046a-4514-af61-55fdf282863c",
+                "annotation_index": 0
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "/result/effect/path": "/v1/sessions/a8ef8bb0-aac6-4962-bd2c-4ed5efccfcd3/workspace/changes?after=8"
+      }
+    },
+    {
+      "reply_to": 0,
+      "status": 200,
+      "body": {
+        "changes": [],
+        "cursor": 8,
+        "has_more": false
+      }
+    }
+  ]
+}

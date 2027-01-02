@@ -65,6 +65,27 @@ impl Continuity {
         }
     }
 
+    pub(super) fn clear_revoked_references(&mut self) {
+        let Some(state) = self.online_mut() else {
+            return;
+        };
+        let mut changed = state.data.draft.clear_references_on_revocation();
+        changed |= state.data.update_http_quotes(Vec::new());
+        changed |= state.data.chart_workspace.clear_draft_attachments();
+        changed |= !state.data.workspace_receipts.is_empty();
+        state.data.workspace_receipts.clear();
+        if !changed {
+            return;
+        }
+        // Serialize with any older background save before allowing a reopen.
+        state.generation += 1;
+        state.saving_error = state
+            .store
+            .save(state.generation, &state.data)
+            .err()
+            .map(|e| format!("本地草稿保存失败 · {e}"));
+    }
+
     pub fn can_edit(&self) -> bool {
         matches!(self, Self::Offline(_) | Self::Ready(_))
     }
@@ -199,6 +220,13 @@ impl Session {
         workspace.active_instrument = key.instrument;
         workspace.active_interval_ms = Some(key.interval.ms());
         let mut changed = selection_changed || workspace.pair != self.market.pair;
+        if self.workspace_sync.known != state.data.workspace_ids && self.ready {
+            state
+                .data
+                .workspace_ids
+                .clone_from(&self.workspace_sync.known);
+            changed = true;
+        }
         workspace.pair = self.market.pair;
         for chart in std::iter::once(chart).chain(
             companion
@@ -234,9 +262,11 @@ impl Desktop {
         ) {
             return;
         }
+        let access_generation = s.result_poll.access_generation;
         s.continuity = Continuity::Loading;
         let (port, session) = (client.port, *session);
         let personal = client.personal;
+        let subject = client.workspace_subject();
         let task = cx.background_spawn(async move {
             state_root().and_then(|root| {
                 let root = if personal {
@@ -244,7 +274,19 @@ impl Desktop {
                 } else {
                     root
                 };
-                StateStore::open(&root, port, session)
+                let (store, mut state) = StateStore::open(&root, port, session)?;
+                if personal {
+                    return Ok((store, state));
+                }
+                if state
+                    .workspace_subject
+                    .as_ref()
+                    .is_some_and(|id| id != &subject)
+                {
+                    return StateStore::open(&root.join(&subject), port, session);
+                }
+                state.workspace_subject = Some(subject);
+                Ok((store, state))
             })
         });
         cx.spawn(async move |this, cx| {
@@ -265,6 +307,11 @@ impl Desktop {
                                 .is_some_and(|key| pair.other(key.interval).is_some())
                         });
                         s.continuity = Continuity::Ready(Box::new(StoredDraft::new(store, state)));
+                        if access_generation != s.result_poll.access_generation
+                            || (!s.ready && s.result_poll.access_generation != 0)
+                        {
+                            s.continuity.clear_revoked_references();
+                        }
                         s.field.update(cx, |field, cx| {
                             field.set_text(text, cx);
                             field.set_disabled(false, cx);
@@ -290,6 +337,7 @@ impl Desktop {
     }
 
     pub(super) fn sync_draft(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.sync_workspace_drawings(index, cx);
         let session = &mut self.sessions[index];
         session.clear_resolved_market_notice(cx);
         let draft_changed = session.capture_draft(cx);
@@ -526,6 +574,26 @@ impl Desktop {
         }
     }
 
+    pub(super) fn update_http_quotes(
+        &mut self,
+        index: usize,
+        quotes: Vec<crate::api::DialogueReference>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current != index {
+            return;
+        }
+        let session = &mut self.sessions[index];
+        session.capture_draft(cx);
+        if let Some(state) = session.continuity.online_mut()
+            && state.data.update_http_quotes(quotes)
+        {
+            state.generation += 1;
+            self.save_draft(index, cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn set_draft_reference(
         &mut self,
         index: usize,
@@ -560,6 +628,14 @@ impl Desktop {
             return;
         };
         state.generation += 1;
+        if let Some(ids) = s.workspace_attachment_ids(&pending, cx)
+            && let Some(state) = s.continuity.online_mut()
+        {
+            state
+                .data
+                .workspace_attachments
+                .insert(pending.request_id, ids);
+        }
         s.composer_size.reset();
         s.attachment = Default::default();
         s.error = None;
@@ -721,25 +797,12 @@ impl Desktop {
         {
             return;
         }
-        let len = state.data.pending.len();
-        let start = state.next_receipt % len;
-        let requests = state
-            .data
-            .pending
-            .iter()
-            .cycle()
-            .skip(start)
-            .take(len)
-            .enumerate()
-            .filter(|(_, pending)| {
-                pending.rejection.is_none() && !state.sending.contains(&pending.request_id)
-            })
-            .take(8)
-            .map(|(offset, pending)| {
-                state.next_receipt = (start + offset + 1) % len;
-                pending.request_id
-            })
-            .collect::<Vec<_>>();
+        let requests = hrafn_client::conversation::submission::list_receipt_queries(
+            session,
+            &state.data.pending,
+            &state.sending,
+            &mut state.next_receipt,
+        );
         if requests.is_empty() {
             return;
         }
@@ -747,8 +810,9 @@ impl Desktop {
         let access_generation = s.result_poll.access_generation;
         let task = cx.background_spawn(async move {
             let mut receipts = Vec::new();
-            for request in requests {
-                match client.get_receipt(session, request) {
+            for query in requests {
+                let request = query.request;
+                match client.get_receipt(query.session, request) {
                     Ok(Some(receipt)) => receipts.push((request, receipt)),
                     Ok(None) => (),
                     Err(_) => break,
@@ -776,6 +840,7 @@ impl Desktop {
     }
 
     pub(super) fn reconcile_history_receipts(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.refresh_workspace(index, cx);
         let s = &self.sessions[index];
         let Some(state) = s.continuity.online() else {
             return;
@@ -788,7 +853,17 @@ impl Desktop {
             .map(|pending| pending.request_id)
             .collect();
         for request in confirmed {
-            self.take_confirmed_submission(index, request, cx);
+            let event = self.sessions[index]
+                .conversation
+                .messages
+                .iter()
+                .rev()
+                .filter_map(|row| row.http_identity())
+                .find(|id| id.request_id == request.to_string())
+                .map(|id| id.event_ref);
+            if let Some(event) = event {
+                self.take_confirmed_submission(index, request, event, cx);
+            }
         }
     }
 
@@ -796,6 +871,7 @@ impl Desktop {
         &mut self,
         index: usize,
         request: Uuid,
+        event: Uuid,
         cx: &mut Context<Self>,
     ) -> Option<PendingSend> {
         self.sync_draft(index, cx);
@@ -806,6 +882,24 @@ impl Desktop {
         let (pending, clear_draft) = state.data.reconcile_receipt(request, composing)?;
         state.generation += 1;
         state.send_errors.remove(&request);
+        let ids = state.data.workspace_attachments.remove(&request);
+        if let Some(ids) = &ids
+            && let Some(sent) = pending.message().discussion
+            && ids.len() == sent.annotations.len()
+        {
+            for (i, &id) in ids.iter().enumerate() {
+                state.data.workspace_receipts.insert(
+                    id,
+                    super::state::WorkspaceReceipt {
+                        submitted: hrafn_client::workspace::Submitted {
+                            event_ref: event,
+                            annotation_index: i as u32,
+                        },
+                        annotation: Some(sent.annotations[i]),
+                    },
+                );
+            }
+        }
         if clear_draft {
             s.field.update(cx, |f, cx| f.set_text("", cx));
             if let Some(chart) = draft_chart {
@@ -816,8 +910,26 @@ impl Desktop {
                 s.capture_live_chart(cx);
             }
         }
+        if let Some(ids) = ids {
+            self.link_workspace_attachments(index, event, &pending, ids, cx);
+        }
         self.save_draft(index, cx);
         Some(pending)
+    }
+
+    pub(super) fn clear_workspace_receipts(
+        &mut self,
+        index: usize,
+        ids: &[Uuid],
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.sessions[index].continuity.online_mut() {
+            for id in ids {
+                state.data.workspace_receipts.remove(id);
+            }
+            state.generation += 1;
+            self.save_draft(index, cx);
+        }
     }
 
     fn record_receipt(
@@ -827,7 +939,8 @@ impl Desktop {
         receipt: Receipt,
         cx: &mut Context<Self>,
     ) {
-        let Some(pending) = self.take_confirmed_submission(index, request, cx) else {
+        let Some(pending) = self.take_confirmed_submission(index, request, receipt.event_ref, cx)
+        else {
             return;
         };
         let message = pending.message();
@@ -873,6 +986,48 @@ mod tests {
     use super::{Annotation, Discussion, draft_cutoff};
     use crate::annotation::Direction;
     use crate::annotation::Price;
+
+    #[test]
+    fn revocation_preserves_typed_citations_and_rejects_an_older_save_on_reopen() {
+        use super::{Continuity, StateStore, StoredDraft, Uuid};
+        use crate::api::{DialoguePart, DialogueReference};
+        let root = tempfile::tempdir().unwrap();
+        let session = Uuid::new_v4();
+        let (store, mut data) = StateStore::open(root.path(), 8000, session).unwrap();
+        let target = DialogueReference {
+            event_ref: Uuid::new_v4(),
+            part: DialoguePart::Reply,
+        };
+        let typed = format!(
+            "手输\n> 原图引用 {}\n> 引用Hrafn 的历史回答（仅作上下文）",
+            target.event_ref
+        );
+        data.draft
+            .replace(typed.clone(), Some(Discussion::btc(25, vec![])));
+        data.draft.set_reply_to(Some(target));
+        data.update_http_quotes(vec![target]);
+        let earlier = data.clone();
+        let mut draft = StoredDraft::new(store.clone(), data);
+        draft.generation = 1;
+        draft.saving = true;
+        let mut continuity = Continuity::Ready(Box::new(draft));
+        continuity.clear_revoked_references();
+        let cleaned = continuity.online().unwrap().data.clone();
+        assert_eq!(cleaned.draft.text, typed);
+        assert_eq!(cleaned.draft.reply_to, None);
+        assert!(cleaned.draft.discussion.is_none());
+        assert!(cleaned.http_quotes.is_empty());
+        assert!(cleaned.draft.revision > earlier.draft.revision);
+        continuity.clear_revoked_references();
+        assert_eq!(continuity.online().unwrap().data, cleaned);
+        store.save(1, &earlier).unwrap();
+        drop(continuity);
+        drop(store);
+        assert_eq!(
+            StateStore::open(root.path(), 8000, session).unwrap().1,
+            cleaned
+        );
+    }
 
     #[test]
     fn releasing_view_flushes_last_edit_even_if_a_previous_write_is_pending() {

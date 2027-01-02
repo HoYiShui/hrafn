@@ -40,8 +40,8 @@ pub use dialogue::{
     SessionActivity, SessionListing, SessionPage, SessionReadError,
 };
 pub use progress::{
-    ProgressEvent, ProgressEventKind, ProgressStage, ReplyPreview, ResultProtocol, ResultRead,
-    SessionProgress, ToolProgress, ToolStatus,
+    ProgressEvent, ProgressEventKind, ProgressStage, ResultProtocol, ResultRead, SessionProgress,
+    ToolProgress, ToolStatus,
 };
 pub(crate) use session_creation::SessionCreationError;
 pub(crate) use text_recovery::{TextRecovery, TextRecoveryKind, TextRecoveryOffer};
@@ -146,6 +146,63 @@ impl Client {
         }
         let result: CandlesResult = read_json(self.get(&path)?, StatusCode::OK)?;
         result.into_closed_candles(key, as_of_ms, limit)
+    }
+
+    pub(crate) fn workspace_subject(&self) -> String {
+        use sha2::{Digest, Sha256};
+        // Loopback has no subject endpoint. Never store the bearer itself.
+        format!(
+            "{}:{:x}",
+            self.port,
+            Sha256::digest(self.authorization.as_bytes())
+        )
+    }
+
+    pub(crate) fn execute_workspace_effect(
+        &self,
+        effect: hrafn_client::workspace::Effect,
+    ) -> hrafn_client::workspace::Event {
+        let response = match (effect.method.as_str(), effect.body.as_deref()) {
+            ("GET", None) => {
+                let request = self
+                    .agent
+                    .get(format!("{}{}", self.base, effect.path))
+                    .header(header::AUTHORIZATION, self.authorization.clone());
+                #[cfg(feature = "local-preview")]
+                let request = request.header("X-Client-Id", "desktop-16");
+                request.call().map_err(request_error)
+            }
+            ("POST", Some(body)) => {
+                let mut request = self
+                    .agent
+                    .post(format!("{}{}", self.base, effect.path))
+                    .header(header::AUTHORIZATION, self.authorization.clone())
+                    .header(header::CONTENT_TYPE, "application/json");
+                #[cfg(feature = "local-preview")]
+                if effect.path.contains("/workspace/") {
+                    request = request.header("X-Client-Id", "desktop-16");
+                }
+                if let Some(key) = effect.idempotency_key {
+                    request = request.header("Idempotency-Key", key.to_string());
+                }
+                request.send(body.as_bytes()).map_err(request_error)
+            }
+            _ => return effect.failed(),
+        };
+        let Ok(mut response) = response else {
+            return effect.failed();
+        };
+        let status = response.status().as_u16();
+        match response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BYTES)
+            .read_to_vec()
+        {
+            Ok(bytes) => effect.response(status, &bytes),
+            Err(_) if matches!(status, 401 | 403) => effect.response(status, &[]),
+            Err(_) => effect.failed(),
+        }
     }
 
     fn get(&self, path: &str) -> Result<Response<ureq::Body>, String> {

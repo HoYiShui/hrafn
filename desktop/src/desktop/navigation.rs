@@ -91,11 +91,7 @@ impl Filter {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PersonalMainChange {
-    archive: uuid::Uuid,
-    restore: Option<uuid::Uuid>,
-}
+use hrafn_client::conversation::operation::PersonalMainChange;
 
 pub(super) struct Navigation {
     filter: Filter,
@@ -599,19 +595,20 @@ impl Desktop {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.navigation.personal_change_pending = false;
-                if result.is_ok()
-                    && app.current == origin
-                    && app
-                        .get_personal_main_change(index)
-                        .is_some_and(|(_, active)| active == change)
-                {
+                if change.can_select(
+                    app.get_personal_main_change(index)
+                        .map(|(_, active)| active),
+                    origin,
+                    app.current,
+                    result.is_ok(),
+                ) {
                     if app.current != index {
                         app.open_navigation_session(index, window, cx);
                     }
                     app.navigation.archived = false;
                 }
                 app.navigation.personal_change_error = result.err();
-                app.refresh_navigation_sessions(window, cx);
+                app.refresh_main_session(window, cx);
                 cx.notify();
             });
         })

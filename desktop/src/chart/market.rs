@@ -29,15 +29,14 @@ impl Chart {
         self.drag.is_none()
     }
 
-    pub(crate) fn apply_candle_warmup(&mut self, mut pages: WarmupPages) {
-        // Keep already loaded candles, including any reconciled while the read was in flight.
-        pages.bars.retain(|bar| {
-            self.bars
-                .binary_search_by_key(&bar.time, |bar| bar.time)
-                .is_err()
-        });
-        self.warmup_backfill_count += pages.bars.len();
-        self.merge_candle_slots(pages.bars);
+    pub(crate) fn apply_candle_warmup(&mut self, pages: WarmupPages) {
+        self.warmup_backfill_count += hrafn_client::market::apply_candle_warmup(
+            &mut self.bars,
+            pages.bars,
+            self.interval_ms,
+            self.as_of_ms,
+            |bar| bar.time.as_millisecond(),
+        );
         if let Some(warmup) = self.warmup {
             let interval = self.market_key().expect("market chart").interval;
             self.warmup = warmup.update(interval, &self.bars, pages.retry);
@@ -101,11 +100,9 @@ impl Chart {
             return false;
         }
         let close = self.last_closed_ms();
-        let next = latest
-            .filter(|bar| bar.time.as_millisecond() == close)
-            .or_else(|| {
-                self.forming
-                    .filter(|bar| retain && bar.time.as_millisecond() >= close)
+        let next =
+            hrafn_client::market::forming_candle(self.forming, latest, retain, close, |bar| {
+                bar.time.as_millisecond()
             });
         let changed = self.forming != next;
         self.forming = next;
@@ -121,7 +118,9 @@ impl Chart {
             return false;
         }
         let previous_close = self.last_closed_ms();
-        if !self.merge_candle_slots(bars) {
+        if !hrafn_client::market::merge_candle_slots(&mut self.bars, bars, |bar| {
+            bar.time.as_millisecond()
+        }) {
             return false;
         }
         let close = self.last_closed_ms();
@@ -137,33 +136,6 @@ impl Chart {
         {
             self.forming = None;
         }
-        true
-    }
-
-    fn merge_candle_slots(&mut self, bars: Vec<Candle>) -> bool {
-        if bars.is_empty() {
-            return false;
-        }
-        let first = self.bars.partition_point(|b| b.time < bars[0].time);
-        let last = self
-            .bars
-            .partition_point(|b| b.time <= bars.last().unwrap().time);
-        let mut merged = Vec::with_capacity(last - first + bars.len());
-        let mut existing = self.bars[first..last].iter().copied().peekable();
-        for bar in bars {
-            while let Some(old) = existing.next_if(|old| old.time < bar.time) {
-                merged.push(old);
-            }
-            if existing.peek().is_some_and(|old| old.time == bar.time) {
-                existing.next();
-            }
-            merged.push(bar);
-        }
-        merged.extend(existing);
-        if merged == self.bars[first..last] {
-            return false;
-        }
-        self.bars.splice(first..last, merged);
         true
     }
 

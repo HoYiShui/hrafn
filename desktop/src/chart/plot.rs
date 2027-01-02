@@ -98,23 +98,7 @@ fn cursor_tag(p: &Palette, label: Div) -> Div {
         .font_weight(FontWeight::MEDIUM)
 }
 
-fn candle_widths(spacing: f32, scale: f32, mono: bool) -> (f32, f32) {
-    let slot = (spacing * scale).floor().max(1.);
-    let wick = if mono {
-        1.
-    } else {
-        scale.floor().max(1.).min(slot)
-    };
-    let gutter = (slot * if spacing < 5. { 0.14 } else { 0.21 })
-        .round()
-        .max(1.);
-    let mut body = (slot - gutter).max(wick);
-    // Keep the centre of the body and the wick on the same physical pixel.
-    if (body - wick) % 2. != 0. {
-        body -= 1.;
-    }
-    (body / scale, wick / scale)
-}
+use hrafn_client::chart::series::{CandleGlyph, CandleMetrics};
 
 #[derive(Clone, Copy)]
 struct Reading {
@@ -422,7 +406,7 @@ impl Chart {
             move |bounds, _, window, _| {
                 let scale = window.scale_factor();
                 let snap = |v: f32| (v * scale).round() / scale;
-                let (body, wick) = candle_widths(a.spacing(), scale, mono);
+                let metrics = CandleMetrics::new(a.spacing(), scale, mono);
                 let mut paint = |x, y, w, h, color| {
                     window.paint_quad(fill(place(bounds.origin, Rect { x, y, w, h }), color));
                 };
@@ -440,12 +424,8 @@ impl Chart {
                         paint(end - 1., top, 1., bottom - top, rgba(p.accent << 8 | 160));
                     }
                 }
+                let mut commands = Vec::with_capacity(3 * bars.len());
                 for (x, b) in &bars {
-                    let x = snap(*x);
-                    let y = snap(a.price.at(b.open.max(b.close)));
-                    let height = (snap(a.price.at(b.open.min(b.close))) - y).max(1. / scale);
-                    let high = snap(a.price.at(b.high));
-                    let low = snap(a.price.at(b.low));
                     let ink = if forming == Some(b.time) {
                         p.chart.forming
                     } else if mono {
@@ -453,41 +433,40 @@ impl Chart {
                     } else {
                         candle_ink(b.rose())
                     };
-                    let left = snap(x - body / 2.);
-                    if let Some(axis) = volume_axis {
-                        let h = snap(bottom - axis.at(b.volume));
-                        paint(
-                            left,
-                            bottom - h,
-                            body,
-                            h,
-                            rgba(ink << 8 | if b.rose() { 38 } else { 68 }),
-                        );
-                    }
-                    paint(
-                        snap(x - wick / 2.),
-                        high,
-                        wick,
-                        (low - high).max(1. / scale),
-                        rgba(ink << 8 | 255),
-                    );
-                    paint(left, y, body, height, rgba(ink << 8 | 255));
-                    if body > wick * 2. && height > wick * 2. && (mono || (hollow && b.rose())) {
-                        let fill = if hollow && b.rose() {
-                            p.chart.background
-                        } else if b.rose() {
+                    let inside = if hollow && b.rose() {
+                        Some(p.chart.background)
+                    } else if mono {
+                        Some(if b.rose() {
                             p.chart.mono_up
                         } else {
                             p.chart.mono_down
-                        };
-                        paint(
-                            left + wick,
-                            y + wick,
-                            body - 2. * wick,
-                            height - 2. * wick,
-                            rgba(fill << 8 | 255),
-                        );
-                    }
+                        })
+                    } else {
+                        None
+                    };
+                    metrics.draw(
+                        CandleGlyph {
+                            x: *x,
+                            top: a.price.at(b.open.max(b.close)),
+                            bottom: a.price.at(b.open.min(b.close)),
+                            high: a.price.at(b.high),
+                            low: a.price.at(b.low),
+                            volume: volume_axis.map(|axis| (bottom, bottom - axis.at(b.volume))),
+                            rising: b.rose(),
+                            ink,
+                            inside,
+                        },
+                        &mut commands,
+                    );
+                }
+                for cmd in commands {
+                    paint(
+                        cmd.x1,
+                        cmd.y1,
+                        cmd.x2 - cmd.x1,
+                        cmd.y2 - cmd.y1,
+                        rgba(cmd.rgba),
+                    );
                 }
                 let mut dash = |vertical: bool, at: f32, step: f32, ink| {
                     let (mut p, end) = if vertical { (top, bottom) } else { (0., right) };
@@ -889,6 +868,10 @@ impl Chart {
                 let (low, high) = mark.price_range();
                 a.contains((a.time.at(mark.start_ms() as f64), a.price.at(low.as_f64())))
                     && a.contains((a.time.at(mark.end_ms() as f64), a.price.at(high.as_f64())))
+            }),
+            self.drawings.selected.and_then(|i| match self.displayed_mark(i) {
+                Annotation::Horizontal { price, .. } => Some(price),
+                _ => None,
             })
         )
     }

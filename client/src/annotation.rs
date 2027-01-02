@@ -6,7 +6,7 @@ pub use channel::ParallelChannel;
 mod presentation;
 pub use fibonacci::Fibonacci;
 mod price;
-pub(crate) use presentation::{AgentSource, DrawingPresentation, DrawingStyle, StrokePattern};
+pub use presentation::{AgentSource, DrawingPresentation, DrawingStyle, StrokePattern};
 pub use price::{Instrument, Price};
 
 pub const HOUR: i64 = 3_600_000;
@@ -26,7 +26,7 @@ impl Direction {
         }
     }
 
-    pub(crate) fn price_order(self) -> &'static str {
+    pub fn price_order(self) -> &'static str {
         match self {
             Self::Long => "多头需满足：止损 < 入场 < 目标",
             Self::Short => "空头需满足：目标 < 入场 < 止损",
@@ -241,7 +241,7 @@ pub enum Tool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Grip {
+pub enum Grip {
     Body,
     Entry,
     Profit,
@@ -265,25 +265,37 @@ struct DrawingState {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct DrawingHistory {
+pub struct DrawingHistory {
     undo: Vec<DrawingState>,
     redo: Vec<DrawingState>,
 }
 
+impl DrawingHistory {
+    pub fn clear_attachments(&mut self) -> bool {
+        let mut changed = false;
+        for state in self.undo.iter_mut().chain(&mut self.redo) {
+            changed |= !state.attached.is_empty() || state.draft_as_of_ms.is_some();
+            state.attached.clear();
+            state.draft_as_of_ms = None;
+        }
+        changed
+    }
+}
+
 #[derive(Default)]
 pub struct Drawings {
-    pub(crate) presentation: DrawingPresentation,
-    pub(crate) history: DrawingHistory,
+    pub presentation: DrawingPresentation,
+    pub history: DrawingHistory,
     pub marks: Vec<Annotation>,
     pub selected: Option<usize>,
     pub attached: Vec<usize>,
-    pub(crate) attachments_blocked: bool,
+    pub attachments_blocked: bool,
     pub draft_as_of_ms: Option<i64>,
     locked: Vec<usize>,
 }
 
 impl Drawings {
-    pub(crate) fn restore_committed(
+    pub fn restore_committed(
         &mut self,
         marks: Vec<Annotation>,
         locked: Vec<usize>,
@@ -300,7 +312,7 @@ impl Drawings {
         self.presentation.restore_ids(self.marks.len());
     }
 
-    pub(crate) fn restore_presentation(
+    pub fn restore_presentation(
         &mut self,
         mut presentation: DrawingPresentation,
         mut history: DrawingHistory,
@@ -367,7 +379,7 @@ impl Drawings {
         self.attached.iter().map(|&i| self.marks[i]).collect()
     }
 
-    pub(crate) fn channel_preview(
+    pub fn channel_preview(
         &self,
         id: usize,
         mark: Annotation,
@@ -417,7 +429,7 @@ impl Drawings {
             .then_some((partner, parallel))
     }
 
-    pub(crate) fn replace(&mut self, id: usize, mark: Annotation, instrument: Instrument) -> bool {
+    pub fn replace(&mut self, id: usize, mark: Annotation, instrument: Instrument) -> bool {
         if self.marks.get(id).is_some_and(|&old| old != mark) {
             let parallel = self.channel_preview(id, mark, instrument);
             if self.channel_partner(id).is_some() && parallel.is_none() {
@@ -445,15 +457,15 @@ impl Drawings {
         true
     }
 
-    pub(crate) fn locked_ids(&self) -> &[usize] {
+    pub fn locked_ids(&self) -> &[usize] {
         &self.locked
     }
 
-    pub(crate) fn is_locked(&self, id: usize) -> bool {
+    pub fn is_locked(&self, id: usize) -> bool {
         self.locked.contains(&id)
     }
 
-    pub(crate) fn toggle_lock(&mut self, id: usize) {
+    pub fn toggle_lock(&mut self, id: usize) {
         if id >= self.marks.len() {
             return;
         }
@@ -465,7 +477,7 @@ impl Drawings {
         }
     }
 
-    pub(crate) fn can_undo(&self) -> bool {
+    pub fn can_undo(&self) -> bool {
         self.history
             .undo
             .iter()
@@ -473,7 +485,7 @@ impl Drawings {
             .any(|state| self.differs_from(state))
     }
 
-    pub(crate) fn can_redo(&self) -> bool {
+    pub fn can_redo(&self) -> bool {
         self.history
             .redo
             .iter()
@@ -481,7 +493,7 @@ impl Drawings {
             .any(|state| self.differs_from(state))
     }
 
-    pub(crate) fn undo(&mut self) {
+    pub fn undo(&mut self) {
         while let Some(state) = self.history.undo.pop() {
             if self.differs_from(&state) {
                 self.history.redo.push(self.state());
@@ -491,7 +503,7 @@ impl Drawings {
         }
     }
 
-    pub(crate) fn redo(&mut self) {
+    pub fn redo(&mut self) {
         while let Some(state) = self.history.redo.pop() {
             if self.differs_from(&state) {
                 self.history.undo.push(self.state());
@@ -509,12 +521,9 @@ impl Drawings {
             || state.draft_as_of_ms != self.draft_as_of_ms
     }
 
-    pub(crate) fn clear_attachments(&mut self) {
+    pub fn clear_attachments(&mut self) {
         self.attached.clear();
-        for state in self.history.undo.iter_mut().chain(&mut self.history.redo) {
-            state.attached.clear();
-            state.draft_as_of_ms = None;
-        }
+        self.history.clear_attachments();
         self.draft_as_of_ms = None;
     }
 
