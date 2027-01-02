@@ -6,6 +6,7 @@ import { get_pending_tool_batch, is_tool_finished } from "../agent/loop.js";
 import { is_input_memory_current } from "../context/conversation.js";
 import type { SessionTool } from "../contracts/conversation.js";
 import type { GeneralRequest } from "../contracts/general.js";
+import type { PersonalBinding } from "../contracts/personal.js";
 import { is_public_source_tool } from "../contracts/research.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
@@ -50,7 +51,7 @@ function get_tool_identity({ host: { input_ref }, tool_name, args, kind }: Reque
   return { json, digest, key };
 }
 
-export function register_tool_call(db: DatabaseSync, request: Request, step: string, now: number) {
+export function register_tool_call(db: DatabaseSync, request: Request, step: string, now: number, personal?: PersonalBinding) {
   const { host, tool_name, kind } = request;
   if (db.prepare("SELECT 1 FROM tool_calls WHERE id=?").get(host.tool_call_ref)) return "existing";
   const { key, json, digest } = get_tool_identity(request);
@@ -62,7 +63,7 @@ export function register_tool_call(db: DatabaseSync, request: Request, step: str
   // Session retries retain the legacy first retry key and skip superseded Memory.
   while (kind === "session_tool" && key && original?.input_id === host.input_ref && (original.status === "failed"
     || (tool_name === "record_memory" && !("quote" in request.args) && original.status === "succeeded"
-      && !is_input_memory_current(db, host.input_ref, z.uuid().parse(original.id))))) {
+      && !is_input_memory_current(db, host.input_ref, z.uuid().parse(original.id), { personal })))) {
     effect_key = effect_key === key ? `${key}:retry` : `${key}:retry:${z.uuid().parse(original.id)}`;
     original = find.get(tool_name, effect_key);
   }

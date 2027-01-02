@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
@@ -11,6 +11,8 @@ import { get_current_recap_evidence } from "../../src/context/recap-evidence.js"
 import { get_readable_record, is_recap_context_current } from "../../src/context/conversation.js";
 import { get_episode_history_grants, get_recap_content } from "../../src/context/episode-history.js";
 import { build_recap_result, recap_operations } from "../../src/context/recap.js";
+import { get_today } from "../../src/context/today.js";
+import { briefing_state, create_briefing_state, get_briefing_inbox, record_briefing_check } from "../../src/runtime/briefings.js";
 import { fact_attribution_args, parse_session_reply, session_request } from "../../src/contracts/conversation.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
@@ -122,9 +124,180 @@ function setup_for_tests(t: TestContext, options: { path?: string; telegram?: bo
   const read_product = (record_ref: string, product: unknown) => get_recap_content(db, session_ref,
     get_episode_history_grants(db, session_ref), record_ref, JSON.stringify(product));
   return { db, ended, session_ref, scope_ref, binding_ref, run, post, version_ref,
-    fill_order_for_tests, job, get_fact, attribute, other_episode_for_tests, claim, submit,
+    fill_order_for_tests, close, job, get_fact, attribute, other_episode_for_tests, claim, submit,
     products, outbox, background_calls, evidence, tick, read, history, model_record, model_is_current, read_product };
 }
+
+test("Today keeps recap notices tied to each episode through verification failure and revocation", t => {
+  const app = setup_for_tests(t);
+  const state = create_briefing_state();
+  state.settings = { ...state.settings, proactive: true, updates: true, quiet_start: "00:00", quiet_end: "00:00" };
+  const check = () => {
+    const { updates, ...view } = app.run(get_today, { simulate: true });
+    record_briefing_check(state, app.tick(), updates, view);
+    return { ...get_briefing_inbox(state, view, updates), items: view.items };
+  };
+  type Snapshot = ReturnType<typeof check>;
+  const reviews = (view: Snapshot) => view.items.filter(row => row.kind === "review");
+  const sources = (view: Snapshot, notice: Snapshot["notices"][number]) =>
+    "source_indices" in notice ? notice.source_indices?.map(i => view.items[i]) ?? [] : [];
+  const recap_notices = (view: Snapshot) => view.notices.filter(notice => sources(view, notice).some(item => item?.kind === "review"));
+  const publish = (claim = app.claim()) => {
+    assert.ok(claim);
+    const receipt = app.submit(claim);
+    assert.ok(receipt);
+    return { ...receipt, text: build_recap_result(claim).payload.content };
+  };
+
+  const before = check();
+  assert.match(reviews(before)[0]!.detail, /自动复盘尚未完成/u);
+  assert.deepEqual(recap_notices(before), []);
+  // Older Today state can have already seen the closure before the recap is ready.
+  state.known.push(createHash("sha256").update(`review:${app.ended.id}`).digest("hex"));
+  const first_claim = app.claim();
+  assert.ok(first_claim);
+  assert.deepEqual(recap_notices(check()), []);
+  app.fill_order_for_tests("increase");
+  const second = app.close().ended;
+  const original = publish(first_claim);
+  const sibling = publish();
+  const ready = check();
+  assert.equal(recap_notices(ready).length, 1);
+  const merged = recap_notices(ready)[0]!;
+  assert.equal(merged.important, undefined);
+  assert.equal(sources(ready, merged).length, 2);
+  for (const [episode, recap] of [[app.ended, original], [second, sibling]] as const) {
+    const row = reviews(ready).find(item => item.record_ref === recap.record_ref);
+    assert.ok(row && row.detail.includes(episode.id));
+    assert.ok(row.detail.includes(new Date(episode.finished_at).toISOString()));
+    assert.match(row.detail, /复盘已就绪/u);
+    for (const line of recap.text.split("\n").filter(line => line.startsWith("BTC "))) assert.ok(row.detail.includes(line));
+    assert.match(row.detail, /BTC 买入减仓.*已截断/su);
+  }
+  assert.deepEqual(check().notices, ready.notices);
+
+  state.settings.updates = false;
+  app.attribute("fill", { kind: "unresolved" });
+  const corrected = check();
+  const important = recap_notices(corrected).filter(notice => notice.important);
+  assert.equal(important.length, 1);
+  const [changed] = sources(corrected, important[0]!);
+  assert.ok(changed && changed.detail.includes(app.ended.id));
+  assert.match(changed.detail, /待核实|当前不可核验/u);
+  assert.deepEqual(sources(corrected, corrected.notices.find(notice => notice.id === merged.id)!).map(row => row?.record_ref),
+    [sibling.record_ref]);
+  assert.ok(!JSON.stringify(corrected).includes(original.record_ref));
+  assert.deepEqual(check().notices, corrected.notices);
+
+  state.through = state.latest;
+  app.attribute("fill", { kind: "episode", episode_ref: app.ended.id });
+  const verified_again = check();
+  assert.ok(reviews(verified_again).some(row => row.record_ref === original.record_ref));
+  assert.equal(state.latest, state.through);
+  Object.assign(state, briefing_state.parse(JSON.parse(JSON.stringify(state))));
+  app.attribute("fill", { kind: "unresolved" });
+  const repeated = check();
+  const unread = recap_notices(repeated).filter(notice => notice.id > state.through);
+  assert.equal(unread.length, 1);
+  assert.ok(unread[0]?.important && sources(repeated, unread[0])[0]?.detail.includes(app.ended.id));
+  assert.deepEqual(check().notices, repeated.notices);
+
+  const set_grant = (grant: string) => app.db.prepare("UPDATE accounts SET read_authorization_json=? WHERE id='demo-empty'").run(grant);
+  set_grant('{"account_facts":false,"revision":1}');
+  const revoked = check();
+  const revoked_notice = recap_notices(revoked).find(notice => notice.id > unread[0]!.id);
+  assert.ok(revoked_notice?.important);
+  assert.equal(sources(revoked, revoked_notice).length, 1);
+  assert.ok(sources(revoked, revoked_notice)[0]?.detail.includes(second.id));
+  assert.deepEqual(sources(revoked, revoked.notices.find(notice => notice.id === merged.id)!), []);
+  for (const row of reviews(revoked)) {
+    assert.equal(row.record_ref, undefined);
+    assert.match(row.detail, /可能涉及依据更正或读取权限变化/u);
+  }
+  const output = JSON.stringify(revoked);
+  for (const private_value of [original.record_ref, sibling.record_ref, app.version_ref, "封存展示", "99.01"]) {
+    assert.ok(!output.includes(private_value));
+  }
+  assert.deepEqual(check().notices, revoked.notices);
+
+  set_grant('{}');
+  const restored = check();
+  assert.deepEqual(sources(restored, restored.notices.find(notice => notice.id === merged.id)!).map(row => row?.record_ref),
+    [sibling.record_ref]);
+  assert.deepEqual(sources(restored, restored.notices.find(notice => notice.id === revoked_notice.id)!), []);
+  assert.deepEqual(restored.notices.map(notice => notice.id), revoked.notices.map(notice => notice.id));
+
+  app.fill_order_for_tests("increase");
+  const third = app.close().ended;
+  const closing = app.db.prepare("SELECT id,observation_id FROM fills WHERE episode_id=? ORDER BY rowid DESC LIMIT 1").get(third.id);
+  assert.ok(typeof closing?.observation_id === "string");
+  app.db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,
+    schema_version,created_at,supersedes_id)
+    SELECT ?,'correction',session_id,account_id,scope_json,source,revision+1,'{}',1,?,id FROM context_records WHERE id=?`)
+    .run(randomUUID(), app.tick(), closing.observation_id);
+  assert.equal(app.claim(), null);
+  const failed = check();
+  const failure = recap_notices(failed).find(notice => notice.id > revoked_notice.id);
+  assert.ok(failure?.important);
+  const [unverified] = sources(failed, failure);
+  assert.ok(unverified && unverified.detail.includes(third.id));
+  assert.match(unverified.detail, /自动复盘未生成可核验结果/u);
+  assert.equal(unverified.record_ref, undefined);
+  assert.deepEqual(check().notices, failed.notices);
+});
+
+test("Today and desktop history do not expose a recap published to the original Telegram channel", t => {
+  const app = setup_for_tests(t, { telegram: true });
+  const claim = app.claim();
+  assert.ok(claim);
+  const receipt = app.submit(claim);
+  assert.ok(receipt);
+  const text = build_recap_result(claim).payload.content;
+  assert.match(text, /BTC 买入减仓 0\.02，成交价 99\.01/u);
+  const request_id = randomUUID();
+  const original = app.read(request_id, telegram_origin);
+  assert.equal(original.record_ref, receipt.record_ref);
+  assert.equal(original.text, text);
+  const check = () => app.run(get_today, { simulate: true }).items.filter(item => item.kind === "review");
+  const history = () => app.run(session_operations.get_session_history_page, { session_ref: app.session_ref, desktop: true, limit: 100 });
+  assert.deepEqual(check(), []);
+  assert.deepEqual(history(), { kind: "not_found" });
+
+  // Make the Session eligible for HTTP navigation while retaining its original recap delivery.
+  const set_route = app.db.prepare("UPDATE trading_sessions SET route_json=? WHERE id=?");
+  set_route.run('{"channel":"http"}', app.session_ref);
+  const [review] = check();
+  assert.ok(review);
+  assert.equal(review.record_ref, undefined);
+  assert.equal(review.important, undefined);
+  assert.ok(!review.detail.includes(app.ended.id) && !review.detail.includes(receipt.record_ref));
+  assert.match(review.detail, /回看原计划与实际执行/u);
+
+  const desktop = history();
+  assert.equal(desktop.kind, "page");
+  assert.equal(desktop.body.episodes[0]?.episode_ref, app.ended.id);
+  const output = JSON.stringify(desktop.body);
+  assert.deepEqual([receipt.record_ref, "买入减仓", "99.01"].filter(value => output.includes(value)), []);
+  assert.equal(desktop.body.episodes[0]?.recap, undefined);
+  assert.equal(desktop.body.episodes[0]?.replay, undefined);
+
+  app.fill_order_for_tests("increase");
+  const http_episode = app.close().ended;
+  const http_claim = app.claim();
+  assert.ok(http_claim);
+  const http_recap = app.submit(http_claim);
+  assert.ok(http_recap);
+  const current = history();
+  assert.equal(current.kind, "page");
+  const visible = current.body.episodes.find(row => row.episode_ref === http_episode.id);
+  assert.deepEqual(visible?.recap, { state: "recap_available", episode_ref: http_episode.id, record_ref: http_recap.record_ref,
+    text: build_recap_result(http_claim).payload.content });
+  assert.ok(visible?.replay);
+  assert.equal(current.body.episodes.find(row => row.episode_ref === app.ended.id)?.recap, undefined);
+
+  set_route.run(JSON.stringify(telegram_origin.target), app.session_ref);
+  assert.deepEqual(app.read(request_id, telegram_origin), original);
+});
 
 for (const [kind, scenario] of [["order", "unregistered finish"], ["fill", "registered finish"], ["fill", "stale completion"],
   ["fill", "revoked read grant"], ["order", "external revision"], ["fill", "superseded observation"]] as const) {

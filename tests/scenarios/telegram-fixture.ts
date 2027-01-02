@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
 import type { TestContext } from "node:test";
+import { register_http_cleanup_for_tests } from "./http-fixture.js";
 import { open_private_json } from "../../src/config/private-json.js";
 
 export const chat_id = -111;
@@ -105,12 +106,7 @@ export async function create_telegram_fixture_for_tests(t: TestContext, bot_id =
   await once(server, "listening");
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  t.after(async () => {
-    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-    server.closeAllConnections();
-    await closed;
-    assert.deepEqual(errors, []);
-  });
+  register_http_cleanup_for_tests(t, server, errors);
   const api_base = `http://127.0.0.1:${address.port}`;
   const configured = new Map<string, ReturnType<typeof seed_telegram_credential_for_tests>>();
   return { calls, hooks, pins, updates, messages, token, tokens, api_base,

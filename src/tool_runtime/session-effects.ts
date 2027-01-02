@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { restore_user_message } from "../adapters/http/protocol.js";
-import { is_telegram_session_tool, requires_http_input, type SessionTool } from "../contracts/conversation.js";
+import { is_telegram_session_tool, is_watch_write_tool, requires_http_input, type SessionTool } from "../contracts/conversation.js";
 import { read_session_recap } from "../context/active-recap.js";
 import { get_stored_session_account_facts } from "../context/facts.js";
 import { health_operations } from "../delivery/health.js";
@@ -13,7 +13,8 @@ import { evidence } from "../contracts/evidence.js";
 import { source_version } from "../contracts/facts.js";
 import type { SessionInput } from "../contracts/session.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
-import type { PersonalBinding } from "../contracts/personal.js";
+import type { z } from "zod";
+import type { dialogue_parent, PersonalBinding } from "../contracts/personal.js";
 import { market_watch_reply } from "../contracts/watch.js";
 import { build_memory_failure_notice, build_memory_failure_summary, build_session_context, can_reference_current_record,
   count_input_clarification_closures, get_input_memory_failure, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
@@ -31,17 +32,18 @@ import { read_session_study_analysis } from "../research/analysis-recall.js";
 import { get_owned_study_input, list_market_study_selections } from "../context/market-study.js";
 import { apply_chart_tool, build_watch_chart_drawings } from "./chart.js";
 
-export type SessionOrigin = { entry_answer?: string; workspace_epoch?: string | undefined; input: SessionInput; target: TelegramTarget | { channel: "http" } }
+export type SessionOrigin = { entry_answer?: string; workspace_epoch?: string | undefined; required_quote?: z.infer<typeof dialogue_parent>;
+  input: SessionInput; target: TelegramTarget | { channel: "http" } }
   & ({ kind: "user" | "fixed_watch" } | { kind: "market_watch"; event: unknown });
 type Processing = Extract<SessionTool, { tool_name: "record_input_processing" }>;
 type Resolution = Extract<SessionTool, { tool_name: "record_clarification_resolution" }>;
 
-function record_input_processing(db: DatabaseSync, origin: SessionOrigin, { args, host }: Processing) {
+function record_input_processing(db: DatabaseSync, origin: SessionOrigin, { args, host }: Processing, personal?: PersonalBinding) {
   const { input, target, kind } = origin;
   const { scope_ref, input_ref, now, session_ref } = input;
   const blocking = args.kind === "blocking_clarification";
   if (blocking && (kind !== "user" || !are_session_clarification_targets_current(db, session_ref, args.targets))) return null;
-  const memory_failure = kind === "user" ? get_input_memory_failure(db, input_ref) : undefined;
+  const memory_failure = kind === "user" ? get_input_memory_failure(db, input_ref, { personal }) : undefined;
   const closed_clarifications = memory_failure ? count_input_clarification_closures(db, session_ref, input_ref) : 0;
   const attribution = memory_failure ? get_input_attribution_summary(db, session_ref, input_ref) : undefined;
   const question = blocking ? memory_failure ? { content: memory_clarification_question } : args.question : null;
@@ -117,7 +119,8 @@ function record_clarification_resolution(db: DatabaseSync, input: SessionInput, 
   return { closures };
 }
 
-function record_memory(db: DatabaseSync, input: SessionInput, { args, host }: Extract<SessionTool, { tool_name: "record_memory" }>) {
+function record_memory(db: DatabaseSync, input: SessionInput, { args, host }: Extract<SessionTool, { tool_name: "record_memory" }>,
+  personal?: PersonalBinding) {
   const { session_ref, input_ref, version_ref, now } = input;
   const scope = JSON.stringify({ system_version_ref: version_ref });
   const { target } = args;
@@ -125,7 +128,8 @@ function record_memory(db: DatabaseSync, input: SessionInput, { args, host }: Ex
   let supersedes_id: string | null = null;
   if (target.kind !== "create") {
     if (!is_owned_memory(db, session_ref, input_ref, target.record_ref, version_ref)) return null;
-    const previous = get_readable_record(db, session_ref, { record_ref: target.record_ref, revision: target.expected_revision }, input_ref);
+    const previous = get_readable_record(db, session_ref, { record_ref: target.record_ref, revision: target.expected_revision }, input_ref,
+      undefined, personal);
     if (!previous || previous.successor_ref !== null || !Number.isSafeInteger(target.expected_revision + 1)) return null;
     revision = target.expected_revision + 1;
     supersedes_id = target.record_ref;
@@ -153,7 +157,7 @@ function record_memory(db: DatabaseSync, input: SessionInput, { args, host }: Ex
     sources.push({ record_ref: excerpt_ref, revision: 1 });
   } else {
     for (const ref of args.sources) {
-      if (!can_reference_current_record(db, session_ref, ref, input_ref)) return null;
+      if (!can_reference_current_record(db, session_ref, ref, input_ref, personal)) return null;
       sources.push(ref);
     }
   }
@@ -172,6 +176,7 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
   const { session_ref, version_ref, scope_ref, input_ref, now } = input;
   if (input.channel === "telegram" && requires_http_input(request.tool_name)) return null;
   if (is_telegram_session_tool(request.tool_name) && (kind !== "user" || input.channel !== "telegram")) return null;
+  if (origin.required_quote && is_watch_write_tool(request.tool_name)) return null;
   switch (request.tool_name) {
     case "get_session_options": {
       const accounts = db.prepare(`SELECT id FROM accounts ORDER BY created_at,id`).all().flatMap(({ id }) =>
@@ -193,7 +198,7 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
       return { session_data: read_session_recap(db, input, refs && refs.length > 1 ? { kind: "read_recap", episode_refs: refs }
         : { kind: "read_recap", episode_ref: refs?.[0] }) };
     }
-    case "present_session_proposal": return origin.target.channel === "telegram" && !get_input_memory_failure(db, input_ref)
+    case "present_session_proposal": return origin.target.channel === "telegram" && !get_input_memory_failure(db, input_ref, { personal })
       ? present_telegram_card(db, input, origin.target, request) : null;
     case "read_market_studies": {
       if (kind !== "user" || input.channel !== "http" || get_owned_study_input(db, input)?.semantic_status !== "pending") return null;
@@ -215,12 +220,12 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
     }
     case "draw_chart":
       if (kind === "market_watch") return build_watch_chart_drawings(db, input, request.args);
-      return kind === "user" ? apply_chart_tool(db, input, request, market_result) : null;
+      return kind === "user" ? apply_chart_tool(db, input, request, market_result, personal) : null;
     case "get_chart_context":
     case "update_drawing":
-    case "remove_drawing": return kind === "user" ? apply_chart_tool(db, input, request, market_result) : null;
+    case "remove_drawing": return kind === "user" ? apply_chart_tool(db, input, request, market_result, personal) : null;
     case "build_session_context": {
-      const value = request.args.source ? get_readable_record(db, session_ref, request.args.source, input_ref)
+      const value = request.args.source ? get_readable_record(db, session_ref, request.args.source, input_ref, undefined, personal)
         : build_session_context(db, session_ref, scope_ref, input_ref, personal);
       return value ? { context_json: JSON.stringify(value) } : null;
     }
@@ -232,17 +237,18 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
       const value = read_session_history(db, session_ref, input_ref, request, personal);
       return value ? { context_json: JSON.stringify(value) } : null;
     }
-    case "record_input_processing": return record_input_processing(db, origin, request);
+    case "record_input_processing": return record_input_processing(db, origin, request, personal);
     case "record_clarification_resolution": return kind !== "user" ? null : record_clarification_resolution(db, input, request);
     case "record_fact_attribution": return kind !== "user" ? null : record_fact_attribution(db, input, request);
     case "record_evidence": {
       if (kind !== "user") return null;
       const saved = record_evidence(db, input, evidence.parse(request.args), {
         can_reference: source => can_reference_current_record(db, session_ref, source, input_ref),
+        can_notify_watch_dependents: !origin.required_quote,
       });
       return saved.state === "recorded" ? { record_ref: saved.record_ref, revision: saved.revision, affected_sessions: saved.affected_sessions } : null;
     }
-    case "record_memory": return kind === "user" ? record_memory(db, input, request) : null;
+    case "record_memory": return kind === "user" ? record_memory(db, input, request, personal) : null;
     case "register_watch": {
       const { trigger } = request.args.draft;
       if (kind !== "user" || !version_ref || (trigger.kind === "review" && trigger.due_at_ms <= now)) return null;

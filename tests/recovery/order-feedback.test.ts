@@ -75,8 +75,8 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
       TEST_MODEL_URL: model_url, TEST_MODEL_KEY: randomUUID(),
       TEST_MODEL: model, TEST_MODEL_TIMEOUT: "12000" }, 8000);
   }
-  async function send(text: string, id = randomUUID().toString()) {
-    const response = await app.api(`/v1/messages${scope}`, { method: "POST", id, body: { text } });
+  async function send(text: string, id = randomUUID().toString(), steer_event_ref?: string) {
+    const response = await app.api(`/v1/messages${scope}`, { method: "POST", id, body: { text, steer_event_ref } });
     assert.equal(response.status, 201);
     return z.object({ event_ref: z.uuid() }).parse(await response.json()).event_ref;
   }
@@ -155,6 +155,24 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
     read_result, stop_generation, read_messages, evidence, add_evidence_without_receipt_for_tests, restore_order_snapshot_for_tests,
     native_feedback, native_row, progress, completed_tool, decide, decided, jobs, status };
 }
+
+test("Session steering grants no approval even for the current view and exact item", async t => {
+  const f = await create_feedback_fixture_for_tests(t);
+  await f.start_agent();
+  const old = await f.send(`说明展示 ${f.view_ref} 的 BTC 项。`);
+  const held = await f.next_request(old);
+  const next = await f.send(`同意展示 ${f.view_ref} 的 BTC 项。`, randomUUID(), old);
+  const approve = model_tool("record_order_confirmation", f.selection("approve"));
+  held.answer(approve);
+  (await f.next_request(next)).answer(approve);
+  (await f.next_request(next)).answer();
+  await wait_for_for_tests(() => f.progress.get(next)?.semantic_status === "processed");
+  assert.equal(f.completed_tool.get(old, approve.name), undefined);
+  assert.equal(f.completed_tool.get(next, approve.name)?.status, "failed");
+  assert.deepEqual(f.decide.all(old), []);
+  assert.deepEqual(f.decide.all(next), []);
+  assert.deepEqual(f.jobs(), []);
+});
 
 test("a legacy HTTP order batch keeps its saved terms and still checks the exact view and input", { timeout: 40_000 }, async t => {
   const f = await create_feedback_fixture_for_tests(t);

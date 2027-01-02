@@ -1,6 +1,6 @@
 import { TextDecoder } from "node:util";
 import { z } from "zod";
-import { parse_json_with_unique_keys } from "../../contracts/strict-json.js";
+import { check_json_keys, parse_json_with_unique_keys } from "../../contracts/strict-json.js";
 
 const max_stream_bytes = 8 * 1024 * 1024;
 const max_blocks = 32;
@@ -28,8 +28,22 @@ type Block = z.infer<typeof block_start>;
 type TextBlock = Extract<Block, { type: "text" }>;
 
 class IncompleteMessagesStream extends TypeError {}
+export class EmptyMessagesStreamError extends Error {}
+export class TemporaryMessagesStreamError extends Error {}
 export class OversizeMessagesStreamError extends Error {}
 export class InvalidMessagesEncodingError extends TypeError {}
+
+// An incomplete fragment can be sent back to the model. Duplicate keys must always fail closed.
+export function parse_tool_input_fragment(json: string): unknown {
+  let input: unknown;
+  try { input = JSON.parse(json); }
+  catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return json;
+  }
+  check_json_keys(json);
+  return input;
+}
 
 function decode_event_bytes(decoder: TextDecoder, bytes?: Uint8Array) {
   try { return bytes ? decoder.decode(bytes, { stream: true }) : decoder.decode(); }
@@ -78,9 +92,10 @@ async function* read_events(body: ReadableStream<Uint8Array>) {
 }
 
 export async function read_messages_stream(body: ReadableStream<Uint8Array>,
-  check_event: (json: string) => void, publish: (text: readonly string[], visible: boolean) => void) {
+  check_event: (json: string) => void, publish: (text: readonly string[], visible: boolean) => void,
+  on_chunk?: () => void) {
   let message: z.infer<typeof message_start> | undefined;
-  const blocks: Block[] = [];
+  const blocks: (Block | { type: "tool_use"; id: string; name: string; input: unknown })[] = [];
   const text_blocks: TextBlock[] = [];
   let block: Block | undefined;
   let tool_json = "";
@@ -92,6 +107,10 @@ export async function read_messages_stream(body: ReadableStream<Uint8Array>,
     const payload = envelope.parse(parse_json_with_unique_keys(json));
     if (event && event !== payload.type) throw new Error("Mismatched Messages event");
     if (payload.type === "ping") continue;
+    if (payload.type === "error") {
+      z.object({ type: z.enum(["overloaded_error", "rate_limit_error", "api_error", "timeout_error"]) }).parse(payload.error);
+      throw new TemporaryMessagesStreamError();
+    }
     if (payload.type === "message_start") {
       if (message) throw new Error("Repeated Messages start");
       message = message_start.parse(payload.message);
@@ -128,27 +147,29 @@ export async function read_messages_stream(body: ReadableStream<Uint8Array>,
         } else {
           throw new Error("Mismatched Messages block delta");
         }
+        on_chunk?.();
         break;
       }
       case "content_block_stop": {
         const { index } = block_event.parse(payload);
         if (!block || index !== blocks.length) throw new Error("Unexpected Messages block stop");
         if (block.type === "tool_use" && tool_json) {
-          block.input = z.record(z.string(), z.unknown()).parse(parse_json_with_unique_keys(tool_json));
-        }
-        blocks.push(block);
+          // The stop reason follows the block. Preserve incomplete JSON until we know whether it was cut off.
+          blocks.push({ ...block, input: parse_tool_input_fragment(tool_json) });
+        } else blocks.push(block);
         block = undefined;
         tool_json = "";
         break;
       }
       case "message_delta": {
-        if (block || !blocks.length) throw new Error("Unexpected Messages stop reason");
+        if (block) throw new Error("Unexpected Messages stop reason");
         const { delta, usage } = delta_event.parse(payload);
         if (delta.stop_reason != null) {
           if (stop_reason !== undefined) throw new Error("Repeated Messages stop reason");
           stop_reason = delta.stop_reason;
           stop_sequence = delta.stop_sequence;
-          if (stop_reason !== "end_turn" && stop_reason !== "stop_sequence") publish([], false);
+          // Tool blocks already clear text at their start. A pure text cutoff can continue the same answer.
+          if (stop_reason !== "end_turn" && stop_reason !== "stop_sequence" && stop_reason !== "max_tokens") publish([], false);
         }
         message.usage = { ...message.usage, ...usage };
         break;
@@ -160,5 +181,6 @@ export async function read_messages_stream(body: ReadableStream<Uint8Array>,
         throw new Error("Unexpected Messages event");
     }
   }
+  if (!has_tools && !text_blocks.some(part => part.text.trim())) throw new EmptyMessagesStreamError();
   throw new IncompleteMessagesStream("Messages stream ended before message_stop");
 }

@@ -1,10 +1,10 @@
-import { get_active_envelope, get_saved_paired_history, personal_binding } from "../contracts/personal.js";
+import { dialogue_parent, get_active_envelope, get_saved_paired_history, personal_binding } from "../contracts/personal.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { telegram_target } from "../adapters/telegram/protocol.js";
+import { telegram_message_id, telegram_target } from "../adapters/telegram/protocol.js";
 import { get_recap_command_receipt, read_telegram_recap_notice } from "../context/active-recap.js";
-import { get_input_memory_failure, get_legacy_memory_clarification_reply, is_session_reply_current } from "../context/conversation.js";
+import { get_input_memory_failure, get_legacy_memory_clarification_reply, get_readable_topic_reminder, is_session_reply_current } from "../context/conversation.js";
 import { is_session_clarification_reply_current } from "../context/session-clarifications.js";
 import { get_legacy_memory_order_reply } from "../context/session-results.js";
 import { is_position_review_current, position_review_prefix } from "../context/position-review.js";
@@ -243,21 +243,6 @@ function is_general_model_pause_current(db: DatabaseSync, claim: z.infer<typeof 
   return typeof row?.user_id === "string" && claim.users.includes(row.user_id);
 }
 
-export function has_sent_topic_reminder(db: DatabaseSync, args: {
-  scope_id: string; source: string; target_json: string; remote_id: string;
-}): boolean {
-  // The fixed reminder's send gate authorizes the bot recorded on the original Session input.
-  const matches = db.prepare(`SELECT m.id FROM outbox_messages m
-    JOIN inbox_events owner ON owner.scope_id=m.scope_id AND owner.seq=1 AND owner.source=?
-      AND json_extract(owner.payload_json,'$.target')=m.target_snapshot_json
-    JOIN inbox_events e ON e.scope_id=m.scope_id AND e.source='core:follow' AND e.kind='watch' AND m.dedupe_key='follow:'||e.id
-    WHERE m.scope_id=? AND m.target_snapshot_json=? AND m.result_remote_message_id=?
-      AND m.operation='send' AND m.health_revision IS NULL AND m.status='sent'
-      AND json_extract(m.delivery_result_json,'$.kind')='sent' LIMIT 2`)
-    .all(args.source, args.scope_id, args.target_json, args.remote_id);
-  return matches.length === 1;
-}
-
 const claim_authorization = z.object({ id, owner: id, claim_generation: revision, source: id, users: z.array(id),
   personal: personal_binding.optional(),
   testnet_access: testnet_read_access.optional(), content_json: z.string().optional(),
@@ -333,7 +318,7 @@ export function is_telegram_session_reply_current(db: DatabaseSync, claim: Teleg
   prefix: (typeof telegram_session_prefixes)[number] = telegram_reply): boolean {
   const row = db.prepare(`SELECT e.kind input_kind,json_extract(e.principal_json,'$.id') user_id,
       json_extract(e.processing_json,'$.kind') processing_kind,
-      e.semantic_status,e.run_id,m.scope_id,m.target_snapshot_json,json_extract(e.payload_json,'$.reply_to') reply_to,
+      e.semantic_status,e.run_id,e.seq,e.received_at,m.scope_id,m.target_snapshot_json,json_extract(e.payload_json,'$.reply_to') reply_to,
       CASE WHEN ?='${telegram_failed}' AND e.processing_json IS NULL
         THEN r.status='failed' OR (r.status='queued' AND ${failed_session_input}) END input_failed,
       (s.id=json_extract(e.processing_json,'$.result.session_ref')
@@ -367,7 +352,8 @@ export function is_telegram_session_reply_current(db: DatabaseSync, claim: Teleg
     if (row.reply_to === null) return true;
     const scope_ref = id.parse(row.scope_id);
     const reply = { source: claim.source, target_json: z.string().parse(row.target_snapshot_json), remote_id: id.parse(row.reply_to) };
-    return has_sent_topic_reminder(db, { scope_id: scope_ref, ...reply })
+    return !!get_readable_topic_reminder(db, { scope_id: scope_ref, ...reply, user_id: row.user_id,
+      before_seq: z.int().parse(row.seq), received_at: z.int().parse(row.received_at) })
       || !!get_delivered_topic_proposal(db, { scope_ref, ...reply });
   }
   if (row.processing_kind !== "session_command") return false;
@@ -425,6 +411,27 @@ function is_order_message_current(db: DatabaseSync, claim: TelegramReplyAccess, 
   return text !== undefined && claim.content_json === JSON.stringify({ text });
 }
 
+const telegram_text_reply_origin = z.object({ message_id: telegram_message_id }).and(z.union([
+  z.object({ dialogue_parent }),
+  z.object({ reply_to: telegram_message_id }),
+]));
+
+function get_telegram_text_reply_message_id(db: DatabaseSync, message_ref: string, input_ref: string): number | undefined {
+  const row = db.prepare(`SELECT e.payload_json FROM inbox_events e JOIN outbox_messages m ON m.scope_id=e.scope_id
+    WHERE e.id=? AND m.id=? AND m.operation='send' AND m.view_id IS NULL AND m.health_revision IS NULL
+      AND e.source LIKE 'telegram:%' AND e.kind='user_message' AND e.principal_json->>'kind'='user'
+      AND m.target_snapshot_json->>'channel'='telegram' AND e.payload_json->'target'=m.target_snapshot_json
+      AND e.processing_json->>'kind' IN ('general','session') AND e.processing_json->>'message_ref'=m.id
+      AND e.processing_json->>'$.outcome.kind'='reply'`)
+    .get(input_ref, message_ref);
+  if (typeof row?.payload_json !== "string") return;
+  // Ingress stores either verified reference. The reply target comes from the current input.
+  const origin = telegram_text_reply_origin.safeParse(JSON.parse(row.payload_json));
+  if (!origin.success) return;
+  const message_id = Number(origin.data.message_id);
+  return Number.isSafeInteger(message_id) ? message_id : undefined;
+}
+
 export const outbox_operations = {
   has_due_outbox_message: define_operation("read", outbox_scan, (db, { now, account_ref }) => {
     return db.prepare(next_outbox_message).get({ now, account_pattern: get_outbox_account_pattern(account_ref) }) !== undefined
@@ -460,9 +467,11 @@ export const outbox_operations = {
       && get_legacy_memory_clarification_reply(db, claim.id, key.slice(telegram_reply.length), { require_current: false });
     const input_ref = /^(?:telegram|http):reply:(.+)$/u.exec(key)?.[1];
     const reply = text || (input_ref && get_legacy_memory_order_reply(db, claim.id, input_ref, order_mode));
-    const decision = input_ref && key.startsWith(telegram_reply) ? get_telegram_decision_origin(db, input_ref) : undefined;
+    const reply_to_message_id = input_ref && key.startsWith(telegram_reply)
+      ? get_telegram_decision_origin(db, input_ref)?.message_id ?? get_telegram_text_reply_message_id(db, claim.id, input_ref)
+      : undefined;
     return { ...claim, ...(reply && { content_json: JSON.stringify({ text: reply }), replacement_text: reply }),
-      ...(decision && { reply_to_message_id: decision.message_id }) };
+      ...(reply_to_message_id !== undefined && { reply_to_message_id }) };
   }),
   is_outbox_claim_current: define_operation("read", claim_authorization, (db, claim) => {
     const message = db.prepare(`SELECT m.dedupe_key,c.kind scope_kind,m.target_snapshot_json->>'$.chat_id' chat_id,

@@ -56,7 +56,7 @@ export async function complete_input_for_tests(db: Database, sql: DatabaseSync, 
   const step = await db.execute("prepare_run_step", { claim, model });
   assert.equal(step.kind, "model");
   const response = await stepper.request_model(claim, step);
-  assert.ok(response);
+  assert.ok(response && !("kind" in response));
   const binding = { claim, model_call_ref: step.model_call_ref };
   const batch = await db.execute("record_model_reply", { ...binding, reply: response });
   assert.ok(batch);

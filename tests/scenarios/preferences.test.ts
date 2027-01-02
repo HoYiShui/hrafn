@@ -542,7 +542,8 @@ test("model requests use scoped preferences from the first persisted request of 
   const config_token = randomUUID();
   const model_key = randomUUID();
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const core_env = { ...tools, CONFIG_AUTH_TOKEN: config_token };
+  // This case compares the full non-streaming request before and after takeover.
+  const core_env = { ...tools, CONFIG_AUTH_TOKEN: config_token, HRAFN_SESSION_MESSAGES_STREAM: "false" };
   const pending: { path: string | undefined; raw: string; response: ServerResponse }[] = [];
   const server = createServer((req, response) => {
     let raw = "";
@@ -699,22 +700,26 @@ test("model requests use scoped preferences from the first persisted request of 
   assert.deepEqual(a_retry.body, a_first.body);
   const recovered = (await status(a)).active_run;
   assert.deepEqual(recovered, { ...offline.active_run, run_status: "running" });
+  // Admit this follower at the next model boundary, before the active input completes.
+  const a_follower = await send_message(a, "同一 Run 的下一条输入");
   reply(a_retry.response, "build_session_context");
   const a_followup = await capture("fr-FR", "Europe/Paris", a);
   assert.equal(a_followup.body.system, a_first.body.system);
   assert.equal(a_followup.body.messages.length, a_first.body.messages.length + 2);
-  const a_follower = await send_message(a, "同一 Run 的下一条输入");
+  assert.equal(run.get(a_follower)?.id, a_run);
   reply(a_followup.response);
   const a_next_input = await capture("fr-FR", "Europe/Paris", a);
   assert.equal(a_next_input.body.system, a_first.body.system);
   assert.equal(run.get(a_follower)?.id, a_run);
+  // A late unbound input must instead adopt the new settings in a fresh Run.
+  const next = await send_message(a, "下一轮继承更新");
   await finish(a_follower, a_next_input.response);
   assert.equal(run.get(a_ref)?.id, a_run);
   assert.equal(requests.all(a_ref).length, 2);
   assert.equal(requests.get(a_ref)?.request_json, a_request);
 
-  const next = await send_message(a, "下一轮继承更新");
   const next_request = await capture("de-DE", "America/New_York", a);
+  assert.notEqual(run.get(next)?.id, a_run);
   const next_status = await status(a);
   assert.deepEqual(next_status.active_run, { state: "adopted", run_ref: run.get(next)?.id, run_status: "running",
     applied_version: { scope_version: 0, global_version: 4 } });

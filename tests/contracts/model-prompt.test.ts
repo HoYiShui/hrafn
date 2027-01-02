@@ -102,7 +102,10 @@ for (const channel of ["http", "telegram"] as const) {
       assert.match(schema, /"rounding_policy":\{[^}]*Use exactly 'floor' for a proportional reduction/);
     }
     assert.match(system, /submitted[\s\S]*partially filled/);
-    if (channel === "telegram") assert.match(system, /use only context\.delivered_watch_closes[\s\S]*If partial or absent/);
+    if (channel === "telegram") {
+      assert.match(system, /quoted Watch reminder[\s\S]*reminder\.text[\s\S]*applicable: 0 as a historical observation/);
+      assert.match(system, /use only context\.delivered_watch_closes[\s\S]*If partial or absent/);
+    }
     const memory_fields = JSON.stringify(require_tool_for_tests(request, "record_memory").input_schema);
     const search_fields = JSON.stringify(require_tool_for_tests(request, "search_context").input_schema);
     assert.match(system, /seq is the source event number in a sequence that includes commands and callbacks\. Never infer a conversation turn number from seq/);
@@ -144,12 +147,35 @@ for (const read_only of [false, true]) {
       "record_clarification_resolution", "get_account_facts"]) assert.ok(!names.includes(name), name);
     assert.doesNotMatch(request.system, /record_order_confirmation|blocking_clarification|replace_proposal_items|get_account_facts/);
     assert.match(request.system, /user annotations for discussion only/);
+    assert.match(request.system, /start_ms <= open_time_ms <= end_ms/);
+    assert.match(request.system, /close_time_ms <= discussion\.as_of_ms/);
+    assert.match(request.system, /Include the bar opening at end_ms if closed/);
     assert.equal(names.includes("draw_chart"), !read_only);
     assert.equal(names.includes("register_watch"), !read_only);
     assert.equal(names.includes("record_memory"), !read_only);
     if (read_only) assert.doesNotMatch(request.system, /record_memory|register_watch|draw_chart/);
     else assert.match(request.system, /call get_chart_context first/);
     assert.ok(get_schema_variant(assert_completion_for_tests(request, false), "kind", "reply"));
+  });
+}
+
+for (const mode of ["discussion", "http"] as const) {
+  test(`${mode} Session separates live first touch of the confirmed line from candle close`, () => {
+    using db = new DatabaseSync(":memory:");
+    const { request } = open_request_for_tests(db, "http", mode === "discussion"
+      ? { text: "先讨论这条线，触线和收盘怎么区分？", discussion }
+      : { text: "确认按刚才选定的线从上方首次触线提醒一次，不等收盘。" });
+    require_tool_for_tests(request, "register_watch");
+    const { system } = request;
+    assert.match(system, /If touch versus close changes the result, ask which one the user wants\. Wait for explicit confirmation of that condition/);
+    assert.match(system, /price_cross with once:true and cooldown_ms:0/);
+    assert.match(system, /input_ref into line\.event_ref and its zero-based line\.annotation_index/);
+    assert.match(system, /Use the attached price even when confirmation is a later message/);
+    assert.ok(!/minute sampling can miss touches/i.test(system), "live first-touch guidance still describes minute sampling");
+    assert.match(system, /successive received Hyperliquid public best-bid updates/);
+    assert.match(system, /The first eligible quote after a gap rebuilds the baseline/);
+    assert.match(system, /Observed best bids cannot establish trades or what happened during a gap/);
+    assert.match(system, /independent of the candle close[\s\S]*use candle_close and report the verified closed candle/i);
   });
 }
 

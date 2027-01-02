@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempDisposableSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { z } from "zod";
 import { create_hyperliquid_market } from "../../src/adapters/exchanges/hyperliquid/public-market.js";
 import { api_principal, discussion_input_prefix } from "../../src/adapters/http/protocol.js";
 import { build_session_context, get_input_memory_failure, get_readable_record, get_session_input,
-  is_model_session_context_current, is_session_context_result_current } from "../../src/context/conversation.js";
+  is_model_session_context_current, is_session_context_result_current, is_session_reply_current } from "../../src/context/conversation.js";
 import { is_watch_feedback_allowed } from "../../src/context/watch-feedback.js";
 import { personal_context_current } from "../../src/context/personal.js";
 import { get_personal_watch_summary } from "../../src/context/personal-watch.js";
@@ -491,6 +491,155 @@ function record_recall_observation_for_tests(f: ReturnType<typeof start_siblings
   return { record_ref, revision: 1 };
 }
 
+const reminder_target_for_tests = { channel: "telegram" as const, chat_id, topic: { kind: "topic" as const, topic_id: "10" } };
+
+function reply_to_reminder_for_tests(f: ReturnType<typeof start_siblings_for_tests>, update = "603", actor = user_id,
+  topic_id = "10", message_id: string | null = "601") {
+  return f.run(ops.record_telegram_topic_text, { source, user_id: actor, source_event_id: update, received_at: Date.now(),
+    ...(message_id !== null && { message_id }), target: { ...reminder_target_for_tests, topic: { kind: "topic", topic_id } },
+    text: "这条提醒里的收盘是多少？",
+    reply: { kind: "bot_message", bot_source: source, message_id: "501" } });
+}
+
+for (const revoke_at of ["before ingress", "before preparation", "after preparation", "after enqueue"]) {
+  test(`a native Topic Watch reply cannot disclose its original account observation revoked ${revoke_at}`, t => {
+    const f = start_siblings_for_tests(t);
+    f.deliver_for_tests("500");
+    const grant = bind_recall_account_for_tests(f);
+    const sensitive = "Synthetic protected account observation";
+    record_recall_observation_for_tests(f, sensitive, grant.scope);
+    f.sample_for_tests(f.slot, "101");
+    const original = f.start_model_for_tests();
+    assert.match(original.step.model.request_json, new RegExp(sensitive));
+    original.complete_for_tests(sensitive);
+    const delivered = f.deliver_for_tests("501");
+    const [parent] = f.events_for_tests();
+    assert.ok(parent);
+    assert.equal(is_session_reply_current(f.db, parent.id), true);
+    for (let i = 0; i < 5; i++) record_recall_observation_for_tests(f, `Unscoped observation ${i}`);
+    t.mock.timers.tick(hour);
+    f.sample_for_tests(f.slot + hour, "101", undefined, "103");
+    const newer = f.start_model_for_tests();
+    const newer_input_ref = newer.step.input.active_input_ref;
+    assert.ok(newer_input_ref);
+    assert.doesNotMatch(newer.step.model.request_json, new RegExp(sensitive));
+    newer.complete_for_tests("Synthetic newer brief");
+    f.deliver_for_tests("502");
+    const revoke = () => {
+      grant.revoke();
+      assert.equal(is_session_reply_current(f.db, parent.id), false);
+      assert.equal(is_session_reply_current(f.db, newer_input_ref), true);
+    };
+    if (revoke_at === "before ingress") revoke();
+    const admitted = reply_to_reminder_for_tests(f);
+    if (revoke_at === "before ingress") {
+      t.diagnostic(`Revoked original readable=false, admitted=${admitted}`);
+      assert.equal(admitted, null);
+      assert.equal(f.db.prepare("SELECT id FROM inbox_events WHERE source=? AND source_event_id='603'").get(source), undefined);
+      return;
+    }
+    assert.equal(admitted, true);
+    if (revoke_at === "before preparation") revoke();
+    const follow = f.start_model_for_tests();
+    const snapshot = get_model_snapshot_for_tests(follow.step.model.request_json);
+    const { reminder, ...input } = snapshot.inputs[0];
+    const exposed_elsewhere = JSON.stringify({ ...snapshot, inputs: [input] }).includes(sensitive);
+    assert.equal(exposed_elsewhere, false, "the old quote must be the sole possible source of the protected observation");
+    if (revoke_at === "before preparation") {
+      t.diagnostic(`Revoked original copied into prepared request=${!!reminder?.text.includes(sensitive)}`);
+      assert.equal(reminder, undefined);
+      return;
+    }
+    assert.equal(reminder.text, delivered);
+    assert.equal(follow.access_for_tests().allowed, true);
+    if (revoke_at === "after preparation") {
+      revoke();
+      const allowed = follow.access_for_tests().allowed;
+      t.diagnostic(`Prepared request after original grant revoked allowed=${allowed}`);
+      assert.equal(allowed, false);
+      return;
+    }
+    follow.complete_for_tests(`Synthetic answer derived from ${sensitive}`);
+    const queued = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+    assert.match(queued.content_json, new RegExp(sensitive));
+    assert.equal(f.run(ops.is_outbox_claim_current, queued), true);
+    revoke();
+    const can_send = f.run(ops.is_outbox_claim_current, queued);
+    t.diagnostic(`Queued reply after original grant revoked can_send=${can_send}`);
+    assert.equal(can_send, false);
+  });
+}
+
+for (const [cancelled, message_id, behavior] of [
+  ["BTC", "601", "still quotes the delivered mixed batch after cancelling BTC"],
+  ["ETH", "601", "still quotes the delivered mixed batch after cancelling ETH"],
+  [null, "601", "does not use a newer brief's close"],
+  [null, null, "still answers the original brief when the new input has no native ID"],
+] as const) {
+  test(`a native Topic Watch reply ${behavior}`, t => {
+    const f = start_siblings_for_tests(t);
+    f.deliver_for_tests("500");
+    f.sample_for_tests(f.slot, "101");
+    f.start_model_for_tests().complete_for_tests("Synthetic older mixed brief");
+    const [parent] = f.events_for_tests();
+    const [message] = f.replies_for_tests();
+    assert.ok(parent && message);
+    const checks = sample_payload.parse(JSON.parse(parent.payload_json)).checks;
+    assert.deepEqual(new Map(checks.map(({ watch_ref, disposition }) => [watch_ref, disposition])),
+      new Map([[f.btc_ref, "triggered"], [f.eth_ref, "baseline"]]));
+    const claim = f.claim_reply_for_tests();
+    assert.equal(f.run(ops.is_outbox_claim_current, { ...claim, source, users: [user_id] }), true);
+    const sent_text = "Synthetic actual delivered body, close 102.0000000000000000001";
+    f.run(ops.record_outbox_outcome, { ...claim, now: Date.now(), outcome: { kind: "sent", remote_id: "501", replacement_text: sent_text } });
+    t.mock.timers.tick(hour);
+    f.sample_for_tests(f.slot + hour, "101", undefined, "103");
+    f.start_model_for_tests().complete_for_tests("Synthetic newer brief with close 103");
+    f.deliver_for_tests("502");
+    const cancelled_ref = cancelled === "BTC" ? f.btc_ref : cancelled === "ETH" ? f.eth_ref : undefined;
+    if (cancelled_ref) f.cancel_for_tests(cancelled_ref);
+    assert.equal(is_session_reply_current(f.db, parent.id), true);
+    assert.equal(reply_to_reminder_for_tests(f, "601", user_id, "11"), null);
+    const admitted = reply_to_reminder_for_tests(f, "603", user_id, "10", message_id);
+    t.diagnostic(`Cancelled ${cancelled}, original readable=true, admitted=${admitted}`);
+    assert.equal(admitted, true);
+    assert.equal(reply_to_reminder_for_tests(f, "603", user_id, "10", message_id), null);
+    const follow = f.start_model_for_tests();
+    const { inputs, context } = get_model_snapshot_for_tests(follow.step.model.request_json);
+    assert.deepEqual(inputs[0].reminder, { input_ref: parent.id, message_ref: message.id, text: sent_text, applicable: cancelled_ref ? 0 : 1 });
+    assert.equal(context.delivered_watch_closes, undefined, "the newer brief must not supply the close for this quoted reminder");
+    assert.doesNotMatch(follow.step.model.request_json, /Synthetic older mixed brief|Synthetic newer brief/);
+    follow.complete_for_tests("Synthetic answer about the older brief");
+    const reply = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+    assert.deepEqual(JSON.parse(reply.target_snapshot_json), reminder_target_for_tests);
+    assert.equal(reply.reply_to_message_id, message_id === null ? undefined : Number(message_id));
+    assert.equal(f.run(ops.is_outbox_claim_current, reply), true);
+    t.diagnostic(JSON.stringify({ source, input_ref: follow.step.input.active_input_ref, native_message_id: message_id,
+      reminder_message_id: 501, claim_reply_to_message_id: reply.reply_to_message_id ?? null }));
+    f.run(ops.record_outbox_outcome, { ...reply, now: Date.now(), outcome: { kind: "sent", remote_id: "503" } });
+    assert.equal(reply_to_reminder_for_tests(f, "603", user_id, "10", message_id), null);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM inbox_events WHERE source=? AND source_event_id='603'").get(source)?.n, 1);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?")
+      .get(`telegram:reply:${follow.step.input.active_input_ref}`)?.n, 1);
+    if (cancelled_ref) assert.equal(f.db.prepare("SELECT status FROM watches WHERE id=?").get(cancelled_ref)?.status, "cancelled");
+  });
+}
+
+test("a native Topic Watch reply requires the original Topic owner", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.sample_for_tests(f.slot, "101");
+  f.start_model_for_tests().complete_for_tests("Synthetic original owner's brief");
+  f.deliver_for_tests("501");
+  const other_user = "12";
+  f.db.prepare(`INSERT INTO telegram_config_changes (version,expected_version,request_id,fingerprint,operation_json,
+    settings_json,changed_at,apply_state) VALUES (1,0,?,?,'{"action":"import"}',?,?,'applied')`)
+    .run(randomUUID(), "0".repeat(64), JSON.stringify({ enabled: true, bot_id: "7", credential_ref: randomUUID(),
+      api_base: "https://api.telegram.org", users: [user_id, other_user], chats: [chat_id] }), Date.now());
+  assert.equal(reply_to_reminder_for_tests(f, "602", other_user), null);
+  assert.equal(f.db.prepare("SELECT id FROM inbox_events WHERE source=? AND source_event_id='602'").get(source), undefined);
+  assert.equal(reply_to_reminder_for_tests(f), true);
+});
+
 for (const revision_first of [true, false]) {
   test(`a delivered Watch brief recalls a partial context record with ${revision_first ? "revision" : "record_ref"} first`, t => {
     const f = start_siblings_for_tests(t);
@@ -767,6 +916,52 @@ test("Watch recall requires replayed tool calls and results in their persisted b
   }
 });
 
+test("Watch replay binds non-tool feedback to the original Run, input and exact message pair", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.cancel_for_tests(f.eth_ref);
+  f.sample_for_tests(f.slot, "101");
+  const { claim, step } = f.start_model_for_tests();
+  const resume = () => f.start_model_for_tests(f.scope_ref, [user_id], claim);
+  const content = [{ type: "text", text: "Partial observation" }];
+  const messages = [{ role: "assistant", content }, { role: "user", content: "Continue" }];
+  const response_json = JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model,
+    stop_reason: "max_tokens", usage: { input_tokens: 10, output_tokens: 10 }, content });
+  assert.equal(f.run(ops.record_model_feedback, { claim, model_call_ref: step.model_call_ref,
+    output: { kind: "text", request_json: JSON.stringify({ messages }), response_json } }), true);
+  resume().commit_for_tests({ name: "build_session_context", input: {} });
+  const last = resume();
+  const request = JSON.parse(last.step.model.request_json);
+  assert.equal(request.messages.length, 5);
+  assert.deepEqual(request.messages[1].content, content);
+  last.complete_for_tests("Completed observation");
+  const outbox = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+  const is_current = () => f.run(ops.is_outbox_claim_current, outbox);
+  assert.equal(is_current(), true);
+  f.db.exec("DROP TRIGGER checkpoints_no_update; DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+  const [initial, assistant, user, use, result] = request.messages;
+  for (const altered of [
+    [initial, { ...assistant, content: [{ type: "text", text: "Changed" }] }, user, use, result],
+    [initial, assistant, { ...user, content: user.content + " " }, use, result],
+    [initial, assistant, user, assistant, user, use, result],
+    [initial, use, result, assistant, user],
+    [...request.messages, { role: "user", content: "Unbound reminder" }],
+  ]) {
+    const json = JSON.stringify({ ...request, messages: altered });
+    f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?").run(json, last.step.model_call_ref);
+    f.db.prepare(`UPDATE checkpoints SET state_json=json_set(state_json,'$.request_digest',?)
+      WHERE step_id=? AND state_json->>'$.kind'='watch_request'`).run(createHash("sha256").update(json).digest("hex"), last.step.step_ref);
+    assert.equal(is_current(), false);
+  }
+  f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?").run(last.step.model.request_json, last.step.model_call_ref);
+  f.db.prepare(`UPDATE checkpoints SET state_json=json_set(state_json,'$.request_digest',?)
+    WHERE step_id=? AND state_json->>'$.kind'='watch_request'`).run(createHash("sha256").update(last.step.model.request_json).digest("hex"), last.step.step_ref);
+  assert.equal(is_current(), true);
+  f.db.prepare(`UPDATE checkpoints SET state_json=json_set(state_json,'$.input_ref',?)
+    WHERE step_id=? AND state_json->>'$.kind'='model_feedback'`).run(randomUUID(), step.step_ref);
+  assert.equal(is_current(), false);
+});
+
 for (const version of [1, 2]) {
   test(`Watch v${version} replay requires the original ordered checkpoints and receipts`, t => {
     const f = start_siblings_for_tests(t);
@@ -807,7 +1002,7 @@ for (const version of [1, 2]) {
     }
     const queries = count_recall_queries_for_tests(t, f.db);
     assert.equal(is_current(), true);
-    assert.equal(queries.tools, version === 1 ? 1 : 3);
+    assert.equal(queries.tools, 1, "read shared receipts once across the full replay");
 
     const read_checkpoint = (kind: string) => z.object({ id: z.uuid(), sequence: z.int(), state_json: z.string() }).parse(
       f.db.prepare("SELECT id,sequence,state_json FROM checkpoints WHERE step_id=? AND state_json->>'$.kind'=?")
@@ -849,14 +1044,24 @@ for (const version of [1, 2]) {
     move.run(done.sequence, done.id);
     move.run(reply.sequence, reply.id);
 
-    const duplicate = randomUUID();
-    f.db.prepare(`INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at)
-      SELECT ?,run_id,step_id,?,schema_version,state_json,created_at FROM checkpoints WHERE id=?`).run(duplicate, next_sequence, reply.id);
-    assert.equal(is_current(), false, "duplicate model result");
-    f.db.prepare("DELETE FROM checkpoints WHERE id=?").run(duplicate);
+    for (const kind of ["model_result", "tool_result", ...(version === 2 ? ["watch_request"] : [])]) {
+      const duplicate = randomUUID();
+      f.db.prepare(`INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at)
+        SELECT ?,run_id,step_id,?,schema_version,state_json,created_at FROM checkpoints WHERE id=?`)
+        .run(duplicate, next_sequence, read_checkpoint(kind).id);
+      assert.equal(is_current(), false, `duplicate ${kind}`);
+      f.db.prepare("DELETE FROM checkpoints WHERE id=?").run(duplicate);
+    }
 
     const failed = z.object({ id: z.uuid(), error_json: z.string() }).parse(f.db.prepare(`SELECT id,error_json FROM tool_calls
       WHERE model_call_id=? AND status='failed'`).get(first.step.model_call_ref));
+    f.db.exec("SAVEPOINT extra_receipt; DROP TRIGGER tools_validate_host_input");
+    assert.equal(f.db.prepare(`INSERT INTO tool_calls (id,step_id,model_call_id,input_id,host_call_id,tool_name,args_digest,args_json,
+      status,error_json,claim_generation,schema_version,created_at,finished_at)
+      SELECT ?1,step_id,model_call_id,input_id,?1,tool_name,args_digest,args_json,status,error_json,claim_generation,schema_version,
+        created_at,finished_at FROM tool_calls WHERE id=?2`).run(randomUUID(), failed.id).changes, 1);
+    assert.equal(ops.is_outbox_claim_current.run(f.db, outbox), false, "extra finished receipt outside the saved batch");
+    f.db.exec("ROLLBACK TO extra_receipt; RELEASE extra_receipt");
     const replace_error = f.db.prepare("UPDATE tool_calls SET error_json=? WHERE id=?");
     replace_error.run(null, failed.id);
     assert.equal(is_current(), false, "missing failed receipt");
@@ -1201,7 +1406,7 @@ function count_recall_queries_for_tests(t: TestContext, db: DatabaseSync) {
       });
     };
     if (sql.includes("WITH latest AS (")) count("get", "delivery");
-    if (sql.includes("FROM tool_calls dep")) count("all", "tools");
+    if (sql.includes("CROSS JOIN tool_calls dep")) count("all", "tools");
     if (sql.includes("r.scope_json->>'watch_ref'")) count("get", "receipt");
     return statement;
   });
@@ -1234,11 +1439,11 @@ test("six Session dialogues with three model Memories share recall reads and rec
   const request = current.step.model.request_json;
   for (const round of [2, 4, 6]) assert.match(request, new RegExp(`Synthetic model Memory ${round}`));
   assert.deepEqual(get_recall_for_tests(request), expected_recall_for_tests(f.slot));
-  assert.deepEqual(queries, { delivery: 7, tools: 1, receipt: 1 });
+  assert.deepEqual(queries, { delivery: 7, tools: 0, receipt: 1 });
 
   grant.revoke();
   assert.equal(current.access_for_tests().allowed, false);
-  assert.deepEqual(queries, { delivery: 8, tools: 2, receipt: 1 });
+  assert.deepEqual(queries, { delivery: 8, tools: 0, receipt: 1 });
 });
 
 test("a Watch close backed by Memory respects the depth limit in either cache order", async t => {
@@ -1376,7 +1581,7 @@ test("a Watch close backed by Memory respects the depth limit in either cache or
       } else {
         assert.equal(current([shallow_snapshot, deep_snapshot]), false);
       }
-      assert.deepEqual(queries, { delivery: 2, tools: 1, receipt: 1 });
+      assert.deepEqual(queries, { delivery: 2, tools: 0, receipt: 1 });
     });
   }
 
@@ -1442,7 +1647,7 @@ test("the 32nd Session dialogue reuses delivered close reads only within its own
   assert.equal(f.ask_for_tests("普通对话 32")?.kind, "accepted");
   const current = f.start_model_for_tests();
   assert.deepEqual(get_recall_for_tests(current.step.model.request_json), expected_recall_for_tests(f.slot));
-  assert.deepEqual(queries, { delivery: 32, tools: 1, receipt: 1 });
+  assert.deepEqual(queries, { delivery: 32, tools: 0, receipt: 1 });
 
   const receipt = z.uuid().parse(f.db.prepare("SELECT id FROM context_records WHERE source=?").get(market_watch_source)?.id);
   f.db.prepare(`INSERT INTO context_records (id,kind,session_id,supersedes_id,scope_json,source,revision,content_json,schema_version,created_at)

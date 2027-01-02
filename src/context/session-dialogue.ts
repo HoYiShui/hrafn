@@ -8,7 +8,7 @@ import { z } from "zod";
 import { restore_user_message } from "../adapters/http/protocol.js";
 import { client_principal as principal, create_dialogue_memory_reader } from "./dialogue-evidence.js";
 import { create_dialogue_web_source_reader } from "./dialogue-web-sources.js";
-import { chart_context, is_same_chart_market, session_listing, session_messages_request, session_navigation_listing,
+import { chart_context, is_same_chart_identity, session_listing, session_messages_request, session_navigation_listing,
   session_navigation_request, type SessionListing, type SessionMessage, type SessionMessagesPage } from "../contracts/session-dialogue.js";
 import { list_order_approval_choices } from "../trading/order-proposals.js";
 import { get_session_approval_status } from "../trading/session-proposals.js";
@@ -169,7 +169,7 @@ export const session_dialogue_operations = {
         result: result ?? { state: row.run_id === null && row.semantic_status === "pending" ? "received" : "unavailable" } };
       if (message.discussion && typeof row.chart_context_json === "string") {
         const context = chart_context.safeParse(JSON.parse(row.chart_context_json)).data;
-        if (context && is_same_chart_market(context, message.discussion) && context.as_of_ms === message.discussion.as_of_ms) {
+        if (context && is_same_chart_identity(context, message.discussion)) {
           message.chart_context = context;
         }
       }

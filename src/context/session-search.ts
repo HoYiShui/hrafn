@@ -22,7 +22,8 @@ export type WatchCancellationBatch = { input_ref: string; model_call_ref: string
 type RecordSource = z.output<typeof source_version>;
 type ReadRecord = (db: DatabaseSync, session: string, source: RecordSource, active: string, history_at?: number) =>
   { kind?: unknown; content_json?: unknown; successor_ref?: unknown } | undefined;
-export type HistoryReader = { read_record: ReadRecord; is_reply_current: (input_ref: string) => boolean };
+export type HistoryReader = { read_record: ReadRecord; is_reply_current: (input_ref: string) => boolean;
+  can_include_source?: ((input_ref: string) => boolean) | undefined };
 
 function get_query_scope(db: DatabaseSync, session: string, active: string) {
   const row = db.prepare(`SELECT a.id input_ref,c.id scope_ref,s.id session_ref,a.seq,a.received_at received_at_ms,
@@ -69,7 +70,7 @@ function get_excerpt(text: string, query: string) {
   return { excerpt: text.slice(start, end).toWellFormed(), partial: start > 0 || end < text.length };
 }
 
-function search_legacy_context(db: DatabaseSync, scope: QueryScope, { query, limit = default_limit }: SearchArgs, read_record: ReadRecord,
+function search_legacy_context(db: DatabaseSync, scope: QueryScope, { query, limit = default_limit }: SearchArgs, reader: HistoryReader,
   memory_successors: ReadonlySet<string> = new Set()) {
   const candidates = db.prepare(`WITH active AS (SELECT * FROM inbox_events WHERE id=:active), candidates AS (
     SELECT 'discussion' kind,e.id input_ref,e.seq,e.received_at at_ms,e.payload_json->>'$.text' text,
@@ -90,6 +91,7 @@ function search_legacy_context(db: DatabaseSync, scope: QueryScope, { query, lim
   for (const row of candidates.iterate({ active: scope.input_ref, session: scope.session_ref, query,
     memory_successors: JSON.stringify([...memory_successors]) })) {
     const candidate = search_candidate.parse(row);
+    if (candidate.input_ref && reader.can_include_source && !reader.can_include_source(candidate.input_ref)) continue;
     if (candidate.kind === "discussion") {
       const excerpt = get_excerpt(candidate.text, query);
       if (!excerpt) continue;
@@ -98,7 +100,7 @@ function search_legacy_context(db: DatabaseSync, scope: QueryScope, { query, lim
     } else {
       const { record_ref, revision, record_kind, input_ref, seq, at_ms } = candidate;
       const source = source_version.parse({ record_ref, revision });
-      const record = read_record(db, scope.session_ref, source, scope.input_ref);
+      const record = reader.read_record(db, scope.session_ref, source, scope.input_ref);
       if (!record || record.successor_ref || typeof record.content_json !== "string" || record.content_json === "null") continue;
       const recap = z.object({ content: z.string() }).safeParse(JSON.parse(record.content_json));
       const text = record_kind === "recap" ? (recap.success ? recap.data.content : "") : candidate.text;
@@ -163,11 +165,17 @@ function get_history_turn(scope: QueryScope, row: unknown, is_reply_current: His
 }
 
 export function get_recent_history(db: DatabaseSync, session: string, active: string, is_reply_current: HistoryReader["is_reply_current"],
-  selected?: readonly string[]) {
+  selected?: readonly string[], can_include_source?: HistoryReader["can_include_source"]) {
   const scope = get_search_scope(db, session, active);
   if (!scope) return { turns: [], truncated: false };
-  const rows = [...list_history_turns(db, scope, scope.received_at_ms, selected?.length ?? 7,
-    selected ? JSON.stringify(selected) : null, true)];
+  const limit = selected?.length ?? 7;
+  const rows = [];
+  for (const row of list_history_turns(db, scope, scope.received_at_ms, can_include_source ? -1 : limit,
+    selected ? JSON.stringify(selected) : null, true)) {
+    if (can_include_source && !can_include_source(z.uuid().parse(row.input_ref))) continue;
+    rows.push(row);
+    if (rows.length === limit) break;
+  }
   return { turns: rows.slice(0, selected?.length ?? 6).map(row => get_history_turn(scope, row, is_reply_current))
     .sort((left, right) => left.seq - right.seq),
     truncated: !selected && rows.length > 6 };
@@ -310,6 +318,7 @@ function rank_search_context(db: DatabaseSync, scope: QueryScope, args: SearchAr
   // A new tool call can read current record revisions. A reply that arrived after its question stays outside that turn.
   for (const row of list_history_turns(db, scope, Math.min(cutoff, scope.received_at_ms), max_search_rows + 1, selection, false)) {
     if (++scanned > max_search_rows) { scan_truncated = true; break; }
+    if (reader.can_include_source && !reader.can_include_source(z.uuid().parse(row.input_ref))) continue;
     const turn = get_history_turn(scope, row, () => true);
     const { input_ref, seq, received_at_ms, text, reply, reply_source } = turn;
     unavailable ||= turn.reply_unavailable;
@@ -739,7 +748,7 @@ export function is_session_history_snapshot_current(db: DatabaseSync, session: s
     // Batches written before ranked search had no cutoff or ranking marker and must retain literal replay semantics.
     if (history_query.args.alternatives || history_query.args.known_at_ms !== undefined) return false;
     return JSON.stringify({ history_query, input_ref, access_digest,
-      ...search_legacy_context(db, scope, history_query.args, reader.read_record, memory_successors) }) === JSON.stringify(snapshot);
+      ...search_legacy_context(db, scope, history_query.args, reader, memory_successors) }) === JSON.stringify(snapshot);
   }
   const encoded = JSON.stringify(snapshot);
   const watch_page_version = !("watch_page_version" in snapshot) ? 1 : snapshot.watch_page_version;

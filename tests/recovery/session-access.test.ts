@@ -18,7 +18,7 @@ import type { ToolBatch } from "../../src/agent/loop.js";
 import { start_session_runtime, type SessionRuntime } from "../../src/bootstrap/session-runtime.js";
 import { refuse_session_command, type SessionInput } from "../../src/contracts/session.js";
 import { testnet_job, type TestnetGrant } from "../../src/contracts/hl-testnet.js";
-import { build_session_context, get_input_memory_failure, get_readable_record, is_session_context_result_current,
+import { build_session_context, get_input_memory_failure, get_readable_record, is_model_session_context_current, is_session_context_result_current,
   read_session_history } from "../../src/context/conversation.js";
 import { parse_session_reply, session_receipt, session_request, session_batch_limit } from "../../src/contracts/conversation.js";
 import { web_fetch_page } from "../../src/contracts/research.js";
@@ -28,6 +28,8 @@ import { enqueue_message } from "../../src/delivery/outbox-store.js";
 import { run_outbox } from "../../src/delivery/outbox-worker.js";
 import { order_intent, order_publication, order_receipt, type OrderSelection } from "../../src/contracts/order-proposals.js";
 import { present_order_proposal, record_order_confirmation, replace_order_proposal_items } from "../../src/trading/order-proposals.js";
+import { execution_operations as execution } from "../../src/trading/execution.js";
+import { episode_operations } from "../../src/trading/episodes.js";
 import { enqueue_proposal_message, get_delivered_topic_proposal } from "../../src/trading/proposal-views.js";
 import { has_approval_barrier, type RunClaim } from "../../src/runtime/run_lifecycle.js";
 import { run_transaction } from "../../src/store/db-connection.js";
@@ -37,6 +39,8 @@ import { record_order_choices } from "../../src/tool_runtime/order-choices.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
 import { chart_context_result, chart_drawing_result } from "../../src/contracts/chart.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { build_simulated_account_for_tests, claim_order_reconciliation_for_tests, record_order_history_for_tests,
+  start_simulated_submission_for_tests } from "../scenarios/simulated-episode.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
   topic_id } from "../scenarios/telegram-fixture.js";
 
@@ -72,8 +76,8 @@ function setup_for_tests(t: TestContext, path?: string, initialize = !path, chan
   const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
   const post = (body: unknown, user?: string, request_id?: string) => command({ kind: "command", session_ref, command: body }, user, request_id);
   const approve = post({ kind: "account_bind", account_ref: "demo-empty" }).approve;
-  function send(id: string, text: string, channel: "http" | "telegram" = "telegram", request_id: string = randomUUID()) {
-    const payload = channel === "telegram" ? { target, text } : { text };
+  function send(id: string, text: string, channel: "http" | "telegram" = "telegram", request_id: string = randomUUID(), viewport?: object) {
+    const payload = channel === "telegram" ? { target, text } : { text, ...(viewport && { chart_context: viewport }) };
     const result = execute(operations.record_inbound_event, { received_at: Date.now(),
       authorization: { scope_ref, source: channel === "telegram" ? source : "http", principal: { kind: "user", id } },
       event: { kind: "user_message", source_event_id: request_id, payload_json: JSON.stringify(payload) } });
@@ -148,6 +152,231 @@ function setup_for_tests(t: TestContext, path?: string, initialize = !path, chan
   return { get db() { return db; }, reopen_for_tests, session_ref, scope_ref, command, claim, channels, access, interrupt_access,
     prepare, reply, register, commit, complete, send, result, withdraw, post, approve, assert_stopped, complete_single_tool, finalize };
 }
+
+test("Session fill replay isolates an unmatched selector from ordinary model context", t => {
+  const app = setup_for_tests(t, undefined, true, "http");
+  const future = "事后解释 FUTURE_FILL_REPLAY_MARKER";
+  const speaker = api_principal.id;
+  app.send(speaker, future, "http");
+  const claim = app.claim();
+  app.complete_single_tool(claim, app.reply(claim, [history_text("已收到事后解释")]));
+  const ordinary = app.send(speaker, "普通问题", "http");
+  const ordinary_reply = app.reply(claim, [history_text("普通答复")]);
+  const ordinary_request = app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(ordinary_reply.model_call_ref)?.request_json;
+  assert.ok(typeof ordinary_request === "string" && ordinary_request.includes(ordinary) && ordinary_request.includes(future));
+  app.complete_single_tool(claim, ordinary_reply);
+
+  app.send(speaker, `回放成交 ${randomUUID()}`, "http");
+  const replay = app.prepare(claim);
+  assert.equal(replay.kind, "model");
+  const request = JSON.parse(replay.model.request_json);
+  assert.equal(replay.model.request_json.includes(future), false, "prior post-approval message leaked to replay model");
+  assert.deepEqual(request.tools, []);
+  assert.equal(request.messages.length, 1);
+});
+
+for (const forged of [disposition, { ...read, name: "get_chart_context", input: {} }]) {
+  test(`Session fill replay rejects model-supplied ${forged.name} for a malformed selector`, t => {
+    const app = setup_for_tests(t, undefined, true, "http");
+    app.send(api_principal.id, "揭晓成交 invalid-id", "http");
+    const claim = app.claim();
+    const batch = app.reply(claim, [forged]);
+    const request = get_request_for_tests(app, batch);
+    assert.deepEqual(JSON.parse(request).tools, []);
+    assert.match(request, /unavailable/u);
+    assert.doesNotMatch(request, /invalid-id/u);
+    assert.throws(() => app.register(claim, batch, 0), /Fill replay only accepts a final text reply/);
+    assert.equal(app.db.prepare("SELECT count(*) n FROM tool_calls WHERE model_call_id=?").get(batch.model_call_ref)?.n, 0);
+  });
+}
+
+test("Session fill replay isolates approval evidence and reveals only the bound execution and later chart", t => {
+  const t0 = Date.UTC(2025, 1, 1);
+  const hour = 3_600_000;
+  const t1 = t0 + hour;
+  t.mock.timers.enable({ apis: ["Date"], now: t1 + hour });
+  function tick() { t.mock.timers.tick(1); return Date.now(); }
+  const app = setup_disk_session_for_tests(t, "http");
+  const version_ref = create_history_version(app);
+  const binding_ref = z.uuid().parse(app.post(app.approve).binding_ref);
+  const speaker = api_principal.id;
+  const binding = { account_ref: "demo-empty", session_ref: app.session_ref, binding_ref, generation: 1 };
+  const write = <T>(fn: () => T) => run_transaction(app.db, "write", 1, undefined, fn);
+  const account = () => build_simulated_account_for_tests("sim-demo-empty", tick(), [], []);
+  assert.equal(write(() => execution.record_simulated_account.run(app.db, { binding, account: account() })), true);
+  const claim_input = (text: string, discussion?: object, viewport?: object) => {
+    tick();
+    const input_ref = app.send(speaker, discussion ? post_user_message.parse({ text, discussion }).text : text, "http", undefined, viewport);
+    const claim = app.claim();
+    return { input_ref, claim };
+  };
+  function read_chart(claim: RunClaim, as_of_ms: number, close: string) {
+    const batch = app.reply(claim, [history_tool("get_chart_context", { limit: 1 })]);
+    const request = app.register(claim, batch, 0);
+    const { mode, run } = session_operations.commit_session_tool;
+    const market_result = { kind: "candles", status: "current", venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual",
+      instrument: "BTC", basis: "perpetual_trade_ohlcv", interval: "1h", as_of_ms, observed_at_ms: tick(), requested_count: 1,
+      source_time_ms: as_of_ms, forming_excluded: false, missing_count: 0,
+      candles: [{ open_time_ms: as_of_ms - hour, close_time_ms: as_of_ms, open: "210", high: "220", low: "180", close, volume: "7" }] };
+    const result = run_transaction(app.db, mode, 1, undefined, () => run(app.db, { ...app.channels([], request.host.core_instance), request, market_result }));
+    assert.equal(result.outcome.kind, "accepted");
+    assert.equal(app.complete(claim, batch), "completed");
+    return chart_context_result.parse(result.outcome.value).context_ref;
+  }
+  const discussion = { venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", instrument: "BTC", interval: "1h",
+    as_of_ms: t0, annotations: [{ kind: "horizontal_line", start_ms: t0, price: "220" }] };
+  const viewport = { instrument: "BTC", interval: "1h", as_of_ms: t0, visible_from_ms: t0 - hour, visible_to_ms: t0 };
+  const chart_origin = claim_input("阻力线以影线高点为初稿", undefined, viewport);
+  const chart_ref = read_chart(chart_origin.claim, t0, "210");
+  const draw = app.reply(chart_origin.claim, [history_tool("draw_chart", { context_ref: chart_ref, drawings: [{ annotation: discussion.annotations[0], label: "原阻力" }] })]);
+  const drawn = app.commit(app.register(chart_origin.claim, draw, 0)).outcome;
+  assert.equal(drawn.kind, "accepted");
+  const [drawing] = chart_drawing_result.parse(drawn.value).chart_drawings;
+  assert.ok(drawing);
+  assert.equal(app.complete(chart_origin.claim, draw), "completed");
+  app.complete_single_tool(chart_origin.claim, app.reply(chart_origin.claim, [history_text("已标出影线") ]));
+  assert.equal(app.finalize(chart_origin.claim), "succeeded");
+
+  const revision = claim_input("采用实体上沿，假设冲高受阻，反证是收盘仍高于前高。", {
+    ...discussion, annotations: [{ ...discussion.annotations[0], price: "210" }],
+    adjustments: [{ annotation_index: 0, drawing_ref: drawing.drawing_ref, revision: 1 }],
+  });
+  app.complete_single_tool(revision.claim, app.reply(revision.claim, [history_text("记录理由") ]));
+  assert.equal(app.finalize(revision.claim), "succeeded");
+  function record_review_evidence(claim: string, relation: "supports" | "contradicts") {
+    const time = { kind: "known", at_ms: tick() };
+    const recorded = app.post({ kind: "record_evidence", args: { kind: "evidence", content: {
+      claim, sources: [{ kind: "current_input" }], event_time: time, published_time: time, acquired_time: time,
+      market: { kind: "not_applicable", reason: "原始判断的用户记录" }, verification: { kind: "unverified", limitations: "用户记录" },
+      assessments: [{ relation, target: { kind: "system_version", system_version_ref: version_ref } }], dependents: [],
+    } } });
+    assert.equal(recorded.state, "recorded");
+    return z.uuid().parse(recorded.record_ref);
+  }
+  const support_ref = record_review_evidence("批准前的支持记录", "supports");
+  const order = claim_input(`按引用的判断开空\n> 原图引用 ${revision.input_ref}`);
+  const trade = { market: "BTC", side: "sell", position_effect: "increase" } as const;
+  const intent = { action: "place", ...trade, system_version_ref: version_ref, account_ref: binding.account_ref, binding_ref,
+    quantity: { kind: "absolute", quantity: "0.02", unit: "base" }, method: { kind: "market" }, protections: [], account_impact: "按修订理由建立空头" };
+  const draft = app.reply(order.claim, [history_tool("create_proposal", { items: [{ kind: "order", intent }] })]);
+  const draft_request = app.register(order.claim, draft, 0);
+  const simulation = { ...app.channels([], draft_request.host.core_instance), simulate: true };
+  const draft_result = app.commit(draft_request, simulation).outcome;
+  assert.equal(draft_result.kind, "accepted");
+  assert.equal(app.complete(order.claim, draft), "completed");
+  assert.equal(app.finalize(order.claim), "succeeded");
+  const publication = order_publication.strip().parse(draft_result.value);
+  const d = tick();
+  const approval = app.command({ kind: "command", session_ref: app.session_ref, command: publication.approve }, undefined, randomUUID(), true);
+  assert.equal(approval.state, "approved");
+  const item_ref = z.tuple([z.uuid()]).parse(approval.item_refs)[0];
+  const prepared = write(() => execution.prepare_submission.run(app.db, { item_ref, owner: randomUUID(), binding, account: account(), fault: "normal" }));
+  assert.equal(prepared?.kind, "prepared");
+  const { attempt_ref } = prepared.claim;
+  const { client_order_id } = start_simulated_submission_for_tests(app.db, prepared.claim);
+  const accepted_at_ms = tick();
+  write(() => execution.record_submission_result.run(app.db, { attempt_ref, result: { kind: "accepted", order_id: 7, duplicate: false } }));
+  const fills = [
+    { fill_id: "replay-first", quantity: "0.008", price: "100", executed_at_ms: tick() },
+    { fill_id: "replay-second", quantity: "0.012", price: "101", executed_at_ms: tick() },
+  ];
+  const generation = claim_order_reconciliation_for_tests(app.db, attempt_ref, tick());
+  record_order_history_for_tests(app.db, { attempt_ref, generation, now: tick() }, { account_id: "sim-demo-empty", order_id: 7, quantity: "0.02" },
+    { trade, client_order_id, accepted_at_ms, collateral: "1", cumulative_filled: "0.02", remaining_quantity: "0" }, fills);
+  for (let i = 0; i < 10 && episode_operations.has_episode_work.run(app.db, tick()); i++) {
+    write(() => episode_operations.advance_episodes.run(app.db, undefined));
+  }
+  const { id: fill_ref, episode_id } = z.object({ id: z.uuid(), episode_id: z.uuid() }).parse(app.db.prepare(
+    "SELECT id,episode_id FROM fills WHERE exchange_fill_id='replay-first'").get());
+
+  const late = claim_input("事后补充：T1 新收盘", undefined, { ...viewport, as_of_ms: t1, visible_from_ms: t0, visible_to_ms: t1 });
+  const late_ref = read_chart(late.claim, t1, "191");
+  const update = app.reply(late.claim, [history_tool("update_drawing", { drawing_ref: drawing.drawing_ref, expected_revision: 1,
+    context_ref: late_ref, annotation: { ...discussion.annotations[0], start_ms: t1, price: "216" } })]);
+  assert.equal(app.commit(app.register(late.claim, update, 0)).outcome.kind, "accepted");
+  assert.equal(app.complete(late.claim, update), "completed");
+  app.complete_single_tool(late.claim, app.reply(late.claim, [history_text("已更新标注") ]));
+  assert.equal(app.finalize(late.claim), "succeeded");
+  const late_counter = record_review_evidence("批准后的反证记录", "contradicts");
+  const wrong_cutoff = claim_input("旧截面引用晚一版", { ...discussion,
+    adjustments: [{ annotation_index: 0, drawing_ref: drawing.drawing_ref, revision: 2 }] });
+  const wrong_reply = app.reply(wrong_cutoff.claim, [history_text("旧截面无法核对新画线")]);
+  const wrong_snapshot = JSON.parse(JSON.parse(get_request_for_tests(app, wrong_reply)).messages[0].content);
+  assert.deepEqual(wrong_snapshot.context.verified_adjustments, []);
+  app.complete_single_tool(wrong_cutoff.claim, wrong_reply);
+  assert.equal(app.finalize(wrong_cutoff.claim), "succeeded");
+
+  function read_replay(mode: string, fill = fill_ref, fixture = app) {
+    tick();
+    const input_ref = fixture.send(speaker, `${mode} ${fill}`, "http");
+    const claim = fixture.claim();
+    const batch = fixture.reply(claim, [history_text("合成答复")]);
+    const request = get_request_for_tests(fixture, batch);
+    const payload = JSON.parse(request);
+    assert.deepEqual(payload.tools, []);
+    assert.equal(payload.messages.length, 1);
+    assert.deepEqual(Object.keys(JSON.parse(payload.messages[0].content)), ["context"]);
+    return { input_ref, claim, batch, request, context: JSON.parse(payload.messages[0].content).context };
+  }
+  const blind = read_replay("回放成交");
+  for (const hidden of [fill_ref, episode_id, late_ref, late_counter, "事后补充", '"price":"216"', "replay-first"]) assert.ok(!blind.request.includes(hidden), hidden);
+  assert.equal(blind.context.status, "available");
+  assert.equal(blind.context.approved_at_ms, d);
+  assert.equal(blind.context.original_chart.receipt_ref, chart_ref);
+  assert.equal(blind.context.original_chart.bars[0].close, "210");
+  assert.ok(blind.request.includes("反证是收盘仍高于前高"));
+  assert.ok(blind.request.includes(support_ref));
+  assert.deepEqual(blind.context.missing, ["linked_counterevidence_record"]);
+  assert.deepEqual(blind.context.original_discussion.find((source: { event_ref: string }) => source.event_ref === revision.input_ref)
+    .verified_adjustments[0].price_delta, { price: "-10" });
+  assert.equal(blind.context.approval_evidence.find((entry: { kind: string }) => entry.kind === "proposal").account_check.margin.available, "50000");
+  app.complete_single_tool(blind.claim, blind.batch);
+  assert.equal(app.finalize(blind.claim), "succeeded");
+
+  const reveal = read_replay("揭晓成交");
+  assert.deepEqual(reveal.context.approval_evidence, blind.context.approval_evidence);
+  assert.deepEqual(reveal.context.original_discussion, blind.context.original_discussion);
+  assert.equal(reveal.context.reveal.episode.episode_ref, episode_id);
+  assert.equal(reveal.context.reveal.episode.pinned_version_ref, version_ref);
+  assert.equal(reveal.context.reveal.execution_scope, "visible_fills_for_approved_parent_order");
+  assert.partialDeepStrictEqual(reveal.context.reveal.later_updates, [{ refs: { record_ref: late_counter }, relation: "contradicts" }]);
+  assert.equal(reveal.context.reveal.later_market.receipt_ref, late_ref);
+  assert.deepEqual(reveal.context.reveal.later_market.bars.map((bar: { close: string }) => bar.close), ["191"]);
+  assert.deepEqual(reveal.context.reveal.fills.map((fill: { mode: string; quantity_delta: string }) => [fill.mode, fill.quantity_delta]),
+    [["simulated", "-0.012"], ["simulated", "0"]]);
+  assert.partialDeepStrictEqual(reveal.context.reveal.execution_summary, { visible_weighted_average_price: "100.6", fills_missing_fees: 2, market_slippage: null });
+  app.complete_single_tool(reveal.claim, reveal.batch);
+  assert.equal(app.finalize(reveal.claim), "succeeded");
+  app.reopen_for_tests();
+  assert.equal(app.result(blind.input_ref)?.text, "合成答复");
+  assert.equal(app.result(reveal.input_ref)?.text, "合成答复");
+  const processing = app.db.prepare("SELECT processing_json FROM inbox_events WHERE id=?");
+  const mark_withdrawn = app.db.prepare("UPDATE inbox_events SET processing_json=json_set(processing_json,?,'withdrawn_text') WHERE id=?");
+  const restore_processing = app.db.prepare("UPDATE inbox_events SET processing_json=? WHERE id=?");
+  for (const [event_ref, saved] of [[blind.input_ref, blind], [chart_origin.input_ref, blind],
+    [late.input_ref, reveal]] as const) {
+    const original = z.string().parse(processing.get(event_ref)?.processing_json);
+    for (const path of ["$.kind", "$.resolution.kind"]) {
+      mark_withdrawn.run(path, event_ref);
+      assert.equal(is_model_session_context_current(app.db, app.session_ref, saved.input_ref, saved.request), false, `${event_ref} ${path}`);
+      // A top-level withdrawal is a pre-reply disposition. Nested withdrawal can coexist with an older reply.
+      if (event_ref !== saved.input_ref || path === "$.resolution.kind") {
+        assert.notEqual(app.result(saved.input_ref)?.text, "合成答复", `${event_ref} ${path}`);
+      }
+      restore_processing.run(original, event_ref);
+    }
+  }
+
+  const other = setup_for_tests(t, app.path, false, "http");
+  const denied = read_replay("揭晓成交", fill_ref, Object.assign(other, { path: app.path }));
+  assert.equal(denied.context.status, "unavailable");
+  assert.ok(!denied.request.includes(fill_ref));
+  const in_flight = read_replay("揭晓成交");
+  const final = app.register(in_flight.claim, in_flight.batch, 0);
+  app.db.prepare("UPDATE accounts SET read_authorization_json=? WHERE id='demo-empty'").run('{"disabled":true}');
+  for (const old of [blind, reveal]) assert.notEqual(app.result(old.input_ref)?.text, "合成答复");
+  assert.deepEqual(app.commit(final).outcome, { kind: "rejected", reason: "item_not_applicable" });
+});
 
 const study_args = { annotation_index: 1, instruments: ["BTC", "ETH", "SOL"], lookback_days: 365, include_volume: true };
 const study_call = { type: "tool_use", id: "study", name: "start_market_study", input: study_args };
@@ -527,7 +756,11 @@ test("Session market study follow-up reads timestamped evidence across turns and
   assert.equal(app.complete(claim, batch), "completed");
   const next = app.prepare(claim);
   assert.equal(next.kind, "model");
-  const results = JSON.parse(next.model.request_json).messages.at(-1).content;
+  const { messages } = JSON.parse(next.model.request_json);
+  const results = messages.at(-1).content;
+  const timestamps = JSON.parse(messages[0].content).context.study_update_times;
+  assert.deepEqual(timestamps, Object.fromEntries([...recent.outcome.value.studies, ...value.studies].map(study =>
+    [String(study.updated_at_ms), new Date(Number(study.updated_at_ms)).toISOString()])));
   assert.equal(results[1].tool_use_id, by_ref.id);
   assert.deepEqual(JSON.parse(results[1].content), value);
   assert.doesNotMatch(next.model.request_json, /private_artifact/);
@@ -840,17 +1073,19 @@ test("Session defers restored earlier text until the active sender finishes acro
   const resumed = app.prepare(claim, app.access(claim, only_b));
   assert.deepEqual(resumed, next);
   app.complete_single_tool(claim, next, only_b);
-  assert.equal(app.finalize(claim), "continue");
+  assert.equal(app.finalize(claim), "succeeded");
   assert.equal(app.post(app.approve).reason, "pending_text");
 
   const only_a = app.channels([first]);
-  const earlier = app.reply(claim, [disposition], only_a);
+  const restored = app.claim();
+  assert.notEqual(restored.run_ref, claim.run_ref);
+  const earlier = app.reply(restored, [disposition], only_a);
   assert.equal(earlier.input.active_input_ref, a);
   assert.deepEqual(earlier.input.visible_input_refs, [a]);
-  assert.equal(has_approval_barrier(app.db, claim, earlier.model_call_ref), false);
-  app.complete_single_tool(claim, earlier, only_a);
-  assert.equal(app.prepare(claim).kind, "idle");
-  assert.equal(app.finalize(claim), "succeeded");
+  assert.equal(has_approval_barrier(app.db, restored, earlier.model_call_ref), false);
+  app.complete_single_tool(restored, earlier, only_a);
+  assert.equal(app.prepare(restored).kind, "idle");
+  assert.equal(app.finalize(restored), "succeeded");
   assert.deepEqual(app.db.prepare("SELECT input_id FROM tool_calls ORDER BY rowid").all().map(row => row.input_id), [b, b, a]);
   assert.equal(app.result(a)?.state, "reply");
   assert.equal(app.result(b)?.state, "reply");

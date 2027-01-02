@@ -105,7 +105,13 @@ test("two same-name calls retain separate ToolCallRefs and one business effect t
   assert.equal(await db.execute("record_step_completion", binding), "unfinished");
   assert.equal(await db.execute("finalize_run_if_idle", claim), "unfinished");
   assert.equal(sql.prepare("SELECT run_id FROM inbox_events WHERE id=?").get(next.event_ref)?.run_id, null);
-  assert.deepEqual(checkpoints.all(), before_tools);
+  const first_events = checkpoints.all();
+  assert.deepEqual(first_events.slice(0, before_tools.length), before_tools);
+  const tool_events = (tool_call_ref: string) => [
+    { version: 1, kind: "tool_started", model_call_ref: first.model_call_ref, tool_call_ref, status: "running" },
+    { version: 1, kind: "tool_finished", model_call_ref: first.model_call_ref, tool_call_ref, status: "succeeded" },
+  ];
+  assert.deepEqual(first_events.slice(before_tools.length).map(row => JSON.parse(String(row.state_json))), tool_events(one.tool_call_ref));
 
   // Expire only the synthetic lease so the real claim operation can take the next generation.
   assert.equal(sql.prepare("UPDATE agent_runs SET lease_expires_at=started_at+1 WHERE id=?").run(claim.run_ref).changes, 1);
@@ -121,7 +127,7 @@ test("two same-name calls retain separate ToolCallRefs and one business effect t
   const recovery_model = { ...model, access: recovery_access };
   const resumed = await db.execute("prepare_run_step", { claim: recovered, model: recovery_model });
   assert.deepEqual(resumed, { ...batch, tools: [{ ...one, status: "succeeded" }, two] });
-  assert.deepEqual(checkpoints.all(), before_tools);
+  assert.deepEqual(checkpoints.all(), first_events);
   await assert.rejects(db.execute("commit_general_tool", call), /Run claim/);
   assert.deepEqual(await db.execute("commit_general_tool", { ...call, request: { ...call.request,
     host: { ...call.request.host, ...recovery_work } } }), accepted);
@@ -155,11 +161,12 @@ test("two same-name calls retain separate ToolCallRefs and one business effect t
 
   const recovered_binding = { ...binding, claim: recovered };
   assert.equal(await db.execute("finalize_run_if_idle", recovered), "unfinished");
-  assert.deepEqual(checkpoints.all(), before_tools);
+  // The alias has its own result but did not start another business operation.
+  assert.deepEqual(checkpoints.all(), first_events);
   assert.equal(await db.execute("record_step_completion", recovered_binding), "completed");
   assert.equal(await db.execute("record_step_completion", recovered_binding), "completed");
   const after_tools = checkpoints.all();
-  assert.deepEqual(after_tools.slice(0, -1), before_tools);
+  assert.deepEqual(after_tools.slice(0, -1), first_events);
   assert.deepEqual(JSON.parse(String(after_tools.at(-1)?.state_json)), { version: 1, kind: "tool_result", last: "tool_result",
     model_call_ref: first.model_call_ref, completed_tool_result: [
       { tool_call_ref: one.tool_call_ref, tool_use_id: "use-one", status: "succeeded" },
@@ -167,13 +174,20 @@ test("two same-name calls retain separate ToolCallRefs and one business effect t
     ],
   });
 
-  assert.equal(await db.execute("finalize_run_if_idle", recovered), "continue");
-  const next_access = await db.execute("get_general_access", { ...channels, work: recovery_work });
-  const later = await db.execute("prepare_run_step", { claim: recovered, model: { ...model, access: next_access } });
+  assert.equal(await db.execute("finalize_run_if_idle", recovered), "succeeded");
+  const later_claim = await db.execute("claim_scope_work", worker);
+  assert.ok(later_claim && later_claim.scope.kind === "general");
+  assert.notEqual(later_claim.run_ref, recovered.run_ref);
+  const next_access = await db.execute("get_general_access", { ...channels, work: { scope: later_claim.scope,
+    run_ref: later_claim.run_ref, claim_generation: later_claim.claim_generation } });
+  const later = await db.execute("prepare_run_step", { claim: later_claim, model: { ...model, access: next_access } });
   assert.equal(later.kind, "model");
   assert.equal(later.input.active_input_ref, next.event_ref);
   assert.deepEqual(later.input.visible_input_refs, [next.event_ref]);
   assert.notEqual(later.model_call_ref, first.model_call_ref);
-  assert.deepEqual(checkpoints.all().slice(0, -1), after_tools);
+  const finished = sql.prepare("SELECT * FROM checkpoints WHERE run_id=? ORDER BY sequence").all(recovered.run_ref);
+  assert.deepEqual(finished, after_tools);
+  assert.equal(sql.prepare("SELECT kind FROM run_events WHERE run_id=? ORDER BY sequence DESC LIMIT 1")
+    .get(recovered.run_ref)?.kind, "run_finished");
   assert.deepEqual(saved_calls.all().map(row => row.input_id), [original.event_ref, original.event_ref]);
 });

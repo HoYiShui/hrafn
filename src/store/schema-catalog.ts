@@ -63,20 +63,36 @@ export function read_schema_sql(): string {
 }
 
 export function identify_schema(db: DatabaseSync, schema_sql = read_schema_sql()): ReturnType<typeof identify_catalog> {
-  const side_chat = schema_sql.match(/-- Side chat migration[\s\S]+?(?=PRAGMA user_version = 1;)/)?.[0];
+  const workspace = schema_sql.match(/-- Client workspace migration[\s\S]+?(?=PRAGMA user_version = 1;)/)?.[0];
+  if (workspace && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='workspace_operations'").get()) {
+    const previous = identify_schema(db, schema_sql.replace(workspace, ""));
+    if (previous.kind !== "current" && previous.kind !== "upgradeable") return previous;
+    return { kind: "upgradeable", sql: (previous.kind === "current" ? "" : previous.sql + ";\n") + workspace } as const;
+  }
+  const steering = schema_sql.match(/\n +-- Begin Session steering[\s\S]*?-- End Session steering/)?.[0];
+  const trigger = schema_sql.match(/CREATE TRIGGER models_bind_input_checkpoint [\s\S]*?\nEND;/)?.[0];
+  if (steering && trigger && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='models_bind_input_checkpoint' AND sql=?")
+    .get(trigger.replace(steering, "").slice(0, -1))) {
+    // Validate the entire prior catalog, including any older supported upgrades.
+    const previous = identify_schema(db, schema_sql.replace(steering, ""));
+    if (previous.kind !== "current" && previous.kind !== "upgradeable") return previous;
+    return { kind: "upgradeable", sql: (previous.kind === "current" ? "" : previous.sql + ";\n")
+      + `DROP TRIGGER models_bind_input_checkpoint;\n${trigger}` } as const;
+  }
+  const side_chat = schema_sql.match(/-- Side chat migration[\s\S]+?(?=-- Client workspace migration|PRAGMA user_version = 1;)/)?.[0];
   if (side_chat && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='side_chats'").get()) {
     const previous = identify_schema(db, schema_sql.replace(side_chat, ""));
     if (previous.kind !== "current" && previous.kind !== "upgradeable") return previous;
     return { kind: "upgradeable", sql: (previous.kind === "current" ? "" : previous.sql + ";\n") + side_chat } as const;
   }
-  const personal = schema_sql.match(/-- Personal conversation migration[\s\S]+?(?=-- Side chat migration|PRAGMA user_version = 1;)/)?.[0];
+  const personal = schema_sql.match(/-- Personal conversation migration[\s\S]+?(?=-- Side chat migration|-- Client workspace migration|PRAGMA user_version = 1;)/)?.[0];
   if (personal && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='personal_main_conversation'").get()) {
     const previous = identify_schema(db, schema_sql.replace(personal, ""));
     if (previous.kind !== "current" && previous.kind !== "upgradeable") return previous;
     return { kind: "upgradeable", sql: (previous.kind === "current" ? "" : previous.sql + ";\n") + personal } as const;
   }
   // Older fingerprint-based upgrades must also install the new Run and driver indexes.
-  const research = schema_sql.match(/-- Research runtime migration[\s\S]+?(?=-- Personal conversation migration|PRAGMA user_version = 1;)/)?.[0];
+  const research = schema_sql.match(/-- Research runtime migration[\s\S]+?(?=-- Personal conversation migration|-- Client workspace migration|PRAGMA user_version = 1;)/)?.[0];
   if (!research || db.prepare("SELECT 1 FROM pragma_table_info('agent_runs') WHERE name='research'").get()) {
     return identify_catalog(db, schema_sql);
   }

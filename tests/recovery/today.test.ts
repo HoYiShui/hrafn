@@ -12,6 +12,30 @@ const update = (text: string) => createHash("sha256").update(text).digest("hex")
 const sunday = Date.UTC(2026, 11, 26, 16);
 const minute = 60000;
 
+test("a saved evidence notice keeps its original message when Today distinguishes corrections from counterevidence", () => {
+  const state = create_briefing_state();
+  state.settings.proactive = true;
+  state.settings.quiet_start = state.settings.quiet_end;
+  const item = { kind: "evidence", session_ref: randomUUID(), message_ref: randomUUID(),
+    detail: "2026-12-26T16:00:00.000Z · 回到原会话核对依据", title: "BTC · 证据变化 · 请复核相关观察" };
+  const event = update(`follow:${item.message_ref}`);
+  state.checked_at_ms = sunday;
+  state.known = [event];
+  state.latest = 1;
+  state.notices.push({ id: 1, kind: "update", important: true, created_at_ms: sunday,
+    sources: [update(JSON.stringify([event, item.kind, item.session_ref, null, null, item.title, item.detail]))] });
+  const saved = briefing_state.parse(JSON.parse(JSON.stringify(state)));
+  const view = { items: [{ ...item, title: "BTC · 证据变化 · 证据已更正" }], more: false };
+  record_briefing_check(saved, sunday + minute, [event], view);
+  assert.equal(saved.notices.length, 1);
+  const [notice] = get_briefing_inbox(saved, view, [event]).notices;
+  assert.match(notice!.summary, /证据已更正/u);
+  assert.ok(record_briefing_feedback(saved, 1, "useful", sunday + minute, view, [event]));
+  const other = update(`follow:${randomUUID()}`);
+  assert.doesNotMatch(get_briefing_inbox(saved, view, [other]).notices[0]!.summary, /证据已更正/u);
+  assert.equal(record_briefing_feedback(saved, 1, "irrelevant", sunday + minute, view, [other]), false);
+});
+
 test("private briefings defer overnight, coalesce updates and retain clock boundaries across restart", () => {
   const state = create_briefing_state();
   const check = (m: number, updates: string[] = []) => record_briefing_check(state, sunday + m * minute, updates.map(update));

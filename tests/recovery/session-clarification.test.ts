@@ -100,7 +100,18 @@ async function start_clarification_fixture_for_tests(t: TestContext, telegram?: 
     assert.deepEqual(content.map(item => item.tool_use_id), calls.map(call => call.id));
     return { response: continuation.response, results: content.map(item => JSON.parse(item.content)) };
   }
-  return { db, database: fixture.db, session, post, send, read, start_agent, restart_core, next_model_request, get_input,
+  async function exhaust_clarification_reply(ref: string, response: ServerResponse) {
+    for (let step = 0; step <= 10; step++) {
+      if (step) {
+        const next = await next_model_request();
+        assert.equal(next.active, ref);
+        assert.deepEqual(next.messages.at(-2), { role: "assistant", content: [text("回复被截断")] });
+        response = next.response;
+      }
+      reply_for_tests(response, "max_tokens", [text("回复被截断")]);
+    }
+  }
+  return { db, database: fixture.db, session, post, send, read, start_agent, restart_core, next_model_request, get_input, exhaust_clarification_reply,
     wait_for_input, get_question, call_resolution };
 }
 
@@ -168,7 +179,7 @@ for (const [test_name, scenario] of [
     const finish = { kind: "finish_text", input_ref: b };
     assert.equal((await post(finish, "premature-finish")).reason, "not_finishable");
     assert.equal((await post(approve, "before-truncation")).reason, "pending_text");
-    reply_for_tests(continuation.response, "max_tokens", [text("回复被截断")]);
+    await app.exhaust_clarification_reply(b, continuation.response);
     const run = z.uuid().parse(app.get_input.get(b)?.run_id);
     await wait_for_for_tests(() => run_status.get(run)?.status === (c ? "queued" : "failed"));
     if (extra) {
@@ -281,7 +292,7 @@ test("Session replays saved clarification closures across Runs and recovers only
   assert.deepEqual(effects(), before);
   assert.equal(app.get_input.get(open)?.semantic_status, "needs_clarification");
   assert.deepEqual(app.get_input.get(other), untouched);
-  reply_for_tests(replay.response, "max_tokens", [text("回复被截断")]);
+  await app.exhaust_clarification_reply(c, replay.response);
   assert.notEqual(await app.wait_for_input(c, "pending", "failed"), original_run);
   assert.match(String((await app.read("repeated-answer", "results")).notice), /withdraw_text/);
   assert.equal((await post(approve)).reason, "pending_text");
@@ -296,7 +307,7 @@ test("Session replays saved clarification closures across Runs and recovers only
     { closures: [closure(open, d), closure(a, b)] }]);
   assert.partialDeepStrictEqual(app.get_input.get(open), { semantic_status: "resolved", resolved_by_event_id: d });
   assert.deepEqual(app.get_input.get(other), untouched);
-  reply_for_tests(mixed.response, "max_tokens", [text("回复被截断")]);
+  await app.exhaust_clarification_reply(d, mixed.response);
   await app.wait_for_input(d, "pending", "failed");
   assert.equal((await post({ kind: "withdraw_text", input_ref: d })).reason, "not_withdrawable");
   assert.partialDeepStrictEqual(await post({ kind: "finish_text", input_ref: d }),
@@ -340,7 +351,7 @@ test("Session refuses replay to another sender in the Topic and to the same send
     const ref = await send_input(id, explanation, user, topic);
     const replay = await app.call_resolution(ref, [resolve_clarification([a])]);
     assert.deepEqual(replay.results, [invalid_reference]);
-    reply_for_tests(replay.response, "max_tokens", [text("回复被截断")]);
+    await app.exhaust_clarification_reply(ref, replay.response);
     await app.wait_for_input(ref, "pending", "failed");
     assert.deepEqual(app.get_input.get(a), saved);
   }

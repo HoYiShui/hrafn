@@ -8,16 +8,19 @@ import { can_accept_telegram } from "../store/telegram-config.js";
 import { get_general_root, get_personal_main } from "../store/personal-conversations.js";
 import { regular_conversation } from "../store/side-chat-access.js";
 import { start_session } from "./start-session.js";
-import { enqueue_message, has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
+import { enqueue_message, outbox_status } from "../delivery/outbox-store.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "../context/active-recap.js";
 import { has_original_chart_reply, list_input_chart_drawings } from "../context/chart-drawings.js";
 import type { ChartDrawing } from "../contracts/chart.js";
 import { get_legacy_memory_order_reply } from "../context/session-results.js";
-import { get_legacy_memory_clarification_reply, is_session_reply_current } from "../context/conversation.js";
+import { get_legacy_memory_clarification_reply, get_readable_topic_reminder, is_session_reply_current } from "../context/conversation.js";
 import { get_failed_text_notice, get_pending_text_notice, get_stopped_text_recovery, model_pause_notice } from "./session-text.js";
-import { failed_session_input, unresolved_stopped_text } from "./session-queue.js";
+import { failed_session_input, is_session_batch_revoked, unresolved_stopped_text } from "./session-queue.js";
 import { define_operation } from "../store/db-operation.js";
-import { api_principal, scope_selector } from "../adapters/http/protocol.js";
+import { api_principal, request_id, scope_selector, steering_message } from "../adapters/http/protocol.js";
+import { get_stoppable_session_input, http_session_input_owner } from "./session-stop.js";
+import { steer_session_input } from "./session-steering.js";
+import { run_claim } from "./run_lifecycle.js";
 import { get_delivered_topic_proposal, get_telegram_decision_origin } from "../trading/proposal-views.js";
 import { inbound_record_request, ingress_operations } from "./ingress.js";
 import { can_read_personal_reply } from "../context/personal.js";
@@ -40,9 +43,11 @@ const client_result_request = z.object({ event_ref: z.uuid(), scope_ref: z.strin
   simulate: z.boolean().optional(), testnet: testnet_grants.optional(), personal: personal_binding.optional(),
   workspace_epoch: workspace_epoch_schema.optional() });
 
+const failed_quoted_discussion = `(e.source='http' AND e.kind='user_message' AND e.processing_json->>'$.kind'='inapplicable'
+  AND e.processing_json->>'$.reason'='paired_quote_unavailable')`;
 export const client_result_input = `(c.kind='general' OR (c.kind='session' AND (
   json_extract(e.processing_json,'$.kind') IN ('session_command','withdrawn_text')
-  OR (e.kind='user_message' AND e.run_id IS NOT NULL))))`;
+  OR (e.kind='user_message' AND e.run_id IS NOT NULL) OR ${failed_quoted_discussion})))`;
 export const client_order_view = `(c.kind='session' AND e.source='http' AND o.status='sent'
   AND o.delivery_result_json->>'$.kind'='api_available' AND EXISTS (
     SELECT 1 FROM proposal_views v WHERE v.id=o.view_id AND v.session_id=c.session_id
@@ -63,7 +68,7 @@ export const client_result_columns = `c.kind, e.semantic_status, r.status AS run
         AND r.error_json->>'$.kind'='access_denied' AND r.error_json->>'$.model_call_ref'=call.model_call_id)
   ) END AS replacement_readable,
   json_extract(e.processing_json,'$.outcome.kind') AS outcome, e.processing_json->>'$.kind' AS disposition,
-  ${unresolved_stopped_text} AS stopped_text_unresolved`;
+  ${failed_quoted_discussion} AS quoted_discussion_failed, ${unresolved_stopped_text} AS stopped_text_unresolved`;
 export const client_result_joins = `LEFT JOIN agent_runs r ON r.id=e.run_id
   LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.operation='send' AND o.health_revision IS NULL
     AND o.dedupe_key=(CASE WHEN e.source='http' THEN 'http:reply:' ELSE 'telegram:reply:' END)||e.id
@@ -126,6 +131,7 @@ export function project_client_result(db: DatabaseSync, row: Record<string, SQLO
     return { state: "stopped", ...(row.stopped_text_unresolved === 1 && get_stopped_text_recovery(db, args.event_ref)) };
   }
   if (row.outcome === "no_reply") return { state: "no_reply" as const };
+  if (row.quoted_discussion_failed === 1) return { state: "failed", notice: "无法核验引用的原话，本条讨论未完成。" };
   if (row.run_status === "failed" || row.input_failed === 1) {
     const notice = row.kind === "session" ? get_failed_text_notice(db, args.event_ref)
       : row.run_error === "model_unavailable" ? model_pause_notice : undefined;
@@ -164,6 +170,31 @@ function get_dialogue_parent(db: DatabaseSync, { authorization, target, reply, m
 }
 
 export const client_scope_operations = {
+  steer_session_text: define_operation("write", z.strictObject({ scope_ref: z.uuid(), request_id, message: steering_message,
+    workspace_epoch: workspace_epoch_schema.optional() }), (db, { scope_ref, request_id, message, workspace_epoch }) => {
+    const event_ref = message.steer_event_ref;
+    const target = db.prepare(`SELECT e.run_id,e.semantic_status,s.id session_ref ${http_session_input_owner}
+      AND e.scope_id=? AND e.id=?`).get(JSON.stringify(api_principal), scope_ref, event_ref);
+    if (!target || !can_access_analysis_input(db, event_ref, z.uuid().parse(target.session_ref))) return { kind: "not_found" } as const;
+    const now = Date.now();
+    const request = { authorization: { scope_ref, source: "http", principal: api_principal }, received_at: now, workspace_epoch,
+      event: { source_event_id: request_id, kind: "user_message", payload_json: JSON.stringify(message) } };
+    // Replays still require ownership, but the original input has already retired.
+    if (db.prepare("SELECT 1 FROM inbox_events WHERE source='http' AND source_event_id=?").get(request_id)) {
+      return ingress_operations.record_inbound_event.run(db, request);
+    }
+    if (target.semantic_status !== "pending") return { kind: "inactive" } as const;
+    const run_id = target.run_id ?? db.prepare(`SELECT id FROM agent_runs WHERE scope_id=? AND research=0
+      AND status IN ('running','queued')`).get(scope_ref)?.id;
+    if (!run_id) return { kind: "inactive" } as const;
+    const run = run_claim.shape.run_ref.parse(run_id);
+    const active = get_stoppable_session_input(db, run);
+    if (!active) return { kind: "inactive" } as const;
+    if (active.event_ref !== event_ref || is_session_batch_revoked(db, run, active.model_call_ref)) return { kind: "not_found" } as const;
+    const receipt = ingress_operations.record_inbound_event.run(db, request);
+    if (receipt.kind === "accepted") steer_session_input(db, run, event_ref, receipt.event_ref, now);
+    return receipt;
+  }),
   record_general_text: define_operation("write", topic_text.omit({ authorization: true }).extend({
     source: z.string(), user_id: telegram_user_id, paired: z.boolean(),
   }), (db, args) => {
@@ -232,7 +263,7 @@ export const client_scope_operations = {
     if (reply?.kind === "bot_message") {
       if (reply.bot_source !== source) return null;
       const remote_id = reply.message_id;
-      if (has_sent_topic_reminder(db, { scope_id: scope_ref, source, target_json, remote_id })
+      if (get_readable_topic_reminder(db, { scope_id: scope_ref, source, user_id: principal.id, target_json, remote_id, received_at })
         || get_delivered_topic_proposal(db, { scope_ref, source, target_json, remote_id })) {
         reply_to = remote_id;
       }

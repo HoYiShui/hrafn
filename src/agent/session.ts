@@ -1,3 +1,4 @@
+import { get_model_feedback } from "./turn.js";
 import { is_research_tool } from "../contracts/research.js";
 import { get_visible_web_fetch_result } from "../tool_runtime/public-research.js";
 import type { DatabaseSync } from "node:sqlite";
@@ -6,16 +7,18 @@ import { z } from "zod";
 import { is_discussion_input, is_discussion_only_input, restore_user_message } from "../adapters/http/protocol.js";
 import type { MessagesRequest } from "../adapters/llm/messages.js";
 import { get_owned_study_input, list_market_study_selections } from "../context/market-study.js";
+import { get_required_discussion_quote, has_paired_session_quote } from "../context/paired-dialogue.js";
 import { create_dialogue_web_source_reader } from "../context/dialogue-web-sources.js";
 import { get_discussion_fibonacci_levels, get_discussion_position_metrics, get_verified_adjustments } from "../context/chart-drawings.js";
 import { build_session_context, can_reference_current_record, create_session_reply_reader, get_input_memory_failure, get_session_basis, get_session_input,
-  is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
+  create_watch_request_validator, is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { list_workspace_plans } from "../context/session-plans.js";
+import { build_fill_replay_context, fill_replay_instructions, get_fill_replay_input, is_fill_replay_text } from "../context/fill-replay.js";
 import { list_input_watch_cancellations } from "../context/session-results.js";
 import { is_session_account_read_current } from "../context/facts.js";
 import { list_input_watch_registrations } from "../context/session-search.js";
 import { is_watch_proposal_read_current } from "../context/watch-closes.js";
-import { parse_session_reply, record_evidence_receipt, watch_registration_receipt } from "../contracts/conversation.js";
+import { market_studies_result, parse_session_reply, record_evidence_receipt, watch_registration_receipt } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import { isDeepStrictEqual } from "node:util";
 import { get_saved_paired_history, type PersonalBinding, type PersonalTurns } from "../contracts/personal.js";
@@ -49,6 +52,14 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   max_tokens?: number, preferences?: ModelPreferences, paired_history?: PersonalTurns, paired = false, personal?: PersonalBinding) {
   if (claim.scope.kind !== "session") throw new Error("Expected Session scope");
   const { session_ref, scope_ref } = claim.scope;
+  const replay = get_fill_replay_input(db, session_ref, active);
+  if (replay) {
+    const context = build_fill_replay_context(db, session_ref, active, replay, create_session_reply_reader(db, session_ref, personal));
+    const request: MessagesRequest = { model, system: fill_replay_instructions, tools: [], stream: false,
+      messages: [{ role: "user", content: JSON.stringify({ context }) }],
+      ...(max_tokens === undefined ? {} : { max_tokens }) };
+    return { request_json: JSON.stringify(request), watch_replay_refs: undefined };
+  }
   const study_analysis = get_study_analysis_input(db, active, session_ref);
   if (study_analysis) {
     const request: MessagesRequest = { model, system: study_script_instructions, tools: [], stream: false,
@@ -59,13 +70,19 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const inputs = visible.map(ref => {
     const input = get_session_input(db, scope_ref, ref);
     const active_input = ref === active;
-    if (input.kind === "user_message" && input.channel === "http" && input.reply_to
-      && !paired_history?.some(turn => turn.origin === "telegram" && turn.event_ref === input.reply_to?.event_ref)) {
-      delete input.reply_to;
+    if (input.kind === "user_message" && input.channel === "http" && input.reply_to) {
+      const quote = get_required_discussion_quote(input.text, input.reply_to);
+      if (quote) {
+        if (!active_input) return null;
+        if (!has_paired_session_quote(paired_history, quote)) throw new Error("Discussion quote is unavailable");
+      }
+      if (!quote && !paired_history?.some(turn => turn.origin === "telegram" && turn.event_ref === input.reply_to?.event_ref)) {
+        delete input.reply_to;
+      }
     }
     if (input.kind !== "watch") return { ...input, active: active_input };
     return { ...input, active: active_input, event: build_market_watch_display_for_model(input.event) ?? input.event };
-  });
+  }).filter(input => input !== null);
   const active_input = inputs.find(input => input.active);
   const discussion = active_input?.kind === "user_message" && active_input.channel === "http" && is_discussion_input(active_input.text);
   const discussion_only = discussion && is_discussion_only_input(active_input.text);
@@ -81,7 +98,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     ? list_input_watch_controls(db, session_ref, active) : [];
   const attachment = discussion && restore_user_message(active_input.text).discussion;
   const verified_adjustments = attachment && attachment.adjustments?.length
-    ? get_verified_adjustments(db, active, attachment, create_session_reply_reader(db, session_ref)) : undefined;
+    ? get_verified_adjustments(db, active, attachment, create_session_reply_reader(db, session_ref, personal)) : undefined;
   const mode: SessionPromptMode = market_observation ? http_market_watch ? "http_watch" : "telegram_watch"
     : active_input?.kind !== "user_message" ? "fixed_watch"
     : discussion_only ? "answer" : discussion ? "discussion"
@@ -90,8 +107,10 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const can_offer_workspace_action = mode === "http" && !!db.prepare(`SELECT 1 FROM inbox_events
     WHERE id=? AND source='http' AND json_type(payload_json,'$.workspace_epoch')='text'`).get(active);
   const has_trend_line = chart_evidence.some(evidence => evidence.submitted_trend_line !== undefined);
+  const private_discussion_reply = mode === "discussion" && active_input?.kind === "user_message"
+    && !!active_input.reply_to && !!attachment;
   const tools = build_session_model_tools(mode, chart_evidence.length > 0, undefined, has_study_selection,
-    { has_trend_line, can_offer_workspace_action })
+    { has_trend_line, can_offer_workspace_action, private_discussion_reply })
     .filter(tool => !["read_market_studies", "read_study_analysis"].includes(tool.name)
       || get_owned_study_input(db, watch_input)?.semantic_status === "pending");
   const research_tools = list_research_tools(tools);
@@ -117,28 +136,42 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     ...(verified_adjustments && { verified_adjustments }),
     ...(registrations.length && { watch_registrations: registrations.slice(0, 32) }),
     ...(controls.length && { watch_controls: controls.slice(-32) }),
-    ...(get_input_memory_failure(db, active) && { memory_save_failed: true }) };
+    ...(get_input_memory_failure(db, active, { personal }) && { memory_save_failed: true }) };
   const basis = get_session_basis(db, session_ref, active);
   const messages: MessageParam[] = [];
   const replayed_model_call_refs: string[] = [];
+  const study_update_times = new Map<number, string>();
   const watch_registration_failures: { tool_use_id: string; reason: z.infer<typeof stale_registration>["reason"] }[] = [];
   const cancellations = new Map(list_input_watch_cancellations(db, session_ref, active).map(row => [row.tool_call_ref, row]));
   const rejected_proportion = db.prepare(`SELECT 1 FROM tool_calls t WHERE t.input_id=? AND t.status='failed'
     AND t.tool_name IN ('create_proposal','replace_proposal_items') AND t.error_json->>'$.reason'='item_not_applicable'
     AND EXISTS (SELECT 1 FROM json_tree(t.args_json) WHERE key='kind' AND value='proportion') LIMIT 1`).get(active);
-  const previous = db.prepare(`SELECT m.id,m.request_json,m.response_json,s.tool_call_refs_json,
-    (m.request_json->>'$.messages[0].content')->>'$.basis.version_ref' version_ref FROM model_calls m
+  // Sort references, not the growing request bodies. A basis revision is only
+  // relevant to a memory write. Watch validates its own original requests.
+  const previous = db.prepare(`SELECT m.id,m.step_id,m.response_json,s.tool_call_refs_json FROM model_calls m
     JOIN agent_steps s ON s.id=m.step_id JOIN checkpoints c ON c.id=m.input_checkpoint_id
     WHERE s.run_id=? AND s.status='succeeded' AND m.status='succeeded'
       AND json_extract(c.state_json,'$.active_input_ref')=? ORDER BY c.sequence`).all(claim.run_ref, active);
+  const saved_request = db.prepare(`SELECT request_json FROM model_calls WHERE id=?`);
+  const memory_basis = db.prepare(`SELECT (request_json->>'$.messages[0].content')->>'$.basis.version_ref' version_ref
+    FROM model_calls WHERE id=?`);
+  const is_watch_current = market_observation ? create_watch_request_validator(db, session_ref, active, personal) : undefined;
   for (const row of previous) {
     const model_call_ref = z.uuid().parse(row.id);
     if (is_session_batch_revoked(db, claim.run_ref, model_call_ref)) continue;
-    const request_json = z.string().parse(row.request_json);
+    const request_json = z.string().parse(saved_request.get(model_call_ref)?.request_json);
     const prior = get_saved_paired_history(request_json);
     if (prior !== undefined && !isDeepStrictEqual(prior, paired_history)) continue;
-    const current = is_model_session_context_current(db, session_ref, active, request_json, { model_call_ref, personal });
+    const current = is_watch_current ? is_watch_current(model_call_ref)
+      : is_model_session_context_current(db, session_ref, active, request_json, { model_call_ref, personal });
     if (market_observation && !current) continue;
+    if (row.tool_call_refs_json === "[]") {
+      const feedback = get_model_feedback(db, String(row.step_id));
+      if (feedback) {
+        if (current) messages.push(...feedback);
+        continue;
+      }
+    }
     const { content, tools: calls } = parse_session_reply(String(row.response_json));
     // The host completes text-only replies internally. If the input is still active,
     // regenerate from the current snapshot without replaying the rejected draft or receipt.
@@ -174,7 +207,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       return { type: "tool_result" as const, tool_use_id: tool.tool_use_id, content,
         ...(saved?.status === "failed" && { is_error: true }) };
     });
-    if (current && (!has_memory || row.version_ref === context.system.version_ref) && results.every((result, index) => {
+    if (current && (!has_memory || memory_basis.get(model_call_ref)?.version_ref === context.system.version_ref) && results.every((result, index) => {
       const saved: unknown = JSON.parse(result.content);
       const tool = calls[index];
       // An equivalent refresh can preserve an in-flight answer. A new step needs a
@@ -192,7 +225,8 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
         return is_watch_chart_result_current(db, watch_input, JSON.parse(tool.args_json), saved);
       }
       const ref = refs[index];
-      if (!result.is_error && tool?.tool_name === "record_memory" && (!ref || !is_input_memory_current(db, active, ref.tool_call_ref))) return false;
+      if (!result.is_error && tool?.tool_name === "record_memory"
+        && (!ref || !is_input_memory_current(db, active, ref.tool_call_ref, { personal }))) return false;
       if (!result.is_error && tool?.tool_name === "record_evidence") {
         const receipt = record_evidence_receipt.safeParse(saved);
         if (!receipt.success || !can_reference_current_record(db, session_ref, receipt.data, active)) return false;
@@ -200,6 +234,11 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       return is_session_context_result_current(db, session_ref, active, saved, undefined, personal)
         || is_session_context_result_current(db, session_ref, active, saved, model_call_ref, personal);
     })) {
+      for (const [index, result] of results.entries()) {
+        if (result.is_error || calls[index]?.tool_name !== "read_market_studies") continue;
+        const { studies } = market_studies_result.parse(JSON.parse(result.content));
+        for (const { updated_at_ms } of studies) study_update_times.set(updated_at_ms, new Date(updated_at_ms).toISOString());
+      }
       messages.push({ role: "assistant", content }, { role: "user", content: results });
       if (market_observation) replayed_model_call_refs.push(model_call_ref);
       continue;
@@ -234,7 +273,8 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     WHERE event_ref IN (SELECT value FROM json_each(?))`).all(JSON.stringify(visible)).map(row => row.event_ref) : []);
   const audience = inputs.filter(input => {
     if (input.active) return true;
-    if (internal.has(active) || internal.has(input.input_ref)) return false;
+    if (internal.has(active) || internal.has(input.input_ref)
+      || (input.kind === "user_message" && input.channel === "http" && is_fill_replay_text(input.text))) return false;
     if (input.kind === "user_message" && active_input?.kind === "user_message") {
       return input.channel === active_input.channel && (!paired || input.actor === active_input.actor);
     }
@@ -242,6 +282,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   });
   const model_inputs = chart_evidence.length ? audience.map(input => input.active ? { ...input, chart_evidence } : input) : audience;
   messages.unshift({ role: "user", content: JSON.stringify({ inputs: model_inputs, context: { ...context, paired_history,
+    ...(study_update_times.size && { study_update_times: Object.fromEntries(study_update_times) }),
     ...(watch_registration_failures.length && { watch_registration_failures }) }, basis }) });
   const instructions = build_session_prompt({ mode, tools, preferences,
     has_discussion_history: context.history.some(input => !!input.discussion),

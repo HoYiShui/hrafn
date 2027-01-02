@@ -176,7 +176,9 @@ async function verify_drill_restore(config: DrillConfig, confirmed: ReadonlyMap<
   assert.deepEqual(await client.get_receipt(first_id), confirmed.get(first_id));
   const startup_to_query_ms = Math.round(performance.now() - started);
   using db = new DatabaseSync(config.HRAFN_DB_PATH, { readOnly: true, timeout: 1000 });
-  await wait_for(() => count_active_jobs(db) === 0 ? true : undefined);
+  // Independent inputs can be between Runs with no active driver yet.
+  const processed = db.prepare("SELECT count(*) AS n FROM inbox_events WHERE semantic_status='processed'");
+  await wait_for(() => processed.get()?.n === confirmed.size && count_active_jobs(db) === 0 ? true : undefined);
   const startup_to_drain_ms = Math.round(performance.now() - started);
   const denied = await client.request(`/v1/receipts/${first_id}`, {}, old_token);
   assert.equal(denied.status, 401);

@@ -184,13 +184,39 @@ test("Topic approval feedback identifies the original request and exact card aft
     assert.match(String(args.text), /收到.*放弃/u);
     receipts.delete(action);
   }
+  using db = new DatabaseSync(app.db, { readOnly: true, timeout: 2000 });
+  const decisions = db.prepare(`SELECT e.source_event_id update_id,e.kind,d.action,d.outcome
+    FROM proposal_decisions d JOIN inbox_events e ON e.id=d.input_id ORDER BY e.source_event_id`);
+  assert.deepEqual(decisions.all(), []);
+  const follow = telegram_message_for_tests(104, "解释这张确认卡", { thread: topic_id });
+  follow.message.message_id = 7104;
+  const quoted_card = { ...follow.message, message_id: first.remote, from: { id: 781, is_bot: true } };
+  const quoted_update = { ...follow, message: { ...follow.message, reply_to_message: quoted_card } };
+  tg.updates.push(quoted_update);
+  const text = "这张确认卡用于记录安排。";
+  (await model.next(3)).send([{ type: "text", text }], "end_turn");
+  const final_sends = () => tg.calls.filter(call => call.method === "sendMessage" && call.args.text === text);
+  const get_quote = db.prepare(`SELECT e.id event_ref,e.kind,e.payload_json->>'reply_to' reply_to,
+    e.payload_json->'dialogue_parent' dialogue_parent,m.status FROM inbox_events e
+    LEFT JOIN outbox_messages m ON m.id=e.processing_json->>'message_ref'
+    WHERE e.source='telegram:781' AND e.source_event_id='104'`);
+  await wait_for_for_tests(() => get_quote.get()?.status === "sent");
+  const quote = get_quote.get();
+  assert.partialDeepStrictEqual(quote, { kind: "user_message", reply_to: String(first.remote), dialogue_parent: null });
+  assert.deepEqual(decisions.all(), []);
+  assert.equal(db.prepare("SELECT count(*) n FROM proposal_items WHERE approval_decision_id IS NOT NULL").get()?.n, 0);
+  t.diagnostic(JSON.stringify({ source: "telegram:781", update_id: follow.update_id, message_id: follow.message.message_id,
+    card_message_id: first.remote, quote, decisions: decisions.all(), sends: final_sends() }));
+  assert.deepEqual(final_sends(), [{ method: "sendMessage", args: { chat_id: String(chat_id), message_thread_id: topic_id, text,
+    reply_parameters: { message_id: follow.message.message_id, allow_sending_without_reply: true } } }]);
+
   const before_clicks = tg.messages.size;
-  click_card(104, { ...first, remote: other.remote });
-  click_card(105, second);
-  click_card(106, first);
+  click_card(105, { ...first, remote: other.remote });
+  click_card(106, second);
+  click_card(107, first);
   await wait_for_for_tests(() => tg.messages.size === before_clicks + 3);
   const feedback = [...tg.messages.values()].slice(before_clicks);
-  const [invalid, second_result, first_result] = await Promise.all([read_result(104, topic), read_result(105, topic), read_result(106, topic)]);
+  const [invalid, second_result, first_result] = await Promise.all([read_result(105, topic), read_result(106, topic), read_result(107, topic)]);
   assert.match(invalid.text, /原确认卡/u);
   assert.equal(invalid.reply_to, undefined);
   assert.equal(second_result.text, "已记录本次安排，未授权交易。");
@@ -203,11 +229,20 @@ test("Topic approval feedback identifies the original request and exact card aft
     { message_id: second.remote, allow_sending_without_reply: true },
     { message_id: first.remote, allow_sending_without_reply: true },
   ]));
+  const accepted_decisions = decisions.all().filter(decision => decision.outcome === "accepted").map(row => ({ ...row }));
+  assert.deepEqual(accepted_decisions, [
+    { update_id: "106", kind: "user_callback", action: "approve", outcome: "accepted" },
+    { update_id: "107", kind: "user_callback", action: "approve", outcome: "accepted" },
+  ]);
+  t.diagnostic(JSON.stringify({ source: "telegram:781", callbacks: [
+    { update_id: 105, message_id: other.remote }, { update_id: 106, message_id: second.remote },
+    { update_id: 107, message_id: first.remote },
+  ], decisions: decisions.all(), sends: feedback.map(args => ({ method: "sendMessage", args })) }));
   assert.deepEqual(second_result.reply_to, { event_ref: original[1]!.event_ref, part: "reply" });
   assert.deepEqual(first_result.reply_to, { event_ref: original[0]!.event_ref, part: "reply" });
   assert.equal((await read_result(102, topic)).event_ref, second_result.reply_to?.event_ref);
-  assert.equal((await answer(105, sibling)).status, 404);
-  assert.equal((await answer(105, topic, 43)).status, 404);
+  assert.equal((await answer(106, sibling)).status, 404);
+  assert.equal((await answer(106, topic, 43)).status, 404);
   assert.deepEqual(await read_messages(sibling), sibling_page);
 
   assert.ok(core.child.kill("SIGTERM"));
@@ -215,12 +250,13 @@ test("Topic approval feedback identifies the original request and exact card aft
   const prior_sends = tg.calls.filter(call => call.method === "sendMessage").length;
   const prior_polls = tg.calls.length;
   await app.start(env);
-  await wait_for_for_tests(() => tg.calls.slice(prior_polls).some(call => call.method === "getUpdates" && call.args.offset === 107));
-  assert.deepEqual(await read_result(105, topic), second_result);
-  assert.deepEqual(await read_result(106, topic), first_result);
-  assert.deepEqual(await read_messages(topic), original);
+  await wait_for_for_tests(() => tg.calls.slice(prior_polls).some(call => call.method === "getUpdates" && call.args.offset === 108));
+  assert.deepEqual(await read_result(106, topic), second_result);
+  assert.deepEqual(await read_result(107, topic), first_result);
+  assert.deepEqual(await read_messages(topic), [...original, { event_ref: quote?.event_ref, text: follow.message.text }]);
   assert.equal(tg.calls.filter(call => call.method === "sendMessage").length, prior_sends);
   assert.equal(tg.messages.size, before_clicks + 3);
+  t.diagnostic(JSON.stringify({ callback_restart_send_count: tg.calls.filter(call => call.method === "sendMessage").length - prior_sends }));
 });
 
 function topic_for_tests(tg: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>>, db: DatabaseSync) {

@@ -54,7 +54,7 @@ function list_dependents(db: DatabaseSync, ref: string) {
     ORDER BY w.session_id,w.id`).all(ref).map(row => z.object({ id: z.uuid(), session_id: z.uuid() }).parse(row));
 }
 
-type ModelEvidence = { can_reference: (source: Source) => boolean };
+type ModelEvidence = { can_reference: (source: Source) => boolean; can_notify_watch_dependents?: boolean };
 
 export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evidence, model?: ModelEvidence): SessionResult {
   const { session_ref, now, input_ref } = input;
@@ -109,6 +109,7 @@ export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evi
     }
     link(target.column, target.id, assessment.relation);
   }
+  if (dependents.size && model?.can_notify_watch_dependents === false) return denied;
   for (const source of content.sources) if (source.kind === "record") link("target_record_id", source.source.record_ref, "derived_from");
   if (correction?.kind === "counterevidence") link("target_record_id", correction.against.record_ref, "contradicts");
   const record_ref = randomUUID();

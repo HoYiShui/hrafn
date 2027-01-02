@@ -113,14 +113,22 @@ export function get_discussion_position_metrics(discussion: DiscussionAttachment
 }
 
 export function get_verified_adjustments(db: DatabaseSync, input_ref: string, discussion: DiscussionAttachment,
-  is_reply_current: (ref: string) => boolean) {
+  is_reply_current: (ref: string) => boolean, historical?: (drawing_ref: string, refs: string[]) => void) {
   const readable = create_chart_reply_reader(db, input_ref, is_reply_current);
   return discussion.adjustments?.flatMap(({ annotation_index, drawing_ref, revision }) => {
     const adjusted = discussion.annotations[annotation_index];
-    const original = get_owned_chart_drawing(db, input_ref, drawing_ref, ref => ref !== input_ref && readable(ref));
-    if (!adjusted || !original || original.removed || original.revision !== revision || !is_same_chart_market(original, discussion)) return [];
+    const sources = new Set<string>();
+    const original = get_owned_chart_drawing(db, input_ref, drawing_ref, ref => {
+      if (ref === input_ref || !readable(ref)) return false;
+      if (historical) sources.add(ref);
+      return true;
+    }, historical ? revision : undefined);
+    if (!adjusted || !original || original.removed || original.revision !== revision || original.as_of_ms > discussion.as_of_ms
+      || !is_same_chart_market(original, discussion)) return [];
     const price_delta = get_price_deltas(original.annotation, adjusted);
-    return price_delta ? [{ annotation_index, original_author: "agent", original, adjusted_author: "user", adjusted, price_delta }] : [];
+    if (!price_delta) return [];
+    historical?.(drawing_ref, [...sources]);
+    return [{ annotation_index, original_author: "agent", original, adjusted_author: "user", adjusted, price_delta }];
   }) ?? [];
 }
 

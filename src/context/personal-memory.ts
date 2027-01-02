@@ -18,6 +18,7 @@ import { get_personal_access, get_saved_personal_memory, is_personal_input } fro
 type MemoryRecord = PersonalMemory["records"][number];
 type EntryWindow = NonNullable<ReturnType<typeof get_entry_window>>;
 const excerpt_length = 480;
+const entry_timing_terms = ["入场", "进场", "开仓", "抢跑"];
 const entry_report = /收(?:盘|线)[前后][^，。；\n]{0,16}(?:入场|进场|开仓)|等到收(?:盘|线)[^，。；\n]{0,12}才(?:入场|进场|开仓)|(?:入场|进场|开仓)比计划(?:早|晚)|(?:没有|没)抢跑/;
 
 function quote_record(source: MemoryRecord, text: string): MemoryRecord {
@@ -146,9 +147,10 @@ function list_memory_notes(db: DatabaseSync, reader: ReturnType<typeof create_re
   return memories;
 }
 
-function list_memory(db: DatabaseSync, binding: PersonalBinding | undefined, terms: string[], limit: number, active?: string): PersonalMemory {
+function list_memory(db: DatabaseSync, binding: PersonalBinding | undefined, terms: string[], limit: number,
+  active?: string, note_terms = terms): PersonalMemory {
   const reader = create_record_reader(db, binding);
-  const memories = list_memory_notes(db, reader, terms, limit, !!active);
+  const memories = list_memory_notes(db, reader, note_terms, limit, !!active);
   const records = active && !terms.length ? [] : reader.search_records(terms, limit, active);
   return { memories: memories.slice(0, limit), records: records.slice(0, limit), more: memories.length > limit || records.length > limit };
 }
@@ -181,7 +183,7 @@ export function get_session_personal_memory(db: DatabaseSync, session_ref: strin
   const terms = [...new Set([...memory_segmenter.segment(text.toLowerCase())]
     .filter(part => part.isWordLike && part.segment.length > 1).map(part => part.segment))].slice(0, 8);
   // ICU can split 入场 into two discarded characters. Match the trading terms directly for habit reviews.
-  if (timing_query) terms.push("入场", "进场", "开仓", "抢跑");
+  if (timing_query) terms.push(...entry_timing_terms);
   if (!terms.length) return;
   // TradingSession replay has no Personal Telegram grant. Use Desktop originals throughout the dependency chain.
   const limit = 6;
@@ -366,14 +368,15 @@ export function get_personal_memory(db: DatabaseSync, active: string, binding?: 
   if (saved) return can_read_personal_memory(db, saved, binding) ? saved : null;
   const input = db.prepare("SELECT payload_json->>'$.text' text,received_at FROM inbox_events WHERE id=?").get(active)!;
   const text = String(input.text);
+  const user_text = restore_user_message(text).text;
   const terms = build_personal_memory_terms(text);
-  const snapshot = list_memory(db, binding, terms, 6, active);
+  const note_terms = user_text && is_entry_timing_review_query(user_text) ? [...terms, ...entry_timing_terms] : terms;
+  const snapshot = list_memory(db, binding, terms, 6, active, note_terms);
   const current = get_current_ranking(db, text, binding, ranking?.input_ref === active ? ranking.scored : undefined, active);
-  if (current.scoring !== "unavailable") apply_personal_ranking(db, binding, snapshot, current.matches, terms);
+  if (current.scoring !== "unavailable") apply_personal_ranking(db, binding, snapshot, current.matches, note_terms);
   apply_recall_coverage(snapshot, current);
-  const period_text = restore_user_message(text).text;
-  const period_query = !!period_text && is_entry_period_query(period_text);
-  const window = period_query ? get_entry_window(period_text, Number(input.received_at)) : get_entry_window(text, Date.now());
+  const period_query = !!user_text && is_entry_period_query(user_text);
+  const window = period_query ? get_entry_window(user_text, Number(input.received_at)) : get_entry_window(text, Date.now());
   if (window?.time_zone) {
     const { entry_periods } = get_entry_review(db, window, true);
     if (entry_periods) snapshot.entry_periods = entry_periods;
@@ -382,11 +385,15 @@ export function get_personal_memory(db: DatabaseSync, active: string, binding?: 
   return snapshot;
 }
 
+function is_personal_entry_review_current(db: DatabaseSync, saved: PersonalMemory) {
+  return (!saved.entry_review || isDeepStrictEqual(saved.entry_review, get_entry_review(db, saved.entry_review, true)))
+    && (!saved.entry_periods || isDeepStrictEqual(saved.entry_periods, get_entry_review(db, saved.entry_periods, true).entry_periods));
+}
+
 export function can_read_personal_memory(db: DatabaseSync, saved: PersonalMemory, binding?: PersonalBinding) {
+  if (!is_personal_entry_review_current(db, saved)) return false;
   const reader = create_record_reader(db, binding);
   const current = db.prepare(`${current_memory} AND r.id=? AND r.revision=?`);
-  if (saved.entry_review && !isDeepStrictEqual(saved.entry_review, get_entry_review(db, saved.entry_review, true))) return false;
-  if (saved.entry_periods && !isDeepStrictEqual(saved.entry_periods, get_entry_review(db, saved.entry_periods, true).entry_periods)) return false;
   return saved.memories.every(item => {
     const row = current.get(item.record_ref, item.revision);
     return !!row && isDeepStrictEqual(item, get_memory(row, reader));
@@ -394,6 +401,7 @@ export function can_read_personal_memory(db: DatabaseSync, saved: PersonalMemory
 }
 
 export function can_read_personal_memory_sources(db: DatabaseSync, saved: PersonalMemory, binding?: PersonalBinding) {
+  if (!is_personal_entry_review_current(db, saved)) return false;
   const reader = create_record_reader(db, binding);
   return saved.records.every(reader.is_current_record) && saved.memories.every(item =>
     isDeepStrictEqual(item.sources, reader.list_sources(item.sources.map(source => source.event_ref)))

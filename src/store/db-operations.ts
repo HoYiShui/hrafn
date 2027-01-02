@@ -14,6 +14,7 @@ import { get_today, get_today_with_study_sources } from "../context/today.js";
 import { health_operations } from "../delivery/health.js";
 import { outbox_operations } from "../delivery/outbox-store.js";
 import { client_scope_operations } from "../runtime/client-scopes.js";
+import { client_workspace_operations } from "../runtime/client-workspace.js";
 import { personal_conversation_operations } from "./personal-conversations.js";
 import { ingress_operations } from "../runtime/ingress.js";
 import { run_operations } from "../runtime/run_lifecycle.js";
@@ -44,6 +45,7 @@ export const database_operations = {
   ...general_operations,
   ...research_skill_operations,
   ...client_scope_operations,
+  ...client_workspace_operations,
   ...personal_conversation_operations,
   ...session_dialogue_operations,
   ...side_chat_operations,

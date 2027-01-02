@@ -9,15 +9,17 @@ import { read_proposal_view } from "../trading/proposal-views.js";
 import { get_candle_reclaim_check } from "../watch/candle-reclaim.js";
 import { is_watch_chart_result_current } from "../watch/chart-evidence.js";
 import { format_close_time_utc, get_closed_candle_check, market_observation } from "../watch/close-display.js";
+import { telegram_topic_owner } from "./watch-charts.js";
+import { get_model_feedback } from "../agent/turn.js";
 
 const delivered_brief = z.object({ input_ref: z.uuid(), target_json: z.string(), remote_id: telegram_message_id,
   payload_json: z.string(), terminal_model_call_ref: z.uuid() });
 const watch_request = z.object({ request_json: z.string(), run_ref: z.uuid(), scope_ref: z.uuid(), boundary_sequence: z.int(), boundary_at: z.int(),
-  claim_generation: z.int().positive(), schema_version: z.union([z.literal(1), z.literal(2)]), provenance_json: z.string() });
+  claim_generation: z.int().positive(), schema_version: z.union([z.literal(1), z.literal(2)]), step_id: z.string() });
 const legacy_watch_batch = z.object({ model_call_ref: z.uuid(), request_json: z.string(), response_json: z.string(),
   boundary_at: z.int(), boundary_sequence: z.int() });
 const watch_request_checkpoint = z.strictObject({ version: z.literal(1), kind: z.literal("watch_request"),
-  model_call_ref: z.uuid(), replayed_model_call_refs: z.array(z.uuid()).max(11), request_digest: z.string() });
+  model_call_ref: z.uuid(), replayed_model_call_refs: z.array(z.uuid()).max(1099), request_digest: z.string() });
 const observation = market_observation.extend({ slot_ms: instant });
 const candle_entry = z.object({ query: z.object({ kind: z.literal("candle_close") }), disposition: z.string().optional(),
   trigger: z.object({ kind: z.string() }).optional() });
@@ -31,7 +33,7 @@ const completed_tools = z.array(z.strictObject({ tool_call_ref: z.uuid(), tool_u
 const receipt_batch = z.object({ model_call_ref: z.uuid(), response_json: z.string(), boundary_sequence: z.int(), boundary_at: z.int(),
   completed_sequence: z.int(), step_tools_json: z.string(), saved_tools_json: z.string(), completed_tools_json: z.string(), receipts_json: z.string() });
 export type WatchReadReceipt = Omit<z.infer<typeof saved_receipt>, "tool_call_ref"> & {
-  model_call_ref: string; tool_use_id: string; response_json: string; completed_sequence: number;
+  model_call_ref: string; tool_use_id: string; response_json: string; completed_sequence: number; boundary_sequence: number;
 };
 const proposal_read = z.looseObject({ view_ref: z.uuid(), current: z.boolean(),
   items: z.array(z.looseObject({ status: z.string(), execution: z.unknown().optional() })) });
@@ -56,7 +58,7 @@ function prepare_delivered_watch_brief(db: DatabaseSync) {
     JOIN checkpoints ac ON ac.id=a.incorporated_checkpoint_id AND ac.step_id=ab.id AND ac.run_id=a.run_id
       AND ac.state_json->>'kind'='run_input' AND EXISTS (
         SELECT 1 FROM json_each(ac.state_json,'$.visible_input_refs') WHERE value=a.id)
-    JOIN inbox_events owner ON owner.scope_id=s.id AND owner.seq=1 AND owner.kind='user_message'
+    JOIN inbox_events owner ON owner.scope_id=s.id AND ${telegram_topic_owner}
       AND owner.source=a.source AND owner.principal_json=a.principal_json AND owner.payload_json->'$.target'=ts.route_json
     JOIN inbox_events e ON e.scope_id=a.scope_id AND e.seq<a.seq AND e.kind='watch' AND e.source='${market_watch_source}'
       AND e.principal_json IS NULL AND e.semantic_status='processed'
@@ -102,46 +104,62 @@ export function is_watch_proposal_read_current(db: DatabaseSync, session: string
   return !!saved && !!current && isDeepStrictEqual(saved, get_sealed_proposal_content(current));
 }
 
+// Checkpoints are indexed by Run and sequence, not by step. Keep every candidate
+// until the individual request checks uniqueness and its own sequence bounds.
+function get_watch_replay_rows(db: DatabaseSync, run: string, input: string) {
+  const checkpoints = db.prepare(`SELECT step_id,sequence,schema_version,state_json->>'$.kind' kind,
+      state_json->>'$.model_call_ref' model_call_ref,state_json->>'$.version' version,state_json->>'$.last' last,
+      CASE state_json->>'$.kind' WHEN 'watch_request' THEN state_json WHEN 'model_result' THEN state_json->'$.tools'
+        WHEN 'tool_result' THEN state_json->'$.completed_tool_result' END content
+    FROM checkpoints WHERE run_id=? AND state_json->>'$.kind' IN ('watch_request','model_result','tool_result')`).all(run);
+  // Include mismatched steps too. Every finished receipt for the model and input must be accounted for.
+  const tools = db.prepare(`SELECT id,model_call_id FROM tool_calls WHERE input_id=? AND status IN ('succeeded','failed')`).all(input);
+  return { checkpoints: Map.groupBy(checkpoints, row => row.step_id), tools: Map.groupBy(tools, row => row.model_call_id) };
+}
+
+type WatchReplayRows = ReturnType<typeof get_watch_replay_rows>;
+
 function list_watch_receipts(db: DatabaseSync, input: string, model_call_ref: string, request: z.infer<typeof watch_request>,
-  sources: string[]) {
+  sources: string[], replay_rows: WatchReplayRows, saved = new Map<string, WatchReadReceipt[]>()) {
+  const missing = sources.filter(ref => !saved.has(ref));
   // The source list bounds the batches whose original checkpoints and receipts must agree.
-  const rows = db.prepare(`SELECT m.id model_call_ref,m.response_json,c.sequence boundary_sequence,
+  const rows = !missing.length ? [] : db.prepare(`SELECT m.id model_call_ref,m.response_json,s.id step_id,c.sequence boundary_sequence,
       min(c.created_at,m.created_at) boundary_at,s.tool_call_refs_json step_tools_json,
-      reply.state_json->'$.tools' saved_tools_json,done.state_json->'$.completed_tool_result' completed_tools_json,
-      done.sequence completed_sequence,
       (SELECT json_group_array(json_object(
         'tool_call_ref',CASE WHEN dep.step_id=s.id AND dep.host_call_id=dep.id AND dep.claim_generation<=:generation
           AND (dep.canonical_call_id IS NULL OR original.id IS NOT NULL) THEN dep.id END,
         'tool_name',dep.tool_name,'args_json',dep.args_json,'status',dep.status,'finished_at',dep.finished_at,
         'content',CASE dep.status WHEN 'succeeded' THEN coalesce(original.result_json,dep.result_json) WHEN 'failed' THEN dep.error_json END))
-        FROM tool_calls dep LEFT JOIN tool_calls original ON original.id=dep.canonical_call_id
+        FROM json_each(source.value,'$.tools') tool CROSS JOIN tool_calls dep ON dep.id=tool.value
+        LEFT JOIN tool_calls original ON original.id=dep.canonical_call_id
           AND dep.tool_name='draw_chart' AND dep.status='succeeded' AND original.tool_name=dep.tool_name
           AND original.input_id=dep.input_id AND original.args_json=dep.args_json AND original.args_digest=dep.args_digest
           AND original.status='succeeded' AND original.host_call_id=original.id AND original.canonical_call_id IS NULL
           AND original.claim_generation<=dep.claim_generation AND original.finished_at<=dep.created_at
         WHERE dep.model_call_id=m.id AND dep.input_id=:input
           AND dep.status IN ('succeeded','failed')) receipts_json
-    FROM model_calls m JOIN agent_steps s ON s.id=m.step_id AND s.run_id=:run AND s.kind='model' AND s.status='succeeded'
+    FROM json_each(:sources) source JOIN model_calls m ON m.id=source.value->>'$.ref'
+    JOIN agent_steps s ON s.id=m.step_id AND s.run_id=:run AND s.kind='model' AND s.status='succeeded'
     JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id AND c.state_json->>'$.kind'='run_input'
       AND c.state_json->>'$.active_input_ref'=:input AND c.schema_version=1 AND c.state_json->>'$.version'=1
-    LEFT JOIN checkpoints reply ON reply.id=(SELECT CASE WHEN count(*)=1 THEN min(p.id) END FROM checkpoints p
-      WHERE p.run_id=s.run_id AND p.step_id=s.id AND p.state_json->>'$.kind'='model_result')
-      AND reply.schema_version=1 AND reply.state_json->>'$.model_call_ref'=m.id AND reply.state_json->>'$.version'=1
-      AND reply.state_json->>'$.last'='model_result'
-    LEFT JOIN checkpoints done ON done.id=(SELECT CASE WHEN count(*)=1 THEN min(p.id) END FROM checkpoints p
-      WHERE p.run_id=s.run_id AND p.step_id=s.id AND p.state_json->>'$.kind'='tool_result')
-      AND done.schema_version=1 AND done.state_json->>'$.model_call_ref'=m.id AND done.state_json->>'$.version'=1
-      AND done.state_json->>'$.last'='tool_result' AND c.sequence<reply.sequence
-      AND reply.sequence<done.sequence AND done.sequence<:boundary
-    WHERE m.id<>:model AND m.id IN (SELECT value FROM json_each(:sources)) AND m.provider='anthropic' AND m.status='succeeded'
-    ORDER BY c.sequence`).all({ run: request.run_ref, boundary: request.boundary_sequence, generation: request.claim_generation,
-      input, model: model_call_ref, sources: JSON.stringify(sources) });
-  const reads: WatchReadReceipt[] = [];
-  let previous_completion = 0;
-  for (const batch of z.array(receipt_batch).max(11).parse(rows)) {
+    WHERE m.id<>:model AND m.provider='anthropic' AND m.status='succeeded'
+    ORDER BY c.sequence`).all({ run: request.run_ref, generation: request.claim_generation, input, model: model_call_ref,
+      sources: JSON.stringify(missing.map(ref => ({ ref, tools: replay_rows.tools.get(ref)?.map(tool => tool.id) ?? [] }))) });
+  if (rows.length > (request.schema_version === 2 ? 1099 : 11)) return;
+  for (const row of rows) {
+    const checkpoints = replay_rows.checkpoints.get(row.step_id) ?? [];
+    const replies = checkpoints.filter(p => p.kind === "model_result");
+    const completions = checkpoints.filter(p => p.kind === "tool_result");
+    const [reply] = replies;
+    const [done] = completions;
+    if (replies.length !== 1 || completions.length !== 1 || !reply || !done
+      || ![reply, done].every(p => p.schema_version === 1 && p.version === 1 && p.model_call_ref === row.model_call_ref && p.last === p.kind)) return;
+    const batch = receipt_batch.parse({ ...row, saved_tools_json: reply.content, completed_tools_json: done.content,
+      completed_sequence: done.sequence });
+    const sequence = z.int().parse(reply.sequence);
+    if (batch.boundary_sequence >= sequence || sequence >= batch.completed_sequence || batch.completed_sequence >= request.boundary_sequence) return;
     const { model_call_ref, response_json, completed_sequence } = batch;
-    if (previous_completion >= batch.boundary_sequence) return;
-    previous_completion = completed_sequence;
+    const reads: WatchReadReceipt[] = [];
     const tools = saved_tools.parse(JSON.parse(batch.saved_tools_json));
     if (!isDeepStrictEqual(tools, JSON.parse(batch.step_tools_json))) return;
     const completed = completed_tools.parse(JSON.parse(batch.completed_tools_json));
@@ -155,8 +173,20 @@ function list_watch_receipts(db: DatabaseSync, input: string, model_call_ref: st
         || result.tool_call_ref !== tool_call_ref || result.tool_use_id !== tool_use_id || result.status !== receipt.status
         || receipt.finished_at < batch.boundary_at || receipt.finished_at > request.boundary_at) return;
       by_ref.delete(tool_call_ref);
-      reads.push({ ...receipt, tool_use_id, model_call_ref, response_json, completed_sequence });
+      reads.push({ ...receipt, tool_use_id, model_call_ref, response_json, completed_sequence, boundary_sequence: batch.boundary_sequence });
     }
+    saved.set(model_call_ref, reads);
+  }
+  // A receipt may be shared, but every request has its own time and sequence bounds.
+  const reads: WatchReadReceipt[] = [];
+  let previous_completion = 0;
+  for (const source of sources) {
+    const batch = saved.get(source);
+    const first = batch?.[0];
+    if (!batch || !first || source === model_call_ref || previous_completion >= first.boundary_sequence
+      || first.completed_sequence >= request.boundary_sequence || batch.some(read => read.finished_at > request.boundary_at)) return;
+    previous_completion = first.completed_sequence;
+    reads.push(...batch);
   }
   return reads;
 }
@@ -172,14 +202,22 @@ function list_legacy_watch_batches(db: DatabaseSync, input: string, request: z.i
     .all({ input, boundary: request.boundary_sequence, run: request.run_ref }));
 }
 
+export type WatchReplay = {
+  rows?: WatchReplayRows;
+  receipts: Map<string, WatchReadReceipt[]>;
+  authorized: Set<string>;
+  pairs?: Map<WatchReadReceipt, unknown[]>;
+};
+
+export type MatchFeedback = (messages: unknown[], after: number, before: number) => number | undefined;
+
 export function get_watch_request_contexts(db: DatabaseSync, session: string, input_ref: string, model_call_ref: string,
-  get_contexts: (request_json: string, reads: WatchReadReceipt[]) => unknown[] | undefined,
+  replay: WatchReplay,
+  get_contexts: (request_json: string, reads: WatchReadReceipt[], feedback?: MatchFeedback) => unknown[] | undefined,
   select_legacy_reads: (request_json: string, reads: WatchReadReceipt[], batches: LegacyWatchBatch[],
     boundary_at: number, boundary_sequence: number) => { reads: WatchReadReceipt[]; earlier_reads: Map<string, WatchReadReceipt[]> } | undefined) {
   const find_request = db.prepare(`SELECT m.request_json,m.schema_version,r.id run_ref,r.scope_id scope_ref,r.claim_generation,c.sequence boundary_sequence,
-    min(c.created_at,m.created_at) boundary_at,
-    (SELECT json_group_array(json(p.state_json)) FROM checkpoints p WHERE p.step_id=s.id AND p.run_id=r.id
-      AND p.sequence>c.sequence AND p.state_json->>'$.kind'='watch_request') provenance_json
+    min(c.created_at,m.created_at) boundary_at,s.id step_id
     FROM model_calls m JOIN agent_steps s ON s.id=m.step_id AND s.kind='model' JOIN agent_runs r ON r.id=s.run_id
     JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=r.id AND c.state_json->>'kind'='run_input'
       AND c.state_json->>'$.active_input_ref'=?1
@@ -190,22 +228,28 @@ export function get_watch_request_contexts(db: DatabaseSync, session: string, in
   const pending = new Set([model_call_ref]);
   const contexts: unknown[] = [];
   let earlier_legacy_reads: Map<string, WatchReadReceipt[]> | undefined;
+  const checked = new Set<WatchReadReceipt>();
   for (const ref of pending) {
+    if (replay.authorized.has(ref)) continue;
     const request = watch_request.parse(find_request.get(input_ref, session, ref));
+    const rows = replay.rows ??= get_watch_replay_rows(db, request.run_ref, input_ref);
+    const proofs = rows.checkpoints.get(request.step_id)?.filter(p => p.kind === "watch_request"
+      && z.int().parse(p.sequence) > request.boundary_sequence) ?? [];
     let reads: WatchReadReceipt[];
     if (request.schema_version === 2) {
-      const [proof] = z.tuple([watch_request_checkpoint]).parse(JSON.parse(request.provenance_json));
+      if (proofs.length !== 1) return;
+      const proof = watch_request_checkpoint.parse(JSON.parse(z.string().parse(proofs[0]?.content)));
       if (proof.model_call_ref !== ref || proof.request_digest !== createHash("sha256").update(request.request_json).digest("hex")) return;
-      const receipts = list_watch_receipts(db, input_ref, ref, request, proof.replayed_model_call_refs);
-      if (!receipts || !isDeepStrictEqual(proof.replayed_model_call_refs, [...new Set(receipts.map(read => read.model_call_ref))])) return;
+      const receipts = list_watch_receipts(db, input_ref, ref, request, proof.replayed_model_call_refs, rows, replay.receipts);
+      if (!receipts) return;
       reads = receipts;
     } else {
-      if (request.provenance_json !== "[]") return;
+      if (proofs.length) return;
       const saved = earlier_legacy_reads?.get(ref);
       if (saved) reads = saved;
       else {
         const batches = list_legacy_watch_batches(db, input_ref, request);
-        const receipts = list_watch_receipts(db, input_ref, ref, request, batches.map(batch => batch.model_call_ref));
+        const receipts = list_watch_receipts(db, input_ref, ref, request, batches.map(batch => batch.model_call_ref), rows);
         if (!receipts) return;
         const selection = select_legacy_reads(request.request_json, receipts, batches, request.boundary_at, request.boundary_sequence);
         if (!selection) return;
@@ -213,10 +257,27 @@ export function get_watch_request_contexts(db: DatabaseSync, session: string, in
         earlier_legacy_reads = selection.earlier_reads;
       }
     }
-    const snapshots = get_contexts(request.request_json, reads);
+    const match_feedback: MatchFeedback = (messages, after, before) => {
+      const rows = db.prepare(`SELECT f.sequence,f.step_id,m.id
+        FROM checkpoints f JOIN agent_steps s ON s.id=f.step_id AND s.run_id=f.run_id AND s.kind='model'
+          AND s.status='succeeded' AND s.tool_call_refs_json='[]'
+        JOIN model_calls m ON m.id=f.state_json->>'$.model_call_ref' AND m.step_id=s.id AND m.status='succeeded'
+        JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=f.run_id AND c.state_json->>'$.kind'='run_input'
+          AND c.state_json->>'$.active_input_ref'=:input AND c.sequence>:after AND c.sequence<f.sequence
+        WHERE f.run_id=:run AND f.sequence<:before AND f.state_json->>'$.kind'='model_feedback'
+          AND f.state_json->>'$.input_ref'=:input ORDER BY f.sequence`)
+        .all({ run: request.run_ref, input: input_ref, after, before: Math.min(before, request.boundary_sequence) });
+      for (const row of rows) {
+        if (!isDeepStrictEqual(messages, get_model_feedback(db, String(row.step_id)))) continue;
+        pending.add(String(row.id));
+        return Number(row.sequence);
+      }
+    };
+    const snapshots = get_contexts(request.request_json, reads, request.schema_version === 2 ? match_feedback : undefined);
     if (!snapshots) return;
     for (const read of reads) {
-      if (read.status !== "succeeded") continue;
+      if (read.status !== "succeeded" || checked.has(read)) continue;
+      checked.add(read);
       if (read.tool_name === "get_proposal_view" && !is_watch_proposal_read_current(db, session, read.args_json, read.content)) return;
       if (read.tool_name === "draw_chart" && !is_watch_chart_result_current(db,
         { input_ref, scope_ref: request.scope_ref, session_ref: session }, JSON.parse(read.args_json), JSON.parse(read.content))) return;
@@ -224,7 +285,7 @@ export function get_watch_request_contexts(db: DatabaseSync, session: string, in
     contexts.push(...snapshots);
     for (const { model_call_ref: source } of reads) pending.add(source);
   }
-  return contexts;
+  return { contexts, pending };
 }
 
 function list_delivered_watch_checks(db: DatabaseSync, session: string, brief: DeliveredBrief,
