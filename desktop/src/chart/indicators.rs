@@ -1,4 +1,6 @@
 use super::{Candle, Chart};
+pub(crate) use hrafn_client::market::Readings;
+use hrafn_client::market::{self, Indicators, VwapAnchor};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -165,18 +167,16 @@ impl IndicatorSettings {
             Preset::Custom(n) => format!("滚动 {n} 根"),
         }
     }
-    pub(super) fn anchor(self, bar: &Candle) -> i64 {
-        let day = bar.time.as_millisecond().div_euclid(86_400_000);
+    fn vwap_mode(self) -> VwapAnchor {
         match self.vwap_anchor {
-            Preset::Custom(_) => 0,
-            Preset::Standard => day,
-            // The Unix epoch was a Thursday. UTC weeks start on Monday.
-            Preset::Short => (day + 3).div_euclid(7),
-            Preset::Long => {
-                let date = bar.time.to_zoned(jiff::tz::TimeZone::UTC).date();
-                i64::from(date.year()) * 12 + i64::from(date.month())
-            }
+            Preset::Custom(period) => VwapAnchor::Rolling(period),
+            Preset::Standard => VwapAnchor::Day,
+            Preset::Short => VwapAnchor::Week,
+            Preset::Long => VwapAnchor::Month,
         }
+    }
+    pub(super) fn anchor(self, bar: &Candle) -> i64 {
+        self.vwap_mode().bucket(bar.time.as_millisecond())
     }
     pub fn length(self) -> usize {
         self.average_period.pick(20, 10, 50)
@@ -204,156 +204,9 @@ impl IndicatorSettings {
     }
 }
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, Serialize)]
-pub(crate) struct Readings {
-    pub ema: Option<f64>,
-    pub atr: Option<f64>,
-    pub vwap: Option<f64>,
-    pub volume_ma: Option<f64>,
-    pub sma: Option<f64>,
-    pub bands: Option<[f64; 2]>,
-    pub rsi: Option<f64>,
-    pub macd: Option<f64>,
-    pub signal: Option<f64>,
-    pub histogram: Option<f64>,
-}
-
-#[derive(Default)]
-struct Average {
-    count: usize,
-    value: f64,
-}
-
-impl Average {
-    fn push(&mut self, sample: f64, period: usize, weight: f64) -> Option<f64> {
-        self.count += 1;
-        let alpha = if self.count <= period {
-            1. / self.count as f64
-        } else {
-            weight
-        };
-        self.value += (sample - self.value) * alpha;
-        (self.count >= period).then_some(self.value)
-    }
-
-    fn ema(&mut self, sample: f64, period: usize) -> Option<f64> {
-        self.push(sample, period, 2. / (period as f64 + 1.))
-    }
-}
-
-#[derive(Default)]
-struct Segment {
-    ema: f64,
-    atr: Average,
-    anchor: Option<i64>,
-    turnover: f64,
-    volume: f64,
-    gain: Average,
-    loss: Average,
-    fast: Average,
-    slow: Average,
-    signal: Average,
-}
-
-impl Segment {
-    fn next(&mut self, bars: &[Candle], enabled: IndicatorSettings, volume: bool) -> Readings {
-        let mut value = Readings::default();
-        let n = bars.len();
-        let bar = &bars[n - 1];
-        let close = bar.close;
-        if enabled.ema {
-            // Match the existing four EMA lines, seeded with the first close.
-            let period = enabled.ema_length();
-            self.ema = if n == 1 {
-                close
-            } else {
-                self.ema + 2. * (close - self.ema) / (period as f64 + 1.)
-            };
-            value.ema = (n >= period).then_some(self.ema);
-        }
-        if enabled.atr {
-            let previous = if n > 1 { bars[n - 2].close } else { close };
-            let tr = bar.high.max(previous) - bar.low.min(previous);
-            let period = enabled.atr_length();
-            value.atr = self.atr.push(tr, period, 1. / period as f64);
-        }
-        if enabled.vwap
-            && let Preset::Custom(period) = enabled.vwap_anchor
-        {
-            // Sum only this window so a zero-volume window cannot inherit rounding residue.
-            if n >= period {
-                let window = &bars[n - period..];
-                let volume = window.iter().map(|b| b.volume).sum::<f64>();
-                if volume > 0. {
-                    let turnover = window
-                        .iter()
-                        .map(|b| (b.high + b.low + b.close) * b.volume / 3.)
-                        .sum::<f64>();
-                    value.vwap = Some(turnover / volume);
-                }
-            }
-        } else if enabled.vwap {
-            let anchor = enabled.anchor(bar);
-            if self.anchor != Some(anchor) {
-                self.anchor = Some(anchor);
-                self.turnover = 0.;
-                self.volume = 0.;
-            }
-            self.turnover += (bar.high + bar.low + close) / 3. * bar.volume;
-            self.volume += bar.volume;
-            if self.volume > 0. {
-                value.vwap = Some(self.turnover / self.volume);
-            }
-        }
-        let period = enabled.volume_length();
-        if volume && n >= period {
-            value.volume_ma =
-                Some(bars[n - period..].iter().map(|b| b.volume).sum::<f64>() / period as f64);
-        }
-        let length = enabled.length();
-        if (enabled.sma || enabled.boll) && n >= length {
-            let window = &bars[n - length..];
-            let mean = window.iter().map(|c| c.close).sum::<f64>() / length as f64;
-            value.sma = Some(mean);
-            if enabled.boll {
-                let variance =
-                    window.iter().map(|c| (c.close - mean).powi(2)).sum::<f64>() / length as f64;
-                let range = enabled.deviations() * variance.sqrt();
-                value.bands = Some([mean - range, mean + range]);
-            }
-        }
-        if enabled.rsi && n > 1 {
-            let delta = close - bars[n - 2].close;
-            let period = enabled.rsi_length();
-            let weight = 1. / period as f64;
-            let up = self.gain.push(delta.max(0.), period, weight);
-            let down = self.loss.push((-delta).max(0.), period, weight);
-            value.rsi = up.zip(down).map(|(up, down)| {
-                if up + down == 0. {
-                    50.
-                } else {
-                    100. * up / (up + down)
-                }
-            });
-        }
-        if enabled.macd {
-            let [short, long, signal] = enabled.macd_lengths();
-            let fast = self.fast.ema(close, short);
-            let slow = self.slow.ema(close, long);
-            if let Some((fast, slow)) = fast.zip(slow) {
-                let line = fast - slow;
-                value.macd = Some(line);
-                value.signal = self.signal.ema(line, signal);
-                value.histogram = value.signal.map(|signal| line - signal);
-            }
-        }
-        value
-    }
-}
-
 impl Chart {
     pub(super) fn is_closed(&self, bar: &Candle) -> bool {
-        bar.time.as_millisecond() + self.interval_ms <= self.as_of_ms
+        market::is_closed(bar.time.as_millisecond(), self.interval_ms, self.as_of_ms)
     }
 
     pub(super) fn time_axis_y(&self) -> f32 {
@@ -383,27 +236,34 @@ impl Chart {
     }
 
     pub(crate) fn indicator_series(&self) -> Vec<Readings> {
-        if !self.indicators.active() && !self.show_volume {
+        let settings = self.indicators;
+        if !settings.active() && !self.show_volume {
             return Vec::new();
         }
-        let mut segment = Segment::default();
-        let mut start = 0;
-        let mut values = Vec::with_capacity(self.bars.len());
-        for (i, bar) in self.bars.iter().enumerate() {
-            if !self.is_closed(bar) {
-                values.resize(self.bars.len(), Readings::default());
-                break;
-            }
-            if i > 0
-                && bar.time.as_millisecond() - self.bars[i - 1].time.as_millisecond()
-                    != self.interval_ms
-            {
-                segment = Segment::default();
-                start = i;
-            }
-            values.push(segment.next(&self.bars[start..=i], self.indicators, self.show_volume));
-        }
-        values
+        let enabled = Indicators {
+            ema: settings.ema.then(|| settings.ema_length()),
+            atr: settings.atr.then(|| settings.atr_length()),
+            vwap: settings.vwap.then(|| settings.vwap_mode()),
+            volume: self.show_volume.then(|| settings.volume_length()),
+            average: (settings.sma || settings.boll).then(|| settings.length()),
+            deviations: settings.boll.then(|| settings.deviations()),
+            rsi: settings.rsi.then(|| settings.rsi_length()),
+            macd: settings.macd.then(|| settings.macd_lengths()),
+        };
+        market::indicator_series_from(
+            &self.bars,
+            self.interval_ms,
+            self.as_of_ms,
+            enabled,
+            |bar| market::Candle {
+                time_ms: bar.time.as_millisecond(),
+                open: bar.open,
+                high: bar.high,
+                low: bar.low,
+                close: bar.close,
+                volume: bar.volume,
+            },
+        )
     }
 }
 

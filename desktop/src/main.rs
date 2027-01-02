@@ -24,7 +24,7 @@ const PREDICTION_SOURCE: &str = "desktop_manual";
 #[cfg(not(test))]
 const IS_REPLAY: bool = false;
 
-mod annotation;
+use hrafn_client::annotation;
 mod api;
 mod chart;
 mod desktop;

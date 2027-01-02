@@ -14,12 +14,23 @@ use gpui::{FollowMode, ListAlignment, ListState, px};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct MessageIdentity {
-    pub origin: MessageOrigin,
-    pub event_ref: Uuid,
-    pub request_id: String,
-    pub seq: i64,
+use hrafn_client::conversation::{self as shared, HistoryMerge, Observation, ReplyState};
+
+pub(super) type MessageIdentity = shared::MessageIdentity<MessageOrigin>;
+
+impl From<&MessageState> for ReplyState {
+    fn from(value: &MessageState) -> Self {
+        match value {
+            MessageState::Received => Self::Received,
+            MessageState::Pending => Self::Pending,
+            MessageState::Reply { .. } => Self::Reply,
+            MessageState::Failed { .. } => Self::Failed,
+            MessageState::NoReply => Self::NoReply,
+            MessageState::Withdrawn => Self::Withdrawn,
+            MessageState::Stopped { .. } => Self::Stopped,
+            MessageState::Unavailable => Self::Unavailable,
+        }
+    }
 }
 
 pub(super) struct Message {
@@ -294,13 +305,11 @@ impl Message {
             }
             return false;
         }
-        if observation < self.observation
-            || self.rejects_late_reply(&state)
-            || (!self.state.is_pending()
-                && self.state != MessageState::Unavailable
-                && state.is_pending())
-            || (self.state == MessageState::Pending && state == MessageState::Received)
-        {
+        if !ReplyState::from(&self.state).can_apply(
+            self.observation,
+            (&state).into(),
+            Observation::History(observation),
+        ) {
             return false;
         }
         // A history terminal can arrive while the progress lookup is still in flight.
@@ -317,32 +326,25 @@ impl Message {
         true
     }
 
-    fn rejects_late_reply(&self, state: &MessageState) -> bool {
-        matches!(
-            self.state,
-            MessageState::Withdrawn | MessageState::Stopped { .. }
-        ) && matches!(state, MessageState::NoReply | MessageState::Reply { .. })
-    }
-
     fn apply_result(&mut self, result: MessageResult, observation: u64) -> bool {
-        if observation <= self.observation
-            || (!self.state.is_pending() && result.state.is_pending())
-        {
-            return false;
-        }
-        let mut state = result.state;
         let mut snapshot = result.progress;
-        match snapshot.as_ref().map(|progress| progress.stage) {
-            Some(ProgressStage::Received) if state.is_pending() => state = MessageState::Received,
-            Some(ProgressStage::Withdrawn) => {
-                state = MessageState::Withdrawn;
-                snapshot = None;
-            }
-            _ => {}
-        }
-        if self.rejects_late_reply(&state) {
+        let stage = snapshot.as_ref().map(|progress| progress.stage);
+        let next = shared::get_result_state((&result.state).into(), stage);
+        if !ReplyState::from(&self.state).can_apply(
+            self.observation,
+            next,
+            Observation::Result(observation),
+        ) {
             return false;
         }
+        let state = match next {
+            ReplyState::Received => MessageState::Received,
+            ReplyState::Withdrawn if stage == Some(ProgressStage::Withdrawn) => {
+                snapshot = None;
+                MessageState::Withdrawn
+            }
+            _ => result.state,
+        };
         self.observation = observation;
         let checked_stopped = !self.result_checked && matches!(state, MessageState::Stopped { .. });
         let changed = self.state != state || checked_stopped;
@@ -355,7 +357,7 @@ impl Message {
             .progress
             .apply_snapshot(snapshot, self.state.is_pending());
         // A steered reply may close while one of its tools is still running.
-        self.result_checked = !self.state.is_pending() && !self.progress.events_pending;
+        self.result_checked = !next.should_follow(self.progress.events_pending);
         changed || progress_changed
     }
 }
@@ -548,19 +550,15 @@ impl Conversation {
         let identity = incoming.identity.as_ref().expect("remote message identity");
         let (seq, event) = (identity.seq, identity.event_ref);
         let drawings = std::mem::take(&mut incoming.history_drawings);
-        if let Some((row, message)) = self.messages.iter_mut().enumerate().find(|(_, message)| {
-            message.identity.as_ref().is_some_and(|known| {
-                known.event_ref == identity.event_ref
-                    || (known.origin == identity.origin && known.request_id == identity.request_id)
-                    || known.seq == identity.seq
-            })
-        }) {
-            if message.identity.as_ref() != Some(identity)
-                || incoming.history_observation == 0
-                || incoming.history_observation < message.history_observation
-            {
-                return;
-            }
+        let merge = shared::merge_history(
+            self.messages
+                .iter()
+                .map(|m| (m.identity.as_ref(), m.history_observation)),
+            identity,
+            incoming.history_observation,
+        );
+        if let HistoryMerge::Update(row) = merge {
+            let message = &mut self.messages[row];
             message.history_observation = incoming.history_observation;
             // An older history snapshot cannot attach citations to a different live reply.
             if incoming.history_observation < message.observation && incoming.state != message.state
@@ -625,12 +623,9 @@ impl Conversation {
             }
             return;
         }
-        let row = self.messages.partition_point(|message| {
-            message
-                .identity
-                .as_ref()
-                .is_some_and(|known| known.seq < identity.seq)
-        });
+        let HistoryMerge::Insert(row) = merge else {
+            return;
+        };
         let snapshot = incoming.apply_history_drawings(
             incoming.history_observation,
             drawings,
@@ -832,13 +827,12 @@ impl Conversation {
         let mut drawings = Vec::new();
         let changed = match read {
             ResultRead::Found(mut result)
-                if result.event_ref == event_ref
-                    && result.progress.as_ref().is_none_or(|p| {
-                        p.reply_ref.is_none_or(|reply| reply == event_ref)
-                            && p.turn_ref
-                                .zip(message.progress.turn_ref)
-                                .is_none_or(|(turn, previous)| turn == previous)
-                    }) =>
+                if shared::is_current_result(
+                    event_ref,
+                    message.progress.turn_ref,
+                    result.event_ref,
+                    result.progress.as_ref(),
+                ) =>
             {
                 drawings = std::mem::take(&mut result.chart_drawings);
                 message.apply_result(*result, observation)

@@ -347,6 +347,14 @@ impl Desktop {
         })
     }
 
+    pub(super) fn refresh_main_session(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.discovery_loading {
+            self.refresh_after_main_change = true;
+        } else {
+            self.refresh_navigation_sessions(window, cx);
+        }
+    }
+
     pub(super) fn refresh_navigation_sessions(&mut self, window: &Window, cx: &mut Context<Self>) {
         let discovers = self.discovery.is_some();
         let Some(client) = self.session_directory_client().cloned() else {
@@ -364,6 +372,14 @@ impl Desktop {
             let _ = this.update_in(cx, |app, window, cx| {
                 app.initial_discovery = false;
                 app.discovery_loading = false;
+                // A directory read started before archive/restore cannot verify the
+                // current main conversation. A denial still takes effect immediately.
+                if std::mem::take(&mut app.refresh_after_main_change)
+                    && !matches!(&response, Err(error) if error.inaccessible)
+                {
+                    app.refresh_navigation_sessions(window, cx);
+                    return;
+                }
                 app.watch_layer_port = None;
                 let sessions = match response {
                     Ok(sessions) => {

@@ -63,11 +63,11 @@ impl Instrument {
         10_i128.pow(self.decimals(value) as u32)
     }
 
-    pub(crate) fn price_step(self, value: f64) -> f64 {
+    pub fn price_step(self, value: f64) -> f64 {
         1. / self.price_factor(value) as f64
     }
 
-    pub(crate) fn round_price(self, value: f64) -> Option<Price> {
+    pub fn round_price(self, value: f64) -> Option<Price> {
         let factor = self.price_factor(value);
         let step = Price::SCALE / factor;
         let ticks = (value * factor as f64).round();
@@ -95,11 +95,11 @@ impl Price {
         self.0 as f64 / Self::SCALE as f64
     }
 
-    pub(crate) fn is_positive(self) -> bool {
+    pub fn is_positive(self) -> bool {
         self.0 > 0
     }
 
-    pub(crate) fn is_valid_for(self, instrument: Instrument) -> bool {
+    pub fn is_valid_for(self, instrument: Instrument) -> bool {
         if !self.is_positive() {
             return false;
         }
@@ -119,7 +119,7 @@ impl Price {
         Self::SCALE / 10_i128.pow(decimals as u32)
     }
 
-    pub(crate) fn rounded(self, instrument: Instrument) -> Option<Self> {
+    pub fn rounded(self, instrument: Instrument) -> Option<Self> {
         let step = self.step_units(instrument);
         let remainder = self.0 % step;
         self.checked_shift(if 2 * remainder >= step {
@@ -129,7 +129,7 @@ impl Price {
         })
     }
 
-    pub(crate) fn initial_stop(self, instrument: Instrument, target: Self) -> Option<Self> {
+    pub fn initial_stop(self, instrument: Instrument, target: Self) -> Option<Self> {
         let gain = target.difference_units(self);
         let offset = (-gain).signum();
         let raw = self.checked_shift((-gain).div_euclid(2))?;
@@ -151,15 +151,15 @@ impl Price {
         (1..=Self::MAX).contains(&units).then_some(Self(units))
     }
 
-    pub(crate) fn checked_shift(self, units: i128) -> Option<Self> {
+    pub fn checked_shift(self, units: i128) -> Option<Self> {
         Self::from_units(self.0.checked_add(units)?)
     }
 
-    pub(crate) fn difference_units(self, base: Self) -> i128 {
+    pub fn difference_units(self, base: Self) -> i128 {
         self.0 - base.0
     }
 
-    pub(crate) fn difference(self, base: Self) -> Self {
+    pub fn difference(self, base: Self) -> Self {
         Self(self.difference_units(base))
     }
 

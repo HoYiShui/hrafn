@@ -8,86 +8,19 @@ use serde::Serialize;
 const PAGE_SIZE: usize = 50;
 pub(crate) const MAX_MESSAGE_BYTES: usize = 32 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Discussion {
-    pub venue: String,
-    pub network: String,
-    pub instrument: String,
-    pub instrument_type: String,
-    pub interval: String,
-    pub as_of_ms: i64,
-    pub annotations: Vec<Annotation>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub adjustments: Vec<Adjustment>,
-}
+use hrafn_client::market::{AnchorRange, MarketKey};
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Adjustment {
-    pub annotation_index: usize,
-    pub drawing_ref: Uuid,
-    pub revision: u64,
-}
+pub type Discussion = hrafn_client::market::Discussion<ChartKey>;
 
-impl Discussion {
-    #[allow(dead_code, reason = "Used by the window replay example")]
-    pub fn btc(as_of_ms: i64, annotations: Vec<Annotation>) -> Self {
-        Self::new(ChartKey::default(), as_of_ms, annotations)
+impl MarketKey for ChartKey {
+    fn instrument(self) -> Instrument {
+        self.instrument
     }
-
-    pub(crate) fn new(key: ChartKey, as_of_ms: i64, annotations: Vec<Annotation>) -> Self {
-        Self {
-            venue: "hyperliquid".into(),
-            network: "MAINNET".into(),
-            instrument: key.instrument.label().into(),
-            instrument_type: "perpetual".into(),
-            interval: key.interval.label().into(),
-            as_of_ms,
-            annotations,
-            adjustments: Vec::new(),
-        }
+    fn interval_label(self) -> &'static str {
+        self.interval.label()
     }
-
-    pub(crate) fn record_adjustments(&mut self, drawings: &crate::annotation::Drawings) {
-        self.adjustments = drawings
-            .attached
-            .iter()
-            .enumerate()
-            .filter_map(|(annotation_index, &index)| {
-                let source = drawings.agent_source(index)?;
-                (self.annotations[annotation_index] != source.original).then_some(Adjustment {
-                    annotation_index,
-                    drawing_ref: source.drawing_ref,
-                    revision: source.revision,
-                })
-            })
-            .collect();
-    }
-
-    pub(crate) fn remove_annotation(&mut self, index: usize) {
-        self.annotations.remove(index);
-        self.adjustments.retain_mut(|item| {
-            if item.annotation_index == index {
-                return false;
-            }
-            if item.annotation_index > index {
-                item.annotation_index -= 1;
-            }
-            true
-        });
-    }
-
-    pub(crate) fn supported_key(&self) -> Option<ChartKey> {
-        if self.venue != "hyperliquid"
-            || self.network != "MAINNET"
-            || self.instrument_type != "perpetual"
-            || self.as_of_ms <= 0
-            || !is_timestamp_ms(self.as_of_ms)
-        {
-            return None;
-        }
-        let instrument = Instrument::parse(&self.instrument)?;
-        let interval = Interval::from_label(&self.interval)?;
-        (instrument.label() == self.instrument).then_some(ChartKey::new(instrument, interval))
+    fn from_labels(instrument: Instrument, interval: &str) -> Option<Self> {
+        Some(Self::new(instrument, Interval::from_label(interval)?))
     }
 }
 
@@ -126,9 +59,7 @@ impl ChartContext {
         &self,
         discussion: &Discussion,
     ) -> Option<(i64, i64)> {
-        (self.instrument == discussion.instrument
-            && self.interval == discussion.interval
-            && self.as_of_ms == discussion.as_of_ms
+        (discussion.matches_viewport(&self.instrument, &self.interval, self.as_of_ms)
             && self.visible_from_ms > 0
             && self.visible_from_ms < self.visible_to_ms
             && is_timestamp_ms(self.visible_to_ms))
@@ -641,7 +572,7 @@ impl Client {
             .supported_key()
             .filter(|key| mark.is_valid_for(key.instrument))
             .ok_or_else(|| "无法读取该市场或周期的历史行情".to_owned())?;
-        let focus = mark.start_ms().midpoint(mark.end_ms());
+        let focus = AnchorRange::from_annotation(mark).midpoint();
         self.candle_history_near(key, discussion.as_of_ms, focus)
     }
 
@@ -656,9 +587,7 @@ impl Client {
             return Ok((history, None));
         };
         // Horizontal lines span the whole chart. Other annotations must intersect the time axis.
-        if !matches!(mark, Annotation::Horizontal { .. })
-            && (mark.end_ms() < viewport.0 || mark.start_ms() > viewport.1)
-        {
+        if !AnchorRange::from_annotation(mark).intersects(viewport) {
             return Ok((history, None));
         }
         let restored =

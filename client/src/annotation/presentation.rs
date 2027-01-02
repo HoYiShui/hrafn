@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum StrokePattern {
+pub enum StrokePattern {
     #[default]
     Solid,
     Dashed,
@@ -13,7 +13,7 @@ pub(crate) enum StrokePattern {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct DrawingStyle {
+pub struct DrawingStyle {
     pub color: Option<u32>,
     pub width: u8,
     pub pattern: StrokePattern,
@@ -37,7 +37,7 @@ impl Default for DrawingStyle {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct DrawingPresentation {
+pub struct DrawingPresentation {
     ids: Vec<Uuid>,
     styles: BTreeMap<Uuid, DrawingStyle>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -47,7 +47,7 @@ pub(crate) struct DrawingPresentation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct AgentSource {
+pub struct AgentSource {
     pub drawing_ref: Uuid,
     pub revision: u64,
     pub original: Annotation,
@@ -74,7 +74,7 @@ impl DrawingPresentation {
         });
     }
 
-    pub(crate) fn is_text(&self, index: usize) -> bool {
+    pub fn is_text(&self, index: usize) -> bool {
         self.ids
             .get(index)
             .and_then(|id| self.styles.get(id))
@@ -95,7 +95,31 @@ impl DrawingPresentation {
 }
 
 impl Drawings {
-    pub(crate) fn channel_partner(&self, index: usize) -> Option<usize> {
+    /// Project the remote identity without recording a user edit or attaching it to a draft.
+    pub fn apply_workspace_drawing(
+        &mut self,
+        id: Uuid,
+        mark: Annotation,
+        source: Option<AgentSource>,
+    ) -> bool {
+        if let Some(index) = self.drawing_index(id) {
+            if self.marks[index] == mark && self.agent_source(index) == source {
+                return false;
+            }
+            self.marks[index] = mark;
+        } else {
+            self.presentation.ids.push(id);
+            self.marks.push(mark);
+        }
+        if let Some(source) = source {
+            self.presentation.sources.insert(id, source);
+        } else {
+            self.presentation.sources.remove(&id);
+        }
+        true
+    }
+
+    pub fn channel_partner(&self, index: usize) -> Option<usize> {
         let id = self.drawing_id(index)?;
         let other = self.presentation.channels.iter().find_map(|(&a, &b)| {
             if id == a {
@@ -109,7 +133,7 @@ impl Drawings {
         self.drawing_index(other)
     }
 
-    pub(crate) fn add_channel(&mut self, base: usize, parallel: Annotation) {
+    pub fn add_channel(&mut self, base: usize, parallel: Annotation) {
         let id = self.presentation.ids[base];
         let style = self.style(base).cloned().unwrap_or_default();
         self.add_with_style(
@@ -126,7 +150,7 @@ impl Drawings {
         }
     }
 
-    pub(crate) fn promote_trend_to_channel(&mut self, index: usize, channel: ParallelChannel) {
+    pub fn promote_trend_to_channel(&mut self, index: usize, channel: ParallelChannel) {
         self.record_change();
         self.marks[index] = Annotation::Channel(channel);
         if !self.attachments_blocked && !self.attached.contains(&index) {
@@ -135,20 +159,20 @@ impl Drawings {
         self.draft_as_of_ms = None;
     }
 
-    pub(crate) fn agent_source(&self, index: usize) -> Option<AgentSource> {
+    pub fn agent_source(&self, index: usize) -> Option<AgentSource> {
         self.presentation
             .sources
             .get(&self.drawing_id(index)?)
             .copied()
     }
 
-    pub(crate) fn agent_copy(&self, source: AgentSource) -> Option<usize> {
+    pub fn agent_copy(&self, source: AgentSource) -> Option<usize> {
         (0..self.marks.len())
             .rev()
             .find(|&i| self.agent_source(i) == Some(source))
     }
 
-    pub(crate) fn apply_agent_drawing(
+    pub fn apply_agent_drawing(
         &mut self,
         source: AgentSource,
         mark: Annotation,
@@ -171,7 +195,7 @@ impl Drawings {
         }
     }
 
-    pub(crate) fn add_with_style(&mut self, mark: Annotation, style: DrawingStyle) {
+    pub fn add_with_style(&mut self, mark: Annotation, style: DrawingStyle) {
         self.record_change();
         let index = self.marks.len();
         let id = Uuid::new_v4();
@@ -187,26 +211,26 @@ impl Drawings {
         self.selected = Some(index);
     }
 
-    pub(crate) fn is_text(&self, index: usize) -> bool {
+    pub fn is_text(&self, index: usize) -> bool {
         self.presentation.is_text(index)
     }
 
-    pub(crate) fn drawing_id(&self, index: usize) -> Option<Uuid> {
+    pub fn drawing_id(&self, index: usize) -> Option<Uuid> {
         self.presentation.ids.get(index).copied()
     }
 
-    pub(crate) fn drawing_index(&self, id: Uuid) -> Option<usize> {
+    pub fn drawing_index(&self, id: Uuid) -> Option<usize> {
         self.presentation
             .ids
             .iter()
             .position(|&candidate| candidate == id)
     }
 
-    pub(crate) fn style(&self, index: usize) -> Option<&DrawingStyle> {
+    pub fn style(&self, index: usize) -> Option<&DrawingStyle> {
         self.presentation.styles.get(&self.drawing_id(index)?)
     }
 
-    pub(crate) fn update_style(&mut self, index: usize, style: DrawingStyle) {
+    pub fn update_style(&mut self, index: usize, style: DrawingStyle) {
         if let Some(id) = self.drawing_id(index)
             && !self.is_locked(index)
             && self.style(index).cloned().unwrap_or_default() != style
@@ -216,7 +240,7 @@ impl Drawings {
         }
     }
 
-    pub(crate) fn move_to_layer(&mut self, from: usize, to: usize) {
+    pub fn move_to_layer(&mut self, from: usize, to: usize) {
         if from == to || from >= self.marks.len() || to >= self.marks.len() || self.is_locked(from)
         {
             return;

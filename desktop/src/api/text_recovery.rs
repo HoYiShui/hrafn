@@ -1,50 +1,20 @@
 use super::*;
-use serde::Serialize;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum TextRecoveryKind {
-    WithdrawText,
-    FinishText,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct TextRecovery {
-    pub kind: TextRecoveryKind,
-    pub input_ref: Uuid,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
-pub enum TextRecoveryOffer {
-    Available(TextRecovery),
-    Unsupported(#[serde(deserialize_with = "read_unsupported")] ()),
-}
-
-fn read_unsupported<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
-    serde::de::IgnoredAny::deserialize(input).map(|_| ())
-}
+use hrafn_client::conversation::control::TextRecoveryReceipt;
+pub(crate) use hrafn_client::conversation::control::{
+    TextRecovery, TextRecoveryKind, TextRecoveryOffer,
+};
 
 impl MessageState {
     pub(crate) fn get_text_recovery(&self, event: Uuid) -> Option<TextRecovery> {
         let Self::Stopped {
-            text_recovery: Some(TextRecoveryOffer::Available(action)),
+            text_recovery: Some(offer),
             ..
         } = self
         else {
             return None;
         };
-        (!event.is_nil() && action.input_ref == event).then_some(*action)
+        offer.get_action(event)
     }
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-enum TextRecoveryReceipt {
-    Withdrawn { withdrawn_input_ref: Uuid },
-    Finished { finished_input_ref: Uuid },
-    Refused,
 }
 
 impl Client {
@@ -63,24 +33,8 @@ impl Client {
             .header("Idempotency-Key", request.to_string())
             .send(&body[..])
             .map_err(request_error)?;
-        let receipt = read_json(response, StatusCode::OK)?;
-        match receipt {
-            TextRecoveryReceipt::Refused => Ok(false),
-            TextRecoveryReceipt::Withdrawn {
-                withdrawn_input_ref,
-            } if recovery.kind == TextRecoveryKind::WithdrawText
-                && recovery.input_ref == withdrawn_input_ref =>
-            {
-                Ok(true)
-            }
-            TextRecoveryReceipt::Finished { finished_input_ref }
-                if recovery.kind == TextRecoveryKind::FinishText
-                    && recovery.input_ref == finished_input_ref =>
-            {
-                Ok(true)
-            }
-            _ => Err("Invalid Hrafn text recovery receipt".into()),
-        }
+        let receipt: TextRecoveryReceipt = read_json(response, StatusCode::OK)?;
+        receipt.verify(recovery)
     }
 }
 

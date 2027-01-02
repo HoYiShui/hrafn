@@ -6,6 +6,8 @@ use gpui::prelude::FluentBuilder;
 use serde_json::Value;
 
 mod evidence;
+#[cfg(all(test, feature = "replay-gpu"))]
+mod switch_tests;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Preview {
@@ -14,11 +16,7 @@ enum Preview {
     Report,
 }
 
-struct PendingStart {
-    run_ref: Uuid,
-    previous: Option<Uuid>,
-    question: String,
-}
+use hrafn_client::conversation::resource::{AnalysisResult, PendingStart, ResourceRead};
 
 struct Delegation {
     target: usize,
@@ -114,20 +112,14 @@ impl Workspace {
     }
 }
 
-impl Phase {
-    fn active(self) -> bool {
-        matches!(self, Self::Queued | Self::Generating | Self::Running)
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Queued => "等待执行",
-            Self::Generating => "生成代码中",
-            Self::Running => "分析中",
-            Self::Completed => "分析完成",
-            Self::Cancelled => "已取消",
-            Self::Failed => "分析失败",
-        }
+fn get_phase_label(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Queued => "等待执行",
+        Phase::Generating => "生成代码中",
+        Phase::Running => "分析中",
+        Phase::Completed => "分析完成",
+        Phase::Cancelled => "已取消",
+        Phase::Failed => "分析失败",
     }
 }
 
@@ -305,33 +297,44 @@ impl Desktop {
             .child("自定义分析")
             .on_click(move |_, window, cx| {
                 desktop.update(cx, |app, cx| {
-                    if app.study_remote(index).is_none() {
-                        return;
-                    }
-                    let state = &mut app.sessions[index].studies;
-                    if let Some(w) = &state.analysis
-                        && w.task == task
-                        && w.revision == revision
-                    {
-                        if w.history.is_none() {
-                            window.focus(&w.field.read(cx).focus().clone(), cx);
-                        }
-                        return;
-                    }
-                    let workspace = Workspace::new(task, revision, window, cx);
-                    let field = workspace.field.clone();
-                    if state.offline
-                        || state.pending.contains_key(&task)
-                        || !state.items.iter().any(|s| workspace.matches(s))
-                    {
-                        return;
-                    }
-                    state.analysis = Some(workspace);
-                    window.focus(&field.read(cx).focus().clone(), cx);
-                    app.poll_study_analysis(index, cx);
-                    cx.notify();
+                    app.open_study_analysis(index, task, revision, window, cx);
                 })
             })
+    }
+
+    fn open_study_analysis(
+        &mut self,
+        index: usize,
+        task: Uuid,
+        revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.study_remote(index).is_none() {
+            return;
+        }
+        let state = &mut self.sessions[index].studies;
+        if let Some(w) = &state.analysis
+            && w.task == task
+            && w.revision == revision
+        {
+            if w.history.is_none() {
+                window.focus(&w.field.read(cx).focus().clone(), cx);
+            }
+            return;
+        }
+        let workspace = Workspace::new(task, revision, window, cx);
+        let field = workspace.field.clone();
+        if state.offline
+            || state.pending.contains_key(&task)
+            || !state.items.iter().any(|s| workspace.matches(s))
+        {
+            return;
+        }
+        state.analysis = Some(workspace);
+        window.focus(&field.read(cx).focus().clone(), cx);
+        self.poll_study_analysis(index, cx);
+        cx.notify();
     }
 
     pub(in crate::desktop) fn close_study_analysis(
@@ -417,17 +420,7 @@ impl Desktop {
         }) = &mut command
         {
             let previous = w.run.as_ref().map(|r| r.run_ref);
-            if let Some(pending) = &w.pending_start
-                && pending.previous == previous
-                && pending.question == *question
-            {
-                *run_ref = pending.run_ref;
-            }
-            w.pending_start = Some(PendingStart {
-                run_ref: *run_ref,
-                previous,
-                question: question.clone(),
-            });
+            *run_ref = PendingStart::start(&mut w.pending_start, previous, question, *run_ref);
         }
         let personal = w.delegation.as_ref().map(|d| PersonalSource {
             personal_ref: d.personal,
@@ -439,6 +432,10 @@ impl Desktop {
         });
         let (task, revision, history) = (w.task, w.revision, w.history);
         let token = Uuid::new_v4();
+        let read = ResourceRead {
+            scope: (task, revision, history),
+            request: token,
+        };
         w.request = Some(token);
         w.writing = writing;
         w.next = None;
@@ -452,86 +449,91 @@ impl Desktop {
         });
         cx.spawn(async move |this, cx| {
             let response = load.await;
-            let _ = this.update(cx, |app, cx| {
-                if app.analysis_remote(index).map(|r| r.1) != Some(session) {
-                    return;
-                }
-                let state = &mut app.sessions[index].studies;
-                let Some(w) = state.analysis.as_mut().filter(|w| w.request == Some(token)) else {
-                    return;
-                };
-                w.request = None;
-                w.writing = false;
-                match response {
-                    Ok((study, run)) => {
-                        if let Some(d) = &mut w.delegation {
-                            if !writing {
-                                let Some(study) = study.filter(|s| {
-                                    d.citation.as_ref().is_none_or(|(_, link)| {
-                                        link.instruments == s.instruments
-                                            && link.interval == s.interval
-                                            && link.start_ms == s.start_ms
-                                            && link.end_ms == s.end_ms
-                                    })
-                                }) else {
-                                    app.discard_personal_analysis(index, cx);
-                                    return;
+            let _ =
+                this.update(cx, |app, cx| {
+                    if app.analysis_remote(index).map(|r| r.1) != Some(session) {
+                        return;
+                    }
+                    let state = &mut app.sessions[index].studies;
+                    let Some(w) = state.analysis.as_mut().filter(|w| {
+                        read.is_current(Some((w.task, w.revision, w.history)), w.request)
+                    }) else {
+                        return;
+                    };
+                    w.request = None;
+                    w.writing = false;
+                    match response {
+                        Ok((study, run)) => {
+                            if let Some(d) = &mut w.delegation {
+                                if !writing {
+                                    let Some(study) = study.filter(|s| {
+                                        d.citation.as_ref().is_none_or(|(_, link)| {
+                                            link.instruments == s.instruments
+                                                && link.interval == s.interval
+                                                && link.start_ms == s.start_ms
+                                                && link.end_ms == s.end_ms
+                                        })
+                                    }) else {
+                                        app.discard_personal_analysis(index, cx);
+                                        return;
+                                    };
+                                    d.study = Some(study);
+                                }
+                                w.next = Some(Instant::now() + Duration::from_secs(3));
+                            }
+                            if run.as_ref().is_some_and(|r| r.status.is_active()) {
+                                w.next = Some(Instant::now() + Duration::from_millis(500));
+                            }
+                            w.loaded = true;
+                            if history.is_none()
+                                && let Some(result) = PendingStart::reconcile(
+                                    &mut w.pending_start,
+                                    run.as_ref().map(|r| r.run_ref),
+                                )
+                            {
+                                w.feedback = match result {
+                                    AnalysisResult::Found => None,
+                                    AnalysisResult::Changed => {
+                                        Some("当前分析已变化，请核对问题后再提交")
+                                    }
+                                    AnalysisResult::Unconfirmed => {
+                                        Some("尚未查到这次提交，请检查后台分析是否可用后重试")
+                                    }
                                 };
-                                d.study = Some(study);
                             }
-                            w.next = Some(Instant::now() + Duration::from_secs(3));
-                        }
-                        if run.as_ref().is_some_and(|r| r.status.active()) {
-                            w.next = Some(Instant::now() + Duration::from_millis(500));
-                        }
-                        w.loaded = true;
-                        if history.is_none()
-                            && let Some(pending) = &w.pending_start
-                        {
-                            let latest = run.as_ref().map(|r| r.run_ref);
-                            if latest == Some(pending.run_ref) {
-                                w.pending_start = None;
-                                w.feedback = None;
-                            } else if latest != pending.previous {
-                                w.pending_start = None;
-                                w.feedback = Some("当前分析已变化，请核对问题后再提交");
-                            } else {
-                                w.feedback = Some("尚未查到这次提交，请检查后台分析是否可用后重试");
+                            if w.run != run {
+                                w.evidence = None;
+                            }
+                            w.run = run;
+                            w.notice = None;
+                            if writing {
+                                w.preview = Preview::Result;
+                            } else if w.preview == Preview::Report && w.evidence.is_none() {
+                                app.request_analysis_evidence(index, cx);
                             }
                         }
-                        if w.run != run {
-                            w.evidence = None;
+                        Err(Failure::Denied) if w.delegation.is_some() => {
+                            app.discard_personal_analysis(index, cx)
                         }
-                        w.run = run;
-                        w.notice = None;
-                        if writing {
-                            w.preview = Preview::Result;
-                        } else if w.preview == Preview::Report && w.evidence.is_none() {
-                            app.request_analysis_evidence(index, cx);
+                        Err(Failure::Denied) => {
+                            *state = Default::default();
+                            app.refresh_study_rows(index, cx);
+                        }
+                        Err(error) => {
+                            if writing && matches!(error, Failure::Conflict) {
+                                w.pending_start = None;
+                                w.feedback = Some("本次更改未确认，请核对当前分析后再操作");
+                            }
+                            w.notice = Some(match error {
+                                Failure::Conflict => "研究版本或分析已更新，正在重新读取…",
+                                _ if writing => "提交尚未确认，正在核对最新状态…",
+                                _ => "暂时无法读取分析，正在重连…",
+                            });
+                            w.next = Some(Instant::now() + Duration::from_secs(2));
                         }
                     }
-                    Err(Failure::Denied) if w.delegation.is_some() => {
-                        app.discard_personal_analysis(index, cx)
-                    }
-                    Err(Failure::Denied) => {
-                        *state = Default::default();
-                        app.refresh_study_rows(index, cx);
-                    }
-                    Err(error) => {
-                        if writing && matches!(error, Failure::Conflict) {
-                            w.pending_start = None;
-                            w.feedback = Some("本次更改未确认，请核对当前分析后再操作");
-                        }
-                        w.notice = Some(match error {
-                            Failure::Conflict => "研究版本或分析已更新，正在重新读取…",
-                            _ if writing => "提交尚未确认，正在核对最新状态…",
-                            _ => "暂时无法读取分析，正在重连…",
-                        });
-                        w.next = Some(Instant::now() + Duration::from_secs(2));
-                    }
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                });
         })
         .detach();
     }
@@ -752,7 +754,7 @@ impl Desktop {
             let field = w.field.clone();
             actions = actions.child(
                 button(p, "study-analysis-start", true)
-                    .child(if w.run.as_ref().is_some_and(|r| r.status.active()) {
+                    .child(if w.run.as_ref().is_some_and(|r| r.status.is_active()) {
                         "取消当前并提交新分析"
                     } else if w.run.is_some() {
                         "提交新分析（保留历史）"
@@ -779,7 +781,7 @@ impl Desktop {
                             && let Some(run) = &w.run
                             && run.question == question
                         {
-                            w.feedback = Some(if run.status.active() {
+                            w.feedback = Some(if run.status.is_active() {
                                 "相同问题正在分析中，未重复提交"
                             } else {
                                 "问题没有变化。如需再算一次，请点「重新运行」"
@@ -818,7 +820,7 @@ impl Desktop {
                         })),
                 );
                 let run_ref = run.run_ref;
-                if run.status.active() {
+                if run.status.is_active() {
                     actions = actions.child(
                         button(p, "study-analysis-cancel", false)
                             .text_color(rgb(p.negative))
@@ -876,7 +878,7 @@ impl Desktop {
                     .overflow_y_scroll()
                     .child(format!(
                         "{}  ·  {}  ·  {}",
-                        run.status.label(),
+                        get_phase_label(run.status),
                         run.run_ref,
                         run.question
                     )),

@@ -1,15 +1,6 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Phase {
-    Queued,
-    Generating,
-    Running,
-    Completed,
-    Cancelled,
-    Failed,
-}
+pub(crate) use hrafn_client::conversation::resource::Phase;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct Analysis {

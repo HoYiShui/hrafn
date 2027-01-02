@@ -93,6 +93,8 @@ pub struct Chart {
     pub interval_ms: i64,
     pub instrument: Instrument,
     pub drawings: Drawings,
+    // Distinguish explicit undo from dragging back to the same geometry.
+    pub(crate) drawing_undo_generation: u64,
     pub tool: Option<Tool>,
     pub history: Option<Annotation>,
     pub(crate) history_original: Option<Annotation>,
@@ -143,6 +145,7 @@ impl Chart {
             show_volume: false,
             indicators: IndicatorSettings::default(),
             drawings: Drawings::default(),
+            drawing_undo_generation: 0,
             tool: None,
             history: None,
             history_original: None,
@@ -332,6 +335,7 @@ impl Chart {
         if self.can_undo() {
             self.cancel();
             self.drawings.undo();
+            self.drawing_undo_generation += 1;
             self.clear_hidden_selection();
         }
     }

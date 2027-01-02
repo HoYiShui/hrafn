@@ -64,6 +64,7 @@ mod trade_replay;
 mod watch;
 mod workspace;
 mod workspace_follow;
+mod workspace_sync;
 
 use continuity::Continuity;
 use conversation::{Conversation, Message};
@@ -150,6 +151,7 @@ struct Session {
     continuity: Continuity,
     result_poll: result_poll::ResultPoll,
     workspace_authority: workspace_follow::WorkspaceAuthority,
+    workspace_sync: workspace_sync::WorkspaceSync,
     generation_stop: generation_stop::GenerationStop,
     text_recovery: text_recovery::TextRecoveryUi,
     error: Option<String>,
@@ -179,6 +181,7 @@ pub struct Desktop {
     navigation: navigation::Navigation,
     initial_discovery: bool,
     discovery_loading: bool,
+    refresh_after_main_change: bool,
     discovery_error: Option<String>,
     watch_layer_port: Option<u16>,
     study_port: Option<u16>,
@@ -244,6 +247,7 @@ impl Desktop {
             navigation: navigation::Navigation::new(window, cx),
             initial_discovery: false,
             discovery_loading: false,
+            refresh_after_main_change: false,
             discovery_error: None,
             watch_layer_port: None,
             study_port: None,
@@ -419,6 +423,7 @@ impl Desktop {
             market_error: None,
             result_poll: result_poll::ResultPoll::default(),
             workspace_authority: Default::default(),
+            workspace_sync: Default::default(),
             generation_stop: generation_stop::GenerationStop::default(),
             text_recovery: Default::default(),
             continuity,
@@ -807,6 +812,7 @@ impl Desktop {
             && !field.committed().trim().is_empty()
             && matches!(s.attachment, attachment::Attachment::Empty)
             && s.draft_reference().is_none()
+            && s.http_quotes().is_empty()
             && s.draft_discussion(cx).is_none())
         .then_some(target.event_ref)
     }
@@ -845,6 +851,11 @@ impl Desktop {
         }
         let mut discussion = s.draft_discussion(cx);
         if let Some(discussion) = &mut discussion {
+            if s.workspace_source_changed(cx) {
+                s.error = Some("标注原稿版本已变，草稿已保留。请重新选择原稿或移除该附件。".into());
+                cx.notify();
+                return;
+            }
             s.conversation.remove_unavailable_adjustments(discussion);
         }
         let reply_to = s.draft_reference();
@@ -860,11 +871,17 @@ impl Desktop {
             return;
         }
         let mut text = s.field.read(cx).committed().trim().to_owned();
+        let mut quoted_text = text.clone();
+        if let Err(error) = s.append_http_quotes(&mut quoted_text) {
+            s.error = Some(error.into());
+            cx.notify();
+            return;
+        }
         if s.attachment.is_full() {
             if s.remote.is_none() || s.is_personal() || discussion.is_some() {
                 return;
             }
-            match s.attachment.full_request(&text, reply_to) {
+            match s.attachment.full_request(&text, &quoted_text, reply_to) {
                 Ok(body) => self.queue_submission(index, body, cx),
                 Err(error) => {
                     s.error = Some(error);
@@ -875,6 +892,10 @@ impl Desktop {
         }
         if !s.attachment.append_confirmed(&mut text) {
             return;
+        }
+        if !s.http_quotes().is_empty() {
+            let original_len = s.field.read(cx).committed().trim().len();
+            text.insert_str(original_len, &quoted_text[original_len..]);
         }
         if text.is_empty() {
             if discussion.is_none() {
@@ -954,12 +975,8 @@ impl Session {
         }
         .read(cx);
         let key = chart.market_key()?;
-        // Core echoes a discussion viewport only when its chart identity matches
-        // the attachment. A restored quoted draft can predate the latest candle.
-        let as_of_ms = self
-            .draft_reference()
-            .and(discussion)
-            .map_or(chart.as_of_ms, |discussion| discussion.as_of_ms);
+        // The latest candle may postdate the attachment, including for an unquoted draft.
+        let as_of_ms = discussion.map_or(chart.as_of_ms, |d| d.as_of_ms);
         ChartContext::new(key, as_of_ms, chart.visible_range_ms())
     }
 

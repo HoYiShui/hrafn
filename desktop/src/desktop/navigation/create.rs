@@ -1,25 +1,6 @@
 use super::*;
-use crate::api::SessionCreationError;
-
-#[derive(Clone, Copy)]
-pub(super) enum Request {
-    Create(Uuid),
-    Discover(Uuid),
-}
-
-#[derive(Default)]
-pub(super) enum Creation {
-    #[default]
-    Idle,
-    Pending {
-        request: Request,
-        open_from: Option<usize>,
-    },
-    Failed {
-        retry: Option<Request>,
-        status: &'static str,
-    },
-}
+pub(super) use hrafn_client::conversation::operation::Creation;
+use hrafn_client::conversation::operation::Request;
 
 impl Desktop {
     pub(in crate::desktop) fn cancel_session_creation_selection(&mut self) {
@@ -64,16 +45,10 @@ impl Desktop {
             return;
         }
         let client = self.session_directory_client().unwrap().clone();
-        let request = match self.navigation.creation {
-            Creation::Failed {
-                retry: Some(request),
-                ..
-            } => request,
-            _ => {
-                self.navigation.creation_group = target;
-                Request::Create(Uuid::new_v4())
-            }
-        };
+        let request = self.navigation.creation.retry_request().unwrap_or_else(|| {
+            self.navigation.creation_group = target;
+            Request::Create(Uuid::new_v4())
+        });
         self.navigation.creation = Creation::Pending {
             request,
             open_from: Some(self.current),
@@ -86,26 +61,9 @@ impl Desktop {
         };
         let task = cx.background_spawn(async move { client.create_session(key) });
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
+            let result: Result<Uuid, crate::api::SessionCreationError> = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
-                let Creation::Pending { open_from, .. } = app.navigation.creation else {
-                    return;
-                };
-                app.navigation.creation = match result {
-                    Ok(session) => Creation::Pending {
-                        request: Request::Discover(session),
-                        open_from,
-                    },
-                    Err(SessionCreationError::Retry(status)) => Creation::Failed {
-                        retry: Some(request),
-                        status,
-                    },
-                    Err(SessionCreationError::Rejected(status)) => Creation::Failed {
-                        retry: None,
-                        status,
-                    },
-                };
-                if result.is_ok() {
+                if app.navigation.creation.apply_receipt(key, result).is_some() {
                     app.refresh_navigation_sessions(window, cx);
                 }
                 cx.notify();

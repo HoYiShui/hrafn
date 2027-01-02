@@ -202,7 +202,7 @@ impl Desktop {
         view = view.child(format!(
             "第 {} 版 · {} · 运行 {}",
             run.revision,
-            run.status.label(),
+            get_phase_label(run.status),
             run.run_ref
         ));
         if run.status != Phase::Completed {

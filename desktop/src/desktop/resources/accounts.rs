@@ -202,6 +202,10 @@ impl Desktop {
             return;
         }
         let token = Uuid::new_v4();
+        let read = hrafn_client::conversation::resource::ResourceRead {
+            scope,
+            request: token,
+        };
         self.accounts.pending = Some(token);
         let (client, _) = self.sessions[scope.personal].remote.clone().unwrap();
         let detached = destination.filter(|(id, _)| self.overview_source(*id).is_none());
@@ -228,7 +232,7 @@ impl Desktop {
             let result = task.await;
             let jump = this
                 .update(cx, |app, cx| {
-                    if app.accounts.pending != Some(token) || app.account_scope() != Some(scope) {
+                    if !read.is_current(app.account_scope(), app.accounts.pending) {
                         return None;
                     }
                     app.accounts.pending = None;
